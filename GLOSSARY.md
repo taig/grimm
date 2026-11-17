@@ -23,12 +23,16 @@ A pure function that turns data of one version of an event type into the next ve
 _Avoid_: Migration function, converter, migration
 
 **Tag**:
-A tag type and a value, attached to an event to name a domain entity or concept the event concerns, such as `Organization:42`.
+A tag type, with a value unless the tag type is bare, attached to an event to name a domain entity or concept the event concerns, such as `Organization:42` or `Administrator`.
 _Avoid_: Stream, stream id, label, aggregate id
 
 **Tag Type**:
-The name that classifies a tag and fixes what its values are, such as `Organization`. An event type declares which tag types it carries.
+The name that classifies a tag and fixes what its values are, or that it has no values, such as `Organization`. An event type declares which tag types it carries.
 _Avoid_: Tag kind, tag key
+
+**Bare Tag**:
+A tag with no value, which an event carries because of its type or because of a fact in its data.
+_Avoid_: Marker, flag, label
 
 **Metadata**:
 Facts recorded with every event of a bounded context, beside its data, such as who caused it.
