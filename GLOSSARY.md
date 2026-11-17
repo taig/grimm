@@ -60,6 +60,10 @@ _Avoid_: Criterion
 A query, plus an optional sequence position, that makes an append fail when any matching event exists after that position.
 _Avoid_: Expected version, precondition, lock
 
+**Conflict**:
+The failure of an append because its append condition matched events appended after the decision model was read. It says nothing about whether the command is allowed.
+_Avoid_: Concurrency exception, optimistic lock failure, rejection
+
 **Consistency Boundary**:
 The set of events a decision depends on, defined per decision by its query rather than fixed in advance.
 _Avoid_: Aggregate, stream
@@ -67,15 +71,23 @@ _Avoid_: Aggregate, stream
 ### Deciding and reading
 
 **Command**:
-A request to change the domain, which is either rejected or answered with new events.
+A request to change the domain, which is either rejected or accepted with new events, possibly none, and a reply.
 _Avoid_: Action, request, mutation
 
+**Rejection**:
+A named reason, from a command's closed set, for which the command refuses to change the domain.
+_Avoid_: Error, failure, exception, validation error
+
+**Reply**:
+The value an accepted command answers its caller with, such as the id of the user it created or found.
+_Avoid_: Return value, response, command result
+
 **Projection**:
-A fold that computes state from events, given as an initial state and a handler per event type it consumes.
+A fold that computes state from events, given as an initial state, a handler per event type it consumes, and the tag types it is kept by, or none.
 _Avoid_: Event interpreter, reducer, event handler, evolver
 
 **Decision Model**:
-The transient state a command is decided against, built by projections from the events its query selects.
+The transient state a command is decided against: the states of the projections the command reads, each built only from the events its own query item selects.
 _Avoid_: Aggregate, write model, state
 
 **Read Model**:
