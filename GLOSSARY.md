@@ -90,6 +90,18 @@ _Avoid_: Expected version, precondition, lock
 The failure of an append because its append condition matched events appended after the decision model was read. It says nothing about whether the command is allowed.
 _Avoid_: Concurrency exception, optimistic lock failure, rejection
 
+**Constraint**:
+A declared invariant over the claims of a value that every command emitting those claims must keep: at most one holder per value, or at least one. A taken value fails the command with the constraint's rejection.
+_Avoid_: Unique index, rule, validation, policy
+
+**Claim**:
+An event's statement that a holder takes a value under a constraint, or, as a release, gives it up. A value with no declared release stays taken for good.
+_Avoid_: Reservation, lock, lease
+
+**Holder**:
+The entity, named by a tag, that currently claims a value under a constraint.
+_Avoid_: Owner, assignee
+
 **Consistency Boundary**:
 The set of events a decision depends on, defined per decision by its query rather than fixed in advance.
 _Avoid_: Aggregate, stream
