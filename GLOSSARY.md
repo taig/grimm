@@ -7,16 +7,32 @@ An event sourcing library built on Dynamic Consistency Boundaries: applications 
 ### Events and the store
 
 **Event**:
-An immutable fact that happened in the domain, made of an event type, data, and tags.
+An immutable fact that happened in the domain, made of an event id, an event type, data, tags and metadata.
 _Avoid_: Message, change, record
 
 **Event Type**:
-The name that classifies an event and selects the shape of its data.
+The permanent name that classifies an event and selects the shape of its data. It stays the same across every version of that data.
 _Avoid_: Kind, event name, discriminator
 
+**Version**:
+A numbered shape of an event type's data. Events are written in the current version, and older versions are read by upcasting them to it.
+_Avoid_: Revision, schema version
+
+**Upcaster**:
+A pure function that turns data of one version of an event type into the next version.
+_Avoid_: Migration function, converter, migration
+
 **Tag**:
-A key and value attached to an event that names a domain entity or concept the event concerns, such as `Organization:42`.
+A tag type and a value, attached to an event to name a domain entity or concept the event concerns, such as `Organization:42`.
 _Avoid_: Stream, stream id, label, aggregate id
+
+**Tag Type**:
+The name that classifies a tag and fixes what its values are, such as `Organization`. An event type declares which tag types it carries.
+_Avoid_: Tag kind, tag key
+
+**Metadata**:
+Facts recorded with every event of a bounded context, beside its data, such as who caused it.
+_Avoid_: Headers, context
 
 **Event Store**:
 The single, append-only, totally ordered sequence of all events of one bounded context.
@@ -59,5 +75,23 @@ The transient state a command is decided against, built by projections from the 
 _Avoid_: Aggregate, write model, state
 
 **Read Model**:
-Durable state kept up to date by a projection so the application can answer queries.
+Durable state kept up to date by a projection so the application can answer lookups.
 _Avoid_: View, query model, materialized view
+
+**Automation**:
+A declared reaction that issues a command when the events that trigger it occur.
+_Avoid_: Process step, processor, policy, saga, process manager
+
+**Lookup**:
+A read the application performs on a read model, declared with the read model and built from lookup kinds.
+_Avoid_: Query (that selects events), finder, search
+
+**Lookup Kind**:
+A reusable form of lookup, such as equality, range or nearness, that a store must support before a read model declaring it can run there.
+_Avoid_: Operator, index type, query type
+
+### The whole
+
+**Event Model**:
+The complete declaration of one bounded context (its events, tags, commands, decision models, read models, automations and constraints, and every edge between them) as data that can be introspected and serialized. Unlike an Event Modeling blueprint, it has no screens and no timeline.
+_Avoid_: Domain declaration, schema, blueprint
