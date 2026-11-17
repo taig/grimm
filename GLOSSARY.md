@@ -46,6 +46,32 @@ _Avoid_: Stream, log, journal
 The unique place of an event in the event store's total order.
 _Avoid_: Offset, version, revision, global position
 
+### Personal data
+
+**Data Subject**:
+A person whose personal data the domain records, named by the values of a tag type declared as a subject. The data subject is the unit of erasure.
+_Avoid_: Data owner, PII owner, user
+
+**Personal Value**:
+Data in an event that belongs to one data subject and names that subject. It is revealed until that subject's erasure, and shredded after.
+_Avoid_: PII, sensitive field, encrypted field
+
+**Erasure**:
+Making all personal values of a data subject unreadable for good.
+_Avoid_: Forgetting, deletion, purge, redaction, masking
+
+**Erasure Event**:
+An event whose type is declared to erase the data subjects among its tags.
+_Avoid_: Forgotten event, deletion event, tombstone
+
+**Shredded**:
+What a personal value reads back as after its data subject's erasure. It still names the subject.
+_Avoid_: Masked, redacted, deleted, null
+
+**Key Store**:
+Where the key of each data subject is kept, and where a tombstone remains once that key is destroyed.
+_Avoid_: Crypto engine, vault, key vault
+
 ### Consistency
 
 **Query**:
