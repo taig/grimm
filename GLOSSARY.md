@@ -117,7 +117,7 @@ The transient state a command is decided against: the states of the projections 
 _Avoid_: Aggregate, write model, state
 
 **Read Model**:
-Durable state kept up to date by a projection so the application can answer lookups.
+Durable state kept up to date by a projection, one row per value of the tag types the projection is kept by, so the application can answer lookups. Every change to its declaration makes a new version, built from the event store beside the old one.
 _Avoid_: View, query model, materialized view
 
 **Automation**:
@@ -125,11 +125,11 @@ A declared reaction that issues a command when the events that trigger it occur.
 _Avoid_: Process step, processor, policy, saga, process manager
 
 **Lookup**:
-A read the application performs on a read model, declared with the read model and built from lookup kinds.
+A named read of a read model, declared with it: filters that must all hold, at most one ordering, and whether it answers with one row, every row or pages of rows.
 _Avoid_: Query (that selects events), finder, search
 
 **Lookup Kind**:
-A reusable form of lookup, such as equality, range or nearness, that a store must support before a read model declaring it can run there.
+A reusable filter, ordering, or both, such as equality, range or nearness, that a store must support before a read model declaring it can run there.
 _Avoid_: Operator, index type, query type
 
 ### The whole
