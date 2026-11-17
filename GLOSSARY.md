@@ -120,6 +120,18 @@ _Avoid_: Aggregate, write model, state
 Durable state kept up to date by a projection, one row per value of the tag types the projection is kept by, so the application can answer lookups. Every change to its declaration makes a new version, built from the event store beside the old one.
 _Avoid_: View, query model, materialized view
 
+**Delivery**:
+How a read model is kept up to date: **inline**, in the same commit as the append that writes its events, or **asynchronously**, afterwards, by catching up from its checkpoint.
+_Avoid_: Lifecycle, mode, consistency level
+
+**Checkpoint**:
+The sequence position up to which a read model, or any other consumer of the event store, has processed it.
+_Avoid_: Offset, cursor, bookmark, subscription position
+
+**Rebuild**:
+Computing a read model version, or some of its rows, again from the event store.
+_Avoid_: Replay, reprojection, reset
+
 **Automation**:
 A declared reaction that issues a command when the events that trigger it occur.
 _Avoid_: Process step, processor, policy, saga, process manager
