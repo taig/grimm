@@ -148,6 +148,10 @@ _Avoid_: Lifecycle, mode, consistency level
 The sequence position up to which a read model, or any other consumer of the event store, has processed it.
 _Avoid_: Offset, cursor, bookmark, subscription position
 
+**Runner**:
+A consumer that processes the event store from its own checkpoint under a lease, such as an asynchronous read model, the erasure runner, an automation or a relay.
+_Avoid_: Worker, processor, subscription, consumer group
+
 **Rebuild**:
 Computing a read model version, or some of its rows, again from the event store.
 _Avoid_: Replay, reprojection, reset
@@ -175,6 +179,12 @@ _Avoid_: Query (that selects events), finder, search
 **Lookup Kind**:
 A reusable filter, ordering, or both, such as equality, range or nearness, that a store must support before a read model declaring it can run there.
 _Avoid_: Operator, index type, query type
+
+### Operation
+
+**Signal**:
+A typed report of something that happened while the store served or ran, such as a runner stopping or an automation dropping an event. It belongs to operation, not to the event model.
+_Avoid_: Log event, notification, hook, alert
 
 ### The whole
 
