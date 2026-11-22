@@ -145,8 +145,12 @@ Computing a read model version, or some of its rows, again from the event store.
 _Avoid_: Replay, reprojection, reset
 
 **Automation**:
-A declared reaction that issues a command when the events that trigger it occur.
+A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both.
 _Avoid_: Process step, processor, policy, saga, process manager
+
+**Port**:
+A declared external system that an automation calls, given by the shape of its requests and its responses. The application supplies what answers it.
+_Avoid_: Algebra, adapter, integration, external service
 
 **Lookup**:
 A named read of a read model, declared with it: filters that must all hold, at most one ordering, and whether it answers with one row, every row or pages of rows.
