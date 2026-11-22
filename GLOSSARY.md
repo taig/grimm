@@ -133,7 +133,7 @@ A fold that computes state from events, given as an initial state, a handler per
 _Avoid_: Event interpreter, reducer, event handler, evolver
 
 **Decision Model**:
-The transient state a command is decided against: the states of the projections the command reads, each built only from the events its own query item selects.
+A named, reusable selection of projections and of other decision models, for given parameter values, whose transient state a command is decided against. Each projection in it is built only from the events its own query item selects.
 _Avoid_: Aggregate, write model, state
 
 **Read Model**:
