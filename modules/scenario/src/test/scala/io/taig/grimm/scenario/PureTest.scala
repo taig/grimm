@@ -1,0 +1,122 @@
+package io.taig.grimm.scenario
+
+import io.circe.Json
+import io.taig.grimm.Fixture.{*, given}
+import io.taig.grimm.scenario.Result
+import zio.test.*
+
+import java.time.Instant
+import java.util.UUID
+
+object PureTest extends ZIOSpecDefault:
+  val alice: MemberId = MemberId("alice")
+  val bob: MemberId = MemberId("bob")
+  val front: ShelfId = ShelfId("front")
+  val librarian: Author = Author(member = Some(MemberId("librarian")))
+  val supplied = (now = Instant.EPOCH, loan = loanId)
+  val pure: Pure[?, Author] = Pure(events)
+
+  val accepted: Scenario.Command = scenario(borrow, "A member borrows from a shelf with room")
+    .givenEvents(shelfBuilt(ShelfBuilt(front, capacity = 1)))
+    .when(Borrow(alice, BookId("1"), front), librarian, supplied)
+    .thenAccepted(List(borrowed(Borrowed(alice, BookId("1"), Location(front)))), loanId)
+
+  val rejected: Scenario.Command = scenario(borrow, "A full shelf lends nothing")
+    .givenEvents(shelfBuilt(ShelfBuilt(front, capacity = 1)), borrowed(Borrowed(bob, BookId("2"), Location(front))))
+    .when(Borrow(alice, BookId("1"), front), librarian, supplied)
+    .thenRejected(ShelfFull)
+
+  def expecting(scenario: Scenario.Command)(f: Outcome.Accepted => Outcome.Accepted): Scenario.Command =
+    scenario.expected match
+      case outcome: Outcome.Accepted => scenario.copy(expected = f(outcome))
+      case _: Outcome.Rejected       => scenario
+
+  def eachEvent(f: Outcome.Event => Outcome.Event)(outcome: Outcome.Accepted): Outcome.Accepted =
+    outcome.copy(events = outcome.events.map(f))
+
+  def failed(result: Result): Boolean = result match
+    case _: Result.Failed => true
+    case _                => false
+
+  override def spec: Spec[TestEnvironment, Any] = suite("PureTest")(
+    test("an accepted command passes when it emits exactly the expected events and replies as expected"):
+      assertTrue(pure.run(accepted) == Result.Passed)
+    ,
+    test("a rejected command passes when it is rejected with the expected rejection"):
+      assertTrue(pure.run(rejected) == Result.Passed)
+    ,
+    test("a rejection with data compares the data"):
+      val busy = scenario(borrow, "A member with two loans can't borrow a third")
+        .givenEvents(
+          shelfBuilt(ShelfBuilt(front, capacity = 9)),
+          borrowed(Borrowed(alice, BookId("1"), Location(front))),
+          borrowed(Borrowed(alice, BookId("2"), Location(front)))
+        )
+        .when(Borrow(alice, BookId("3"), front), librarian, supplied)
+      assertTrue(
+        pure.run(busy.thenRejected(TooManyLoans(2))) == Result.Passed,
+        pure.run(busy.thenRejected(TooManyLoans(3))) == Result.Failed(
+          expected = Outcome.Rejected("TooManyLoans", Some(Json.fromInt(3))),
+          actual = Outcome.Rejected("TooManyLoans", Some(Json.fromInt(2)))
+        )
+      )
+    ,
+    test("a different outcome fails, reporting the expected and the actual outcome"):
+      val wrong = accepted.copy(expected = Outcome.Rejected("ShelfFull", data = None))
+      assertTrue(pure.run(wrong) == Result.Failed(expected = wrong.expected, actual = accepted.expected))
+    ,
+    test("the reply is compared"):
+      val other = expecting(accepted)(_.copy(reply = Json.fromString(UUID(0, 1).toString)))
+      assertTrue(pure.run(other) == Result.Failed(expected = other.expected, actual = accepted.expected))
+    ,
+    test("emitted events are compared exactly: type, data, derived tags, metadata, and the number of events"):
+      val changes: List[Outcome.Accepted => Outcome.Accepted] = List(
+        eachEvent(_.copy(eventType = "Joined")),
+        eachEvent(_.copy(data = Json.obj())),
+        eachEvent(_.copy(tags = List("Member:alice"))),
+        eachEvent(_.copy(metadata = Json.obj("member" -> Json.Null))),
+        outcome => outcome.copy(events = outcome.events ++ outcome.events),
+        outcome => outcome.copy(events = Nil)
+      )
+      val results = changes.map(change => pure.run(expecting(accepted)(change)))
+      assertTrue(results.forall(failed))
+    ,
+    test("emitted events are compared in order"):
+      val wide = io.taig.grimm
+        .command("BorrowTwo", input = io.taig.grimm.Fixture.borrow.input)
+        .emits(borrowed)
+        .decide: (input, _, _, _) =>
+          Right(
+            io.taig.grimm.Accept(
+              List(
+                borrowed(Borrowed(input.member, BookId("1"), Location(input.shelf))),
+                borrowed(Borrowed(input.member, BookId("2"), Location(input.shelf)))
+              ),
+              ()
+            )
+          )
+      val inOrder = scenario(wide, "In order")
+        .when(Borrow(alice, BookId("1"), front), librarian)
+        .thenAccepted(
+          List(
+            borrowed(Borrowed(alice, BookId("1"), Location(front))),
+            borrowed(Borrowed(alice, BookId("2"), Location(front)))
+          )
+        )
+      val reversed = expecting(inOrder)(outcome => outcome.copy(events = outcome.events.reverse))
+      assertTrue(pure.run(inOrder) == Result.Passed, failed(pure.run(reversed)))
+    ,
+    test("event ids and times recorded don't matter"):
+      val moved = rejected.copy(history =
+        rejected.history.map(_.copy(id = UUID(7, 7), recorded = Instant.parse("2030-01-01T00:00:00Z")))
+      )
+      assertTrue(pure.run(moved) == Result.Passed)
+    ,
+    test("a scenario that doesn't decode against the event model is invalid"):
+      val unknown = rejected.copy(history = rejected.history.map(_.copy(eventType = "Burned")))
+      val version = rejected.copy(history = rejected.history.map(_.copy(version = 2)))
+      assertTrue(
+        pure.run(unknown) == Result.Invalid("Unknown event type Burned"),
+        pure.run(version) == Result.Invalid("ShelfBuilt has no version 2, only 1")
+      )
+  )

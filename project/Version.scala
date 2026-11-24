@@ -7,6 +7,7 @@ object Version:
   val Otel4s = "1.2.0"
   val Otter = "0.0.0+1943-db83d9f5-SNAPSHOT"
   val Scala3 = "3.9.0"
+  val ScalaJavaTime = "2.11.0"
   val Skunk = "2.0.0-RC3"
   val Testcontainers = "2.0.5"
   val Zio = "2.1.27"

@@ -86,11 +86,14 @@ lazy val jvmModules: List[CrossProject] = List(
 lazy val core = module(identifier = Some("core"))
   .settings(
     libraryDependencies ++=
-      "io.taig" %% "otter-core-json" % Version.Otter ::
+      "io.taig" %% "otter-core-java-time" % Version.Otter ::
+        "io.taig" %% "otter-core-json" % Version.Otter ::
         "io.taig" %% "otter-core-json-schema" % Version.Otter ::
         "org.typelevel" %% "cats-core" % Version.Cats ::
         Nil
   )
+  // Every event carries the instant it was recorded, and `now` is supplied as one, so `java.time` has to link on JS
+  .jsSettings(libraryDependencies += "io.github.cquiroz" %% "scala-java-time" % Version.ScalaJavaTime)
 
 /** The ports a backend implements and the typed store that runs on them
   *
@@ -140,9 +143,15 @@ lazy val geo = module(identifier = Some("geo"))
 lazy val geoPostgres = module(identifier = Some("geo-postgres"), jvmOnly = true)
   .dependsOn(geo)
 
-/** Scenarios as data, their typed builder and the Pure runner */
+/** Scenarios as data, their typed builder and the Pure runner
+  *
+  * A scenario holds its payloads as circe `Json`, the same documents a backend moves, so encoding through the
+  * declarations' otter schemas needs otter's circe interpreter here, where `core` stays free of any JSON library.
+  */
 lazy val scenario = module(identifier = Some("scenario"))
-  .dependsOn(core)
+  .settings(libraryDependencies += "io.taig" %% "otter-core-json-circe" % Version.Otter)
+  // Its tests run scenarios over the fixture event model in `core`'s test sources
+  .dependsOn(core % "compile->compile;test->test")
 
 /** The Store runner
   *

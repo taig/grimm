@@ -1,0 +1,57 @@
+package io.taig.grimm
+
+import io.taig.otter.Json
+import io.taig.otter.component.JavaTimeComponent
+import io.taig.otter.component.JsonComponent
+
+import scala.annotation.unused
+import scala.compiletime.constValueTuple
+
+/** The vocabulary an application declares its event model with. Everything here returns a value, and the event model is
+  * made of nothing else.
+  */
+
+def metadata[M](schema: Json[M]): Metadata[M] = Metadata(schema)
+
+def tagType[N <: String & Singleton, V](name: N, schema: Json.Primitive.Text[V]): TagType[N, V] =
+  TagType(name, schema, description = None)
+
+def event[N <: String & Singleton, A](name: N, version: Int = 1)(schema: Json[A]): EventType[N, A, Nothing] =
+  EventType(name, version, schema, selectors = Nil, description = None)
+
+def projection[N <: String & Singleton, S, K <: String, V, M](name: N, by: TagType[K, V])(initial: S)(using
+    @unused metadata: Metadata[M]
+): Projection[N, S, K, V, Nothing, M] = Projection(name, by, initial, Map.empty)
+
+/** A decision model with its parameters, a named tuple of valued tag types: `(session = Session, user = User)`. */
+inline def decisionModel[N <: String & Singleton, Ns <: Tuple, Vs <: Tuple, M](
+    name: N,
+    parameters: NamedTuple.NamedTuple[Ns, Vs]
+)(using
+    tagType: Tuple.Union[Vs] <:< TagType[?, ?],
+    @unused metadata: Metadata[M]
+): DecisionModel[N, NamedTuple.NamedTuple[Ns, Vs], NamedTuple.Empty, M] =
+  val names = constValueTuple[Ns].toList.map(_.toString)
+  DecisionModel(name, names.zip(Several.elements(parameters.toTuple).map(tagType)), reads = Nil)
+
+def command[N <: String & Singleton, I, Rep, M](name: N, input: Json[I], reply: Json[Rep])(using
+    metadata: Metadata[M]
+): Command.Builder[N, I, Rep, NamedTuple.Empty, Nothing, Nothing, NamedTuple.Empty, M] =
+  Command.Builder(name, input, reply, metadata, model = None, emits = Nil, rejects = Nil, supplies = Nil)
+
+/** A command whose reply is `Unit`. */
+def command[N <: String & Singleton, I, M](name: N, input: Json[I])(using
+    Metadata[M]
+): Command.Builder[N, I, Unit, NamedTuple.Empty, Nothing, Nothing, NamedTuple.Empty, M] =
+  command(name, input, JsonComponent.RNil)
+
+def rejection[N <: String & Singleton](name: N): Rejection.Plain[N] = Rejection.Plain(name, description = None)
+
+def rejection[N <: String & Singleton, A](name: N, schema: Json[A]): Rejection.Of[N, A] =
+  Rejection.Of(name, schema, description = None)
+
+/** The time a command is executed. */
+val now: Supply.Now = Supply.Now(new JavaTimeComponent[Json.Primitive.Text.Schema] {}.instant)
+
+/** A new identifier, minted from a fresh UUID printed through `schema`. */
+def fresh[A](schema: Json.Primitive.Text[A]): Supply.Fresh[A] = Supply.Fresh(schema)
