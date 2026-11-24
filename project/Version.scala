@@ -1,0 +1,12 @@
+object Version:
+  val Cats = "2.13.0"
+  val CatsEffect = "3.7.1"
+  val Circe = "0.14.17"
+  val Fs2 = "3.16.0"
+  val Java = "17"
+  val Otel4s = "1.2.0"
+  val Otter = "0.0.0+1943-db83d9f5-SNAPSHOT"
+  val Scala3 = "3.9.0"
+  val Skunk = "2.0.0-RC3"
+  val Testcontainers = "2.0.5"
+  val Zio = "2.1.27"
