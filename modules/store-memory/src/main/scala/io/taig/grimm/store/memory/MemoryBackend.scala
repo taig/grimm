@@ -39,9 +39,8 @@ final class MemoryBackend[F[_]] private (state: Ref[F, MemoryBackend.State], loc
   ): F[Either[Backend.Conflict, NonEmptyList[Position]]] =
     lock.lock.surround:
       state.get.flatMap: current =>
-        val ids = events.map(_.id)
-        ids.find(id => current.ids.contains(id) || ids.count(_ == id) > 1) match
-          case Some(duplicate) => F.raiseError(Defect.DuplicateId(duplicate))
+        Defect.DuplicateId.among(events.map(_.id), current.ids.contains) match
+          case Some(duplicate) => F.raiseError(duplicate)
           case None            =>
             if condition.exists(condition => current.events.exists(condition.selects)) then
               F.pure(Left(Backend.Conflict))

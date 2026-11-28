@@ -182,7 +182,8 @@ lazy val sample = module(identifier = Some("sample"), jvmOnly = true)
     geo,
     geoPostgres,
     storeMemory,
-    storePostgres,
+    // The Postgres scenarios run on `store-postgres`'s shared test container
+    storePostgres % "compile->compile;test->test",
     scenarioZioTest % Test,
     storePostgresTestkit % Test
   )

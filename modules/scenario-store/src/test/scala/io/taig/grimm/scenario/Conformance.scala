@@ -154,6 +154,13 @@ object Conformance:
           head <- backend.head
           stored <- backend.read(Query.All, Position.start, head).compile.toList
         yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), stored.size == 1),
+      on("an id that is stored already is a defect even when the condition selects an event"): backend =>
+        for
+          _ <- backend.append(NonEmptyList.of(event(1, "A")), condition = None)
+          failed <- backend
+            .append(NonEmptyList.of(event(1, "A")), Some(AppendCondition(query(item("A")()), Position.start)))
+            .exit
+        yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1)))),
       on("an id repeated within one append is a defect, and nothing is appended"): backend =>
         for
           failed <- backend.append(NonEmptyList.of(event(1, "A"), event(1, "B")), condition = None).exit

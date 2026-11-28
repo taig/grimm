@@ -5,6 +5,7 @@ import io.taig.grimm.EventModel
 import io.taig.grimm.Position
 
 import java.util.UUID
+import scala.concurrent.duration.FiniteDuration
 
 /** A broken rule that no caller can handle as a domain outcome, so it is raised in `F` instead of returned. */
 sealed abstract class Defect(message: String) extends RuntimeException(message)
@@ -16,6 +17,26 @@ object Defect:
 
   /** An append carried the id `id`, which an event already has. */
   final case class DuplicateId(id: UUID) extends Defect(s"An event with the id $id exists already")
+
+  object DuplicateId:
+    /** The first of `ids` that is `stored` already or repeated among them, if any: what makes their append a defect. */
+    def among(ids: NonEmptyList[UUID], stored: UUID => Boolean): Option[DuplicateId] =
+      ids.find(id => stored(id) || ids.toList.count(_ == id) > 1).map(DuplicateId(_))
+
+  /** An append waited longer than `timeout` for the store-wide lock. Never retried: a store that can't take its lock in
+    * time is overloaded, or something holds the lock, and a retry would only add to the queue.
+    */
+  final case class LockTimeout(timeout: FiniteDuration)
+      extends Defect(s"An append waited longer than $timeout for the store-wide lock")
+
+  /** The store's own tables are at internal version `version`, which a newer release of Grimm migrated them to, while
+    * this one knows versions up to `latest` only. Rolling back is a deploy of the old code (ADR 0010), but not onto
+    * tables that the new code changed.
+    */
+  final case class UnknownSchemaVersion(version: Int, latest: Int)
+      extends Defect(
+        s"The store's tables are at internal version $version, newer than $latest, the latest this Grimm knows"
+      )
 
   /** The stored event at `position` doesn't decode against the event model. */
   final case class Undecodable(position: Position, reason: String)

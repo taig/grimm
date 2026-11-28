@@ -1,0 +1,26 @@
+package io.taig.grimm.store.postgres
+
+/** Grimm's own tables, as forward-only migrations: the `n`th entry takes a schema from internal version `n` to `n + 1`.
+  * A released migration is never edited, only followed by another one. Each statement is given the quoted schema.
+  */
+private[postgres] object Migrations:
+  val all: List[List[String => String]] = List(
+    List(
+      schema => s"""CREATE TABLE $schema.grimm_event (
+                   |  position bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                   |  id uuid NOT NULL UNIQUE,
+                   |  type text NOT NULL,
+                   |  version integer NOT NULL,
+                   |  tags text[] NOT NULL,
+                   |  data jsonb NOT NULL,
+                   |  metadata jsonb NOT NULL,
+                   |  recorded timestamptz NOT NULL
+                   |)""".stripMargin,
+      // With a pending list, whichever append happens to fill it would flush it while holding the store-wide lock
+      schema => s"CREATE INDEX grimm_event_tags ON $schema.grimm_event USING gin (tags) WITH (fastupdate = off)",
+      schema => s"CREATE INDEX grimm_event_type_position ON $schema.grimm_event (type, position)"
+    )
+  )
+
+  /** The internal version a schema has once every migration is applied. */
+  val version: Int = all.size
