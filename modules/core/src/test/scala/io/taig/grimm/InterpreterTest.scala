@@ -63,6 +63,39 @@ object InterpreterTest extends ZIOSpecDefault:
       )
       assertTrue(state.shelf == ShelfState(capacity = 2, taken = 1), state.loans == 1)
     ,
+    test("a handler that takes its key folds an event once per value of the kept-by tag type, with that value"):
+      val state = Interpreter.state(Fixture.move)(
+        Move(BookId("1"), from = front, to = back),
+        stored(List(bookMoved(BookMoved(BookId("1"), from = front, to = back))))
+      )
+      assertTrue(state.from == -1, state.to == 1)
+    ,
+    test("an inline model is a decision model named after the command, whose reads are bound to the input"):
+      val input = Borrow(alice, BookId("b"), front)
+      val state = Interpreter.state(Fixture.peek)(
+        input,
+        stored(
+          List(
+            shelfBuilt(ShelfBuilt(front, capacity = 2)),
+            borrowed(Borrowed(alice, BookId("1"), Location(back))),
+            borrowed(Borrowed(bob, BookId("2"), Location(front)))
+          )
+        )
+      )
+      assertTrue(
+        Fixture.peek.model.map(_.model.name) == Some("Peek"),
+        Interpreter.query(Fixture.peek)(input) == Some(
+          Query(
+            NonEmptyList.of(
+              QueryItem(Set("ShelfBuilt", "Borrowed"), Set(Tag("Shelf", "front"))),
+              QueryItem(Set("Borrowed"), Set(Tag("Member", "alice")))
+            )
+          )
+        ),
+        state.shelf == ShelfState(capacity = 2, taken = 1),
+        state.loans == 1
+      )
+    ,
     test("decide accepts with the events and the reply it returns"):
       val result = borrow(alice, front, shelfBuilt(ShelfBuilt(front, capacity = 1)))
       assertTrue(

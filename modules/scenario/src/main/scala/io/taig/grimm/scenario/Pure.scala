@@ -1,10 +1,11 @@
 package io.taig.grimm.scenario
 
+import cats.data.NonEmptyList
 import cats.syntax.all.*
 import io.taig.grimm.Command
 import io.taig.grimm.Event
+import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
-import io.taig.grimm.Events
 import io.taig.grimm.Interpreter
 import io.taig.grimm.Position
 import io.taig.grimm.Rejected
@@ -15,12 +16,25 @@ import scala.NamedTuple.AnyNamedTuple
 /** The Pure runner: decides a scenario with the pure interpreter over its history as a plain list of events, with no
   * store, no effect type and no cryptography, so it runs on the JVM and on JS.
   *
+  * It interprets the event model: a scenario runs the model's own declaration of its element, and an event model that
+  * [[EventModel#validate]] finds violations in fails every run before any scenario is decided.
+  *
   * It observes the actual outcome as the same data the expected one is written in and never throws or asserts: a
   * framework adapter turns the [[Result]] into assertions.
   */
-final class Pure[T <: Tuple, M](events: Events[T, M]):
-  def run(scenario: Scenario): Result = scenario match
-    case scenario: Scenario.Command => command(scenario.command, scenario)
+final class Pure[M](model: EventModel[?, ?, ?, M]):
+  private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)
+
+  def run(scenario: Scenario): Result = violations match
+    case Some(violations) => Result.InvalidModel(violations)
+    case None             =>
+      scenario match
+        case scenario: Scenario.Command =>
+          model
+            .command(scenario.command.name)
+            .fold(Result.Invalid(s"The event model ${model.name} has no command ${scenario.command.name}"))(
+              command(_, scenario)
+            )
 
   private def command[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, Meta](
       command: Command[N, I, Rep, S, E, Rej, Sup, Meta],
@@ -52,7 +66,7 @@ final class Pure[T <: Tuple, M](events: Events[T, M]):
       index: Int
   ): Either[String, Event[Any, Meta]] =
     for
-      eventType <- events.find(event.eventType).toRight(s"Unknown event type ${event.eventType}")
+      eventType <- model.events.find(event.eventType).toRight(s"Unknown event type ${event.eventType}")
       _ <- Either.cond(
         event.version == eventType.version,
         (),

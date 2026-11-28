@@ -1,6 +1,6 @@
 package io.taig.grimm.scenario.ziotest
 
-import io.taig.grimm.Events
+import io.taig.grimm.EventModel
 import io.taig.grimm.scenario.Outcome
 import io.taig.grimm.scenario.Pure
 import io.taig.grimm.scenario.Result
@@ -11,9 +11,9 @@ import zio.test.*
   * A failing scenario prints the expected and the actual outcome as JSON.
   */
 object Scenarios:
-  /** Runs every scenario on the Pure runner over the event set `events`. */
-  def pure[T <: Tuple, M](events: Events[T, M])(scenarios: Scenario*): Spec[Any, Nothing] =
-    val runner = Pure(events)
+  /** Runs every scenario on the Pure runner over `model`. */
+  def pure[M](model: EventModel[?, ?, ?, M])(scenarios: Scenario*): Spec[Any, Nothing] =
+    val runner = Pure(model)
     suite("Pure")(
       scenarios
         .groupBy(_.element)
@@ -26,6 +26,8 @@ object Scenarios:
     case Result.Passed                   => assertCompletes
     case Result.Failed(expected, actual) => assertNever(report(expected, actual))
     case Result.Invalid(reason)          => assertNever(s"The scenario is invalid: $reason")
+    case Result.InvalidModel(violations) =>
+      assertNever(violations.map(_.message).toList.mkString("The event model is invalid:\n", "\n", ""))
 
   /** Both outcomes as pretty-printed JSON, the expected one first. */
   def report(expected: Outcome, actual: Outcome): String =

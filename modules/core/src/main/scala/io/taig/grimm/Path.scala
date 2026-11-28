@@ -16,6 +16,9 @@ object Path:
   /** The path that selects nothing, which every declared path starts from. */
   private[grimm] def root[A]: Path[A, A] = new Path(Nil, identity)
 
+  /** The path that selected `names`, reading them with `read`. */
+  private[grimm] def apply[R, A](names: List[String], read: R => A): Path[R, A] = new Path(names, read)
+
   /** A field of a case class, or of a value that names its members the same way, such as [[Parameters]]. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def field(value: Any, name: String): Any =

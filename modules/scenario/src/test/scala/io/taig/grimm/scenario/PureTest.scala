@@ -1,6 +1,9 @@
 package io.taig.grimm.scenario
 
+import cats.data.NonEmptyList
 import io.circe.Json
+import io.taig.grimm.EventModel
+import io.taig.grimm.Events
 import io.taig.grimm.Fixture.{*, given}
 import io.taig.grimm.scenario.Result
 import zio.test.*
@@ -14,7 +17,7 @@ object PureTest extends ZIOSpecDefault:
   val front: ShelfId = ShelfId("front")
   val librarian: Author = Author(member = Some(MemberId("librarian")))
   val supplied = (now = Instant.EPOCH, loan = loanId)
-  val pure: Pure[?, Author] = Pure(events)
+  val pure: Pure[Author] = Pure(EventModel("Library")(events, commands = borrow))
 
   val accepted: Scenario.Command = scenario(borrow, "A member borrows from a shelf with room")
     .givenEvents(shelfBuilt(ShelfBuilt(front, capacity = 1)))
@@ -95,6 +98,7 @@ object PureTest extends ZIOSpecDefault:
               ()
             )
           )
+      val pure = Pure(EventModel("Library")(events, commands = wide))
       val inOrder = scenario(wide, "In order")
         .when(Borrow(alice, BookId("1"), front), librarian)
         .thenAccepted(
@@ -118,5 +122,22 @@ object PureTest extends ZIOSpecDefault:
       assertTrue(
         pure.run(unknown) == Result.Invalid("Unknown event type Burned"),
         pure.run(version) == Result.Invalid("ShelfBuilt has no version 2, only 1")
+      )
+    ,
+    test("a scenario of a command the event model doesn't hold is invalid"):
+      val peeking = scenario(peek, "Peeking").when(Borrow(alice, BookId("1"), front), librarian).thenAccepted(Nil)
+      assertTrue(pure.run(peeking) == Result.Invalid("The event model Library has no command Peek"))
+    ,
+    test("an invalid event model fails the run before any scenario is decided"):
+      // Reads `Stock`, which consumes `BookMoved`, an event type the event set doesn't contain
+      val count = io.taig.grimm
+        .command("Count", input = borrowInput)
+        .reads(i => (stock = Stock.of(i.shelf)))
+        .decide((_, _, _, _) => Right(io.taig.grimm.Accept(Nil, ())))
+      val invalid = Pure(EventModel("Library")(Events(shelfBuilt, borrowed), commands = (borrow, count)))
+      assertTrue(
+        invalid.run(accepted) == Result.InvalidModel(
+          NonEmptyList.of(EventModel.Violation.UnknownEventType("projection:Stock", "BookMoved"))
+        )
       )
   )

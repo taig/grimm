@@ -6,7 +6,6 @@ import io.taig.otter.component.JavaTimeComponent
 import io.taig.otter.component.JsonComponent
 
 import java.time.Instant
-import java.util.UUID
 
 // A conference: organizers schedule sessions with a limited number of seats, and users register for them.
 //
@@ -19,16 +18,6 @@ object json extends JsonComponent, JavaTimeComponent[Json.Primitive.Text.Schema]
 
 import json.*
 
-final case class ConferenceId(value: UUID)
-final case class SessionId(value: UUID)
-final case class UserId(value: UUID)
-final case class RegistrationId(value: UUID)
-
-val conferenceId: Json.Primitive.Text[ConferenceId] = uuid.to[ConferenceId]
-val sessionId: Json.Primitive.Text[SessionId] = uuid.to[SessionId]
-val userId: Json.Primitive.Text[UserId] = uuid.to[UserId]
-val registrationId: Json.Primitive.Text[RegistrationId] = uuid.to[RegistrationId]
-
 /** A span of time, from its start up to but excluding its end. */
 final case class TimeSlot(start: Instant, end: Instant):
   def overlaps(other: TimeSlot): Boolean = start.isBefore(other.end) && other.start.isBefore(end)
@@ -38,11 +27,11 @@ val timeSlot: Json.Record[TimeSlot] = (field("start", instant) :* field("end", i
 /** Who caused an event: a user, or nobody when the system acted on its own. */
 final case class Author(user: Option[UserId])
 
-given Metadata[Author] = metadata(field("user", userId).nullable.toRecord.to[Author])
+given Metadata[Author] = metadata(field("user", UserId.schema).nullable.toRecord.to[Author])
 
-val Conference = tagType("Conference", conferenceId)
-val Session = tagType("Session", sessionId)
-val User = tagType("User", userId)
+val Conference = tagType("Conference", ConferenceId.schema)
+val Session = tagType("Session", SessionId.schema)
+val User = tagType("User", UserId.schema)
 
 final case class ConferencePublished(conference: ConferenceId)
 
@@ -60,21 +49,21 @@ final case class Registered(
 )
 
 val conferencePublished = event("ConferencePublished")(
-  field("conference", conferenceId).toRecord.to[ConferencePublished]
+  field("conference", ConferenceId.schema).toRecord.to[ConferencePublished]
 ).tags(e => Conference.of(e.conference))
 
 val sessionScheduled = event("SessionScheduled")(
-  (field("session", sessionId) :*
-    field("conference", conferenceId) :*
+  (field("session", SessionId.schema) :*
+    field("conference", ConferenceId.schema) :*
     field("slot", timeSlot) :*
     field("capacity", int)).to[SessionScheduled]
 ).tags(e => (Session.of(e.session), Conference.of(e.conference)))
 
 val registered = event("Registered")(
-  (field("registration", registrationId) :*
-    field("user", userId) :*
-    field("session", sessionId) :*
-    field("conference", conferenceId) :*
+  (field("registration", RegistrationId.schema) :*
+    field("user", UserId.schema) :*
+    field("session", SessionId.schema) :*
+    field("conference", ConferenceId.schema) :*
     field("slot", timeSlot)).to[Registered]
 ).tags(e => (User.of(e.user), Session.of(e.session), Conference.of(e.conference)))
 
@@ -106,7 +95,7 @@ val ConferenceNotPublished = rejection("ConferenceNotPublished")
 val SessionFull = rejection("SessionFull")
 
 /** The user already holds a seat in `session`, whose slot overlaps. */
-val ScheduleOverlap = rejection("ScheduleOverlap", sessionId)
+val ScheduleOverlap = rejection("ScheduleOverlap", SessionId.schema)
 
 final case class RegisterForSession(user: UserId, session: SessionId, conference: ConferenceId)
 
@@ -115,14 +104,15 @@ final case class RegisterForSession(user: UserId, session: SessionId, conference
   */
 val registerForSession = command(
   "RegisterForSession",
-  input = (field("user", userId) :* field("session", sessionId) :* field("conference", conferenceId))
-    .to[RegisterForSession],
-  reply = registrationId
+  input =
+    (field("user", UserId.schema) :* field("session", SessionId.schema) :* field("conference", ConferenceId.schema))
+      .to[RegisterForSession],
+  reply = RegistrationId.schema
 )
-  .reads(Registration(i => (session = i.session, user = i.user, conference = i.conference)))
+  .reads(Registration)(i => (session = i.session, user = i.user, conference = i.conference))
   .emits(registered)
   .rejects(SessionNotFound, ConferenceNotPublished, SessionFull, ScheduleOverlap)
-  .supplies((registration = fresh(registrationId)))
+  .supplies((registration = fresh(RegistrationId.schema)))
   .decide: (input, state, supplied, _) =>
     for
       // The input carries the conference, so the decision checks that the session belongs to it
@@ -136,3 +126,6 @@ val registerForSession = command(
       List(registered(Registered(supplied.registration, input.user, input.session, input.conference, slot))),
       supplied.registration
     )
+
+/** The bounded context: everything above that a store or a runner interprets, reached from one value. */
+val conference = EventModel("Conference")(events, commands = registerForSession)

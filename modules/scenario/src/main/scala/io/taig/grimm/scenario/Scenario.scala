@@ -1,5 +1,6 @@
 package io.taig.grimm.scenario
 
+import cats.data.NonEmptyList
 import io.circe.Json
 import io.taig.grimm
 
@@ -69,9 +70,11 @@ object Outcome:
     )
 
 /** What a runner observed. A scenario passes when the observed outcome equals the expected one. `Invalid` means the
-  * scenario doesn't decode against the declarations it runs with, so it says nothing about the behaviour.
+  * scenario doesn't decode against the event model it runs with, and `InvalidModel` that the event model itself breaks
+  * rules, so neither says anything about the behaviour.
   */
 enum Result:
   case Passed
   case Failed(expected: Outcome, actual: Outcome)
   case Invalid(reason: String)
+  case InvalidModel(violations: NonEmptyList[grimm.EventModel.Violation])

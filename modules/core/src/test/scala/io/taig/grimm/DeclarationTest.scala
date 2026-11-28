@@ -92,7 +92,24 @@ object DeclarationTest extends ZIOSpecDefault:
         val Lender = tagType("Lender", memberId)
         decisionModel("Lending", (member = Member, lender = Lender)).reads(p => (loans = Loans.of(p.lender)))
       """)
-      assertTrue(same.isEmpty, other.nonEmpty)
+      // Reaching through the parameter to its value would read it for any tag type that shares the value type
+      val through = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        val Lender = tagType("Lender", memberId)
+        decisionModel("Lending", (member = Member, lender = Lender)).reads(p => (loans = Loans.of(p.lender.value)))
+      """)
+      assertTrue(same.isEmpty, other.nonEmpty, through.nonEmpty)
+    ,
+    test("an inline model reads a projection for a field of the input with the value type of its tag type"):
+      val matching = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        command("Peek", input = borrowInput).reads(i => (loans = Loans.of(i.member)))
+      """)
+      val mismatching = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        command("Peek", input = borrowInput).reads(i => (loans = Loans.of(i.shelf)))
+      """)
+      assertTrue(matching.isEmpty, mismatching.nonEmpty)
     ,
     test("no two event types in a set share a name, also when sets are combined"):
       val distinct = typeCheckErrors("""
@@ -111,5 +128,32 @@ object DeclarationTest extends ZIOSpecDefault:
         distinct.isEmpty,
         messages(duplicate) == "Two event types are named Borrowed",
         messages(combined) == "Two event types are named Borrowed"
+      )
+    ,
+    test("no two commands of an event model share a name"):
+      val distinct = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        EventModel("Library")(events, commands = (borrow, move))
+      """)
+      val duplicate = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        EventModel("Library")(events, commands = (borrow, command("Borrow", input = borrowInput).decide((_, _, _, _) => Right(Accept(Nil, ())))))
+      """)
+      assertTrue(distinct.isEmpty, messages(duplicate) == "Two commands are named Borrow")
+    ,
+    test("the commands of an event model only emit event types of its event set"):
+      val contained = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        EventModel("Library")(Events(shelfBuilt, borrowed, joined, bookMoved), commands = (borrow, move))
+      """)
+      val missing = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        EventModel("Library")(Events(shelfBuilt, borrowed, joined), commands = (borrow, move))
+      """)
+      assertTrue(
+        contained.isEmpty,
+        messages(missing).startsWith(
+          "The command (\"Move\" : String) emits an event type the event set doesn't contain"
+        )
       )
   )

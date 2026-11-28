@@ -5,7 +5,6 @@ import io.taig.otter.component.JavaTimeComponent
 import io.taig.otter.component.JsonComponent
 
 import scala.annotation.unused
-import scala.compiletime.constValueTuple
 
 /** The vocabulary an application declares its event model with. Everything here returns a value, and the event model is
   * made of nothing else.
@@ -31,8 +30,7 @@ inline def decisionModel[N <: String & Singleton, Ns <: Tuple, Vs <: Tuple, M](
     tagType: Tuple.Union[Vs] <:< TagType[?, ?],
     @unused metadata: Metadata[M]
 ): DecisionModel[N, NamedTuple.NamedTuple[Ns, Vs], NamedTuple.Empty, M] =
-  val names = constValueTuple[Ns].toList.map(_.toString)
-  DecisionModel(name, names.zip(Several.elements(parameters.toTuple).map(tagType)), reads = Nil)
+  DecisionModel(name, Several.named(parameters), reads = Nil)
 
 def command[N <: String & Singleton, I, Rep, M](name: N, input: Json[I], reply: Json[Rep])(using
     metadata: Metadata[M]

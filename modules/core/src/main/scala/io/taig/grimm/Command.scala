@@ -4,7 +4,6 @@ import io.taig.otter.Json
 
 import scala.NamedTuple.AnyNamedTuple
 import scala.annotation.publicInBinary
-import scala.compiletime.constValueTuple
 
 /** A command accepted with `events`, possibly none, and a `reply`. */
 final case class Accept[+E <: String, +Rep](events: List[Emitted[E]], reply: Rep)
@@ -35,6 +34,14 @@ final class Command[
 )
 
 object Command:
+  /** The name of a command. */
+  type Name[X] <: String = X match
+    case Command[n, ?, ?, ?, ?, ?, ?, ?] => n
+
+  /** The names of the event types a command may emit, as a union. */
+  type Emits[X] <: String = X match
+    case Command[?, ?, ?, ?, e, ?, ?, ?] => e
+
   /** A command being declared, before it has a `decide`. */
   final class Builder[
       N <: String,
@@ -55,8 +62,25 @@ object Command:
       rejects: List[Rejection[?]],
       supplies: List[(String, Supply[?])]
   ):
-    /** The one decision model this command reads, bound to its input. Its query becomes the append condition. */
-    def reads[S2](model: DecisionModel.Bound[I, ?, S2, M]): Builder[N, I, Rep, S2, E, Rej, Sup, M] =
+    /** The one decision model this command reads, with every parameter bound to a path into the input, with exactly the
+      * parameter's shape: `.reads(Registration)(i => (session = i.session, user = i.user))`. Its query becomes the
+      * append condition.
+      */
+    def reads[P <: AnyNamedTuple, R <: AnyNamedTuple](model: DecisionModel[?, P, R, M])(
+        bindings: Path[I, I] => NamedTuple.Map[DecisionModel.Values[P], [x] =>> Path[I, x]]
+    ): Builder[N, I, Rep, DecisionModel.State[R], E, Rej, Sup, M] =
+      Builder(name, input, reply, metadata, Some(model.bind(bindings)), emits, rejects, supplies)
+
+    /** The one decision model this command reads, declared inline and named after the command, each read keyed by a
+      * path into the input: `.reads(i => (seats = Seats.of(i.session), agenda = Agenda.of(i.user)))`.
+      */
+    inline def reads[Ns <: Tuple, Vs <: Tuple](declare: Path[I, I] => NamedTuple.NamedTuple[Ns, Vs])(using
+        read: Tuple.Union[Vs] <:< Read[I, ?, M]
+    ): Builder[N, I, Rep, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], E, Rej, Sup, M] =
+      val model = DecisionModel.inline[I, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], M](
+        name,
+        Several.named(declare(Path.root))
+      )
       Builder(name, input, reply, metadata, Some(model), emits, rejects, supplies)
 
     /** The event types `decide` may emit: `.emits(registered, voucherRedeemed)`. */
@@ -75,17 +99,7 @@ object Command:
     inline def supplies[Ns <: Tuple, Vs <: Tuple](values: NamedTuple.NamedTuple[Ns, Vs])(using
         supply: Tuple.Union[Vs] <:< Supply[?]
     ): Builder[N, I, Rep, S, E, Rej, NamedTuple.NamedTuple[Ns, Tuple.Map[Vs, Supply.Value]], M] =
-      val names = constValueTuple[Ns].toList.map(_.toString)
-      Builder(
-        name,
-        input,
-        reply,
-        metadata,
-        model,
-        emits,
-        rejects,
-        names.zip(Several.elements(values.toTuple).map(supply))
-      )
+      Builder(name, input, reply, metadata, model, emits, rejects, Several.named(values))
 
     def decide(
         decide: (I, S, Sup, M) => Either[Rej, Accept[E, Rep]]

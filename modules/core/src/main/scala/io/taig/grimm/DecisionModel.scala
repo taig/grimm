@@ -4,11 +4,10 @@ import cats.data.NonEmptyList
 
 import scala.NamedTuple.AnyNamedTuple
 import scala.annotation.publicInBinary
-import scala.compiletime.constValueTuple
 
 /** A named, reusable selection of reads: a permanent literal name `N`, parameters `P` (a named tuple of valued tag
   * types) and reads `R` (a named tuple of [[Read]]s over the parameters). A command reads exactly one of these, bound
-  * to its input.
+  * to its input, or declares one inline that is named after it.
   */
 final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M] @publicInBinary private[grimm] (
     val name: N,
@@ -23,15 +22,11 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
   )(using
       read: Tuple.Union[Vs] <:< Read[DecisionModel.Arguments[P], ?, M]
   ): DecisionModel[N, P, NamedTuple.NamedTuple[Ns, Vs], M] =
-    val names = constValueTuple[Ns].toList.map(_.toString)
-    val values = Several.elements(declare(Path.root).toTuple).map(read)
-    DecisionModel(name, parameters, names.zip(values))
+    DecisionModel(name, parameters, Several.named(declare(Path.root)))
 
-  /** Binds every parameter to a path into the reader's input `I`, with exactly the parameter's shape:
-    * `Registration(i => (session = i.session, user = i.user))`.
-    */
+  /** Binds every parameter to a path into the reader's input `I`, with exactly the parameter's shape. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
-  def apply[I](
+  private[grimm] def bind[I](
       bindings: Path[I, I] => NamedTuple.Map[DecisionModel.Values[P], [x] =>> Path[I, x]]
   ): DecisionModel.Bound[I, P, DecisionModel.State[R], M] =
     // Read through the named tuple's run-time `Product`: inlining `toTuple` over the abstract `Values[P]` crashes the
@@ -53,6 +48,24 @@ object DecisionModel:
   /** The state a model with reads `R` gives `decide`: every read's state under its name. */
   type State[R <: AnyNamedTuple] = NamedTuple.Map[R, Read.State]
 
+  /** The model a command declares inline, `.reads(i => (seats = Seats.of(i.session)))`, named `name` after it: one
+    * parameter per read, under the read's name and of the tag type its projection is kept by, bound to the read's path
+    * into the input.
+    */
+  private[grimm] def inline[I, S, M](
+      name: String,
+      reads: List[(String, Read[I, ?, M])]
+  ): Bound[I, AnyNamedTuple, S, M] =
+    val desugared = reads.map:
+      case (entry, read: Read.OfProjection[I, ?, M]) =>
+        val parameter = Path.root[Arguments[AnyNamedTuple]].selectDynamic(entry)
+        (
+          entry -> read.projection.by,
+          entry -> Read.OfProjection(read.projection, parameter.names, parameter.read),
+          entry -> Path(read.path, read.key)
+        )
+    Bound(DecisionModel(name, desugared.map(_._1), desugared.map(_._2)), desugared.map(_._3))
+
   /** A model with its parameters bound to paths into a reader's input `I`, giving the state `S`. */
   final class Bound[I, P <: AnyNamedTuple, S, M] private[grimm] (
       val model: DecisionModel[?, P, ?, M],
@@ -64,7 +77,8 @@ object DecisionModel:
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     private[grimm] def start(input: I): Fold[M, S] =
       // Paths into the parameters only ever select a field by name, which `Parameters` answers like a named tuple
-      val parameters = Parameters(bindings.map((name, path) => name -> Parameter(path.read(input))))
+      // A parameter is its value at run time
+      val parameters = Parameters(bindings.map((name, path) => name -> path.read(input)))
         .asInstanceOf[Arguments[P]]
       val reads = model.reads.map((_, read) => read.start(parameters))
       // Named tuples are tuples at run time, so the reads' states in declaration order are the model's state
@@ -81,12 +95,3 @@ object DecisionModel:
     override def productElementName(n: Int): String = values(n)._1
 
     override def canEqual(that: Any): Boolean = false
-
-/** A parameter's value `V`, labelled with the name `K` of its tag type, so a projection can only be read for a
-  * parameter of the tag type it is kept by, and never for another tag type that happens to share the value type.
-  */
-final case class Parameter[K <: String, V] private[grimm] (value: V)
-
-object Parameter:
-  type Of[X] = X match
-    case TagType[k, v] => Parameter[k, v]

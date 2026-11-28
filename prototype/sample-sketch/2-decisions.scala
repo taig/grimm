@@ -190,7 +190,7 @@ val createConference = command("CreateConference", input = createConferenceInput
 final case class HandOverChair(conference: ConferenceId, to: UserId)
 
 val handOverChair = command("HandOverChair", input = handOverChairInput)
-  .reads(OrganizerView(i => (conference = i.conference)))
+  .reads(OrganizerView)(i => (conference = i.conference))
   .emits(chairHandedOver)
   .rejects(ConferenceNotFound, NotChair)
   .decide: (input, state, _, author) =>
@@ -203,7 +203,7 @@ final case class CancelSession(conference: ConferenceId, session: SessionId)
 
 /** Cancelling a session ends every registration in it, in the same append. */
 val cancelSession = command("CancelSession", input = cancelSessionInput)
-  .reads(SessionPlanning(i => (conference = i.conference, session = i.session)))
+  .reads(SessionPlanning)(i => (conference = i.conference, session = i.session))
   .emits(sessionCancelled, registrationEnded)
   .rejects(NotChair, SessionNotFound)
   .decide: (input, state, _, author) =>
@@ -224,7 +224,7 @@ final case class RegisterForSession(
 )
 
 val registerForSession = command("RegisterForSession", input = registerInput, reply = RegistrationId.schema)
-  .reads(RegistrationModel(i => (session = i.session, user = i.user, conference = i.conference, voucher = i.voucher)))
+  .reads(RegistrationModel)(i => (session = i.session, user = i.user, conference = i.conference, voucher = i.voucher))
   .emits(registered)
   .rejects(SessionNotFound, ConferenceNotPublished, SessionFull, ScheduleOverlap, VoucherInvalid)
   .supplies((registration = fresh(RegistrationId.schema)))
