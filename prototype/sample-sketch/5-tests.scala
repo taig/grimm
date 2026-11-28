@@ -18,7 +18,7 @@ object Fixtures:
   val r1 = RegistrationId(uuid"…00e1")
   val morning = TimeSlot(instant"2026-05-04T09:00:00Z", instant"2026-05-04T10:00:00Z")
   val byAda = Author(Some(ada))
-  val created = conferenceCreated(ConferenceCreated(devconf, Slug("devconf", 0), "DevConf", Point(52.52, 13.40)))
+  val created = conferenceCreated(ConferenceCreated(devconf, Slug(BaseSlug("devconf"), 0), "DevConf", Point(52.52, 13.40)))
   val published = conferencePublished(ConferencePublished(devconf))
   val keynoteScheduled = sessionScheduled(
     SessionScheduled(keynote, devconf, morning, capacity = 1, SpeakerDetails(linus, Revealed(linus, "Linus")))
@@ -38,15 +38,15 @@ val scenarios: List[Scenario] = List(
     .when(RegisterForSession(ada, keynote, devconf, None), byAda, (registration = r1))
     .thenRejected(SessionFull),
   scenario(signIn, "A known identity finds its user and appends nothing")
-    .givenEvents(userSignedUp(UserSignedUp(ada, "google|1", Revealed(ada, "Ada"), Revealed(ada, "ada@example.com"))))
-    .when(SignIn("google|1", "Ada L.", "ada@example.com"), Author(None), (user = grace))
+    .givenEvents(userSignedUp(UserSignedUp(ada, IdentityId("google|1"), Revealed(ada, "Ada"), Revealed(ada, "ada@example.com"))))
+    .when(SignIn(IdentityId("google|1"), "Ada L.", "ada@example.com"), Author(None), (user = grace))
     .thenAccepted(Nil, ada),
   scenario(createConference, "The next free slug is picked")
-    .givenEvents(created, conferenceCreated(ConferenceCreated(otherconf, Slug("devconf", 1), "DevConf II", berlin)))
-    .when(CreateConference("DevConf III", "devconf", berlin), byAda, (conference = thirdconf))
+    .givenEvents(created, conferenceCreated(ConferenceCreated(otherconf, Slug(BaseSlug("devconf"), 1), "DevConf II", berlin)))
+    .when(CreateConference("DevConf III", BaseSlug("devconf"), berlin), byAda, (conference = thirdconf))
     .thenAccepted(
       List(
-        conferenceCreated(ConferenceCreated(thirdconf, Slug("devconf", 2), "DevConf III", berlin)),
+        conferenceCreated(ConferenceCreated(thirdconf, Slug(BaseSlug("devconf"), 2), "DevConf III", berlin)),
         chairAppointed(ChairAppointed(thirdconf, ada))
       ),
       thirdconf

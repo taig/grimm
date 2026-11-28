@@ -6,7 +6,8 @@ something concrete to read, question and challenge before the tickets are rewrit
 
 Read in order:
 
-1. `1-events.scala` — ids, tag types, data subjects, events, one schema evolution
+0. `0-ids.scala` — identifiers as opaque types, in a file of their own
+1. `1-events.scala` — tag types, data subjects, events, one schema evolution
 2. `2-decisions.scala` — constraints, projections, decision models, commands
 3. `3-reads-and-reactions.scala` — read models, ports, automations, the `EventModel` value
 4. `4-app.scala` — acquiring the store, request handlers, runners

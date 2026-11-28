@@ -137,7 +137,7 @@ val ConferenceNotFound = rejection("ConferenceNotFound")
 val ConferenceNotPublished = rejection("ConferenceNotPublished")
 val SessionNotFound = rejection("SessionNotFound")
 val SessionFull = rejection("SessionFull")
-val ScheduleOverlap = rejection("ScheduleOverlap", sessionId)
+val ScheduleOverlap = rejection("ScheduleOverlap", SessionId.schema)
 val VoucherInvalid = rejection("VoucherInvalid")
 val AbstractChanged = rejection("AbstractChanged")
 
@@ -146,17 +146,17 @@ val AbstractChanged = rejection("AbstractChanged")
 // Only `decide` is a function. Its argument and result types follow from the declaration: emitting an undeclared event
 // or returning an unlisted rejection doesn't compile. Constraint rejections join the result type through `emits`.
 
-final case class SignIn(identity: String, name: String, email: String)
+final case class SignIn(identity: IdentityId, name: String, email: String)
 
 /** Create-or-find: a known identity replies with its user and appends nothing. Two concurrent first sign-ins both
   * claim the identity, so one of them conflicts, retries and finds the other's user.
   *
   * ❓ An inline model, without a separate `decisionModel` (README, point E). ❓ `fresh` vs an input field (point D).
   */
-val signIn = command("SignIn", input = signInInput, reply = userId)
+val signIn = command("SignIn", input = signInInput, reply = UserId.schema)
   .reads(i => (existing = UserIdentity.holder.of(i.identity)))
   .emits(userSignedUp)
-  .supplies((user = fresh(userId)))
+  .supplies((user = fresh(UserId.schema)))
   .decide: (input, state, supplied, _) =>
     state.existing match
       case Some(user) => Right(Accept(Nil, user))
@@ -165,16 +165,16 @@ val signIn = command("SignIn", input = signInInput, reply = userId)
         val signedUp = UserSignedUp(user, input.identity, Revealed(user, input.name), Revealed(user, input.email))
         Right(Accept(List(userSignedUp(signedUp)), user))
 
-final case class CreateConference(title: String, slugBase: String, location: Point)
+final case class CreateConference(title: String, slugBase: BaseSlug, location: Point)
 
 /** Picks the next free slug under the base and makes the author the chair. Result type:
   * `Either[ConferenceSlug.Rejected | Chair.Rejected | Conflict, Accepted[ConferenceId]]`.
   */
-val createConference = command("CreateConference", input = createConferenceInput, reply = conferenceId)
+val createConference = command("CreateConference", input = createConferenceInput, reply = ConferenceId.schema)
   .reads(i => (ordinals = TakenOrdinals.of(i.slugBase)))
   .emits(conferenceCreated, chairAppointed)
   .rejects(NotSignedIn)
-  .supplies((conference = fresh(conferenceId)))
+  .supplies((conference = fresh(ConferenceId.schema)))
   .decide: (input, state, supplied, author) =>
     for user <- author.user.toRight(NotSignedIn)
     yield
@@ -223,11 +223,11 @@ final case class RegisterForSession(
     voucher: Option[VoucherId]
 )
 
-val registerForSession = command("RegisterForSession", input = registerInput, reply = registrationId)
+val registerForSession = command("RegisterForSession", input = registerInput, reply = RegistrationId.schema)
   .reads(RegistrationModel(i => (session = i.session, user = i.user, conference = i.conference, voucher = i.voucher)))
   .emits(registered)
   .rejects(SessionNotFound, ConferenceNotPublished, SessionFull, ScheduleOverlap, VoucherInvalid)
-  .supplies((registration = fresh(registrationId)))
+  .supplies((registration = fresh(RegistrationId.schema)))
   .decide: (input, state, supplied, _) =>
     for
       slot <- state.seats.slot
