@@ -97,14 +97,16 @@ lazy val core = module(identifier = Some("core"))
 
 /** The ports a backend implements and the typed store that runs on them
   *
-  * Interfaces only need the kernel: `cats-effect-kernel` and `fs2-core`. circe's `Json` is what crosses a backend.
+  * circe's `Json` is what crosses a backend, encoded through the declarations' otter schemas. Executing a command mints
+  * random identifiers, which needs `cats-effect-std` beyond the kernel.
   */
 lazy val store = module(identifier = Some("store"))
   .settings(
     libraryDependencies ++=
       "co.fs2" %% "fs2-core" % Version.Fs2 ::
         "io.circe" %% "circe-core" % Version.Circe ::
-        "org.typelevel" %% "cats-effect-kernel" % Version.CatsEffect ::
+        "io.taig" %% "otter-core-json-circe" % Version.Otter ::
+        "org.typelevel" %% "cats-effect-std" % Version.CatsEffect ::
         "org.typelevel" %% "otel4s-core" % Version.Otel4s ::
         Nil
   )
@@ -159,11 +161,18 @@ lazy val scenario = module(identifier = Some("scenario"))
   * because its scenarios run through the Store runner, and `store` test -> `scenario-store` -> `store` is a cycle.
   */
 lazy val scenarioStore = module(identifier = Some("scenario-store"))
-  .dependsOn(scenario, store)
+  // The conformance suite runs on `zio-test` over `Task`, and scenarios over the fixture event model in `core`
+  .settings(libraryDependencies += "dev.zio" %% "zio-interop-cats" % Version.ZioInteropCats % Test)
+  .dependsOn(scenario % "compile->compile;test->test", store)
 
-/** Runs scenarios on either runner as zio-test assertions */
+/** Runs scenarios on either runner as zio-test assertions, the Store runner on `Task` through `zio-interop-cats` */
 lazy val scenarioZioTest = module(identifier = Some("scenario-zio-test"))
-  .settings(libraryDependencies += "dev.zio" %% "zio-test" % Version.Zio)
+  .settings(
+    libraryDependencies ++=
+      "dev.zio" %% "zio-interop-cats" % Version.ZioInteropCats ::
+        "dev.zio" %% "zio-test" % Version.Zio ::
+        Nil
+  )
   .dependsOn(scenarioStore)
 
 /** A conference, modelled with every feature Grimm has. Published nowhere. */

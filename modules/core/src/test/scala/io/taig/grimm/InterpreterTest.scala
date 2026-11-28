@@ -1,6 +1,7 @@
 package io.taig.grimm
 
 import cats.data.NonEmptyList
+import cats.data.NonEmptySet
 import io.taig.grimm.Fixture.*
 import zio.test.*
 
@@ -36,10 +37,10 @@ object InterpreterTest extends ZIOSpecDefault:
       val query = Interpreter.query(Fixture.borrow)(Borrow(alice, BookId("b"), front))
       assertTrue(
         query == Some(
-          Query(
+          Query.Items(
             NonEmptyList.of(
-              QueryItem(Set("ShelfBuilt", "Borrowed"), Set(Tag("Shelf", "front"))),
-              QueryItem(Set("Borrowed"), Set(Tag("Member", "alice")))
+              QueryItem(NonEmptySet.of("ShelfBuilt", "Borrowed"), Set(Tag("Shelf", "front"))),
+              QueryItem(NonEmptySet.of("Borrowed"), Set(Tag("Member", "alice")))
             )
           )
         )
@@ -85,10 +86,10 @@ object InterpreterTest extends ZIOSpecDefault:
       assertTrue(
         Fixture.peek.model.map(_.model.name) == Some("Peek"),
         Interpreter.query(Fixture.peek)(input) == Some(
-          Query(
+          Query.Items(
             NonEmptyList.of(
-              QueryItem(Set("ShelfBuilt", "Borrowed"), Set(Tag("Shelf", "front"))),
-              QueryItem(Set("Borrowed"), Set(Tag("Member", "alice")))
+              QueryItem(NonEmptySet.of("ShelfBuilt", "Borrowed"), Set(Tag("Shelf", "front"))),
+              QueryItem(NonEmptySet.of("Borrowed"), Set(Tag("Member", "alice")))
             )
           )
         ),

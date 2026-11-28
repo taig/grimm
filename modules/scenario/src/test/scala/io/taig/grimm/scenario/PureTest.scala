@@ -42,6 +42,10 @@ object PureTest extends ZIOSpecDefault:
     case _                => false
 
   override def spec: Spec[TestEnvironment, Any] = suite("PureTest")(
+    test("the library's scenarios pass"):
+      val pure = Pure(LibraryScenarios.library)
+      assertTrue(LibraryScenarios.all.map(pure.run).forall(_ == Result.Passed))
+    ,
     test("an accepted command passes when it emits exactly the expected events and replies as expected"):
       assertTrue(pure.run(accepted) == Result.Passed)
     ,

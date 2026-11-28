@@ -49,6 +49,18 @@ final class EventModel[N <: String, T <: Tuple, C <: Tuple, M] @publicInBinary p
     elements.foldLeft(List.empty[A])((kept, element) => if kept.exists(_ eq element) then kept else kept :+ element)
 
 object EventModel:
+  /** The commands of an event model, as a tuple of their types. */
+  type Commands[X] <: Tuple = X match
+    case EventModel[?, ?, c, ?] => c
+
+  /** The names of the event types of an event model's event set, as a union. */
+  type EventTypeNames[X] = X match
+    case EventModel[?, t, ?, ?] => Tuple.Union[Tuple.Map[t, EventType.Name]]
+
+  /** The metadata of an event model. */
+  type Meta[X] = X match
+    case EventModel[?, ?, ?, m] => m
+
   /** Starts the declaration of the event model named `name`: `EventModel("Conference")(events, commands = (…))`. */
   def apply[N <: String & Singleton](name: N): Builder[N] = Builder(name)
 

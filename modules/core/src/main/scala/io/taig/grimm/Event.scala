@@ -13,13 +13,3 @@ final case class Event[+A, +M](
     recorded: Instant,
     metadata: M
 )
-
-/** The place of an event in the event store's total order. Ordered and strictly increasing, but not contiguous. */
-opaque type Position = Long
-
-object Position:
-  def apply(value: Long): Position = value
-
-  extension (position: Position) def value: Long = position
-
-  given Ordering[Position] = Ordering.Long

@@ -2,6 +2,10 @@ package io.taig.grimm.scenario
 
 import io.circe.Json
 import io.taig.grimm.Emitted
+import io.taig.grimm.Event
+import io.taig.grimm.EventType
+import io.taig.grimm.Events
+import io.taig.grimm.Metadata
 import io.taig.grimm.Rejected
 import io.taig.grimm.Rejection
 import io.taig.otter.JsonCirce
@@ -16,6 +20,23 @@ private object Encode:
     tags = emitted.tags.map(_.show),
     metadata = metadata
   )
+
+  /** An event as a store appended it, written back through its event type in `events` and the `metadata` schema. */
+  def envelope[M](events: Events[?, ?], metadata: Metadata[M], event: Event[Any, M]): Either[String, Outcome.Event] =
+    events
+      .find(event.eventType)
+      .toRight(s"Unknown event type ${event.eventType}")
+      .map: eventType =>
+        Outcome.Event(
+          eventType = event.eventType,
+          data = data(eventType, event.data),
+          tags = event.tags.map(_.show),
+          metadata = Encode(metadata.schema, event.metadata)
+        )
+
+  // An envelope's data was decoded through, or emitted as, the event type its type names
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private def data[A](eventType: EventType[?, A, ?], value: Any): Json = Encode(eventType.schema, value.asInstanceOf[A])
 
   def rejection(rejected: Rejected[String]): Outcome.Rejected = rejected match
     case plain: Rejection.Plain[?] => Outcome.Rejected(plain.name, data = None)

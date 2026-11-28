@@ -72,7 +72,7 @@ object DecisionModel:
       val bindings: List[(String, Path[I, ?])]
   ):
     /** The query of this model for `input`: the OR of every query item it reads, if it reads anything. */
-    def query(input: I): Option[Query] = NonEmptyList.fromList(start(input).items.distinct).map(Query(_))
+    def query(input: I): Option[Query] = NonEmptyList.fromList(start(input).items.distinct).map(Query.Items(_))
 
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     private[grimm] def start(input: I): Fold[M, S] =

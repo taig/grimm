@@ -43,7 +43,7 @@ The single, append-only, totally ordered sequence of all events of one bounded c
 _Avoid_: Stream, log, journal
 
 **Sequence Position**:
-The unique place of an event in the event store's total order.
+The unique place of an event in the event store's total order. Positions are ordered but not contiguous. The start position comes before every event, and no event has it.
 _Avoid_: Offset, version, revision, global position
 
 ### Personal data
@@ -75,7 +75,7 @@ _Avoid_: Crypto engine, vault, key vault
 ### Consistency
 
 **Query**:
-A selection of events, given as query items combined with OR.
+A selection of events: all of them, or query items combined with OR.
 _Avoid_: Filter, stream selector
 
 **Query Item**:
@@ -83,7 +83,7 @@ One clause of a query: an event matches it when its type is one of the item's ev
 _Avoid_: Criterion
 
 **Append Condition**:
-A query, plus an optional sequence position, that makes an append fail when any matching event exists after that position.
+A query and a sequence position that make an append fail when any matching event exists after that position. Reading from the beginning is reading after the start position.
 _Avoid_: Expected version, precondition, lock
 
 **Conflict**:

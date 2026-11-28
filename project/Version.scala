@@ -11,3 +11,4 @@ object Version:
   val Skunk = "2.0.0-RC3"
   val Testcontainers = "2.0.5"
   val Zio = "2.1.27"
+  val ZioInteropCats = "23.1.0.15"

@@ -1,10 +1,16 @@
 package io.taig.grimm.scenario.ziotest
 
+import cats.effect.Resource
 import io.taig.grimm.EventModel
 import io.taig.grimm.scenario.Outcome
 import io.taig.grimm.scenario.Pure
 import io.taig.grimm.scenario.Result
 import io.taig.grimm.scenario.Scenario
+import io.taig.grimm.scenario.StoreRunner
+import io.taig.grimm.store.Store
+import zio.Task
+import zio.ZIO
+import zio.interop.catz.*
 import zio.test.*
 
 /** Scenarios as `zio-test` specs: one suite per element of the event model, one test per scenario, named by its title.
@@ -14,12 +20,24 @@ object Scenarios:
   /** Runs every scenario on the Pure runner over `model`. */
   def pure[M](model: EventModel[?, ?, ?, M])(scenarios: Scenario*): Spec[Any, Nothing] =
     val runner = Pure(model)
-    suite("Pure")(
+    specs("Pure", scenarios)(scenario => ZIO.succeed(runner.run(scenario)))
+
+  /** Runs every scenario on the Store runner over `model`, each on a fresh store that `acquire` yields:
+    * `Scenarios.store(conference, Store.memory[Task](conference))(…)`.
+    */
+  def store[X <: EventModel[?, ?, ?, ?]](model: X, acquire: Resource[Task, Store[Task, X]])(
+      scenarios: Scenario*
+  ): Spec[Any, Throwable] =
+    val runner = StoreRunner(model, acquire)
+    specs("Store", scenarios)(runner.run)
+
+  private def specs[E](name: String, scenarios: Seq[Scenario])(run: Scenario => ZIO[Any, E, Result]): Spec[Any, E] =
+    suite(name)(
       scenarios
         .groupBy(_.element)
         .toList
         .sortBy(_._1)
-        .map((element, scenarios) => suite(element)(scenarios.map(s => test(s.title)(assertion(runner.run(s))))*))*
+        .map((element, scenarios) => suite(element)(scenarios.map(s => test(s.title)(run(s).map(assertion)))*))*
     )
 
   def assertion(result: Result): TestResult = result match

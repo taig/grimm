@@ -5,11 +5,9 @@ import cats.syntax.all.*
 import io.taig.grimm.Command
 import io.taig.grimm.Event
 import io.taig.grimm.EventModel
-import io.taig.grimm.EventType
 import io.taig.grimm.Interpreter
 import io.taig.grimm.Position
 import io.taig.grimm.Rejected
-import io.taig.otter.JsonCirce
 
 import scala.NamedTuple.AnyNamedTuple
 
@@ -42,9 +40,9 @@ final class Pure[M](model: EventModel[?, ?, ?, M]):
   ): Result =
     val observed = for
       history <- scenario.history.zipWithIndex.traverse((event, index) => past(command, event, index))
-      input <- decode(command.input, scenario.when.input, "input")
-      metadata <- decode(command.metadata.schema, scenario.when.metadata, "metadata")
-      supplied <- supplied(command, scenario.when)
+      input <- Decode(command.input, scenario.when.input, "input")
+      metadata <- Decode(command.metadata.schema, scenario.when.metadata, "metadata")
+      supplied <- Decode.supplied(command, scenario.when)
     yield Interpreter.decide(command)(input, supplied, metadata, history) match
       case Left(rejection) => Encode.rejection(rejection)
       case Right(accept)   =>
@@ -66,29 +64,14 @@ final class Pure[M](model: EventModel[?, ?, ?, M]):
       index: Int
   ): Either[String, Event[Any, Meta]] =
     for
-      eventType <- model.events.find(event.eventType).toRight(s"Unknown event type ${event.eventType}")
-      _ <- Either.cond(
-        event.version == eventType.version,
-        (),
-        s"${event.eventType} has no version ${event.version}, only ${eventType.version}"
-      )
-      (data, tags) <- derive(eventType, event)
-      metadata <- decode(command.metadata.schema, event.metadata, s"metadata of ${event.eventType}")
-    yield Event(event.id, event.eventType, data, tags, Position(index.toLong + 1), event.recorded, metadata)
-
-  private def derive[A](eventType: EventType[?, A, ?], event: Given): Either[String, (A, List[io.taig.grimm.Tag])] =
-    decode(eventType.schema, event.data, event.eventType).map(data => (data, eventType.tagsOf(data)))
-
-  /** The supplied values as the named tuple `decide` receives, in the order the command declares them. */
-  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
-  private def supplied[Sup <: AnyNamedTuple](
-      command: Command[?, ?, ?, ?, ?, ?, Sup, ?],
-      when: When
-  ): Either[String, Sup] =
-    command.supplies
-      .traverse: (name, supply) =>
-        when.supplied.get(name).toRight(s"No value supplied for $name").flatMap(decode(supply.schema, _, name))
-      .map(values => Tuple.fromArray(values.toArray[Any]).asInstanceOf[Sup])
-
-  private def decode[A](schema: io.taig.otter.Json[A], json: io.circe.Json, what: String): Either[String, A] =
-    JsonCirce.decoder(schema).decodeJson(json).leftMap(failure => s"Can't decode the $what: ${failure.getMessage}")
+      emitted <- Decode.event(model.events, event)
+      metadata <- Decode(command.metadata.schema, event.metadata, s"metadata of ${event.eventType}")
+    yield Event(
+      event.id,
+      event.eventType,
+      emitted.data,
+      emitted.tags,
+      Position(index.toLong + 1),
+      event.recorded,
+      metadata
+    )
