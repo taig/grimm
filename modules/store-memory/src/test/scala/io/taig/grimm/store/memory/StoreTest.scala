@@ -2,6 +2,7 @@ package io.taig.grimm.store.memory
 
 import cats.data.NonEmptyList
 import cats.effect.Resource
+import io.circe.Json
 import io.taig.grimm.Accept
 import io.taig.grimm.Event
 import io.taig.grimm.EventModel
@@ -20,7 +21,6 @@ import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.Store
 import io.taig.otter.component.JsonComponent.uuid
-import io.circe.Json
 import zio.Exit
 import zio.Ref
 import zio.Task
