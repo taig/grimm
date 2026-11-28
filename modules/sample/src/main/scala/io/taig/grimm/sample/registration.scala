@@ -10,7 +10,8 @@ import java.time.Instant
 // A conference: organizers schedule sessions with a limited number of seats, and users register for them.
 //
 // The sample's own terms:
-//   - Conference: the event everything else belongs to. Nobody can register before it is published.
+//   - Conference: the event everything else belongs to, named by a unique slug and organized by one chair. Nobody can
+//     register before it is published.
 //   - Session: a talk at a conference, in a time slot, with a capacity of seats.
 //   - Registration: a user's seat in a session. A user can't hold two registrations whose slots overlap.
 
@@ -33,8 +34,6 @@ val Conference = tagType("Conference", ConferenceId.schema)
 val Session = tagType("Session", SessionId.schema)
 val User = tagType("User", UserId.schema)
 
-final case class ConferencePublished(conference: ConferenceId)
-
 final case class SessionScheduled(session: SessionId, conference: ConferenceId, slot: TimeSlot, capacity: Int)
 
 /** A session as version 1 scheduled it: a slot of a start and its length in minutes. */
@@ -56,10 +55,6 @@ final case class Registered(
     conference: ConferenceId,
     slot: TimeSlot
 )
-
-val conferencePublished = event("ConferencePublished")(
-  field("conference", ConferenceId.schema).toRecord.to[ConferencePublished]
-).tags(e => Conference.of(e.conference))
 
 val sessionScheduledV1: Json.Reader[SessionScheduledV1] =
   (field("session", SessionId.schema) :*
@@ -86,8 +81,6 @@ val registered = event("Registered")(
     field("slot", timeSlot)).to[Registered]
 ).tags(e => (User.of(e.user), Session.of(e.session), Conference.of(e.conference)))
 
-val events = Events(conferencePublished, sessionScheduled, registered)
-
 /** A session's seats: where and when it takes place, how many seats it has and how many are taken. */
 final case class SeatsState(conference: Option[ConferenceId], slot: Option[TimeSlot], capacity: Int, taken: Int)
 
@@ -99,11 +92,6 @@ val Seats = projection("Seats", by = Session)(SeatsState(conference = None, slot
 /** The slots of the sessions a user registered for. */
 val Agenda = projection("Agenda", by = User)(Map.empty[SessionId, TimeSlot])
   .on(registered)((agenda, event) => agenda.updated(event.data.session, event.data.slot))
-
-final case class ConferenceStatusState(published: Boolean)
-
-val ConferenceStatus = projection("ConferenceStatus", by = Conference)(ConferenceStatusState(published = false))
-  .on(conferencePublished)((_, _) => ConferenceStatusState(published = true))
 
 /** What deciding a registration needs: the session's seats, the user's agenda and whether the conference is open. */
 val Registration = decisionModel("Registration", (session = Session, user = User, conference = Conference))
@@ -145,6 +133,3 @@ val registerForSession = command(
       List(registered(Registered(supplied.registration, input.user, input.session, input.conference, slot))),
       supplied.registration
     )
-
-/** The bounded context: everything above that a store or a runner interprets, reached from one value. */
-val conference = EventModel("Conference")(events, commands = registerForSession)

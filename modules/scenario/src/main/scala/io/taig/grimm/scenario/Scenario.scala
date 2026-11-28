@@ -71,7 +71,7 @@ object Scenario:
   /** Reads a scenario written by [[schema]] and refuses it as a decoding failure unless every name it holds resolves in
     * `model`.
     */
-  def decoder(model: grimm.EventModel[?, ?, ?, ?]): io.circe.Decoder[Scenario] =
+  def decoder(model: grimm.EventModel[?, ?, ?, ?, ?]): io.circe.Decoder[Scenario] =
     JsonCirce.decoder(schema).emap(scenario => Resolve(model, scenario).map(_ => scenario))
 
 /** An event of a scenario's history, at the version its data is written in. Its id and time recorded are pinned, so

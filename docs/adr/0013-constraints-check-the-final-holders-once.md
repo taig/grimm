@@ -2,6 +2,8 @@
 
 Supersedes the guard semantics and the `nextFree` read of ADR 0003. Its decision, that constraints guard the emitted claims after `decide`, stands.
 
+Amended by ADR 0016: a value's holders are read in two rounds, so that a release by holder counts, and an `atMostOne` guard doesn't read a released holder's claims.
+
 For each value an append claims or releases, the guard starts from the holders it reads at the head. It applies the emitted events in order, and within one event, releases before claims. Then it checks the bound once, on the final set of holders. `atMostOne` fails if more than one holder remains. `atLeastOne` fails if a release left no holder. A release can name its value and holder, or only its holder: `.releasedBy(userErased)(holder = _.user)` releases every value that holder holds under the constraint. The guard finds those values through the holder's tag on the constraint's claim events. We chose one final check over checking after each event because it makes the order of events in an append irrelevant (a handover can revoke first or grant first), and a re-claim by the current holder is a no-op by construction. We added release by holder because an erasure event names only its subject. Before, erasure could release a value only if the erasure event also carried that value as a tag, which is why the sample needed an artificial `Administrator` tag on `UserErased`, and why it couldn't release an identity or a chair at all.
 
 ## Consequences

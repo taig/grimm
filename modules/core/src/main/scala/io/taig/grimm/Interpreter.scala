@@ -1,24 +1,119 @@
 package io.taig.grimm
 
-/** The pure interpreter: from a command's input, supplied values, metadata and a plain list of events, it binds the
-  * decision model, routes each event only to the reads whose own query item it matches, folds and decides.
+import cats.Id
+import cats.Monad
+import cats.data.NonEmptyList
+import cats.syntax.all.*
+
+import scala.NamedTuple.AnyNamedTuple
+
+/** The pure interpreter: from a command's input, supplied values and metadata, and a way to read events up to one head,
+  * it binds the decision model, routes each event only to the reads whose own query item it matches, folds, decides,
+  * then guards the event model's constraints on what the decision emits.
   *
-  * The store's runtime calls the same code after its read, so tests and production share one path.
+  * The store's runtime runs [[execute]] over its backend, and a scenario runs [[decide]] over a plain list of events,
+  * so tests and production share one path.
   */
 object Interpreter:
-  def decide[I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: NamedTuple.AnyNamedTuple, M](
-      command: Command[?, I, Rep, S, E, Rej, Sup, M]
-  )(input: I, supplied: Sup, metadata: M, events: Iterable[Event[Any, M]]): Either[Rej, Accept[E, Rep]] =
-    command.decide(input, state(command)(input, events), supplied, metadata)
+  /** An accepted decision, with the condition its events are appended on: every query item the decision model and the
+    * constraint guard select once they have read up to the head, unless the model's items already cover a guard's.
+    */
+  final case class Decision[+E <: String, +Rep](accept: Accept[E, Rep], condition: Option[Query])
 
-  /** The state of the command's decision model after `events`, in their order. */
-  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  /** Decides `command` of `model` over `events`, a plain list in position order, and guards the model's constraints.
+    */
+  def decide[X <: EventModel[?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
+      model: X
+  )(command: Command[?, I, Rep, S, E, Rej, Sup, M])(
+      input: I,
+      supplied: Sup,
+      metadata: M,
+      events: Iterable[Event[Any, M]]
+  ): Either[Rej | EventModel.Refusals[X, E], Accept[E, Rep]] =
+    execute[Id, X, I, Rep, S, E, Rej, Sup, M](model)(command)(input, supplied, metadata)(from(events)).map(_.accept)
+
+  /** Decides `command` of `model` and guards the model's constraints, reading every event through `read`, which selects
+    * the events any of the items it is given selects, all up to one head and in position order.
+    *
+    * It reads the decision model's query, as far as it reaches, and decides. If it accepts, the guard reads the holders
+    * of every value the decision claims, except those the model already read, at the same head.
+    */
+  def execute[F[_], X <: EventModel[?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
+    String
+  ], Sup <: AnyNamedTuple, M](
+      model: X
+  )(command: Command[?, I, Rep, S, E, Rej, Sup, M])(input: I, supplied: Sup, metadata: M)(
+      read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]]
+  )(using F: Monad[F]): F[Either[Rej | EventModel.Refusals[X, E], Decision[E, Rep]]] =
+    settle(start(command, input), read).flatMap: decided =>
+      command.decide(input, decided.fold.state, supplied, metadata) match
+        case Left(rejection) => F.pure(Left(rejection))
+        case Right(accept)   =>
+          val claims = Guard.claims(model.constraints, accept.events)
+          settle(Guard.holders[M](claims), beyond(decided, read)).map: guarded =>
+            // A fold's last items select what it decided on: a holder's releases matter while it holds the value
+            val model = decided.fold.items
+            val condition = model ++ guarded.fold.items.filterNot(item => model.exists(_.covers(item)))
+            Guard
+              .check(claims, guarded.fold.state, accept.events)
+              .leftMap(refused[X, E])
+              .as(Decision(accept, NonEmptyList.fromList(condition.distinct).map(Query.Items(_))))
+
+  /** The state of the command's decision model after `events`, a plain list in position order. */
   def state[I, S, M](command: Command[?, I, ?, S, ?, ?, ?, M])(input: I, events: Iterable[Event[Any, M]]): S =
-    command.model match
-      case Some(model) => events.foldLeft(model.start(input))(_.step(_)).state
-      // A command that reads no model is decided against the empty named tuple
-      case None => EmptyTuple.asInstanceOf[S]
+    settle[Id, M, S](start(command, input), from(events)).fold.state
 
-  /** The query of the command's decision model for `input`, which is also its append condition. */
+  /** The query the command's decision model starts reading with for `input`. A read of a constraint's holders selects
+    * more once it has read who claimed the value.
+    */
   def query[I](command: Command[?, I, ?, ?, ?, ?, ?, ?])(input: I): Option[Query] =
-    command.model.flatMap(_.query(input))
+    NonEmptyList.fromList(start(command, input).items.distinct).map(Query.Items(_))
+
+  /** A fold settled at one head: stepped through every event its items select, once those items stopped growing, with
+    * the items it `read` and the `events` they selected, in position order.
+    */
+  final private case class Settled[M, S](fold: Fold[M, S], read: List[QueryItem], events: List[Event[Any, M]])
+
+  /** Reads what `start` selects, then what it selects after those events, until it selects nothing new. Each round
+    * folds from the start again, so the events of every round are stepped through in position order.
+    */
+  private def settle[F[_], M, S](start: Fold[M, S], read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]])(using
+      F: Monad[F]
+  ): F[Settled[M, S]] =
+    F.tailRecM(Settled(start, read = Nil, events = Nil)): settled =>
+      NonEmptyList.fromList(settled.fold.items.distinct.filterNot(settled.read.contains)) match
+        case None          => F.pure(Right(settled))
+        case Some(missing) =>
+          read(missing).map: more =>
+            val events = (settled.events ++ more).distinctBy(_.position).sortBy(_.position)
+            Left(Settled(events.foldLeft(start)(_.step(_)), settled.read ++ missing.toList, events))
+
+  /** Reads through `read` only the items none of the items `decided` read covers. The events of those it covers are
+    * among the ones `decided` holds already.
+    */
+  private def beyond[F[_], M](decided: Settled[M, ?], read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]])(
+      items: NonEmptyList[QueryItem]
+  )(using F: Monad[F]): F[List[Event[Any, M]]] =
+    val (inside, outside) = items.toList.partition(covered(decided))
+    val known = decided.events.filter(event => inside.exists(_.matches(event.eventType, event.tags)))
+    NonEmptyList.fromList(outside).fold(F.pure(known))(read(_).map(known ++ _))
+
+  private def covered(decided: Settled[?, ?])(item: QueryItem): Boolean = decided.read.exists(_.covers(item))
+
+  /** Reads from a plain list of events. */
+  private def from[M](events: Iterable[Event[Any, M]])(items: NonEmptyList[QueryItem]): Id[List[Event[Any, M]]] =
+    events.filter(event => items.exists(_.matches(event.eventType, event.tags))).toList
+
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private def start[I, S, M](command: Command[?, I, ?, S, ?, ?, ?, M], input: I): Fold[M, S] =
+    command.model match
+      case Some(model) => model.start(input)
+      // A command that reads no model is decided against the empty named tuple
+      case None => Fold.Many(Nil, _ => EmptyTuple.asInstanceOf[S])
+
+  /** A constraint's rejection, which the guard only returns for a constraint of the model on a claim the command emits,
+    * so it is one of the refusals `X` gives the command's emitted event types `E`.
+    */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private def refused[X, E](rejection: Rejected[String]): EventModel.Refusals[X, E] =
+    rejection.asInstanceOf[EventModel.Refusals[X, E]]

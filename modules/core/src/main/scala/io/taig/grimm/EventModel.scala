@@ -5,16 +5,17 @@ import scala.annotation.publicInBinary
 import scala.compiletime.erasedValue
 import scala.compiletime.summonInline
 
-/** The complete declaration of one bounded context, with a permanent literal name `N`: its event set `T` and its
-  * commands `C`, with the metadata `M`. Decision models and projections are reached through the commands that read
-  * them.
+/** The complete declaration of one bounded context, with a permanent literal name `N`: its event set `T`, its
+  * constraints `K` and its commands `C`, with the metadata `M`. Decision models and projections are reached through the
+  * commands that read them.
   *
   * Every store and runner interprets this one value. It can be walked without its types: what a rule needs that the
   * types don't carry, [[validate]] checks.
   */
-final class EventModel[N <: String, T <: Tuple, C <: Tuple, M] @publicInBinary private[grimm] (
+final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, M] @publicInBinary private[grimm] (
     val name: N,
     val events: Events[T, M],
+    val constraints: List[Constraint[?, ?, ?, ?, ?, ?]],
     val commands: List[Command[?, ?, ?, ?, ?, ?, ?, M]]
 ):
   /** The command named `name`, if the model has one. */
@@ -30,6 +31,14 @@ final class EventModel[N <: String, T <: Tuple, C <: Tuple, M] @publicInBinary p
     commands.flatMap(_.model.toList.flatMap(_.model.projections))
   )
 
+  /** The constraints that guard `command`: those with a claim on an event type it emits. */
+  def guarding(command: Command[?, ?, ?, ?, ?, ?, ?, ?]): List[Constraint[?, ?, ?, ?, ?, ?]] =
+    constraints.filter(_.claims.exists(claim => command.emits.exists(_.name == claim.eventType.name)))
+
+  /** Every rejection `command` can return: the ones it lists, then those of the constraints that guard it. */
+  def rejections(command: Command[?, ?, ?, ?, ?, ?, ?, ?]): List[Rejection[?]] =
+    command.rejects ++ guarding(command).map(_.rejection)
+
   /** Every rule of the model that the types can't check and that doesn't hold, in no particular order of importance.
     * Empty when the model is valid.
     */
@@ -42,7 +51,36 @@ final class EventModel[N <: String, T <: Tuple, C <: Tuple, M] @publicInBinary p
     val foreign = events.types
       .filter(_.upcasts.exists(_.metadata.exists(_ ne events.metadata)))
       .map(eventType => EventModel.Violation.ForeignMetadata(s"eventType:${eventType.name}"))
-    names ++ consumed ++ foreign
+    names ++ consumed ++ foreign ++ constraints.flatMap(claiming) ++ unregistered ++ commands.flatMap(ambiguous)
+
+  /** What breaks the rules of a constraint's claims and releases: an event type outside the event set, or a path that
+    * isn't a tag selector its event type declares for that tag type.
+    */
+  private def claiming(constraint: Constraint[?, ?, ?, ?, ?, ?]): List[EventModel.Violation] =
+    val element = s"constraint:${constraint.name}"
+    val outside = unknown(element, constraint.edges.map(_.eventType.name).distinct)
+    val undeclared = constraint.edges.flatMap: edge =>
+      edge.selected
+        .filterNot: selected =>
+          edge.eventType.selectors
+            .exists(selector => selector.tagType == selected.tagType.name && selector.path == selected.path)
+        .map: selected =>
+          EventModel.Violation.UndeclaredTag(element, edge.eventType.name, selected.tagType.name, selected.path)
+    outside ++ undeclared.distinct
+
+  /** A constraint whose holders a decision model reads, but which the model doesn't register, so nothing guards it. */
+  private def unregistered: List[EventModel.Violation] =
+    once(decisionModels.flatMap(_.constraints))
+      .filterNot(constraint => constraints.exists(_ eq constraint))
+      .map(constraint => EventModel.Violation.UnregisteredConstraint(s"constraint:${constraint.name}"))
+
+  /** Two different rejections of the same name that `command` can return, which a scenario can't tell apart. */
+  private def ambiguous(command: Command[?, ?, ?, ?, ?, ?, ?, ?]): List[EventModel.Violation] =
+    val names = once(rejections(command)).map(_.name)
+    names
+      .diff(names.distinct)
+      .distinct
+      .map(name => EventModel.Violation.DuplicateName(s"command:${command.name}/rejection:$name"))
 
   private def duplicates(names: List[String], kind: String): List[EventModel.Violation] =
     names.diff(names.distinct).distinct.map(name => EventModel.Violation.DuplicateName(s"$kind:$name"))
@@ -59,30 +97,52 @@ final class EventModel[N <: String, T <: Tuple, C <: Tuple, M] @publicInBinary p
 object EventModel:
   /** The commands of an event model, as a tuple of their types. */
   type Commands[X] <: Tuple = X match
-    case EventModel[?, ?, c, ?] => c
+    case EventModel[?, ?, ?, c, ?] => c
+
+  /** The constraints of an event model, as a tuple of their types. */
+  type Constraints[X] <: Tuple = X match
+    case EventModel[?, ?, k, ?, ?] => k
 
   /** The names of the event types of an event model's event set, as a union. */
   type EventTypeNames[X] = X match
-    case EventModel[?, t, ?, ?] => Tuple.Union[Tuple.Map[t, EventType.Name]]
+    case EventModel[?, t, ?, ?, ?] => Tuple.Union[Tuple.Map[t, EventType.Name]]
 
   /** The metadata of an event model. */
   type Meta[X] = X match
-    case EventModel[?, ?, ?, m] => m
+    case EventModel[?, ?, ?, ?, m] => m
 
-  /** Starts the declaration of the event model named `name`: `EventModel("Conference")(events, commands = (…))`. */
+  /** The rejections of the constraints of the event model `X` that guard a command emitting the event types named `E`,
+    * which join the command's own.
+    */
+  type Refusals[X, E] = Constraint.Refusals[Constraints[X], E]
+
+  /** Starts the declaration of the event model named `name`:
+    * `EventModel("Conference")(events, constraints = (…), commands = (…))`.
+    */
   def apply[N <: String & Singleton](name: N): Builder[N] = Builder(name)
 
   /** An event model being declared, before it has its elements. */
   final class Builder[N <: String] private[EventModel] (name: N):
-    /** The event model of `events` and `commands`, a single command or a tuple of them. No two of its commands share a
-      * name, and they only emit event types of `events`, which is checked at compile time.
-      */
+    /** The event model of `events` and `commands`, a single command or a tuple of them, without constraints. */
     inline def apply[T <: Tuple, M, X](events: Events[T, M], commands: X)(using
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]]
-    ): EventModel[N, T, Several.Tupled[X], M] =
+    ): EventModel[N, T, EmptyTuple, Several.Tupled[X], M] =
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
       emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
-      new EventModel(name, events, several.toList(commands))
+      new EventModel(name, events, constraints = Nil, several.toList(commands))
+
+    /** The event model of `events`, `constraints` and `commands`, each a single declaration or a tuple of them. No two
+      * of its constraints or of its commands share a name, and its commands only emit event types of `events`, which is
+      * checked at compile time.
+      */
+    inline def apply[T <: Tuple, M, Y, X](events: Events[T, M], constraints: Y, commands: X)(using
+        constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
+        several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]]
+    ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], M] =
+      distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
+      distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
+      emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
+      new EventModel(name, events, constrained.toList(constraints), several.toList(commands))
 
   /** A rule of the event model that doesn't hold. Elements are named by their ids, such as `command:Borrow`. */
   enum Violation:
@@ -95,12 +155,24 @@ object EventModel:
     /** An upcaster of `element` reads the envelope with metadata other than the event set's. */
     case ForeignMetadata(element: String)
 
+    /** The constraint `element` selects a value of `tagType` in events of `eventType` through `path`, which isn't a tag
+      * selector that `eventType` declares for `tagType`.
+      */
+    case UndeclaredTag(element: String, eventType: String, tagType: String, path: List[String])
+
+    /** A decision model reads the holders of the constraint `element`, which the event model doesn't register. */
+    case UnregisteredConstraint(element: String)
+
     /** The violation as a reader would want it explained. */
     def message: String = this match
       case DuplicateName(element)               => s"Two different declarations are named $element"
       case UnknownEventType(element, eventType) => s"$element consumes $eventType, which isn't in the event set"
       case ForeignMetadata(element)             =>
         s"An upcaster of $element reads metadata other than the event set's, declared under another given Metadata"
+      case UndeclaredTag(element, eventType, tagType, path) =>
+        s"$element selects $tagType at ${path.mkString(".")} of $eventType, which $eventType doesn't declare as a tag"
+      case UnregisteredConstraint(element) =>
+        s"A decision model reads the holders of $element, which the event model doesn't register, so nothing guards it"
 
   /** Fails to compile unless every command of `Cs` only emits event types named in `Names`. Checked one command at a
     * time: a union over all of them doesn't reduce once a command that emits nothing contributes `Nothing`.

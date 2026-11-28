@@ -8,6 +8,11 @@ final case class QueryItem(types: NonEmptySet[String], tags: Set[Tag]):
   def matches(eventType: String, carried: Iterable[Tag]): Boolean =
     types.contains(eventType) && tags.forall(carried.toSet.contains)
 
+  /** Whether this item selects every event `other` selects: it has every event type of `other`, and no tag `other`
+    * lacks.
+    */
+  def covers(other: QueryItem): Boolean = other.types.forall(types.contains) && tags.subsetOf(other.tags)
+
 /** A selection of events. */
 enum Query:
   /** Every event. */

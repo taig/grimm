@@ -32,6 +32,23 @@ object JsonTest extends ZIOSpecDefault:
     test("the library's scenarios survive a JSON round trip"):
       assertTrue(LibraryScenarios.all.map(scenario => decode(encode(scenario))) == LibraryScenarios.all.map(Right(_)))
     ,
+    test("a constraint's rejection is written with its value and holder, a value of several tag types keyed by each"):
+      val lockers = Scenario.decoder(io.taig.grimm.Lockers.model)
+      val written = LockerScenarios.commands.map(JsonCirce.encoder(Scenario.schema)(_))
+      assertTrue(
+        written.map(lockers.decodeJson) == LockerScenarios.commands.map(Right(_)),
+        written.last.hcursor.downField("then").focus == Some(
+          Json.obj(
+            "outcome" -> Json.fromString("rejected"),
+            "rejection" -> Json.fromString("LabelTaken"),
+            "data" -> Json.obj(
+              "value" -> Json.obj("Label" -> Json.fromString("A1"), "Shelf" -> Json.fromString("front")),
+              "holder" -> Json.fromString("1")
+            )
+          )
+        )
+      )
+    ,
     test("a scenario is written as event type names, versions and JSON, tagged with its kind"):
       val author = Json.obj("member" -> Json.fromString("librarian"))
       assertTrue(

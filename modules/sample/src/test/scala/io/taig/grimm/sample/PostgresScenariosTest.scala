@@ -13,6 +13,9 @@ import zio.test.*
   */
 object PostgresScenariosTest extends ZIOSpecDefault:
   override def spec: Spec[TestEnvironment, Any] =
-    Scenarios.store(conference, Resource.eval(TestPostgres.fresh).flatMap(Store.postgres[Task](conference, _)))(
-      RegistrationScenarios.commands*
+    Scenarios.store(
+      conferenceModel,
+      Resource.eval(TestPostgres.fresh).flatMap(Store.postgres[Task](conferenceModel, _))
+    )(
+      SampleScenarios.commands*
     ) @@ TestAspect.tag("postgres") @@ TestAspect.withLiveClock

@@ -2,6 +2,7 @@ package io.taig.grimm.sample
 
 import cats.data.NonEmptyList
 import cats.effect.Resource
+import io.taig.grimm.Held
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.store.AppendCondition
@@ -16,7 +17,7 @@ import zio.ZIO
 import zio.interop.catz.*
 import zio.test.*
 
-/** Two users race for the last seat of a session: grace's registration lands between ada's read and her append. */
+/** Commands that race: each time, another command's append lands between one command's read and its append. */
 object RaceTest extends ZIOSpecDefault:
   import RegistrationScenarios.*
 
@@ -35,7 +36,7 @@ object RaceTest extends ZIOSpecDefault:
   def race(settings: Store.Settings) =
     for
       interleave <- Ref.make[Task[Unit]](ZIO.unit)
-      result <- Store[Task](conference, interleaved(interleave), settings).use: store =>
+      result <- Store[Task](conferenceModel, interleaved(interleave), settings).use: store =>
         for
           _ <- store.seed(byAda)(
             conferencePublished(ConferencePublished(devconf)),
@@ -48,10 +49,68 @@ object RaceTest extends ZIOSpecDefault:
         yield result
     yield result
 
+  /** Two first sign-ins of one identity, the other landing between this one's read and its append. Gives the other's
+    * reply and this one's result.
+    */
+  def signIns(settings: Store.Settings) =
+    for
+      interleave <- Ref.make[Task[Unit]](ZIO.unit)
+      other <- Ref.make(Option.empty[UserId])
+      result <- Store[Task](conferenceModel, interleaved(interleave), settings).use: store =>
+        val signingIn = store.execute(signIn)(SignIn(UserScenarios.adaAtGoogle), UserScenarios.nobody)
+        for
+          _ <- interleave.set(signingIn.flatMap(result => other.set(result.toOption.map(_.reply))))
+          result <- signingIn
+        yield result
+      other <- other.get
+    yield (other, result)
+
+  /** Two vouchers with one code, the other issued between this one's read and its append. The decision model doesn't
+    * read vouchers, so only the guard's items in the append condition notice. Gives the other's reply and this one's
+    * result.
+    */
+  def vouchers(settings: Store.Settings) =
+    for
+      interleave <- Ref.make[Task[Unit]](ZIO.unit)
+      other <- Ref.make(Option.empty[VoucherId])
+      result <- Store[Task](conferenceModel, interleaved(interleave), settings).use: store =>
+        val issuing = store.execute(issueVoucher)(IssueVoucher(devconf, VoucherScenarios.summer), byAda)
+        for
+          _ <- store.seed(byAda)(
+            conferenceCreated(ConferenceScenarios.created),
+            chairAppointed(ChairAppointed(devconf, ada))
+          )
+          _ <- interleave.set(issuing.flatMap(result => other.set(result.toOption.map(_.reply))))
+          result <- issuing
+        yield result
+      other <- other.get
+    yield (other, result)
+
   override def spec: Spec[TestEnvironment, Any] = suite("RaceTest")(
     test("the race's loser is decided again and finds the session full"):
       race(Store.Settings.default).map(result => assertTrue(result == Left(SessionFull)))
     ,
     test("without retries, the loser's lost race is a conflict after one attempt"):
       race(Store.Settings(retries = 0)).map(result => assertTrue(result == Left(Conflict(1))))
+    ,
+    test("two first sign-ins of one identity make one user: the loser is decided again and finds it"):
+      signIns(Store.Settings.default).map: (other, result) =>
+        assertTrue(other.isDefined, result.map(_.reply) == Right(other.get), result.map(_.events) == Right(Nil))
+    ,
+    test("without retries, the second first sign-in of an identity is a conflict"):
+      signIns(Store.Settings(retries = 0)).map((other, result) =>
+        assertTrue(other.isDefined, result == Left(Conflict(1)))
+      )
+    ,
+    test("a claim the decision model doesn't read conflicts with a racing claim, and is rejected when decided again"):
+      vouchers(Store.Settings.default).map: (other, result) =>
+        assertTrue(
+          other.isDefined,
+          result == Left(VoucherCodes.rejection(Held((VoucherScenarios.summer, devconf), other.get)))
+        )
+    ,
+    test("without retries, the racing claim the guard read is a conflict"):
+      vouchers(Store.Settings(retries = 0)).map((other, result) =>
+        assertTrue(other.isDefined, result == Left(Conflict(1)))
+      )
   )

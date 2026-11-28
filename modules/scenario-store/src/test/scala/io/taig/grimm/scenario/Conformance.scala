@@ -31,7 +31,7 @@ import java.util.UUID
   */
 object Conformance:
   def apply(backend: Resource[Task, Backend[Task]]): Spec[Any, Throwable] =
-    suite("Conformance")(interleavings(backend), scenarios(backend))
+    suite("Conformance")(interleavings(backend), scenarios(backend), constraints(backend))
 
   /** An event of `eventType` with `tags` and the id `n`, so ids are unique unless a test repeats one on purpose. */
   def event(n: Long, eventType: String, tags: Tag*): NewEvent =
@@ -198,6 +198,15 @@ object Conformance:
     val runner = StoreRunner(library, Store[Task](library, backend))
     suite("The fixture library on a store")(
       LibraryScenarios.commands.map(scenario =>
+        test(scenario.title)(runner.run(scenario).map(result => assertTrue(result == Result.Passed)))
+      )*
+    )
+
+  def constraints(backend: Resource[Task, Backend[Task]]): Spec[Any, Throwable] =
+    import io.taig.grimm.Lockers.model
+    val runner = StoreRunner(model, Store[Task](model, backend))
+    suite("The fixture's constraints on a store")(
+      LockerScenarios.commands.map(scenario =>
         test(scenario.title)(runner.run(scenario).map(result => assertTrue(result == Result.Passed)))
       )*
     )

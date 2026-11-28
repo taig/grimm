@@ -1,15 +1,14 @@
 package io.taig.grimm
 
-import cats.data.NonEmptySet
-
-import scala.collection.immutable.SortedSet
-
 /** What a decision model reads from its parameters `R`, giving a state `S`. */
 sealed trait Read[R, S, M]:
   private[grimm] def start(root: R): Fold[M, S]
 
   /** The projections this read folds, through every model it nests. */
   private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]]
+
+  /** The constraints whose holders this read folds, through every model it nests. */
+  private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]]
 
   /** The decision models this read nests, with every model they nest in turn. */
   private[grimm] def models: List[DecisionModel[?, ?, ?, M]]
@@ -19,16 +18,18 @@ object Read:
   type State[X] = X match
     case Read[?, s, ?] => s
 
-  /** A projection for the tag values at a path, as many as its cardinality says: the projection's state for one value,
-    * an `Option` of it for an optional value, or a `Map` from each value to its state.
+  /** A keyed read for the tag values at a path, as many as its cardinality says: its state for one value, an `Option`
+    * of it for an optional value, or a `Map` from each value to its state.
     */
-  final class OfProjection[R, S, M] private[grimm] (
-      val projection: Projection[?, ?, ?, ?, ?, M],
+  final class OfKey[R, S, M] private[grimm] (
+      val keyed: Keyed[?, M],
       val path: List[String],
       val cardinality: Parameter.Cardinality,
       private[grimm] val key: R => Any
   ) extends Read[R, S, M]:
-    override private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]] = List(projection)
+    override private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]] = keyed.projections
+
+    override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = keyed.constraints
 
     override private[grimm] def models: List[DecisionModel[?, ?, ?, M]] = Nil
 
@@ -36,12 +37,12 @@ object Read:
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     override private[grimm] def start(root: R): Fold[M, S] =
       val fold = cardinality match
-        case Parameter.Cardinality.One      => folding(projection, key(root))
+        case Parameter.Cardinality.One      => keyed.folding(key(root))
         case Parameter.Cardinality.Optional =>
-          Fold.Many(key(root).asInstanceOf[Option[Any]].toList.map(folding(projection, _)), _.headOption)
+          Fold.Many(key(root).asInstanceOf[Option[Any]].toList.map(keyed.folding), _.headOption)
         case Parameter.Cardinality.Each =>
           val keys = key(root).asInstanceOf[Set[Any]].toList
-          Fold.Many(keys.map(folding(projection, _)), states => keys.zip(states).toMap)
+          Fold.Many(keys.map(keyed.folding), states => keys.zip(states).toMap)
       fold.asInstanceOf[Fold[M, S]]
 
   /** A decision model nested in another, with its parameters bound to the other's: its state, under the entry it is
@@ -50,17 +51,29 @@ object Read:
   final class OfModel[R, S, M] private[grimm] (val bound: DecisionModel.Bound[R, ?, S, M]) extends Read[R, S, M]:
     override private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]] = bound.model.projections
 
+    override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = bound.model.constraints
+
     override private[grimm] def models: List[DecisionModel[?, ?, ?, M]] = bound.model.reached
 
     override private[grimm] def start(root: R): Fold[M, S] = bound.start(root)
 
-  /** The fold of `projection` for one `key`, which steps only through the events its own query item selects. */
-  private def folding[S, M](projection: Projection[?, S, ?, ?, ?, M], key: Any): Fold[M, S] =
-    // A projection that handles no event type selects nothing, so nothing can change its state
-    val item = NonEmptySet.fromSet(SortedSet.from(projection.handles)).map(QueryItem(_, Set(projection.tag(key))))
-    Fold.OfProjection(projection, key, item, projection.initial)
+/** What a read keyed by one valued tag type folds for each of its keys, giving a state `S`: a projection, or the
+  * holders of a constraint's value.
+  */
+trait Keyed[S, M]:
+  /** The valued tag type whose values key this. */
+  def by: TagType[?, ?]
 
-/** A read in progress: the query items it selects, and its state after the events stepped through so far. */
+  /** The fold for one `key`, a value of [[by]]. */
+  private[grimm] def folding(key: Any): Fold[M, S]
+
+  private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]]
+
+  private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]]
+
+/** A read in progress: the query items it selects, and its state after the events stepped through so far. The items may
+  * grow with the events, for a read that only learns what else to select from what it read.
+  */
 sealed private[grimm] trait Fold[M, +S]:
   def items: List[QueryItem]
 
@@ -84,6 +97,27 @@ private[grimm] object Fold:
     override def step(event: Event[Any, M]): Fold[M, S] =
       if item.exists(_.matches(event.eventType, event.tags)) then copy(state = projection.fold(state, event, key))
       else this
+
+  /** The holders of one `value` of a constraint, in the order they claimed it. A value's claims and releases carry its
+    * tags, but a release by holder carries only the holder's: those are selected for the holders it currently has, the
+    * only ones such a release can take the value from.
+    */
+  final case class OfHolders[M](
+      constraint: Constraint[?, ?, ?, ?, ?, ?],
+      value: List[Tag],
+      state: Vector[Constraint.Holding]
+  ) extends Fold[M, Vector[Constraint.Holding]]:
+    override def items: List[QueryItem] = constraint.items(value, state.map(_.tag))
+
+    override def step(event: Event[Any, M]): Fold[M, Vector[Constraint.Holding]] =
+      if items.exists(_.matches(event.eventType, event.tags)) then
+        copy(state = constraint.applying(value, state, event.eventType, event.data))
+      else this
+
+  object OfHolders:
+    /** The holders of `value` before any event. */
+    def apply[M](constraint: Constraint[?, ?, ?, ?, ?, ?], value: List[Tag]): OfHolders[M] =
+      OfHolders(constraint, value, Vector.empty)
 
   /** Several folds side by side, whose states `assemble` makes one. */
   final case class Many[M, S](reads: List[Fold[M, Any]], assemble: List[Any] => S) extends Fold[M, S]:

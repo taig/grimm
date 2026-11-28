@@ -30,7 +30,12 @@ object InterpreterTest extends ZIOSpecDefault:
     )
 
   def borrow(member: MemberId, shelf: ShelfId, history: Emitted[String]*) =
-    Interpreter.decide(Fixture.borrow)(Borrow(member, BookId("b"), shelf), supplied, author, stored(history.toList))
+    Interpreter.decide(EventModel("Library")(events, commands = Fixture.borrow))(Fixture.borrow)(
+      Borrow(member, BookId("b"), shelf),
+      supplied,
+      author,
+      stored(history.toList)
+    )
 
   override def spec: Spec[TestEnvironment, Any] = suite("InterpreterTest")(
     test("the query is the OR of the model's query items, each with the tag value bound from the input"):

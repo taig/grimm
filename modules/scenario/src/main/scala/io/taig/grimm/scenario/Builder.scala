@@ -1,8 +1,10 @@
 package io.taig.grimm.scenario
 
 import io.taig.grimm.Command
+import io.taig.grimm.Constraint
 import io.taig.grimm.Emitted
 import io.taig.grimm.EventType
+import io.taig.grimm.Held
 import io.taig.grimm.Metadata
 import io.taig.grimm.Rejected
 import io.taig.grimm.Supply
@@ -129,6 +131,15 @@ object CommandScenario:
 
     /** The command is rejected with `rejection`, which it lists. */
     def thenRejected(rejection: Rej): Scenario.Command = outcome(Encode.rejection(rejection))
+
+    /** The command is rejected by `constraint`, which guards a claim it emits, because `holder` holds `value` already.
+      * The event model the scenario runs with has to register the constraint.
+      */
+    def thenRejected[X, H, C <: Tuple, R <: String](constraint: Constraint[?, X, H, C, R, ?])(
+        value: Constraint.Value[X],
+        holder: H
+    )(using Constraint.Guards[C, E]): Scenario.Command =
+      outcome(Encode.rejection(constraint.rejection(Held(value, holder))))
 
     private def outcome(expected: Outcome.Decided): Scenario.Command =
       Scenario.Command(command.name, title, history, when, expected)

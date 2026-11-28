@@ -81,4 +81,52 @@ object EventModelTest extends ZIOSpecDefault:
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(Events(shelfBuilt, borrowed, joined, returned), commands = (borrow, count))
       assertTrue(model.validate == List(Violation.UnknownEventType("projection:Stock", "BookMoved")))
+    ,
+    test("a constraint's claims and releases select through tag selectors their event types declare"):
+      import Lockers.*
+      // Tags only the locker, so the member's path selects no tag
+      val rented = event("LockerRented")(taking)
+        .tags(e => Locker.of(e.locker))
+      val renting = unique("Renting", value = Locker, holder = Member)
+        .claimedBy(rented)(value = _.locker, holder = _.member)
+        .claimedBy(lockerTaken)(value = _.locker, holder = _.member)
+        .rejects("Rented")
+      val model = EventModel("Lockers")(Events(lockerTaken, rented), constraints = renting, commands = take)
+      assertTrue(
+        Lockers.model.validate.isEmpty,
+        model.validate == List(Violation.UndeclaredTag("constraint:Renting", "LockerRented", "Member", List("member")))
+      )
+    ,
+    test("a constraint only claims and releases through event types of the event set"):
+      import Lockers.*
+      val model = EventModel("Lockers")(Events(lockerTaken, lockerFreed), constraints = Occupancy, commands = take)
+      assertTrue(
+        model.validate == List(
+          Violation.UnknownEventType("constraint:Occupancy", "LockerHandedOver"),
+          Violation.UnknownEventType("constraint:Occupancy", "MemberLeft")
+        )
+      )
+    ,
+    test("a constraint whose holders a decision model reads is registered"):
+      import Lockers.*
+      val model = EventModel("Lockers")(events, constraints = Labels, commands = label)
+      val reading = EventModel("Lockers")(events, constraints = Labels, commands = (label, claim))
+      assertTrue(
+        model.validate.isEmpty,
+        reading.validate == List(Violation.UnregisteredConstraint("constraint:Occupancy"))
+      )
+    ,
+    test("the constraints that guard a command add their rejections to its own, and no two share a name"):
+      import Lockers.*
+      val clashing = command("Clash", input = taking)
+        .emits(lockerTaken)
+        .rejects(rejection("LockerOccupied"))
+        .decide((input, _, _, _) => Right(Accept(List(lockerTaken(LockerTaken(input.locker, input.member))), ())))
+      val model = EventModel("Lockers")(events, constraints = (Occupancy, Labels), commands = clashing)
+      assertTrue(
+        Lockers.model.guarding(take) == List(Occupancy),
+        Lockers.model.guarding(leave).isEmpty,
+        Lockers.model.rejections(label).map(_.name) == List("LabelTaken"),
+        model.validate == List(Violation.DuplicateName("command:Clash/rejection:LockerOccupied"))
+      )
   )

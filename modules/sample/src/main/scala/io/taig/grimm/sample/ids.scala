@@ -32,3 +32,40 @@ opaque type RegistrationId = UUID
 object RegistrationId:
   def apply(value: UUID): RegistrationId = value
   val schema: Json.Primitive.Text[RegistrationId] = uuid
+
+opaque type VoucherId = UUID
+
+object VoucherId:
+  def apply(value: UUID): VoucherId = value
+  val schema: Json.Primitive.Text[VoucherId] = uuid
+
+/** The identity provider's subject, such as `google|1234`. */
+opaque type IdentityId = String
+
+object IdentityId:
+  def apply(value: String): IdentityId = value
+  val schema: Json.Primitive.Text[IdentityId] = string
+
+/** What an attendee types in to redeem a voucher. */
+opaque type RedemptionCode = String
+
+object RedemptionCode:
+  def apply(value: String): RedemptionCode = value
+  val schema: Json.Primitive.Text[RedemptionCode] = string
+
+/** A slug without its ordinal: lowercase words of letters and digits joined by hyphens, never ending in `-<digits>`.
+  * Otherwise base `devconf-2` and ordinal 2 of base `devconf` would print as the same slug, and a constraint matches a
+  * value as its printed tag.
+  */
+opaque type BaseSlug = String
+
+object BaseSlug:
+  private val words = "[a-z0-9]+(-[a-z0-9]+)*".r
+  private val numbered = ".*-[0-9]+".r
+
+  def parse(text: String): Either[String, BaseSlug] =
+    Either.cond(words.matches(text) && !numbered.matches(text), text, s"Not a slug base: $text")
+
+  extension (base: BaseSlug) def value: String = base
+
+  val schema: Json.Primitive.Text[BaseSlug] = codec("slugBase", parse, identity)

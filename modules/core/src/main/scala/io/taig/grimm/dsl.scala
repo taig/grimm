@@ -67,6 +67,22 @@ def command[N <: String & Singleton, I, M](name: N, input: Json[I])(using
 ): Command.Builder[N, I, Unit, NamedTuple.Empty, Nothing, Nothing, NamedTuple.Empty, M] =
   command(name, input, JsonComponent.RNil)
 
+/** A constraint that lets at most one holder, a value of `holder`, hold each of its values, made of `value`: a valued
+  * tag type, or a tuple of them for a value scoped by another, `(VoucherCode, Conference)`. Its claims and releases
+  * follow, and its rejection last: `.claimedBy(…)(…).releasedBy(…)(…).rejects("SlugTaken")`.
+  */
+def atMostOne[N <: String & Singleton, X, H, M](name: N, value: X, holder: TagType[?, H])(using
+    values: Constraint.Values[X],
+    @unused metadata: Metadata[M]
+): Constraint.Builder[N, X, H, EmptyTuple, M] =
+  Constraint.Builder(name, value, values, holder, claims = Nil, releases = Nil)
+
+/** [[atMostOne]]: a value that only one holder can hold at a time. */
+def unique[N <: String & Singleton, X, H, M](name: N, value: X, holder: TagType[?, H])(using
+    Constraint.Values[X],
+    Metadata[M]
+): Constraint.Builder[N, X, H, EmptyTuple, M] = atMostOne(name, value, holder)
+
 def rejection[N <: String & Singleton](name: N): Rejection.Plain[N] = Rejection.Plain(name, description = None)
 
 def rejection[N <: String & Singleton, A](name: N, schema: Json[A]): Rejection.Of[N, A] =

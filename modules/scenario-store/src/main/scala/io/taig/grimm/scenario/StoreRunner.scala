@@ -18,7 +18,7 @@ import scala.NamedTuple.AnyNamedTuple
   * Like the Pure runner, it fails every run of an event model that [[EventModel#validate]] finds violations in, and it
   * observes the outcome as data, never asserting. Only a failure of the store itself is raised in `F`.
   */
-final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?]](model: X, acquire: Resource[F, Store[F, X]])(using
+final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?]](model: X, acquire: Resource[F, Store[F, X]])(using
     F: MonadCancelThrow[F]
 ):
   private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)

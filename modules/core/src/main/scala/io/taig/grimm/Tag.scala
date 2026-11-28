@@ -33,6 +33,10 @@ final class TagType[N <: String, V] @publicInBinary private[grimm] (
 ):
   def apply(value: V): Tag = Tag(name, JsonTextEncoder.encode(schema, value))
 
+  /** The tag of `value`, which a declaration typed as a value of this tag type. */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private[grimm] def untyped(value: Any): Tag = apply(value.asInstanceOf[V])
+
   /** Tags an event with the value at `path`, exactly one per event. */
   def of[R](path: Path[R, V]): TagSelector[R, N] =
     TagSelector(name, path.names, TagSelector.Cardinality.One, root => List(apply(path.read(root))))

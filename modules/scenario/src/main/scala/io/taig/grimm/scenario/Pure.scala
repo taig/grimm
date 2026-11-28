@@ -21,7 +21,7 @@ import scala.NamedTuple.AnyNamedTuple
   * It observes the actual outcome as the same data the expected one is written in and never throws or asserts: a
   * framework adapter turns the [[Result]] into assertions.
   */
-final class Pure[M](model: EventModel[?, ?, ?, M]):
+final class Pure[M](model: EventModel[?, ?, ?, ?, M]):
   private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)
 
   def run(scenario: Scenario): Result = violations match
@@ -49,7 +49,7 @@ final class Pure[M](model: EventModel[?, ?, ?, M]):
       input <- Decode(command.input, scenario.when.input, "input")
       metadata <- Decode(command.metadata.schema, scenario.when.metadata, "metadata")
       supplied <- Decode.supplied(command, scenario.when)
-    yield Interpreter.decide(command)(input, supplied, metadata, history) match
+    yield Interpreter.decide(model)(command)(input, supplied, metadata, history) match
       case Left(rejection) => Encode.rejection(rejection)
       case Right(accept)   =>
         // The runtime stamps every emitted event with the caller's metadata

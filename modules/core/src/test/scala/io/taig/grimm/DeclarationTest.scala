@@ -390,4 +390,95 @@ object DeclarationTest extends ZIOSpecDefault:
           "The command (\"Move\" : String) emits an event type the event set doesn't contain"
         )
       )
+    ,
+    test("a claim selects the value and the holder through paths of their tag types' values"):
+      val typed = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        unique("Lockers", value = Locker, holder = Member).claimedBy(lockerTaken)(value = _.locker, holder = _.member)
+      """)
+      val value = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        unique("Lockers", value = Locker, holder = Member).claimedBy(lockerTaken)(value = _.member, holder = _.member)
+      """)
+      val holder = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        unique("Lockers", value = Locker, holder = Member).claimedBy(lockerTaken)(value = _.locker, holder = _.locker)
+      """)
+      val scoped = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        unique("Labels", value = (Label, Shelf), holder = Book).claimedBy(bookLabelled)(value = e => (e.label, e.shelf), holder = _.book)
+      """)
+      val swapped = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        unique("Labels", value = (Label, Shelf), holder = Book).claimedBy(bookLabelled)(value = e => (e.shelf, e.label), holder = _.book)
+      """)
+      val byHolder = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        unique("Lockers", value = Locker, holder = Member).releasedBy(memberLeft)(holder = _.member)
+      """)
+      assertTrue(
+        typed.isEmpty,
+        value.nonEmpty,
+        holder.nonEmpty,
+        scoped.isEmpty,
+        swapped.nonEmpty,
+        byHolder.isEmpty
+      )
+    ,
+    test("a constraint's value is made of valued tag types"):
+      val valued = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        unique("Shelved", value = Shelf, holder = Member)
+      """)
+      val other = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        unique("Shelved", value = "Shelf", holder = Member)
+      """)
+      assertTrue(valued.isEmpty, other.nonEmpty)
+    ,
+    test("a command's result includes the rejections of the constraints its emitted claims are guarded by"):
+      val guarded = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        val result: Either[Rejected.Of["LockerOccupied", Held[LockerId, MemberId]], Accept["LockerTaken", Unit]] =
+          Interpreter.decide(model)(take)(Take(LockerId("blue"), MemberId("alice")), NamedTuple.Empty, Author(None), Nil)
+      """)
+      val unguarded = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        val result: Either[Nothing, Accept["MemberLeft", Unit]] =
+          Interpreter.decide(model)(leave)(MemberLeft(MemberId("alice")), NamedTuple.Empty, Author(None), Nil)
+      """)
+      val scoped = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        val result: Either[Rejected.Of["LabelTaken", Held[(LabelText, ShelfId), BookId]], Accept["BookLabelled", Unit]] =
+          Interpreter.decide(model)(label)(BookLabelled(BookId("1"), ShelfId("front"), LabelText("A1")), NamedTuple.Empty, Author(None), Nil)
+      """)
+      val unlisted = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        val result: Either[Nothing, Accept["LockerTaken", Unit]] =
+          Interpreter.decide(model)(take)(Take(LockerId("blue"), MemberId("alice")), NamedTuple.Empty, Author(None), Nil)
+      """)
+      assertTrue(guarded.isEmpty, unguarded.isEmpty, scoped.isEmpty, unlisted.nonEmpty)
+    ,
+    test("no two constraints of an event model share a name"):
+      val distinct = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        EventModel("Lockers")(Lockers.events, constraints = (Occupancy, Labels), commands = take)
+      """)
+      val duplicate = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        EventModel("Lockers")(Lockers.events, constraints = (Occupancy, unique("Occupancy", value = Locker, holder = Member).rejects("Taken")), commands = take)
+      """)
+      assertTrue(distinct.isEmpty, messages(duplicate) == "Two constraints are named Occupancy")
   )

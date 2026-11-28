@@ -99,7 +99,7 @@ An event's statement that a holder takes a value under a constraint, or, as a re
 _Avoid_: Reservation, lock, lease
 
 **Holder**:
-The entity, named by a tag, that currently claims a value under a constraint.
+The entity, named by a tag, that currently claims a value under a constraint. A value's holders are read in two steps, because a release by holder carries only the holder's tag: first the claims and releases of the value, then the releases by the holders those name.
 _Avoid_: Owner, assignee
 
 **Consistency Boundary**:
@@ -125,7 +125,7 @@ A fold that computes state from events, given as an initial state, a handler per
 _Avoid_: Event interpreter, reducer, event handler, evolver
 
 **Decision Model**:
-A named, reusable selection of projections and of other decision models, for given parameter values, whose transient state a command is decided against. Each projection in it is built only from the events its own query item selects.
+A named, reusable selection of projections, of the holders of constraints' values and of other decision models, for given parameter values, whose transient state a command is decided against. Each projection in it is built only from the events its own query item selects.
 _Avoid_: Aggregate, write model, state
 
 **Read Model**:

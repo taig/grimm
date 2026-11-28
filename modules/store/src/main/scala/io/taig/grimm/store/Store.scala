@@ -13,6 +13,7 @@ import io.taig.grimm.EventType
 import io.taig.grimm.Interpreter
 import io.taig.grimm.Metadata
 import io.taig.grimm.Position
+import io.taig.grimm.Query
 import io.taig.grimm.Recorded
 import io.taig.grimm.Rejected
 import io.taig.grimm.Supply
@@ -27,45 +28,48 @@ import scala.annotation.implicitNotFound
 /** The typed store of the event model `X` over a [[Backend]]: everything the application does with its events goes
   * through the model's declarations, which encode, decode and derive the tags. There is no raw append or read.
   */
-final class Store[F[_], X <: EventModel[?, ?, ?, ?]] private (
-    model: EventModel[?, ?, ?, ?],
+final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?]] private (
+    model: X,
     backend: Backend[F],
     settings: Store.Settings,
     ids: Ids[F]
 )(using F: Sync[F]):
   /** Executes `command` with `input` and the caller's `metadata`: reads the command's decision model up to the head,
-    * decides, and appends on the condition that nothing it read changed since. On a conflict it reads and decides
-    * again, with the same supplied values, up to [[Store.Settings.retries]] times.
+    * decides, guards the event model's constraints at the same head, and appends on the condition that nothing it or
+    * the guard read changed since. On a conflict it reads and decides again, with the same supplied values, up to
+    * [[Store.Settings.retries]] times.
     *
-    * Compiles only for a command of this store's event model. Rejections and conflicts are values; only infrastructure
-    * failures and [[Defect]]s are raised in `F`.
+    * Compiles only for a command of this store's event model. Rejections, the rejections of the constraints that guard
+    * the command and conflicts are values; only infrastructure failures and [[Defect]]s are raised in `F`.
     */
   def execute[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[N, I, Rep, S, E, Rej, Sup, M]
   )(using
       Store.Executes[X, Command[N, I, Rep, S, E, Rej, Sup, M]]
-  )(input: I, metadata: M): F[Either[Rej | Conflict, Accepted[Rep, M]]] =
+  )(input: I, metadata: M): F[Either[Rej | EventModel.Refusals[X, E] | Conflict, Accepted[Rep, M]]] =
     supply(command).flatMap(run(command)(input, _, metadata))
 
   /** Executes `command` with the `supplied` values pinned, as a scenario does. */
   private[grimm] def run[I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[?, I, Rep, S, E, Rej, Sup, M]
-  )(input: I, supplied: Sup, metadata: M): F[Either[Rej | Conflict, Accepted[Rep, M]]] =
-    val query = Interpreter.query(command)(input)
-
-    def attempt(number: Int): F[Either[Rej | Conflict, Accepted[Rep, M]]] =
+  )(input: I, supplied: Sup, metadata: M): F[Either[Rej | EventModel.Refusals[X, E] | Conflict, Accepted[Rep, M]]] =
+    def attempt(number: Int): F[Either[Rej | EventModel.Refusals[X, E] | Conflict, Accepted[Rep, M]]] =
       for
         head <- backend.head
-        events <- query.fold(F.pure(List.empty[Event[Any, M]])): query =>
-          backend.read(query, after = Position.start, upTo = head).evalMap(decode(command.metadata)).compile.toList
-        result <- Interpreter.decide(command)(input, supplied, metadata, events) match
-          case Left(rejection) => F.pure(Left(rejection))
-          case Right(accept)   =>
+        decided <- Interpreter.execute(model)(command)(input, supplied, metadata): items =>
+          backend
+            .read(Query.Items(items), after = Position.start, upTo = head)
+            .evalMap(decode(command.metadata))
+            .compile
+            .toList
+        result <- decided match
+          case Left(rejection)                                => F.pure(Left(rejection))
+          case Right(Interpreter.Decision(accept, condition)) =>
             NonEmptyList.fromList(accept.events) match
               // Nothing to append, so nothing to guard: the command is decided at the head it read
               case None          => F.pure(Right(Accepted(accept.reply, Nil, head)))
               case Some(emitted) =>
-                append(command.metadata, metadata, emitted, query.map(AppendCondition(_, head))).flatMap:
+                append(command.metadata, metadata, emitted, condition.map(AppendCondition(_, head))).flatMap:
                   case Right(envelopes) =>
                     F.pure(Right(Accepted(accept.reply, envelopes.toList, envelopes.last.position)))
                   case Left(Backend.Conflict) =>
@@ -221,7 +225,7 @@ object Store:
     */
   def apply[F[_]](using
       F: Sync[F]
-  )[X <: EventModel[?, ?, ?, ?] & Singleton](
+  )[X <: EventModel[?, ?, ?, ?, ?] & Singleton](
       model: X,
       backend: Resource[F, Backend[F]],
       settings: Settings = Settings.default

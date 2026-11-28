@@ -30,7 +30,7 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
     * a parameter of the other model with the same tag type and cardinality:
     * `.reads(p => (planning = SessionPlanning(conference = p.conference, session = p.session)))`. Scala tuples two or
     * more named arguments into one named tuple, but not a single one, which needs the tuple's own parentheses:
-    * `OrganizerView((conference = p.conference))`.
+    * `Organizing((conference = p.conference))`.
     */
   def apply[X <: AnyNamedTuple](bindings: X)(using
       DecisionModel.Binds[X, P]
@@ -44,6 +44,9 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
 
   /** Every projection this model reads, through every model it nests, in declaration order. */
   private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]] = reads.flatMap(_._2.projections)
+
+  /** Every constraint whose holders this model reads, through every model it nests, in declaration order. */
+  private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = reads.flatMap(_._2.constraints)
 
   /** Every decision model this one reaches, itself first, then each it nests, depth first in declaration order. */
   private[grimm] def reached: List[DecisionModel[?, ?, ?, M]] = this :: reads.flatMap(_._2.models)
@@ -87,18 +90,18 @@ object DecisionModel:
       => Binds[X, P] = new Binds[X, P] {}
 
   /** The model a command declares inline, `.reads(i => (seats = Seats.of(i.session)))`, named `name` after it: one
-    * parameter per read, under the read's name, of the tag type its projection is kept by and with its cardinality,
-    * bound to the read's path into the input.
+    * parameter per read, under the read's name, of the tag type its read is keyed by and with its cardinality, bound to
+    * the read's path into the input.
     */
   private[grimm] def inline[I, S, M](
       name: String,
-      reads: List[(String, Read.OfProjection[I, ?, M])]
+      reads: List[(String, Read.OfKey[I, ?, M])]
   ): Bound[I, AnyNamedTuple, S, M] =
     val desugared = reads.map: (entry, read) =>
       val parameter = Path.root[Arguments[AnyNamedTuple]].selectDynamic(entry)
       (
-        entry -> Parameter.Declaration(read.projection.by, read.cardinality),
-        entry -> Read.OfProjection(read.projection, parameter.names, read.cardinality, parameter.read),
+        entry -> Parameter.Declaration(read.keyed.by, read.cardinality),
+        entry -> Read.OfKey(read.keyed, parameter.names, read.cardinality, parameter.read),
         entry -> Path(read.path, read.key)
       )
     Bound(DecisionModel(name, desugared.map(_._1), desugared.map(_._2)), desugared.map(_._3))
