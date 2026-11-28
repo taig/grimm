@@ -18,15 +18,14 @@ private object Decode:
 
   /** An event of the history as its event type in `events` reads it, at the one version it has so far. */
   def event(events: Events[?, ?], event: Given): Either[String, Emitted[String]] =
+    eventType(events, event.eventType, event.version).flatMap(emit(_, event))
+
+  /** The event type named `name` in `events`, if it has a version `version`. */
+  def eventType(events: Events[?, ?], name: String, version: Int): Either[String, EventType[?, ?, ?]] =
     for
-      eventType <- events.find(event.eventType).toRight(s"Unknown event type ${event.eventType}")
-      _ <- Either.cond(
-        event.version == eventType.version,
-        (),
-        s"${event.eventType} has no version ${event.version}, only ${eventType.version}"
-      )
-      emitted <- emit(eventType, event)
-    yield emitted
+      eventType <- events.find(name).toRight(s"Unknown event type $name")
+      _ <- Either.cond(version == eventType.version, (), s"$name has no version $version, only ${eventType.version}")
+    yield eventType
 
   private def emit[A](eventType: EventType[?, A, ?], event: Given): Either[String, Emitted[String]] =
     Decode(eventType.schema, event.data, event.eventType).map(Emitted(eventType, _))

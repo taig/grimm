@@ -178,6 +178,8 @@ lazy val scenarioZioTest = module(identifier = Some("scenario-zio-test"))
 /** A conference, modelled with every feature Grimm has. Published nowhere. */
 lazy val sample = module(identifier = Some("sample"), jvmOnly = true)
   .settings(noPublishSettings)
+  // Its scenarios round-trip through JSON text
+  .settings(libraryDependencies += "io.circe" %% "circe-parser" % Version.Circe % Test)
   .dependsOn(
     geo,
     geoPostgres,

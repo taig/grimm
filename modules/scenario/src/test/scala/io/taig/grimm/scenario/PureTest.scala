@@ -76,9 +76,8 @@ object PureTest extends ZIOSpecDefault:
       val other = expecting(accepted)(_.copy(reply = Json.fromString(UUID(0, 1).toString)))
       assertTrue(pure.run(other) == Result.Failed(expected = other.expected, actual = accepted.expected))
     ,
-    test("emitted events are compared exactly: type, data, derived tags, metadata, and the number of events"):
+    test("emitted events are compared exactly: data, derived tags, metadata, and the number of events"):
       val changes: List[Outcome.Accepted => Outcome.Accepted] = List(
-        eachEvent(_.copy(eventType = "Joined")),
         eachEvent(_.copy(data = Json.obj())),
         eachEvent(_.copy(tags = List("Member:alice"))),
         eachEvent(_.copy(metadata = Json.obj("member" -> Json.Null))),
@@ -123,9 +122,11 @@ object PureTest extends ZIOSpecDefault:
     test("a scenario that doesn't decode against the event model is invalid"):
       val unknown = rejected.copy(history = rejected.history.map(_.copy(eventType = "Burned")))
       val version = rejected.copy(history = rejected.history.map(_.copy(version = 2)))
+      val joined = expecting(accepted)(eachEvent(_.copy(eventType = "Joined")))
       assertTrue(
         pure.run(unknown) == Result.Invalid("Unknown event type Burned"),
-        pure.run(version) == Result.Invalid("ShelfBuilt has no version 2, only 1")
+        pure.run(version) == Result.Invalid("ShelfBuilt has no version 2, only 1"),
+        pure.run(joined) == Result.Invalid("Borrow doesn't emit Joined")
       )
     ,
     test("a scenario of a command the event model doesn't hold is invalid"):

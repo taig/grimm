@@ -28,11 +28,7 @@ final class Pure[M](model: EventModel[?, ?, ?, M]):
     case None             =>
       scenario match
         case scenario: Scenario.Command =>
-          model
-            .command(scenario.command.name)
-            .fold(Result.Invalid(s"The event model ${model.name} has no command ${scenario.command.name}"))(
-              command(_, scenario)
-            )
+          Resolve.command(model, scenario).fold(Result.Invalid(_), command(_, scenario))
 
   private def command[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, Meta](
       command: Command[N, I, Rep, S, E, Rej, Sup, Meta],

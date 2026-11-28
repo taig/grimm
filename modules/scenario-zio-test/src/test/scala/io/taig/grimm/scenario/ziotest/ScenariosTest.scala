@@ -42,30 +42,27 @@ object ScenariosTest extends ZIOSpecDefault:
         Scenarios.report(accepted, rejected) ==
           """expected:
             |{
-            |  "accepted" : {
-            |    "events" : [
-            |      {
-            |        "type" : "Borrowed",
-            |        "data" : {
-            |          "book" : "1"
-            |        },
-            |        "tags" : [
-            |          "Shelf:front"
-            |        ],
-            |        "metadata" : {
-            |          "member" : null
-            |        }
+            |  "outcome" : "accepted",
+            |  "events" : [
+            |    {
+            |      "type" : "Borrowed",
+            |      "data" : {
+            |        "book" : "1"
+            |      },
+            |      "tags" : [
+            |        "Shelf:front"
+            |      ],
+            |      "metadata" : {
+            |        "member" : null
             |      }
-            |    ],
-            |    "reply" : "loan"
-            |  }
+            |    }
+            |  ],
+            |  "reply" : "loan"
             |}
             |actual:
             |{
-            |  "rejected" : {
-            |    "rejection" : "ShelfFull",
-            |    "data" : null
-            |  }
+            |  "outcome" : "rejected",
+            |  "rejection" : "ShelfFull"
             |}""".stripMargin
       )
   )

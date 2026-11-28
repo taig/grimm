@@ -8,6 +8,7 @@ import io.taig.grimm.Supply
 import java.time.Instant
 import java.util.UUID
 import scala.NamedTuple.AnyNamedTuple
+import scala.collection.immutable.SortedMap
 
 /** Starts a scenario of `command`, titled uniquely among the scenarios of that command. */
 def scenario[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
@@ -51,8 +52,9 @@ object CommandScenario:
         When(
           input = Encode(command.input, input),
           metadata = meta,
-          supplied =
-            command.supplies.zip(values).map { case ((name, supply), value) => name -> encode(supply, value) }.toMap
+          supplied = SortedMap.from(command.supplies.zip(values).map { case ((name, supply), value) =>
+            name -> encode(supply, value)
+          })
         ),
         meta
       )
@@ -91,7 +93,8 @@ object CommandScenario:
     /** The command is rejected with `rejection`, which it lists. */
     def thenRejected(rejection: Rej): Scenario.Command = outcome(Encode.rejection(rejection))
 
-    private def outcome(expected: Outcome): Scenario.Command = Scenario.Command(command, title, history, when, expected)
+    private def outcome(expected: Outcome): Scenario.Command =
+      Scenario.Command(command.name, title, history, when, expected)
 
   /** The `index`th event of the history, with an id and a time recorded that only depend on its place. */
   private def past(event: Emitted[String], metadata: io.circe.Json, index: Int): Given =

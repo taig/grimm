@@ -29,11 +29,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?]](model: X, acquire: Re
     case None             =>
       scenario match
         case scenario: Scenario.Command =>
-          model
-            .command(scenario.command.name)
-            .fold(F.pure(Result.Invalid(s"The event model ${model.name} has no command ${scenario.command.name}")))(
-              command(_, scenario)
-            )
+          Resolve.command(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), command(_, scenario))
 
   private def command[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[N, I, Rep, S, E, Rej, Sup, M],

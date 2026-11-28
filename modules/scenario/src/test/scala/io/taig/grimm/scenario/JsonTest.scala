@@ -1,0 +1,98 @@
+package io.taig.grimm.scenario
+
+import io.circe.ACursor
+import io.circe.Json
+import io.taig.grimm.Fixture.*
+import io.taig.grimm.scenario.LibraryScenarios.*
+import io.taig.otter.JsonCirce
+import zio.test.*
+
+import scala.collection.immutable.SortedMap
+
+object JsonTest extends ZIOSpecDefault:
+  def encode(scenario: Scenario): Json = JsonCirce.encoder(Scenario.schema)(scenario)
+
+  def decode(json: Json): Either[String, Scenario] = Scenario.decoder(library).decodeJson(json).left.map(_.message)
+
+  val full: Scenario = scenario(borrow, "A full shelf lends nothing")
+    .givenEvents(shelfBuilt(ShelfBuilt(front, capacity = 1)))
+    .when(Borrow(alice, BookId("1"), front), librarian, supplied)
+    .thenRejected(ShelfFull)
+
+  val lent: Scenario = scenario(borrow, "A member borrows from a shelf with room")
+    .givenEvents(shelfBuilt(ShelfBuilt(front, capacity = 1)))
+    .when(Borrow(alice, BookId("1"), front), librarian, supplied)
+    .thenAccepted(List(borrowed(Borrowed(alice, BookId("1"), Location(front)))), loanId)
+
+  /** `scenario`'s JSON, with the value `at` points to replaced by `value`. */
+  def changed(scenario: Scenario)(at: ACursor => ACursor, value: Json): Json =
+    at(encode(scenario).hcursor).set(value).top.getOrElse(Json.Null)
+
+  override def spec: Spec[TestEnvironment, Any] = suite("JsonTest")(
+    test("the library's scenarios survive a JSON round trip"):
+      assertTrue(LibraryScenarios.all.map(scenario => decode(encode(scenario))) == LibraryScenarios.all.map(Right(_)))
+    ,
+    test("a scenario is written as event type names, versions and JSON, tagged with its kind"):
+      val author = Json.obj("member" -> Json.fromString("librarian"))
+      assertTrue(
+        encode(full) == Json.obj(
+          "kind" -> Json.fromString("command"),
+          "command" -> Json.fromString("Borrow"),
+          "title" -> Json.fromString("A full shelf lends nothing"),
+          "given" -> Json.arr(
+            Json.obj(
+              "type" -> Json.fromString("ShelfBuilt"),
+              "version" -> Json.fromInt(1),
+              "data" -> Json.obj("shelf" -> Json.fromString("front"), "capacity" -> Json.fromInt(1)),
+              "metadata" -> author,
+              "id" -> Json.fromString("00000000-0000-0000-0000-000000000001"),
+              "recorded" -> Json.fromString("1970-01-01T00:00:00Z")
+            )
+          ),
+          "when" -> Json.obj(
+            "input" -> Json.obj(
+              "member" -> Json.fromString("alice"),
+              "book" -> Json.fromString("1"),
+              "shelf" -> Json.fromString("front")
+            ),
+            "metadata" -> author,
+            "supplied" -> Json.obj(
+              "loan" -> Json.fromString("00000000-0000-0000-0000-00000000000a"),
+              "now" -> Json.fromString("1970-01-01T00:00:00Z")
+            )
+          ),
+          "then" -> Json.obj("outcome" -> Json.fromString("rejected"), "rejection" -> Json.fromString("ShelfFull"))
+        )
+      )
+    ,
+    test("a rejection whose data is JSON null survives the round trip"):
+      val nothing = Scenario.Command(
+        "Borrow",
+        "Rejected with null",
+        history = Nil,
+        When(Json.obj(), Json.obj(), supplied = SortedMap.empty),
+        Outcome.Rejected("TooManyLoans", Some(Json.Null))
+      )
+      assertTrue(decode(encode(nothing)) == Right(nothing))
+    ,
+    test("decoding refuses a name the event model doesn't know"):
+      assertTrue(
+        decode(changed(full)(_.downField("command"), Json.fromString("Burn"))) ==
+          Left("The event model Library has no command Burn"),
+        decode(changed(full)(_.downField("given").downN(0).downField("type"), Json.fromString("Burned"))) ==
+          Left("Unknown event type Burned"),
+        decode(changed(full)(_.downField("given").downN(0).downField("version"), Json.fromInt(2))) ==
+          Left("ShelfBuilt has no version 2, only 1"),
+        decode(
+          encode(full).deepMerge(Json.obj("when" -> Json.obj("supplied" -> Json.obj("later" -> Json.Null))))
+        ) == Left("Borrow is supplied no later"),
+        decode(changed(full)(_.downField("then").downField("rejection"), Json.fromString("Banned"))) ==
+          Left("Borrow has no rejection Banned"),
+        decode(
+          changed(lent)(
+            _.downField("then").downField("events").downN(0).downField("type"),
+            Json.fromString("Joined")
+          )
+        ) == Left("Borrow doesn't emit Joined")
+      )
+  )
