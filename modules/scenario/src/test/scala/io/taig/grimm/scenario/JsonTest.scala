@@ -49,6 +49,20 @@ object JsonTest extends ZIOSpecDefault:
         )
       )
     ,
+    test("the rejection of a bare tag type's value is written with its holder alone"):
+      val staff = Scenario.decoder(io.taig.grimm.Staff.model)
+      val written = StaffScenarios.commands.map(JsonCirce.encoder(Scenario.schema)(_))
+      assertTrue(
+        written.map(staff.decodeJson) == StaffScenarios.commands.map(Right(_)),
+        written.head.hcursor.downField("then").focus == Some(
+          Json.obj(
+            "outcome" -> Json.fromString("rejected"),
+            "rejection" -> Json.fromString("LastLibrarian"),
+            "data" -> Json.obj("holder" -> Json.fromString("alice"))
+          )
+        )
+      )
+    ,
     test("a scenario is written as event type names, versions and JSON, tagged with its kind"):
       val author = Json.obj("member" -> Json.fromString("librarian"))
       assertTrue(

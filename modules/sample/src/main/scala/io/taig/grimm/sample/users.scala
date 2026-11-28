@@ -2,6 +2,7 @@ package io.taig.grimm.sample
 
 import io.taig.grimm.*
 import io.taig.grimm.sample.json.*
+import io.taig.otter.Json
 
 // Users: a user is created the first time an identity signs in, and found every time after.
 
@@ -32,3 +33,49 @@ val signIn = command("SignIn", input = field("identity", IdentityId.schema).toRe
     state.existing match
       case Some(user) => Right(Accept(Nil, user))
       case None       => Right(Accept(List(userSignedUp(UserSignedUp(supplied.user, input.identity))), supplied.user))
+
+// Administrators: there is always at least one, so nobody can revoke or erase the last.
+
+/** Carried by the events that concern an administrator, so the administrators are one global group. */
+val Administrator = tagType("Administrator")
+
+final case class AdministratorGranted(user: UserId)
+
+final case class AdministratorRevoked(user: UserId)
+
+final case class UserErased(user: UserId)
+
+val administering: Json.Record[UserId] = field("user", UserId.schema).toRecord
+
+val administratorGranted = event("AdministratorGranted")(administering.to[AdministratorGranted])
+  .tags(e => (User.of(e.user), Administrator.always))
+
+val administratorRevoked = event("AdministratorRevoked")(administering.to[AdministratorRevoked])
+  .tags(e => (User.of(e.user), Administrator.always))
+
+/** Names only the user, so it releases whatever the user holds through release by holder. */
+val userErased = event("UserErased")(administering.to[UserErased]).tags(e => User.of(e.user))
+
+/** The last administrator can't be revoked or erased. `Administrator` is bare, so this is one global group, and an
+  * erasure releases it by holder: erasing a user who isn't an administrator releases nothing.
+  */
+val LastAdministrator = atLeastOne("LastAdministrator", value = Administrator, holder = User)
+  .claimedBy(administratorGranted)(holder = _.user)
+  .releasedBy(administratorRevoked)(holder = _.user)
+  .releasedBy(userErased)(holder = _.user)
+  .rejects("LastAdministrator")
+
+/** Makes the user an administrator. Granting it twice changes nothing. */
+val grantAdministrator = command("GrantAdministrator", input = administering.to[AdministratorGranted])
+  .emits(administratorGranted)
+  .decide((input, _, _, _) => Right(Accept(List(administratorGranted(input)), ())))
+
+/** Takes administration away from the user, unless they are the last administrator. */
+val revokeAdministrator = command("RevokeAdministrator", input = administering.to[AdministratorRevoked])
+  .emits(administratorRevoked)
+  .decide((input, _, _, _) => Right(Accept(List(administratorRevoked(input)), ())))
+
+/** Erases the user, unless they are the last administrator. It reads nothing: only the constraint guards it. */
+val eraseUser = command("EraseUser", input = administering.to[UserErased])
+  .emits(userErased)
+  .decide((input, _, _, _) => Right(Accept(List(userErased(input)), ())))

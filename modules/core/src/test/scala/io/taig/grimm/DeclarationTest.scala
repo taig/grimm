@@ -431,16 +431,71 @@ object DeclarationTest extends ZIOSpecDefault:
         byHolder.isEmpty
       )
     ,
-    test("a constraint's value is made of valued tag types"):
+    test("a constraint's value is made of valued tag types, or of one bare tag type"):
       val valued = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         unique("Shelved", value = Shelf, holder = Member)
+      """)
+      val bare = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Staff.*
+        atLeastOne("Librarians", value = Librarian, holder = Member)
       """)
       val other = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         unique("Shelved", value = "Shelf", holder = Member)
       """)
-      assertTrue(valued.isEmpty, other.nonEmpty)
+      assertTrue(valued.isEmpty, bare.isEmpty, other.nonEmpty)
+    ,
+    test("at least one is declared as at most one is, and the one value of a bare tag type is claimed without a path"):
+      val valued = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Staff.*
+        atLeastOne("Curators", value = Shelf, holder = Member)
+          .claimedBy(curatorAssigned)(value = _.shelf, holder = _.member)
+          .releasedBy(curatorRemoved)(value = _.shelf, holder = _.member)
+          .releasedBy(memberResigned)(holder = _.member)
+          .rejects("LastCurator")
+      """)
+      val bare = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Staff.*
+        atLeastOne("Librarians", value = Librarian, holder = Member).claimedBy(librarianHired)(holder = _.member)
+      """)
+      val unvalued = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Staff.*
+        atLeastOne("Curators", value = Shelf, holder = Member).claimedBy(curatorAssigned)(holder = _.member)
+      """)
+      val path = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Staff.*
+        atLeastOne("Librarians", value = Librarian, holder = Member).claimedBy(librarianHired)(value = _.member, holder = _.member)
+      """)
+      assertTrue(valued.isEmpty, bare.isEmpty, unvalued.nonEmpty, path.nonEmpty)
+    ,
+    test("a command's result includes the rejections of the at-least-one constraints its emitted releases break"):
+      val released = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Staff.*
+        val result: Either[Rejected.Of["LastLibrarian", Held[Unit, MemberId]], Accept["LibrarianDismissed", Unit]] =
+          Interpreter.decide(model)(dismiss)(LibrarianDismissed(MemberId("alice")), NamedTuple.Empty, Author(None), Nil)
+      """)
+      val both = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Staff.*
+        val result: Either[
+          Rejected.Of["LastLibrarian", Held[Unit, MemberId]] | Rejected.Of["LastCurator", Held[ShelfId, MemberId]],
+          Accept["MemberResigned", Unit]
+        ] = Interpreter.decide(model)(resign)(MemberResigned(MemberId("alice")), NamedTuple.Empty, Author(None), Nil)
+      """)
+      val claimed = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Staff.*
+        val result: Either[Nothing, Accept["LibrarianHired", Unit]] =
+          Interpreter.decide(model)(hire)(LibrarianHired(MemberId("alice")), NamedTuple.Empty, Author(None), Nil)
+      """)
+      assertTrue(released.isEmpty, both.isEmpty, claimed.isEmpty)
     ,
     test("a command's result includes the rejections of the constraints its emitted claims are guarded by"):
       val guarded = typeCheckErrors("""

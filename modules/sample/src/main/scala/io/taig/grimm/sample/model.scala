@@ -4,6 +4,9 @@ import io.taig.grimm.*
 
 val events = Events(
   userSignedUp,
+  administratorGranted,
+  administratorRevoked,
+  userErased,
   conferenceCreated,
   conferenceRenamed,
   conferencePublished,
@@ -17,6 +20,16 @@ val events = Events(
 /** The bounded context: everything that a store or a runner interprets, reached from one value. */
 val conferenceModel = EventModel("Conference")(
   events,
-  constraints = (UserIdentity, ConferenceSlug, Chair, VoucherCodes),
-  commands = (signIn, createConference, renameConference, handOverChair, issueVoucher, registerForSession)
+  constraints = (UserIdentity, LastAdministrator, ConferenceSlug, Chair, VoucherCodes),
+  commands = (
+    signIn,
+    grantAdministrator,
+    revokeAdministrator,
+    eraseUser,
+    createConference,
+    renameConference,
+    handOverChair,
+    issueVoucher,
+    registerForSession
+  )
 )

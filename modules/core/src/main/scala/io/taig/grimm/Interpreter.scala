@@ -36,7 +36,8 @@ object Interpreter:
     * the events any of the items it is given selects, all up to one head and in position order.
     *
     * It reads the decision model's query, as far as it reaches, and decides. If it accepts, the guard reads the holders
-    * of every value the decision claims, except those the model already read, at the same head.
+    * of every value the decision can take out of a constraint's bound, except what the model already read, at the same
+    * head.
     */
   def execute[F[_], X <: EventModel[?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
     String
@@ -49,13 +50,13 @@ object Interpreter:
       command.decide(input, decided.fold.state, supplied, metadata) match
         case Left(rejection) => F.pure(Left(rejection))
         case Right(accept)   =>
-          val claims = Guard.claims(model.constraints, accept.events)
-          settle(Guard.holders[M](claims), beyond(decided, read)).map: guarded =>
+          val targets = Guard.targets(model.constraints, accept.events)
+          settle(Guard.holders[M](targets), beyond(decided, read)).map: guarded =>
             // A fold's last items select what it decided on: a holder's releases matter while it holds the value
             val model = decided.fold.items
             val condition = model ++ guarded.fold.items.filterNot(item => model.exists(_.covers(item)))
             Guard
-              .check(claims, guarded.fold.state, accept.events)
+              .check(guarded.fold.state, accept.events)
               .leftMap(refused[X, E])
               .as(Decision(accept, NonEmptyList.fromList(condition.distinct).map(Query.Items(_))))
 
@@ -111,8 +112,8 @@ object Interpreter:
       // A command that reads no model is decided against the empty named tuple
       case None => Fold.Many(Nil, _ => EmptyTuple.asInstanceOf[S])
 
-  /** A constraint's rejection, which the guard only returns for a constraint of the model on a claim the command emits,
-    * so it is one of the refusals `X` gives the command's emitted event types `E`.
+  /** A constraint's rejection, which the guard only returns for a constraint of the model on an event the command emits
+    * that can break its bound, so it is one of the refusals `X` gives the command's emitted event types `E`.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def refused[X, E](rejection: Rejected[String]): EventModel.Refusals[X, E] =

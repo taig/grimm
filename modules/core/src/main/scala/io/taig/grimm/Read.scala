@@ -109,7 +109,7 @@ private[grimm] object Fold:
   ) extends Fold[M, Vector[Constraint.Holding]]:
     override def items: List[QueryItem] = constraint.items(value, state.map(_.tag))
 
-    override def step(event: Event[Any, M]): Fold[M, Vector[Constraint.Holding]] =
+    override def step(event: Event[Any, M]): OfHolders[M] =
       if items.exists(_.matches(event.eventType, event.tags)) then
         copy(state = constraint.applying(value, state, event.eventType, event.data))
       else this
@@ -118,6 +118,36 @@ private[grimm] object Fold:
     /** The holders of `value` before any event. */
     def apply[M](constraint: Constraint[?, ?, ?, ?, ?, ?], value: List[Tag]): OfHolders[M] =
       OfHolders(constraint, value, Vector.empty)
+
+  /** Every value one `holder` has claimed under a constraint, found through the holder's tag on its claims, each with
+    * its holders as [[OfHolders]] reads them: a value the holder has given up since is among them, without it.
+    *
+    * Which values those are follows from the claims it has read, so it keeps the `events` it is stepped through, in
+    * position order, and folds the holders of each value it finds from the first of them.
+    */
+  final case class ValuesOf[M](constraint: Constraint[?, ?, ?, ?, ?, ?], holder: Tag, events: Vector[Event[Any, M]])
+      extends Fold[M, List[(Guard.Checked, Vector[Constraint.Holding])]]:
+    private lazy val values: List[Guard.Checked] =
+      events
+        .flatMap(event => constraint.claimed(event.eventType, event.data))
+        .collect { case (selection, claimant) if claimant == holder => selection }
+        .distinctBy(_.tags)
+        .map(selection => Guard.Checked(constraint, selection.tags, selection.typed))
+        .toList
+
+    private lazy val folds: List[OfHolders[M]] =
+      values.map(checked => events.foldLeft(OfHolders[M](constraint, checked.value))(_.step(_)))
+
+    override def items: List[QueryItem] = constraint.claimsOf(holder).toList ++ folds.flatMap(_.items)
+
+    override def step(event: Event[Any, M]): ValuesOf[M] = copy(events = events :+ event)
+
+    override def state: List[(Guard.Checked, Vector[Constraint.Holding])] = values.zip(folds.map(_.state))
+
+  object ValuesOf:
+    /** The values `holder` holds, before any event. */
+    def apply[M](constraint: Constraint[?, ?, ?, ?, ?, ?], holder: Tag): ValuesOf[M] =
+      ValuesOf(constraint, holder, Vector.empty)
 
   /** Several folds side by side, whose states `assemble` makes one. */
   final case class Many[M, S](reads: List[Fold[M, Any]], assemble: List[Any] => S) extends Fold[M, S]:

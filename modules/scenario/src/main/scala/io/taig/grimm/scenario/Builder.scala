@@ -11,6 +11,7 @@ import io.taig.grimm.Supply
 
 import java.time.Instant
 import java.util.UUID
+import scala.annotation.targetName
 import scala.NamedTuple.AnyNamedTuple
 import scala.collection.immutable.SortedMap
 
@@ -132,14 +133,23 @@ object CommandScenario:
     /** The command is rejected with `rejection`, which it lists. */
     def thenRejected(rejection: Rej): Scenario.Command = outcome(Encode.rejection(rejection))
 
-    /** The command is rejected by `constraint`, which guards a claim it emits, because `holder` holds `value` already.
-      * The event model the scenario runs with has to register the constraint.
+    /** The command is rejected by `constraint`, which guards an event it emits: because `holder` holds `value` already,
+      * or because releasing `holder` would leave `value` without one. The event model the scenario runs with has to
+      * register the constraint.
       */
     def thenRejected[X, H, C <: Tuple, R <: String](constraint: Constraint[?, X, H, C, R, ?])(
         value: Constraint.Value[X],
         holder: H
     )(using Constraint.Guards[C, E]): Scenario.Command =
       outcome(Encode.rejection(constraint.rejection(Held(value, holder))))
+
+    /** The command is rejected by `constraint`, whose value is the one value of a bare tag type, held by `holder`. */
+    @targetName("thenRejectedBare")
+    def thenRejected[X, H, C <: Tuple, R <: String](constraint: Constraint[?, X, H, C, R, ?])(holder: H)(using
+        guards: Constraint.Guards[C, E],
+        bare: Constraint.Value[X] =:= Unit
+    ): Scenario.Command =
+      thenRejected(constraint)(bare.flip(()), holder)
 
     private def outcome(expected: Outcome.Decided): Scenario.Command =
       Scenario.Command(command.name, title, history, when, expected)

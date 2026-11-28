@@ -31,9 +31,11 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, M] @publ
     commands.flatMap(_.model.toList.flatMap(_.model.projections))
   )
 
-  /** The constraints that guard `command`: those with a claim on an event type it emits. */
+  /** The constraints that guard `command`: those it can take out of their bound, with a claim of an at-most-one value
+    * or a release of an at-least-one value on an event type it emits.
+    */
   def guarding(command: Command[?, ?, ?, ?, ?, ?, ?, ?]): List[Constraint[?, ?, ?, ?, ?, ?]] =
-    constraints.filter(_.claims.exists(claim => command.emits.exists(_.name == claim.eventType.name)))
+    constraints.filter(_.breaking.exists(edge => command.emits.exists(_.name == edge.eventType.name)))
 
   /** Every rejection `command` can return: the ones it lists, then those of the constraints that guard it. */
   def rejections(command: Command[?, ?, ?, ?, ?, ?, ?, ?]): List[Rejection[?]] =
@@ -53,19 +55,18 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, M] @publ
       .map(eventType => EventModel.Violation.ForeignMetadata(s"eventType:${eventType.name}"))
     names ++ consumed ++ foreign ++ constraints.flatMap(claiming) ++ unregistered ++ commands.flatMap(ambiguous)
 
-  /** What breaks the rules of a constraint's claims and releases: an event type outside the event set, or a path that
-    * isn't a tag selector its event type declares for that tag type.
+  /** What breaks the rules of a constraint's claims and releases: an event type outside the event set, a path that
+    * isn't a tag selector its event type declares for that tag type, or a bare tag type it doesn't declare at all.
     */
   private def claiming(constraint: Constraint[?, ?, ?, ?, ?, ?]): List[EventModel.Violation] =
     val element = s"constraint:${constraint.name}"
     val outside = unknown(element, constraint.edges.map(_.eventType.name).distinct)
     val undeclared = constraint.edges.flatMap: edge =>
       edge.selected
-        .filterNot: selected =>
-          edge.eventType.selectors
-            .exists(selector => selector.tagType == selected.tagType.name && selector.path == selected.path)
-        .map: selected =>
-          EventModel.Violation.UndeclaredTag(element, edge.eventType.name, selected.tagType.name, selected.path)
+        .filterNot: (tagType, path) =>
+          edge.eventType.selectors.exists(selector => selector.tagType == tagType && path.forall(_ == selector.path))
+        .map: (tagType, path) =>
+          EventModel.Violation.UndeclaredTag(element, edge.eventType.name, tagType, path.getOrElse(Nil))
     outside ++ undeclared.distinct
 
   /** A constraint whose holders a decision model reads, but which the model doesn't register, so nothing guards it. */

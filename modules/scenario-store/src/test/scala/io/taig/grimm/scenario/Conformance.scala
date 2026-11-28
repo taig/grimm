@@ -4,9 +4,11 @@ import cats.data.NonEmptyList
 import cats.data.NonEmptySet
 import cats.effect.Resource
 import io.circe.Json
+import io.taig.grimm.Lockers
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
+import io.taig.grimm.Staff
 import io.taig.grimm.Tag
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
@@ -203,10 +205,12 @@ object Conformance:
     )
 
   def constraints(backend: Resource[Task, Backend[Task]]): Spec[Any, Throwable] =
-    import io.taig.grimm.Lockers.model
-    val runner = StoreRunner(model, Store[Task](model, backend))
+    val lockers = StoreRunner(Lockers.model, Store[Task](Lockers.model, backend))
+    val staff = StoreRunner(Staff.model, Store[Task](Staff.model, backend))
     suite("The fixture's constraints on a store")(
-      LockerScenarios.commands.map(scenario =>
-        test(scenario.title)(runner.run(scenario).map(result => assertTrue(result == Result.Passed)))
-      )*
+      (LockerScenarios.commands.map(scenario =>
+        test(scenario.title)(lockers.run(scenario).map(result => assertTrue(result == Result.Passed)))
+      ) ++ StaffScenarios.commands.map(scenario =>
+        test(scenario.title)(staff.run(scenario).map(result => assertTrue(result == Result.Passed)))
+      ))*
     )

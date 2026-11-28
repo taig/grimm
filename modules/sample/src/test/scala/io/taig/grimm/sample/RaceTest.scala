@@ -86,7 +86,32 @@ object RaceTest extends ZIOSpecDefault:
       other <- other.get
     yield (other, result)
 
+  /** The two last administrators revoke each other: grace's revocation lands between ada's read and her append. The
+    * decision model reads nothing, so only the guard's items in the append condition notice.
+    */
+  def revocations(settings: Store.Settings) =
+    for
+      interleave <- Ref.make[Task[Unit]](ZIO.unit)
+      result <- Store[Task](conferenceModel, interleaved(interleave), settings).use: store =>
+        for
+          _ <- store.seed(byAda)(
+            administratorGranted(AdministratorGranted(ada)),
+            administratorGranted(AdministratorGranted(grace))
+          )
+          _ <- interleave.set(store.execute(revokeAdministrator)(AdministratorRevoked(ada), byAda).unit)
+          result <- store.execute(revokeAdministrator)(AdministratorRevoked(grace), byAda)
+        yield result
+    yield result
+
   override def spec: Spec[TestEnvironment, Any] = suite("RaceTest")(
+    test("a release racing another release of the last two holders is decided again and rejected"):
+      revocations(Store.Settings.default).map(result =>
+        assertTrue(result == Left(LastAdministrator.rejection(Held((), grace))))
+      )
+    ,
+    test("without retries, the release racing the other release is a conflict"):
+      revocations(Store.Settings(retries = 0)).map(result => assertTrue(result == Left(Conflict(1))))
+    ,
     test("the race's loser is decided again and finds the session full"):
       race(Store.Settings.default).map(result => assertTrue(result == Left(SessionFull)))
     ,

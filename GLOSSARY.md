@@ -91,7 +91,7 @@ The failure of an append because its append condition matched events appended af
 _Avoid_: Concurrency exception, optimistic lock failure, rejection
 
 **Constraint**:
-A declared invariant over the claims of a value that every command emitting those claims must keep: at most one holder per value, or at least one. A taken value fails the command with the constraint's rejection.
+A declared invariant over the claims of a value that every command emitting those claims must keep: at most one holder per value, or at least one. A claim of a taken value, or a release that leaves a value without a holder, fails the command with the constraint's rejection. A constraint over a bare tag type has one global value.
 _Avoid_: Unique index, rule, validation, policy
 
 **Claim**:
@@ -99,7 +99,7 @@ An event's statement that a holder takes a value under a constraint, or, as a re
 _Avoid_: Reservation, lock, lease
 
 **Holder**:
-The entity, named by a tag, that currently claims a value under a constraint. A value's holders are read in two steps, because a release by holder carries only the holder's tag: first the claims and releases of the value, then the releases by the holders those name.
+The entity, named by a tag, that currently claims a value under a constraint. A value's holders are read in two steps, because a release by holder carries only the holder's tag: first the claims and releases of the value, then the releases by the holders those name. The values a holder holds are found through the holder's tag on the claims.
 _Avoid_: Owner, assignee
 
 **Consistency Boundary**:

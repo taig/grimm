@@ -97,6 +97,30 @@ object EventModelTest extends ZIOSpecDefault:
         model.validate == List(Violation.UndeclaredTag("constraint:Renting", "LockerRented", "Member", List("member")))
       )
     ,
+    test("a bare value is claimed only through an event type that declares its bare tag type"):
+      import Staff.*
+      // Concerns a librarian, but doesn't carry the tag that says so
+      val appointed = event("LibrarianAppointed")(hiring).tags(e => Member.of(e.member))
+      val appointing = atLeastOne("Appointed", value = Librarian, holder = Member)
+        .claimedBy(appointed)(holder = _.member)
+        .claimedBy(librarianHired)(holder = _.member)
+        .releasedBy(librarianDismissed)(holder = _.member)
+        .rejects("LastAppointed")
+      val model = EventModel("Staff")(Events(librarianHired, librarianDismissed, appointed), appointing, dismiss)
+      assertTrue(
+        Staff.model.validate.isEmpty,
+        model.validate == List(Violation.UndeclaredTag("constraint:Appointed", "LibrarianAppointed", "Librarian", Nil))
+      )
+    ,
+    test("an at-least-one constraint guards the commands that emit its releases, not its claims"):
+      import Staff.*
+      assertTrue(
+        Staff.model.guarding(hire).isEmpty,
+        Staff.model.guarding(dismiss) == List(Librarians),
+        Staff.model.guarding(resign) == List(Librarians, Curators),
+        Staff.model.rejections(remove).map(_.name) == List("LastCurator")
+      )
+    ,
     test("a constraint only claims and releases through event types of the event set"):
       import Lockers.*
       val model = EventModel("Lockers")(Events(lockerTaken, lockerFreed), constraints = Occupancy, commands = take)

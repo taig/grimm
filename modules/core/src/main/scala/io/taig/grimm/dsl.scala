@@ -69,19 +69,31 @@ def command[N <: String & Singleton, I, M](name: N, input: Json[I])(using
 
 /** A constraint that lets at most one holder, a value of `holder`, hold each of its values, made of `value`: a valued
   * tag type, or a tuple of them for a value scoped by another, `(VoucherCode, Conference)`. Its claims and releases
-  * follow, and its rejection last: `.claimedBy(…)(…).releasedBy(…)(…).rejects("SlugTaken")`.
+  * follow, and its rejection last: `.claimedBy(…)(…).releasedBy(…)(…).rejects("SlugTaken")`. Every command that emits
+  * one of its claims is guarded.
   */
 def atMostOne[N <: String & Singleton, X, H, M](name: N, value: X, holder: TagType[?, H])(using
     values: Constraint.Values[X],
     @unused metadata: Metadata[M]
-): Constraint.Builder[N, X, H, EmptyTuple, M] =
-  Constraint.Builder(name, value, values, holder, claims = Nil, releases = Nil)
+): Constraint.Builder[N, X, H, EmptyTuple, M, Constraint.Claims] =
+  Constraint.Builder(name, Constraint.Bound.AtMostOne, value, values, holder, claims = Nil, releases = Nil)
 
 /** [[atMostOne]]: a value that only one holder can hold at a time. */
 def unique[N <: String & Singleton, X, H, M](name: N, value: X, holder: TagType[?, H])(using
     Constraint.Values[X],
     Metadata[M]
-): Constraint.Builder[N, X, H, EmptyTuple, M] = atMostOne(name, value, holder)
+): Constraint.Builder[N, X, H, EmptyTuple, M, Constraint.Claims] = atMostOne(name, value, holder)
+
+/** A constraint that keeps at least one holder, a value of `holder`, on each of its values that has had one, made of
+  * `value` as for [[atMostOne]], or of a bare tag type for one global value: `atLeastOne("LastAdministrator", value =
+  * Administrator, holder = User)`. It is declared the same way, and every command that emits one of its releases is
+  * guarded.
+  */
+def atLeastOne[N <: String & Singleton, X, H, M](name: N, value: X, holder: TagType[?, H])(using
+    values: Constraint.Values[X],
+    @unused metadata: Metadata[M]
+): Constraint.Builder[N, X, H, EmptyTuple, M, Constraint.Releases] =
+  Constraint.Builder(name, Constraint.Bound.AtLeastOne, value, values, holder, claims = Nil, releases = Nil)
 
 def rejection[N <: String & Singleton](name: N): Rejection.Plain[N] = Rejection.Plain(name, description = None)
 

@@ -50,6 +50,10 @@ object PureTest extends ZIOSpecDefault:
       val pure = Pure(io.taig.grimm.Lockers.model)
       assertTrue(LockerScenarios.commands.map(pure.run).forall(_ == Result.Passed))
     ,
+    test("the scenarios of the fixture's at-least-one constraints pass, their rejections included"):
+      val pure = Pure(io.taig.grimm.Staff.model)
+      assertTrue(StaffScenarios.commands.map(pure.run).forall(_ == Result.Passed))
+    ,
     test("a constraint's rejection resolves only for a model that registers the constraint"):
       // The library registers no constraint, so the expected rejection names none of its command's
       val unregistered =
