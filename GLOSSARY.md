@@ -22,12 +22,8 @@ _Avoid_: Revision, schema version
 A pure function that turns data of one version of an event type into the next version.
 _Avoid_: Migration function, converter, migration
 
-**Retired Event Type**:
-An event type that the current event set no longer has, declared only for a copy-and-transform, together with what each of its events becomes.
-_Avoid_: Legacy event, deprecated event
-
 **Tag**:
-A tag type, with a value unless the tag type is bare, attached to an event to name a domain entity or concept the event concerns, such as `Organization:42` or `Administrator`.
+A tag type, with a value unless the tag type is bare, attached to an event to name a domain entity or concept the event concerns, such as `Organization:42` or `Administrator`. It is a namespace plus an identifier, stored in clear, and never a personal value. The tags stored with an event never change.
 _Avoid_: Stream, stream id, label, aggregate id
 
 **Tag Type**:
@@ -49,10 +45,6 @@ _Avoid_: Stream, log, journal
 **Sequence Position**:
 The unique place of an event in the event store's total order.
 _Avoid_: Offset, version, revision, global position
-
-**Copy-and-transform**:
-Writing the events of a frozen event store into a new one, upcast to the current versions, with tags re-derived and personal values re-encrypted, keeping event ids but not sequence positions.
-_Avoid_: Migration, replay
 
 ### Personal data
 
@@ -103,7 +95,7 @@ A declared invariant over the claims of a value that every command emitting thos
 _Avoid_: Unique index, rule, validation, policy
 
 **Claim**:
-An event's statement that a holder takes a value under a constraint, or, as a release, gives it up. A value with no declared release stays taken for good.
+An event's statement that a holder takes a value under a constraint, or, as a release, gives it up. A release may name only the holder, giving up every value it holds. A value with no declared release stays taken for good.
 _Avoid_: Reservation, lock, lease
 
 **Holder**:
@@ -137,7 +129,7 @@ A named, reusable selection of projections and of other decision models, for giv
 _Avoid_: Aggregate, write model, state
 
 **Read Model**:
-Durable state kept up to date by a projection, one row per value of the tag types the projection is kept by, so the application can answer lookups. Every change to its declaration makes a new version, built from the event store beside the old one.
+Durable state kept up to date by a projection, one row per value of the tag types the projection is kept by, so the application can answer lookups. Every change to its declaration makes a new version, built from the event store before the store serves, which replaces the old one.
 _Avoid_: View, query model, materialized view
 
 **Delivery**:
@@ -149,7 +141,7 @@ The sequence position up to which a read model, or any other consumer of the eve
 _Avoid_: Offset, cursor, bookmark, subscription position
 
 **Runner**:
-A consumer that processes the event store from its own checkpoint under a lease, such as an asynchronous read model, the erasure runner, an automation or a relay.
+A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock.
 _Avoid_: Worker, processor, subscription, consumer group
 
 **Rebuild**:
@@ -161,23 +153,15 @@ A declared reaction to the events that trigger it, as they occur, which calls a 
 _Avoid_: Process step, processor, policy, saga, process manager
 
 **Port**:
-A declared external system that an automation or a relay calls, given by the shape of its requests and its responses. The application supplies what answers it.
+A declared external system that an automation calls, given by the shape of its requests and its responses. The application supplies what answers it.
 _Avoid_: Algebra, adapter, integration, external service
-
-**Integration Event**:
-A fact that a bounded context publishes to other systems under its own public name and version, derived from events but never an event itself. It carries no personal values.
-_Avoid_: Public event, outbound event, message, domain event
-
-**Relay**:
-A declared publisher that hands the integration events derived from newly appended events to a port, from its own checkpoint, so that other systems learn of them.
-_Avoid_: Outbox, publisher, bus, broker
 
 **Lookup**:
 A named read of a read model, declared with it: filters that must all hold, at most one ordering, and whether it answers with one row, every row or pages of rows.
 _Avoid_: Query (that selects events), finder, search
 
 **Lookup Kind**:
-A reusable filter, ordering, or both, such as equality, range or nearness, that a store must support before a read model declaring it can run there.
+A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store.
 _Avoid_: Operator, index type, query type
 
 ### Operation
@@ -189,7 +173,7 @@ _Avoid_: Log event, notification, hook, alert
 ### The whole
 
 **Event Model**:
-The complete declaration of one bounded context (its events, tags, commands, decision models, read models, automations and constraints, and every edge between them) as data that can be introspected and serialized. Unlike an Event Modeling blueprint, it has no screens and no timeline.
+The complete declaration of one bounded context (its events, tags, commands, decision models, read models, automations and constraints, and every edge between them) as one value that every store and runner interprets. Unlike an Event Modeling blueprint, it has no screens and no timeline.
 _Avoid_: Domain declaration, schema, blueprint
 
 **Scenario**:

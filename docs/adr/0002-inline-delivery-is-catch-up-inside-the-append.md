@@ -1,5 +1,7 @@
 # Inline delivery is catch-up inside the append
 
+Superseded by ADR 0010.
+
 An inline read model is not maintained by folding only the events an append writes. Inside the append, under the store-wide lock, the backend runs the same catch-up an asynchronous read model runs. For each inline read model that handles at least one of the appended event types, it reads that read model's events after its checkpoint, then the appended events, folds them, and writes the rows and the checkpoint. We chose this over folding only the new events because during a rolling deploy or a rollback, nodes running different code append to the same store, and each knows only its own version of a read model. If an append folded only its own events, an event written by a node that doesn't know a version would be missing from that version for good. With catch-up inside the append, the next append from a node that knows the version applies the missing events first, so both versions stay correct and no node needs to know what code the others run.
 
 ## Consequences

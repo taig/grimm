@@ -1,5 +1,7 @@
 # Integration events are a separate public contract, mapped from one event
 
+Superseded by ADR 0012: v0 has no integration events or relays.
+
 What a bounded context publishes to other systems is declared apart from its events: an integration event has its own name, version and schema, and a pure mapping from one stored event, which may skip. A relay, running on the automation runtime, hands the mapped envelopes to a `Publisher` port in batches, in position order, with one batch in flight. We chose this over publishing the internal events, or over an automation whose port request is the payload, because a published shape is a promise to consumers that internal events must stay free to break: an internal upcast or a new event version must never reach them. A payload that is a pure function of one event is also deterministic, so a replay publishes the same envelopes with the same ids.
 
 ## Consequences
