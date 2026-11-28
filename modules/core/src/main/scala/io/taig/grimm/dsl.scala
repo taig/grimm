@@ -22,8 +22,22 @@ inline def tagType[N <: String & Singleton](name: N): BareTagType[N] =
   colonless[N]
   BareTagType(name, description = None)
 
-def event[N <: String & Singleton, A](name: N, version: Int = 1)(schema: Json[A]): EventType[N, A, Nothing] =
-  EventType(name, version, schema, selectors = Nil, description = None)
+/** An event type at version 1, whose data round trips through `schema`. */
+def event[N <: String & Singleton, A](name: N)(schema: Json[A]): EventType[N, A, Nothing] =
+  EventType(name, version = 1, schema, upcasts = Nil, selectors = Nil, description = None)
+
+/** An event type at the current version `version`, a positive literal, whose data round trips through `schema`. Above
+  * version 1, it is usable once every older version is declared with `upcastFrom`, newest first, down to 1.
+  */
+@SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+def event[N <: String & Singleton, V <: Int & Singleton, A](name: N, version: V)(schema: Json[A])(using
+    EventType.Positive[V]
+): EventType.Upcasting[N, A, Nothing, V, A] =
+  // `Upcasting` is an `EventType` exactly when `version` is 1, which is the case the condition picks
+  val declared =
+    if version == 1 then EventType(name, version, schema, upcasts = Nil, selectors = Nil, description = None)
+    else EventType.Evolving[N, A, Nothing, V, A](name, version, schema, upcasts = Nil, selectors = Nil, None)
+  declared.asInstanceOf[EventType.Upcasting[N, A, Nothing, V, A]]
 
 def projection[N <: String & Singleton, S, K <: String, V, M](name: N, by: TagType[K, V])(initial: S)(using
     @unused metadata: Metadata[M]

@@ -16,10 +16,13 @@ private object Encode:
 
   def event(emitted: Emitted[String], metadata: Json): Outcome.Event = Outcome.Event(
     eventType = emitted.eventType.name,
-    data = Encode(emitted.eventType.schema, emitted.data),
+    data = data(emitted),
     tags = emitted.tags.map(_.show),
     metadata = metadata
   )
+
+  /** An event's data, written in its type's current version. */
+  def data(emitted: Emitted[String]): Json = Encode(emitted.eventType.schema, emitted.data)
 
   /** An event as a store appended it, written back through its event type in `events` and the `metadata` schema. */
   def envelope[M](events: Events[?, ?], metadata: Metadata[M], event: Event[Any, M]): Either[String, Outcome.Event] =

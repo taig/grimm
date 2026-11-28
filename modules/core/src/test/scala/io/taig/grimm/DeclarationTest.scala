@@ -7,6 +7,9 @@ import scala.compiletime.testing.typeCheckErrors
 
 /** What a declaration refuses at compile time. Every case checks the mistake against a correct twin, so a test can't
   * pass merely because its snippet is broken in some other way.
+  *
+  * The snippets are strings, so the incremental compiler doesn't know they depend on the declarations: after changing
+  * one, change this file too, or its tests run against the classes it was last compiled with.
   */
 object DeclarationTest extends ZIOSpecDefault:
   def messages(errors: List[Error]): String = errors.map(_.message).mkString("\n")
@@ -278,6 +281,88 @@ object DeclarationTest extends ZIOSpecDefault:
         messages(duplicate) == "Two event types are named Borrowed",
         messages(combined) == "Two event types are named Borrowed"
       )
+    ,
+    test("older versions are declared newest first, each upcast to the next, contiguously down to 1"):
+      val contiguous = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        Events(event("Moved", version = 3)(location).upcastFrom(2, location)(data => data).upcastFrom(1, location)(data => data))
+      """)
+      val skipped = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        event("Moved", version = 3)(location).upcastFrom(1, location)(data => data)
+      """)
+      val ascending = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        event("Moved", version = 3)(location).upcastFrom(1, location)(data => data).upcastFrom(2, location)(data => data)
+      """)
+      val newer = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        event("Moved", version = 2)(location).upcastFrom(2, location)(data => data)
+      """)
+      assertTrue(
+        contiguous.isEmpty,
+        messages(
+          skipped
+        ) == "Version 1 isn't the one before version 3: older versions are declared newest first, down to 1",
+        ascending.nonEmpty,
+        newer.nonEmpty
+      )
+    ,
+    test("an event type whose versions don't reach down to 1 can't be used"):
+      val complete = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        val moved = event("Moved", version = 2)(location).tags(e => Shelf.of(e.shelf)).upcastFrom(1, location)(data => data)
+        Events(moved)
+        Shelves.on(moved)((state, _) => state)
+        moved(Location(ShelfId("a")))
+      """)
+      val events = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        Events(event("Moved", version = 3)(location).upcastFrom(2, location)(data => data))
+      """)
+      val projection = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        Shelves.on(event("Moved", version = 2)(location).tags(e => Shelf.of(e.shelf)))((state, _) => state)
+      """)
+      val emitted = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        event("Moved", version = 2)(location)(Location(ShelfId("a")))
+      """)
+      assertTrue(complete.isEmpty, events.nonEmpty, projection.nonEmpty, emitted.nonEmpty)
+    ,
+    test("a version is a positive literal, never computed"):
+      val positive = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        Events(event("Moved", version = 1)(location))
+      """)
+      val zero = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        event("Moved", version = 0)(location)
+      """)
+      val computed = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        val version: Int = 2
+        event("Moved", version = version)(location)
+      """)
+      assertTrue(positive.isEmpty, zero.nonEmpty, computed.nonEmpty)
+    ,
+    test("an upcaster turns the older version's data into the next one's, and may read the envelope"):
+      val typed = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent
+        event("Moved", version = 2)(location).upcastFrom(1, JsonComponent.field("shelf", shelfId).toRecord)(shelf => Location(shelf))
+      """)
+      val recorded = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        event("Moved", version = 2)(location)
+          .upcastFrom(1, location)((v1, recorded) => recorded.metadata.member.fold(v1)(_ => v1))
+      """)
+      val mistyped = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent
+        event("Moved", version = 2)(location).upcastFrom(1, JsonComponent.field("shelf", shelfId).toRecord)(shelf => shelf)
+      """)
+      assertTrue(typed.isEmpty, recorded.isEmpty, mistyped.nonEmpty)
     ,
     test("no two commands of an event model share a name"):
       val distinct = typeCheckErrors("""

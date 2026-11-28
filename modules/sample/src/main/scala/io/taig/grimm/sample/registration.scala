@@ -37,6 +37,15 @@ final case class ConferencePublished(conference: ConferenceId)
 
 final case class SessionScheduled(session: SessionId, conference: ConferenceId, slot: TimeSlot, capacity: Int)
 
+/** A session as version 1 scheduled it: a slot of a start and its length in minutes. */
+final case class SessionScheduledV1(
+    session: SessionId,
+    conference: ConferenceId,
+    start: Instant,
+    minutes: Int,
+    capacity: Int
+)
+
 /** A registration copies the session's slot, which never changes once scheduled, so a user's agenda can be checked for
   * overlaps without reading every session they registered for.
   */
@@ -52,12 +61,22 @@ val conferencePublished = event("ConferencePublished")(
   field("conference", ConferenceId.schema).toRecord.to[ConferencePublished]
 ).tags(e => Conference.of(e.conference))
 
-val sessionScheduled = event("SessionScheduled")(
+val sessionScheduledV1: Json.Reader[SessionScheduledV1] =
+  (field("session", SessionId.schema) :*
+    field("conference", ConferenceId.schema) :*
+    field("start", instant) :*
+    field("minutes", int) :*
+    field("capacity", int)).to[SessionScheduledV1]
+
+val sessionScheduled = event("SessionScheduled", version = 2)(
   (field("session", SessionId.schema) :*
     field("conference", ConferenceId.schema) :*
     field("slot", timeSlot) :*
     field("capacity", int)).to[SessionScheduled]
 ).tags(e => (Session.of(e.session), Conference.of(e.conference)))
+  // Old events stay as they were written; they are only read differently
+  .upcastFrom(1, sessionScheduledV1): v1 =>
+    SessionScheduled(v1.session, v1.conference, TimeSlot(v1.start, v1.start.plusSeconds(v1.minutes * 60L)), v1.capacity)
 
 val registered = event("Registered")(
   (field("registration", RegistrationId.schema) :*

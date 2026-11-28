@@ -1,5 +1,6 @@
 package io.taig.grimm.sample
 
+import io.circe.Json
 import io.taig.grimm.scenario.Scenario
 import io.taig.grimm.scenario.scenario
 
@@ -24,7 +25,17 @@ object RegistrationScenarios:
 
   val register: RegisterForSession = RegisterForSession(ada, keynote, devconf)
 
-  val all: List[Scenario] = List(
+  /** `session` of `conference` as version 1 stored it: a slot of a start and its length in minutes. */
+  def scheduledV1(session: SessionId, conference: ConferenceId, start: String, minutes: Int, capacity: Int): Json =
+    Json.obj(
+      "session" -> Json.fromString(session.toString),
+      "conference" -> Json.fromString(conference.toString),
+      "start" -> Json.fromString(start),
+      "minutes" -> Json.fromInt(minutes),
+      "capacity" -> Json.fromInt(capacity)
+    )
+
+  val commands: List[Scenario.Command] = List(
     scenario(registerForSession, "A user takes a free seat in a session of a published conference")
       .givenEvents(
         conferencePublished(ConferencePublished(devconf)),
@@ -59,5 +70,38 @@ object RegistrationScenarios:
         sessionScheduled(SessionScheduled(keynote, otherconf, morning, capacity = 10))
       )
       .when(register, byAda, (registration = registration))
-      .thenRejected(SessionNotFound)
+      .thenRejected(SessionNotFound),
+    scenario(registerForSession, "A session scheduled before slots had an end registers with the slot it upcasts to")
+      .givenEvents(conferencePublished(ConferencePublished(devconf)))
+      .givenStored(
+        sessionScheduled,
+        version = 1,
+        scheduledV1(keynote, devconf, "2026-05-04T09:00:00Z", 60, capacity = 1)
+      )
+      .when(register, byAda, (registration = registration))
+      .thenAccepted(List(registered(Registered(registration, ada, keynote, devconf, morning))), registration),
+    scenario(registerForSession, "A slot upcast from version 1 overlaps like any other")
+      .givenEvents(conferencePublished(ConferencePublished(devconf)))
+      .givenStored(
+        sessionScheduled,
+        version = 1,
+        scheduledV1(keynote, devconf, "2026-05-04T09:00:00Z", 60, capacity = 10)
+      )
+      .givenEvents(
+        sessionScheduled(SessionScheduled(workshop, devconf, lateMorning, capacity = 10)),
+        registered(Registered(earlier, ada, workshop, devconf, lateMorning))
+      )
+      .when(register, byAda, (registration = registration))
+      .thenRejected(ScheduleOverlap(workshop))
   )
+
+  val decodes: List[Scenario.Decode] = List(
+    scenario(sessionScheduled, "A version 1 slot of a start and minutes upcasts to a time slot")
+      .givenStored(version = 1, scheduledV1(keynote, devconf, "2026-05-04T09:00:00Z", 60, capacity = 1), byAda)
+      .thenDecodes(SessionScheduled(keynote, devconf, morning, capacity = 1)),
+    scenario(sessionScheduled, "A version 1 slot of no minutes is empty, starting and ending at once")
+      .givenStored(version = 1, scheduledV1(keynote, devconf, "2026-05-04T09:00:00Z", 0, capacity = 1), byAda)
+      .thenDecodes(SessionScheduled(keynote, devconf, TimeSlot(morning.start, morning.start), capacity = 1))
+  )
+
+  val all: List[Scenario] = commands ++ decodes

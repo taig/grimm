@@ -1,7 +1,8 @@
 package io.taig.grimm.scenario
 
+import io.circe.Json
 import io.taig.grimm.EventModel
-import io.taig.grimm.Fixture.*
+import io.taig.grimm.Fixture.{*, given}
 
 import java.time.Instant
 
@@ -16,7 +17,9 @@ object LibraryScenarios:
 
   val library = EventModel("Library")(events, commands = (borrow, move, peek, giveBack, donate, exchange))
 
-  val all: List[Scenario] = List(
+  def text(value: String): Json = Json.fromString(value)
+
+  val commands: List[Scenario.Command] = List(
     scenario(borrow, "A member borrows from a shelf with room")
       .givenEvents(shelfBuilt(ShelfBuilt(front, capacity = 1)))
       .when(Borrow(alice, BookId("1"), front), librarian, supplied)
@@ -103,5 +106,68 @@ object LibraryScenarios:
     scenario(peek, "A command that emits nothing is accepted with its reply")
       .givenEvents(shelfBuilt(ShelfBuilt(front, capacity = 1)))
       .when(Borrow(alice, BookId("1"), front), librarian)
-      .thenAccepted(Nil)
+      .thenAccepted(Nil),
+    scenario(borrow, "A decision reads every version of an event type, each upcast to the current one")
+      .givenStored(
+        shelfBuilt,
+        version = 1,
+        Json.obj("shelf" -> text("front"), "rows" -> Json.fromInt(1), "perRow" -> Json.fromInt(2))
+      )
+      .givenStored(
+        borrowed,
+        version = 1,
+        Json.obj("member" -> text("bob"), "book" -> text("2"), "shelf" -> text("front"))
+      )
+      .givenEvents(borrowed(Borrowed(bob, BookId("3"), Location(front))))
+      .when(Borrow(alice, BookId("1"), front), librarian, supplied)
+      .thenRejected(ShelfFull),
+    scenario(donate, "An old event's tags are derived from its upcast data, which may read its metadata")
+      .givenEvents(shelfBuilt(ShelfBuilt(front, capacity = 9)), borrowed(Borrowed(alice, BookId("3"), Location(back))))
+      // Recorded before returns named who brought the book back, which was the author: alice
+      .givenStored(returned, version = 1, Json.obj("book" -> text("3"), "shelf" -> text("back")))
+      .when(Donated(BookId("1"), front, donors = Set(alice), rare = false), Author(member = Some(alice)))
+      .thenAccepted(List(donated(Donated(BookId("1"), front, donors = Set(alice), rare = false)))),
+    scenario(borrow, "A field the current version doesn't know is ignored")
+      .givenStored(
+        shelfBuilt,
+        version = 3,
+        Json.obj("shelf" -> text("front"), "capacity" -> Json.fromInt(1), "colour" -> text("red"))
+      )
+      .when(Borrow(alice, BookId("1"), front), librarian, supplied)
+      .thenAccepted(List(borrowed(Borrowed(alice, BookId("1"), Location(front)))), loanId)
   )
+
+  val decodes: List[Scenario.Decode] = List(
+    scenario(shelfBuilt, "A version 1 shelf holds as many books as its rows have places")
+      .givenStored(
+        version = 1,
+        Json.obj("shelf" -> text("front"), "rows" -> Json.fromInt(3), "perRow" -> Json.fromInt(4)),
+        librarian
+      )
+      .thenDecodes(ShelfBuilt(front, capacity = 12)),
+    scenario(shelfBuilt, "An older version's reader ignores a field it doesn't know too")
+      .givenStored(
+        version = 2,
+        Json.obj("shelf" -> text("front"), "places" -> Json.fromInt(5), "colour" -> text("red")),
+        librarian
+      )
+      .thenDecodes(ShelfBuilt(front, capacity = 5)),
+    scenario(shelfBuilt, "A version 2 shelf's places are its capacity")
+      .givenStored(version = 2, Json.obj("shelf" -> text("front"), "places" -> Json.fromInt(5)), librarian)
+      .thenDecodes(ShelfBuilt(front, capacity = 5)),
+    scenario(shelfBuilt, "The current version decodes as it is, ignoring a field it doesn't know")
+      .givenStored(
+        version = 3,
+        Json.obj("shelf" -> text("front"), "capacity" -> Json.fromInt(1), "colour" -> text("red")),
+        librarian
+      )
+      .thenDecodes(ShelfBuilt(front, capacity = 1)),
+    scenario(returned, "A version 1 return was brought back by its author")
+      .givenStored(version = 1, Json.obj("book" -> text("3"), "shelf" -> text("back")), Author(member = Some(alice)))
+      .thenDecodes(Returned(BookId("3"), back, member = Some(alice))),
+    scenario(returned, "A version 1 return through the drop box was brought back by nobody known")
+      .givenStored(version = 1, Json.obj("book" -> text("3"), "shelf" -> text("back")), Author(member = None))
+      .thenDecodes(Returned(BookId("3"), back, member = None))
+  )
+
+  val all: List[Scenario] = commands ++ decodes

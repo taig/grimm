@@ -121,12 +121,35 @@ object PureTest extends ZIOSpecDefault:
     ,
     test("a scenario that doesn't decode against the event model is invalid"):
       val unknown = rejected.copy(history = rejected.history.map(_.copy(eventType = "Burned")))
-      val version = rejected.copy(history = rejected.history.map(_.copy(version = 2)))
+      val version = rejected.copy(history = rejected.history.map(_.copy(version = 4)))
       val joined = expecting(accepted)(eachEvent(_.copy(eventType = "Joined")))
       assertTrue(
         pure.run(unknown) == Result.Invalid("Unknown event type Burned"),
-        pure.run(version) == Result.Invalid("ShelfBuilt has no version 2, only 1"),
+        pure.run(version) == Result.Invalid("ShelfBuilt has no version 4, only 1 to 3"),
         pure.run(joined) == Result.Invalid("Borrow doesn't emit Joined")
+      )
+    ,
+    test("a decode scenario compares the current data its stored data decodes to"):
+      val pure = Pure(LibraryScenarios.library)
+      val shelf = scenario(shelfBuilt, "A version 1 shelf")
+        .givenStored(
+          version = 1,
+          Json.obj("shelf" -> Json.fromString("front"), "rows" -> Json.fromInt(2), "perRow" -> Json.fromInt(3)),
+          librarian
+        )
+      val actual = Outcome.Decoded(Json.obj("shelf" -> Json.fromString("front"), "capacity" -> Json.fromInt(6)))
+      val unreadable = scenario(shelfBuilt, "A version 1 shelf without rows")
+        .givenStored(version = 1, Json.obj("shelf" -> Json.fromString("front")), librarian)
+        .thenDecodes(ShelfBuilt(front, capacity = 0))
+      assertTrue(
+        pure.run(shelf.thenDecodes(ShelfBuilt(front, capacity = 6))) == Result.Passed,
+        pure.run(shelf.thenDecodes(ShelfBuilt(front, capacity = 5))) == Result.Failed(
+          expected = Outcome.Decoded(Json.obj("shelf" -> Json.fromString("front"), "capacity" -> Json.fromInt(5))),
+          actual = actual
+        ),
+        pure.run(unreadable) match
+          case Result.Invalid(reason) => reason.startsWith("Can't decode the ShelfBuilt")
+          case _                      => false
       )
     ,
     test("a scenario of a command the event model doesn't hold is invalid"):

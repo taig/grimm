@@ -2,6 +2,7 @@ package io.taig.grimm
 
 import io.taig.grimm.EventModel.Violation
 import io.taig.grimm.Fixture.{*, given}
+import io.taig.otter.component.JsonComponent
 import zio.test.*
 
 object EventModelTest extends ZIOSpecDefault:
@@ -60,6 +61,18 @@ object EventModelTest extends ZIOSpecDefault:
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(events, commands = (borrow, inspect))
       assertTrue(model.validate == List(Violation.DuplicateName("projection:Loans")))
+    ,
+    test("an upcaster that reads the envelope reads the event set's metadata"):
+      val foreign =
+        given Metadata[String] = metadata(JsonComponent.string)
+        event("Shelved", version = 2)(location).upcastFrom(1, location)((v1, recorded) =>
+          v1.copy(ShelfId(recorded.metadata))
+        )
+      val plain =
+        given Metadata[String] = metadata(JsonComponent.string)
+        event("Placed", version = 2)(location).upcastFrom(1, location)(v1 => v1)
+      val model = EventModel("Library")(events ++ Events((foreign, plain)), commands = borrow)
+      assertTrue(model.validate == List(Violation.ForeignMetadata("eventType:Shelved")))
     ,
     test("a projection only consumes event types of the event set"):
       // Reads `Stock`, which consumes `BookMoved`, without emitting it

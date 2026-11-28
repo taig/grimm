@@ -5,6 +5,8 @@ import io.taig.grimm.Command
 import io.taig.grimm.Emitted
 import io.taig.grimm.EventType
 import io.taig.grimm.Events
+import io.taig.grimm.Metadata
+import io.taig.grimm.Recorded
 import io.taig.otter.JsonCirce
 
 import scala.NamedTuple.AnyNamedTuple
@@ -13,22 +15,30 @@ import scala.NamedTuple.AnyNamedTuple
   * means the scenario doesn't fit the model, and says why.
   */
 private object Decode:
-  def apply[A](schema: io.taig.otter.Json[A], json: io.circe.Json, what: String): Either[String, A] =
+  def apply[A](schema: io.taig.otter.Json.Reader[A], json: io.circe.Json, what: String): Either[String, A] =
     JsonCirce.decoder(schema).decodeJson(json).leftMap(failure => s"Can't decode the $what: ${failure.getMessage}")
 
-  /** An event of the history as its event type in `events` reads it, at the one version it has so far. */
-  def event(events: Events[?, ?], event: Given): Either[String, Emitted[String]] =
-    eventType(events, event.eventType, event.version).flatMap(emit(_, event))
+  /** A stored event as its event type in `events` reads it: by the reader of the version it is stored in, then upcast
+    * to the current version, with the metadata it is stored with.
+    */
+  def event[M](events: Events[?, ?], metadata: Metadata[M], event: Given): Either[String, (Emitted[String], M)] =
+    for
+      eventType <- eventType(events, event.eventType, event.version)
+      meta <- Decode(metadata.schema, event.metadata, s"metadata of ${event.eventType}")
+      emitted <- current(eventType, event, meta)
+    yield (emitted, meta)
 
   /** The event type named `name` in `events`, if it has a version `version`. */
   def eventType(events: Events[?, ?], name: String, version: Int): Either[String, EventType[?, ?, ?]] =
     for
       eventType <- events.find(name).toRight(s"Unknown event type $name")
-      _ <- Either.cond(version == eventType.version, (), s"$name has no version $version, only ${eventType.version}")
+      _ <- eventType.reading(version)
     yield eventType
 
-  private def emit[A](eventType: EventType[?, A, ?], event: Given): Either[String, Emitted[String]] =
-    Decode(eventType.schema, event.data, event.eventType).map(Emitted(eventType, _))
+  private def current[A](eventType: EventType[?, A, ?], event: Given, metadata: Any): Either[String, Emitted[String]] =
+    val data: [S] => io.taig.otter.Json.Reader[S] => Either[String, S] =
+      [S] => (reader: io.taig.otter.Json.Reader[S]) => Decode(reader, event.data, event.eventType)
+    eventType.read(event.version, Recorded(event.id, event.recorded, metadata))(data).map(Emitted(eventType, _))
 
   /** The supplied values as the named tuple `decide` receives, in the order the command declares them. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))

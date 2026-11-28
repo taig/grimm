@@ -9,15 +9,18 @@ import io.taig.grimm.Command
 import io.taig.grimm.Emitted
 import io.taig.grimm.Event
 import io.taig.grimm.EventModel
+import io.taig.grimm.EventType
 import io.taig.grimm.Interpreter
 import io.taig.grimm.Metadata
 import io.taig.grimm.Position
+import io.taig.grimm.Recorded
 import io.taig.grimm.Rejected
 import io.taig.grimm.Supply
 import io.taig.otter.JsonCirce
 import io.taig.otter.codec.JsonTextDecoder
 
 import java.time.Instant
+import java.util.UUID
 import scala.NamedTuple.AnyNamedTuple
 import scala.annotation.implicitNotFound
 
@@ -79,8 +82,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?]] private (
     // `model` is the `X` this store was acquired with, whose metadata is `Meta[X]`
     seed(model.events.metadata.asInstanceOf[Metadata[EventModel.Meta[X]]], events.toList.map(_ -> metadata))
 
-  /** Appends `events`, each with its own metadata, as one unconditional batch, as a scenario's history is. */
-  private[grimm] def seed[M](schema: Metadata[M], events: List[(Emitted[String], M)]): F[Unit] =
+  /** Appends `events`, each with its own metadata, as one unconditional batch. */
+  private def seed[M](schema: Metadata[M], events: List[(Emitted[String], M)]): F[Unit] =
     // An empty append never reaches the backend
     NonEmptyList
       .fromList(events)
@@ -88,6 +91,33 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?]] private (
         batch
           .traverse((event, metadata) => stamp(schema, metadata, event))
           .flatMap(backend.append(_, condition = None))
+
+  /** Appends `events` as the releases that wrote them stored them, as one unconditional batch: a scenario's history,
+    * possibly at older versions. Each is read through its event type and upcast to the current version only to derive
+    * its tags; its data, metadata, version, id and time recorded are stored as they are. Refuses the batch, appending
+    * nothing, if one of them doesn't decode against the event model.
+    */
+  private[grimm] def seed(events: List[Store.Stored]): F[Either[String, Unit]] =
+    events
+      .traverse: event =>
+        model.events
+          .find(event.eventType)
+          .toRight(s"The event set has no event type ${event.eventType}")
+          .flatMap(tagged(_, event))
+      .traverse(stored => NonEmptyList.fromList(stored).traverse_(backend.append(_, condition = None)))
+
+  private def tagged[A](eventType: EventType[?, A, ?], event: Store.Stored): Either[String, NewEvent] =
+    upcast(eventType, model.events.metadata, event.version, event.data, event.metadata, event.id, event.recorded).map:
+      (data, _) =>
+        NewEvent(
+          event.id,
+          event.eventType,
+          event.version,
+          eventType.tagsOf(data),
+          event.data,
+          event.metadata,
+          event.recorded
+        )
 
   /** Encodes `events` through their event types, stamps each with an id, the time recorded and `metadata`, and appends
     * them on `condition`, returning their envelopes.
@@ -120,19 +150,34 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?]] private (
         recorded = recorded
       )
 
-  /** A stored event as the interpreter receives it: decoded through its event type, with its stored tags. */
+  /** A stored event as the interpreter receives it: read through its event type at the version it is stored in and
+    * upcast to the current one, with its stored tags.
+    */
   private def decode[M](schema: Metadata[M])(event: StoredEvent): F[Event[Any, M]] =
     val decoded = for
       eventType <- model.events.find(event.eventType).toRight(s"The event set has no event type ${event.eventType}")
-      _ <- Either.cond(
-        event.version == eventType.version,
-        (),
-        s"${event.eventType} has no version ${event.version}, only ${eventType.version}"
-      )
-      data <- JsonCirce.decoder(eventType.schema).decodeJson(event.data).leftMap(_.getMessage)
-      metadata <- JsonCirce.decoder(schema.schema).decodeJson(event.metadata).leftMap(_.getMessage)
+      (data, metadata) <- upcast(eventType, schema, event.version, event.data, event.metadata, event.id, event.recorded)
     yield Event(event.id, event.eventType, data, event.tags, event.position, event.recorded, metadata)
     F.fromEither(decoded.leftMap(Defect.Undecodable(event.position, _)))
+
+  /** The current version's data of an event of `eventType` whose `data` is stored at `version`, read by that version's
+    * reader and upcast with the envelope it is stored with, and its decoded metadata.
+    */
+  private def upcast[A, M](
+      eventType: EventType[?, A, ?],
+      schema: Metadata[M],
+      version: Int,
+      data: io.circe.Json,
+      metadata: io.circe.Json,
+      id: UUID,
+      recorded: Instant
+  ): Either[String, (A, M)] =
+    val decode: [S] => io.taig.otter.Json.Reader[S] => Either[String, S] =
+      [S] => (reader: io.taig.otter.Json.Reader[S]) => JsonCirce.decoder(reader).decodeJson(data).leftMap(_.getMessage)
+    for
+      meta <- JsonCirce.decoder(schema.schema).decodeJson(metadata).leftMap(_.getMessage)
+      current <- eventType.read(version, Recorded(id, recorded, meta))(decode)
+    yield (current, meta)
 
   /** The clock's time. `Clock#realTimeInstant` exists on the JVM only. */
   private def now: F[Instant] = F.realTime.map(time => Instant.EPOCH.plusNanos(time.toNanos))
@@ -152,6 +197,18 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?]] private (
       .map(values => Tuple.fromArray(values.toArray[Any]).asInstanceOf[Sup])
 
 object Store:
+  /** An event as a release of the application stored it: its event type, the version its data is written in, the data
+    * and metadata as JSON, its id and the time it was recorded.
+    */
+  final private[grimm] case class Stored(
+      eventType: String,
+      version: Int,
+      data: io.circe.Json,
+      metadata: io.circe.Json,
+      id: UUID,
+      recorded: Instant
+  )
+
   /** Operational settings, which are kept out of the event model. */
   final case class Settings(retries: Int)
 

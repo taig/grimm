@@ -173,7 +173,7 @@ object StoreTest extends ZIOSpecDefault:
       val stored = NewEvent(
         id = UUID(0, 1),
         eventType = "ShelfBuilt",
-        version = 1,
+        version = shelfBuilt.version,
         tags = List(Tag("Shelf", "front"), Tag("Legacy", None)),
         data = Json.obj("shelf" -> Json.fromString("front"), "capacity" -> Json.fromInt(1)),
         metadata = Json.obj("member" -> Json.fromString("librarian")),

@@ -147,13 +147,31 @@ object Conformance:
           .foreach(List.range(0, 100))(_ => race)
           .map(runs => assertTrue(runs.forall((succeeded, stored) => succeeded == 1 && (stored == 1 || stored == 2))))
       ,
+      on("each event keeps the version it was appended at, and a query selects every version"): backend =>
+        val events = NonEmptyList.of(event(1, "A", red).copy(version = 1), event(2, "A", red).copy(version = 3))
+        for
+          appended <- backend.append(events, condition = None)
+          head <- backend.head
+          selected <- backend.read(query(item("A")(red)), Position.start, head).compile.toList
+          // After the event at version 1, the one at version 3 is what a condition selects
+          first = appended.toOption.fold(Position.start)(_.head)
+          conflicting <- backend.append(
+            NonEmptyList.of(event(3, "B")),
+            Some(AppendCondition(query(item("A")(red)), first))
+          )
+        yield assertTrue(
+          selected.map(event => (event.id, event.version)) == List(UUID(0, 1) -> 1, UUID(0, 2) -> 3),
+          conflicting == Left(Backend.Conflict)
+        )
+      ,
       on("a bare tag is stored and matched like a valued one"): backend =>
         val rare = Tag("Rare", None)
         for
           _ <- backend.append(NonEmptyList.of(event(1, "A", rare, red), event(2, "A", red)), condition = None)
           head <- backend.head
           marked <- backend.read(query(item("A")(rare)), Position.start, head).compile.toList
-        yield assertTrue(marked.map(event => (event.id, event.tags)) == List(UUID(0, 1) -> List(rare, red))),
+        yield assertTrue(marked.map(event => (event.id, event.tags)) == List(UUID(0, 1) -> List(rare, red)))
+      ,
       on("an id that is stored already is a defect, and nothing is appended"): backend =>
         for
           _ <- backend.append(NonEmptyList.of(event(1, "A")), condition = None)
@@ -179,7 +197,7 @@ object Conformance:
     import LibraryScenarios.library
     val runner = StoreRunner(library, Store[Task](library, backend))
     suite("The fixture library on a store")(
-      LibraryScenarios.all.map(scenario =>
+      LibraryScenarios.commands.map(scenario =>
         test(scenario.title)(runner.run(scenario).map(result => assertTrue(result == Result.Passed)))
       )*
     )

@@ -31,8 +31,13 @@ object Scenario:
   /** A scenario of the command named `command`: the events before it, the input it is executed with, and whether it is
     * accepted or rejected.
     */
-  final case class Command(command: String, title: String, history: List[Given], when: When, expected: Outcome)
-      extends Scenario:
+  final case class Command(
+      command: String,
+      title: String,
+      history: List[Given],
+      when: When,
+      expected: Outcome.Decided
+  ) extends Scenario:
     override def element: String = s"command:$command"
 
   object Command:
@@ -41,25 +46,27 @@ object Scenario:
         field("title", string) :*
         field("given", collection.list(Given.schema)) :*
         field("when", When.schema) :*
-        field("then", Outcome.schema)).to[Scenario.Command]
+        field("then", Outcome.Decided.schema)).to[Scenario.Command]
+
+  /** A scenario of the event type its one stored event names: the data stored at an older version, or the current one,
+    * and the current version's data it decodes to, through the version's reader and every upcaster after it.
+    */
+  final case class Decode(title: String, stored: Given, expected: Outcome.Decoded) extends Scenario:
+    override def element: String = s"eventType:${stored.eventType}"
+
+  object Decode:
+    val schema: otter.Json.Record[Scenario.Decode] =
+      (field("title", string) :* field("given", Given.schema) :* field("then", Outcome.Decoded.schema))
+        .to[Scenario.Decode]
+
+  // Before `schema`, which reads it while the object initializes
+  private val kind = JsonDiscriminator.Merged("kind")
 
   /** Every scenario kind, flat and tagged with its `kind`: `{"kind": "command", "command": "Borrow", …}`. The schema
     * knows no event model, so it accepts any names: [[decoder]] is what reads a scenario back against one.
     */
   val schema: otter.Json.Union[Scenario] =
-    otter.Json.Union
-      .Schema(otter.Union.Root(otter.Reference.now(kind("command", Command.schema))))
-      .to[Scenario]
-
-  private def kind[A](name: String, schema: otter.Json.Record[A]) =
-    branch.merged(name, schema, JsonDiscriminator.Merged("kind"))
-
-  // The one kind so far, as a union of a lone branch. The next kind joins it with `:+`, and a scenario's JSON stays as
-  // it is.
-  private given Convert[Scenario.Command, Scenario]:
-    override def to(command: Scenario.Command): Scenario = command
-    override def from(scenario: Scenario): Scenario.Command = scenario match
-      case command: Scenario.Command => command
+    (branch.merged("command", Command.schema, kind) :+ branch.merged("decode", Decode.schema, kind)).to[Scenario]
 
   /** Reads a scenario written by [[schema]] and refuses it as a decoding failure unless every name it holds resolves in
     * `model`.
@@ -88,17 +95,34 @@ object When:
   val schema: otter.Json.Record[When] =
     (field("input", payload) :* field("metadata", payload) :* field("supplied", dictionary.map(payload))).to[When]
 
-/** The outcome of a command, expected or observed. Event ids, times recorded and positions are not part of it, so
-  * comparing two outcomes ignores them.
+/** The outcome of a scenario, expected or observed: what a command was decided as, or what stored data decoded to.
+  * Event ids, times recorded and positions are not part of it, so comparing two outcomes ignores them.
   */
-enum Outcome:
-  case Accepted(events: List[Outcome.Event], reply: Json)
-  case Rejected(rejection: String, data: Option[Json])
-
+sealed trait Outcome:
   /** The outcome as one JSON document, for a reader comparing an expected and an actual outcome. */
-  def toJson: Json = JsonCirce.encoder(Outcome.schema)(this)
+  def toJson: Json = this match
+    case decided: Outcome.Decided => JsonCirce.encoder(Outcome.Decided.schema)(decided)
+    case Outcome.Decoded(data)    => data
 
 object Outcome:
+  /** What a command was decided as. */
+  sealed trait Decided extends Outcome
+
+  final case class Accepted(events: List[Outcome.Event], reply: Json) extends Decided
+
+  final case class Rejected(rejection: String, data: Option[Json]) extends Decided
+
+  /** The current version's data that stored data decoded to. */
+  final case class Decoded(data: Json) extends Outcome
+
+  object Decoded:
+    /** The data itself: `"then": {"shelf": "front", "capacity": 12}`. */
+    val schema: otter.Json.Dynamic[Outcome.Decoded] = payload.to[Outcome.Decoded]
+
+    private given Convert[Json, Outcome.Decoded]:
+      override def to(data: Json): Outcome.Decoded = Outcome.Decoded(data)
+      override def from(decoded: Outcome.Decoded): Json = decoded.data
+
   /** An emitted event, with the tags derived from its data and the metadata it was stamped with. */
   final case class Event(eventType: String, data: Json, tags: List[String], metadata: Json)
 
@@ -119,9 +143,10 @@ object Outcome:
   // Before `schema`, which reads it while the object initializes
   private val tag = JsonDiscriminator.Merged("outcome")
 
-  /** Flat and tagged: `{"outcome": "accepted", "events": […], "reply": …}` or `{"outcome": "rejected", …}`. */
-  val schema: otter.Json.Union[Outcome] =
-    (branch.merged("accepted", accepted, tag) :+ branch.merged("rejected", rejected, tag)).to[Outcome]
+  object Decided:
+    /** Flat and tagged: `{"outcome": "accepted", "events": […], "reply": …}` or `{"outcome": "rejected", …}`. */
+    val schema: otter.Json.Union[Outcome.Decided] =
+      (branch.merged("accepted", accepted, tag) :+ branch.merged("rejected", rejected, tag)).to[Outcome.Decided]
 
 /** What a runner observed. A scenario passes when the observed outcome equals the expected one. `Invalid` means the
   * scenario doesn't decode against the event model it runs with, and `InvalidModel` that the event model itself breaks

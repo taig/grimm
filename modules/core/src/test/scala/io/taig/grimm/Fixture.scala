@@ -30,14 +30,31 @@ object Fixture:
   final case class Borrowed(member: MemberId, book: BookId, location: Location)
   final case class Joined(member: MemberId)
 
-  val shelfBuilt = event("ShelfBuilt")((field("shelf", shelfId) :* field("capacity", int)).to[ShelfBuilt])
+  /** A shelf as it was first built: rows of equally many places. */
+  final case class ShelfBuiltV1(shelf: ShelfId, rows: Int, perRow: Int)
+
+  /** A shelf with a number of places. */
+  final case class ShelfBuiltV2(shelf: ShelfId, places: Int)
+
+  /** Version 3, renamed from version 2's places. */
+  val shelfBuilt = event("ShelfBuilt", version = 3)((field("shelf", shelfId) :* field("capacity", int)).to[ShelfBuilt])
     .tags(e => Shelf.of(e.shelf))
+    .upcastFrom(2, (field("shelf", shelfId) :* field("places", int)).to[ShelfBuiltV2])(v2 =>
+      ShelfBuilt(v2.shelf, v2.places)
+    )
+    .upcastFrom(1, (field("shelf", shelfId) :* field("rows", int) :* field("perRow", int)).to[ShelfBuiltV1]): v1 =>
+      ShelfBuiltV2(v1.shelf, v1.rows * v1.perRow)
 
   val location: Json.Record[Location] = field("shelf", shelfId).toRecord.to[Location]
 
-  val borrowed = event("Borrowed")(
+  /** A loan as it was first recorded, with the shelf beside the book rather than in a location. */
+  final case class BorrowedV1(member: MemberId, book: BookId, shelf: ShelfId)
+
+  val borrowed = event("Borrowed", version = 2)(
     (field("member", memberId) :* field("book", bookId) :* field("location", location)).to[Borrowed]
   ).tags(e => (Member.of(e.member), Shelf.of(e.location.shelf)))
+    .upcastFrom(1, (field("member", memberId) :* field("book", bookId) :* field("shelf", shelfId)).to[BorrowedV1]):
+      v1 => Borrowed(v1.member, v1.book, Location(v1.shelf))
 
   val joined = event("Joined")(field("member", memberId).toRecord.to[Joined]).tags(e => Member.of(e.member))
 
@@ -76,7 +93,13 @@ object Fixture:
   val returning: Json.Record[Returned] =
     (field("book", bookId) :* field("shelf", shelfId) :* field("member", memberId).nullable).to[Returned]
 
-  val returned = event("Returned")(returning).tags(e => (Shelf.of(e.shelf), Member.optional(e.member)))
+  /** A return as it was first recorded, before the data said who brought the book back: the author did. */
+  final case class ReturnedV1(book: BookId, shelf: ShelfId)
+
+  val returned = event("Returned", version = 2)(returning)
+    .tags(e => (Shelf.of(e.shelf), Member.optional(e.member)))
+    .upcastFrom(1, (field("book", bookId) :* field("shelf", shelfId)).to[ReturnedV1]): (v1, recorded) =>
+      Returned(v1.book, v1.shelf, recorded.metadata.member)
 
   val events = Events(shelfBuilt, borrowed, joined, bookMoved, donated, returned)
 
@@ -166,9 +189,9 @@ object Fixture:
     .rejects(Owing, Unaccepted)
     .decide: (input, state, _, author) =>
       state.loans.filter(_._2 > 0).keys.minByOption(_.value) match
-        case Some(member)                   => Left(Owing(member))
+        case Some(member)                  => Left(Owing(member))
         case None if author.member.isEmpty => Left(Unaccepted)
-        case None                           => Right(Accept(List(donated(input)), ()))
+        case None                          => Right(Accept(List(donated(input)), ()))
 
   /** Lending at two shelves: the same model, nested twice under different names. */
   val Exchanging = decisionModel("Exchanging", (member = Member, from = Shelf, to = Shelf))

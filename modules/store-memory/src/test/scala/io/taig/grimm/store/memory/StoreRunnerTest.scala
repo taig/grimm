@@ -22,7 +22,7 @@ object StoreRunnerTest extends ZIOSpecDefault:
     test("every scenario runs on a fresh store"):
       val runner = StoreRunner(library, Store.memory[Task](library))
       // Takes the shelf's only place, so a second run on the same store would find it full
-      val scenario = LibraryScenarios.all.head
+      val scenario = LibraryScenarios.commands.head
       for results <- ZIO.foreach(List(scenario, scenario))(runner.run)
       yield assertTrue(results == List(Result.Passed, Result.Passed))
     ,
@@ -33,7 +33,7 @@ object StoreRunnerTest extends ZIOSpecDefault:
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val invalid = EventModel("Library")(Events(shelfBuilt, borrowed, returned), commands = (borrow, count))
       val runner = StoreRunner(invalid, Store.memory[Task](invalid))
-      for result <- runner.run(LibraryScenarios.all.head)
+      for result <- runner.run(LibraryScenarios.commands.head)
       yield assertTrue(
         result == Result.InvalidModel(
           NonEmptyList.of(EventModel.Violation.UnknownEventType("projection:Stock", "BookMoved"))
@@ -43,6 +43,6 @@ object StoreRunnerTest extends ZIOSpecDefault:
     test("a scenario of a command the event model doesn't hold is invalid"):
       val small = EventModel("Library")(events, commands = borrow)
       val runner = StoreRunner(small, Store.memory[Task](small))
-      for result <- runner.run(LibraryScenarios.all.last)
+      for result <- runner.run(LibraryScenarios.commands.filter(_.command == "Peek").head)
       yield assertTrue(result == Result.Invalid("The event model Library has no command Peek"))
   )

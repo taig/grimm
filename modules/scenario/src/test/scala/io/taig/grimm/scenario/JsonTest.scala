@@ -42,7 +42,7 @@ object JsonTest extends ZIOSpecDefault:
           "given" -> Json.arr(
             Json.obj(
               "type" -> Json.fromString("ShelfBuilt"),
-              "version" -> Json.fromInt(1),
+              "version" -> Json.fromInt(3),
               "data" -> Json.obj("shelf" -> Json.fromString("front"), "capacity" -> Json.fromInt(1)),
               "metadata" -> author,
               "id" -> Json.fromString("00000000-0000-0000-0000-000000000001"),
@@ -65,6 +65,30 @@ object JsonTest extends ZIOSpecDefault:
         )
       )
     ,
+    test("a decode scenario is written as the stored event and the current data, tagged with its kind"):
+      val stored = Json.obj("shelf" -> Json.fromString("front"), "places" -> Json.fromInt(5))
+      val shelf = scenario(shelfBuilt, "A version 2 shelf's places are its capacity")
+        .givenStored(version = 2, stored, librarian)
+        .thenDecodes(ShelfBuilt(front, capacity = 5))
+      assertTrue(
+        encode(shelf) == Json.obj(
+          "kind" -> Json.fromString("decode"),
+          "title" -> Json.fromString("A version 2 shelf's places are its capacity"),
+          "given" -> Json.obj(
+            "type" -> Json.fromString("ShelfBuilt"),
+            "version" -> Json.fromInt(2),
+            "data" -> stored,
+            "metadata" -> Json.obj("member" -> Json.fromString("librarian")),
+            "id" -> Json.fromString("00000000-0000-0000-0000-000000000001"),
+            "recorded" -> Json.fromString("1970-01-01T00:00:00Z")
+          ),
+          "then" -> Json.obj("shelf" -> Json.fromString("front"), "capacity" -> Json.fromInt(5))
+        ),
+        shelf.element == "eventType:ShelfBuilt",
+        decode(changed(shelf)(_.downField("given").downField("version"), Json.fromInt(4))) ==
+          Left("ShelfBuilt has no version 4, only 1 to 3")
+      )
+    ,
     test("a rejection whose data is JSON null survives the round trip"):
       val nothing = Scenario.Command(
         "Borrow",
@@ -81,8 +105,8 @@ object JsonTest extends ZIOSpecDefault:
           Left("The event model Library has no command Burn"),
         decode(changed(full)(_.downField("given").downN(0).downField("type"), Json.fromString("Burned"))) ==
           Left("Unknown event type Burned"),
-        decode(changed(full)(_.downField("given").downN(0).downField("version"), Json.fromInt(2))) ==
-          Left("ShelfBuilt has no version 2, only 1"),
+        decode(changed(full)(_.downField("given").downN(0).downField("version"), Json.fromInt(4))) ==
+          Left("ShelfBuilt has no version 4, only 1 to 3"),
         decode(
           encode(full).deepMerge(Json.obj("when" -> Json.obj("supplied" -> Json.obj("later" -> Json.Null))))
         ) == Left("Borrow is supplied no later"),

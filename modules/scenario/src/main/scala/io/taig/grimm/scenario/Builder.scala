@@ -2,6 +2,8 @@ package io.taig.grimm.scenario
 
 import io.taig.grimm.Command
 import io.taig.grimm.Emitted
+import io.taig.grimm.EventType
+import io.taig.grimm.Metadata
 import io.taig.grimm.Rejected
 import io.taig.grimm.Supply
 
@@ -15,6 +17,26 @@ def scenario[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <
     command: Command[N, I, Rep, S, E, Rej, Sup, M],
     title: String
 ): CommandScenario.Setup[N, I, Rep, S, E, Rej, Sup, M] = CommandScenario.Setup(command, title, history = Nil)
+
+/** Starts a scenario of `eventType`, titled uniquely among the scenarios of that event type. */
+def scenario[A](eventType: EventType[?, A, ?], title: String): DecodeScenario.Setup[A] =
+  DecodeScenario.Setup(eventType, title)
+
+/** An event as a scenario stores it: its event type's name, the version its data is written in, and the data. */
+final private case class Past(eventType: String, version: Int, data: io.circe.Json)
+
+/** The `index`th event a scenario is given, stamped with `metadata`, with an id and a time recorded that only depend on
+  * its place.
+  */
+private def past(event: Past, metadata: io.circe.Json, index: Int): Given =
+  Given(
+    eventType = event.eventType,
+    version = event.version,
+    data = event.data,
+    metadata = metadata,
+    id = new UUID(0, index.toLong + 1),
+    recorded = Instant.EPOCH.plusSeconds(index.toLong)
+  )
 
 /** The typed builder of a command scenario. Every payload is checked against the command's declaration at compile time
   * and written as JSON on the way into the scenario.
@@ -32,12 +54,27 @@ object CommandScenario:
   ] private[scenario] (
       command: Command[N, I, Rep, S, E, Rej, Sup, M],
       title: String,
-      history: List[Emitted[String]]
+      history: List[Past]
   ):
-    /** The events in the store before the command is executed, in order. They are stamped with the metadata of `when`.
+    /** The events in the store before the command is executed, in order, written in the current version of their event
+      * types. They are stamped with the metadata of `when`.
       */
     def givenEvents(events: Emitted[String]*): Setup[N, I, Rep, S, E, Rej, Sup, M] =
-      Setup(command, title, history ++ events)
+      Setup(
+        command,
+        title,
+        history ++ events.map(event => Past(event.eventType.name, event.eventType.version, Encode.data(event)))
+      )
+
+    /** An event in the store before the command is executed, after the ones given so far: `data` of `eventType`, stored
+      * at `version` as a release before the current one wrote it, and stamped with the metadata of `when`.
+      */
+    def givenStored(
+        eventType: EventType[?, ?, ?],
+        version: Int,
+        data: io.circe.Json
+    ): Setup[N, I, Rep, S, E, Rej, Sup, M] =
+      Setup(command, title, history :+ Past(eventType.name, version, data))
 
     /** Executes the command with `input`, the caller's `metadata` and the pinned `supplied` values. */
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
@@ -93,16 +130,19 @@ object CommandScenario:
     /** The command is rejected with `rejection`, which it lists. */
     def thenRejected(rejection: Rej): Scenario.Command = outcome(Encode.rejection(rejection))
 
-    private def outcome(expected: Outcome): Scenario.Command =
+    private def outcome(expected: Outcome.Decided): Scenario.Command =
       Scenario.Command(command.name, title, history, when, expected)
 
-  /** The `index`th event of the history, with an id and a time recorded that only depend on its place. */
-  private def past(event: Emitted[String], metadata: io.circe.Json, index: Int): Given =
-    Given(
-      eventType = event.eventType.name,
-      version = event.eventType.version,
-      data = Encode(event.eventType.schema, event.data),
-      metadata = metadata,
-      id = new UUID(0, index.toLong + 1),
-      recorded = Instant.EPOCH.plusSeconds(index.toLong)
-    )
+/** The typed builder of a decode scenario. The current value is checked against the event type at compile time; the
+  * stored data is JSON, since its version may have no type left in the code but its reader.
+  */
+object DecodeScenario:
+  final class Setup[A] private[scenario] (eventType: EventType[?, A, ?], title: String):
+    /** `data` stored at `version` with `metadata`, as the release that wrote it did. */
+    def givenStored[M](version: Int, data: io.circe.Json, metadata: M)(using schema: Metadata[M]): Expectation[A] =
+      Expectation(eventType, title, past(Past(eventType.name, version, data), Encode(schema.schema, metadata), 0))
+
+  final class Expectation[A] private[scenario] (eventType: EventType[?, A, ?], title: String, stored: Given):
+    /** The stored data decodes to `value`, the current version's data. */
+    def thenDecodes(value: A): Scenario.Decode =
+      Scenario.Decode(title, stored, Outcome.Decoded(Encode(eventType.schema, value)))

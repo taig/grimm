@@ -19,7 +19,7 @@ A numbered shape of an event type's data. Events are written in the current vers
 _Avoid_: Revision, schema version
 
 **Upcaster**:
-A pure function that turns data of one version of an event type into the next version.
+A pure, total function that turns data of one version of an event type into the next version. Besides the data, it may read the event's id, the time it was recorded and its metadata.
 _Avoid_: Migration function, converter, migration
 
 **Tag**:

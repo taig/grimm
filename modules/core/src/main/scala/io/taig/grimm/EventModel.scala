@@ -20,13 +20,15 @@ final class EventModel[N <: String, T <: Tuple, C <: Tuple, M] @publicInBinary p
   /** The command named `name`, if the model has one. */
   def command(name: String): Option[Command[?, ?, ?, ?, ?, ?, ?, M]] = commands.find(_.name == name)
 
-  /** Every decision model a command reads, and every model those nest, once, in the order the commands are declared
-    * and each model before the ones it nests.
+  /** Every decision model a command reads, and every model those nest, once, in the order the commands are declared and
+    * each model before the ones it nests.
     */
   def decisionModels: List[DecisionModel[?, ?, ?, M]] = once(commands.flatMap(_.model.toList.flatMap(_.model.reached)))
 
   /** Every projection a decision model reads, once, in the order the decision models are reached. */
-  def projections: List[Projection[?, ?, ?, ?, ?, M]] = once(commands.flatMap(_.model.toList.flatMap(_.model.projections)))
+  def projections: List[Projection[?, ?, ?, ?, ?, M]] = once(
+    commands.flatMap(_.model.toList.flatMap(_.model.projections))
+  )
 
   /** Every rule of the model that the types can't check and that doesn't hold, in no particular order of importance.
     * Empty when the model is valid.
@@ -36,7 +38,11 @@ final class EventModel[N <: String, T <: Tuple, C <: Tuple, M] @publicInBinary p
       duplicates(projections.map(_.name), "projection")
     // What a command emits is checked at compile time, through its type
     val consumed = projections.flatMap(projection => unknown(s"projection:${projection.name}", projection.handles))
-    names ++ consumed
+    // The metadata an upcaster reads is typed by whichever `Metadata` was given where it was declared
+    val foreign = events.types
+      .filter(_.upcasts.exists(_.metadata.exists(_ ne events.metadata)))
+      .map(eventType => EventModel.Violation.ForeignMetadata(s"eventType:${eventType.name}"))
+    names ++ consumed ++ foreign
 
   private def duplicates(names: List[String], kind: String): List[EventModel.Violation] =
     names.diff(names.distinct).distinct.map(name => EventModel.Violation.DuplicateName(s"$kind:$name"))
@@ -86,10 +92,15 @@ object EventModel:
     /** `element` consumes `eventType`, which the event set doesn't contain. */
     case UnknownEventType(element: String, eventType: String)
 
+    /** An upcaster of `element` reads the envelope with metadata other than the event set's. */
+    case ForeignMetadata(element: String)
+
     /** The violation as a reader would want it explained. */
     def message: String = this match
       case DuplicateName(element)               => s"Two different declarations are named $element"
       case UnknownEventType(element, eventType) => s"$element consumes $eventType, which isn't in the event set"
+      case ForeignMetadata(element)             =>
+        s"An upcaster of $element reads metadata other than the event set's, declared under another given Metadata"
 
   /** Fails to compile unless every command of `Cs` only emits event types named in `Names`. Checked one command at a
     * time: a union over all of them doesn't reduce once a command that emits nothing contributes `Nothing`.

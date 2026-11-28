@@ -22,16 +22,16 @@ object Scenarios:
     val runner = Pure(model)
     specs("Pure", scenarios)(scenario => ZIO.succeed(runner.run(scenario)))
 
-  /** Runs every scenario on the Store runner over `model`, each on a fresh store that `acquire` yields:
+  /** Runs every command scenario on the Store runner over `model`, each on a fresh store that `acquire` yields:
     * `Scenarios.store(conference, Store.memory[Task](conference))(…)`.
     */
   def store[X <: EventModel[?, ?, ?, ?]](model: X, acquire: Resource[Task, Store[Task, X]])(
-      scenarios: Scenario*
+      scenarios: Scenario.Command*
   ): Spec[Any, Throwable] =
     val runner = StoreRunner(model, acquire)
     specs("Store", scenarios)(runner.run)
 
-  private def specs[E](name: String, scenarios: Seq[Scenario])(run: Scenario => ZIO[Any, E, Result]): Spec[Any, E] =
+  private def specs[S <: Scenario, E](name: String, scenarios: Seq[S])(run: S => ZIO[Any, E, Result]): Spec[Any, E] =
     suite(name)(
       scenarios
         .groupBy(_.element)

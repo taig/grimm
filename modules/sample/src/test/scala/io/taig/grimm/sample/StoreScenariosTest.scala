@@ -10,4 +10,4 @@ import zio.test.*
 /** The sample's scenarios, run through a fresh in-memory store each. */
 object StoreScenariosTest extends ZIOSpecDefault:
   override def spec: Spec[TestEnvironment, Any] =
-    Scenarios.store(conference, Store.memory[Task](conference))(RegistrationScenarios.all*)
+    Scenarios.store(conference, Store.memory[Task](conference))(RegistrationScenarios.commands*)
