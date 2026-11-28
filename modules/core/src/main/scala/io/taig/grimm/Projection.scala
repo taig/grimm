@@ -38,12 +38,33 @@ final class Projection[N <: String, S, K <: String, V, E <: String, M] private[g
   /** This projection for the parameter at `path`, as a decision model reads it. The parameter's tag type is the one
     * this projection is kept by.
     */
-  def of[R](path: Path[R, Parameter[K, V]]): Read[R, S, M] =
-    Read.OfProjection(this, path.names, root => path.read(root).value)
+  def of[R](path: Path[R, Parameter[K, V]]): Read.OfProjection[R, S, M] =
+    Read.OfProjection(this, path.names, Parameter.Cardinality.One, path.read)
+
+  /** This projection for the optional parameter at `path`: its state if the parameter is bound to a value. */
+  @targetName("ofOptional")
+  def of[R](path: Path[R, Parameter.Optional[K, V]]): Read.OfProjection[R, Option[S], M] =
+    Read.OfProjection(this, path.names, Parameter.Cardinality.Optional, path.read)
+
+  /** This projection for each value of the each parameter at `path`: the state for each of them. */
+  @targetName("ofEach")
+  def of[R](path: Path[R, Parameter.Each[K, V]]): Read.OfProjection[R, Map[V, S], M] =
+    Read.OfProjection(this, path.names, Parameter.Cardinality.Each, path.read)
 
   /** This projection for the value at `path`, as a model declared inline reads it from the command's input. */
   @targetName("ofValue")
-  def of[R](path: Path[R, V]): Read[R, S, M] = Read.OfProjection(this, path.names, path.read)
+  def of[R](path: Path[R, V]): Read.OfProjection[R, S, M] =
+    Read.OfProjection(this, path.names, Parameter.Cardinality.One, path.read)
+
+  /** This projection for the optional value at `path`, as a model declared inline reads it. */
+  @targetName("ofOptionalValue")
+  def of[R](path: Path[R, Option[V]]): Read.OfProjection[R, Option[S], M] =
+    Read.OfProjection(this, path.names, Parameter.Cardinality.Optional, path.read)
+
+  /** This projection for each of the values at `path`, as a model declared inline reads it. */
+  @targetName("ofEachValue")
+  def of[R](path: Path[R, Set[V]]): Read.OfProjection[R, Map[V, S], M] =
+    Read.OfProjection(this, path.names, Parameter.Cardinality.Each, path.read)
 
   /** The tag this projection folds the events of for `key`. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))

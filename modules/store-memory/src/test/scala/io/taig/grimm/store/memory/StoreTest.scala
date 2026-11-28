@@ -3,12 +3,15 @@ package io.taig.grimm.store.memory
 import cats.data.NonEmptyList
 import cats.effect.Resource
 import io.taig.grimm.Accept
+import io.taig.grimm.Event
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
 import io.taig.grimm.Fixture.{*, given}
 import io.taig.grimm.Position
+import io.taig.grimm.Tag
 import io.taig.grimm.command
 import io.taig.grimm.fresh
+import io.taig.grimm.projection
 import io.taig.grimm.store.Accepted
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
@@ -17,6 +20,7 @@ import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.Store
 import io.taig.otter.component.JsonComponent.uuid
+import io.circe.Json
 import zio.Exit
 import zio.Ref
 import zio.Task
@@ -47,7 +51,20 @@ object StoreTest extends ZIOSpecDefault:
       if state.shelf.taken >= state.shelf.capacity then Left(ShelfFull)
       else Right(Accept(List(borrowed(Borrowed(input.member, input.book, Location(input.shelf)))), values.loan))
 
-  val library = EventModel("Library")(events, commands = (borrow, peek, recording))
+  /** Records every envelope it folds and the metadata `decide` receives. */
+  val seen: scala.collection.mutable.ListBuffer[Event[Any, Author] | Author] = scala.collection.mutable.ListBuffer.empty
+
+  val Seen = projection("Seen", by = Shelf)(0).on(shelfBuilt): (count, event) =>
+    seen += event
+    count + 1
+
+  val inspect = command("Inspect", input = borrowInput)
+    .reads(i => (seen = Seen.of(i.shelf)))
+    .decide: (_, _, _, metadata) =>
+      seen += metadata
+      Right(Accept(Nil, ()))
+
+  val library = EventModel("Library")(events, commands = (borrow, peek, recording, inspect))
 
   /** A backend that runs what `interleave` holds, once, right before the next append: another writer's append that
     * lands between a command's read and its own append.
@@ -149,6 +166,34 @@ object StoreTest extends ZIOSpecDefault:
             interleave.set(store.execute(borrow)(borrowing(bob, "2"), author).unit) *>
             store.execute(borrow)(borrowing(alice, "1"), author)
       yield assertTrue(result.isRight)
+    ,
+    test("envelopes carry the tags and metadata stored with an event, not tags derived again from its data"):
+      val librarian = Author(member = Some(MemberId("librarian")))
+      // Stored with a bare tag that the declaration of `ShelfBuilt` doesn't derive (any longer)
+      val stored = NewEvent(
+        id = UUID(0, 1),
+        eventType = "ShelfBuilt",
+        version = 1,
+        tags = List(Tag("Shelf", "front"), Tag("Legacy", None)),
+        data = Json.obj("shelf" -> Json.fromString("front"), "capacity" -> Json.fromInt(1)),
+        metadata = Json.obj("member" -> Json.fromString("librarian")),
+        recorded = Instant.EPOCH
+      )
+      for
+        backend <- MemoryBackend[Task]
+        _ <- backend.append(NonEmptyList.of(stored), condition = None)
+        _ <- ZIO.succeed(seen.clear())
+        result <- Store[Task](library, Resource.pure(backend)).use(_.execute(inspect)(borrowing(alice, "1"), author))
+      yield seen.toList match
+        case List(event: Event[?, ?], metadata) =>
+          assertTrue(
+            result.isRight,
+            event.tags == List(Tag("Shelf", "front"), Tag("Legacy", None)),
+            event.metadata == librarian,
+            event.data == ShelfBuilt(front, capacity = 1),
+            metadata == author
+          )
+        case other => assertNever(s"Unexpected $other")
     ,
     test("acquiring a store refuses an invalid event model"):
       // Reads `Stock`, which consumes `BookMoved`, an event type the event set doesn't contain

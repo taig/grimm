@@ -15,7 +15,7 @@ final class EventType[N <: String, A, T] private[grimm] (
     val description: Option[String]
 ):
   /** Declares the tags every event of this type carries, each derived from its data by a field path:
-    * `.tags(e => (Session.of(e.session), Conference.of(e.conference)))`.
+    * `.tags(e => (Session.of(e.session), Voucher.optional(e.voucher), Administrator.always))`.
     */
   def tags[X](selectors: Path[A, A] => X)(using
       several: Several[X, TagSelector[A, ?]]
@@ -24,8 +24,8 @@ final class EventType[N <: String, A, T] private[grimm] (
 
   def description(text: String): EventType[N, A, T] = EventType(name, version, schema, selectors, Some(text))
 
-  /** The tags of an event holding `data`, in declaration order. */
-  def tagsOf(data: A): List[Tag] = selectors.map(_.derive(data))
+  /** The tags of an event holding `data`, in declaration order, each once. */
+  def tagsOf(data: A): List[Tag] = selectors.flatMap(_.derive(data)).distinct
 
   /** An event of this type, as `decide` emits it. */
   def apply(data: A): Emitted[N] = Emitted(this, data)

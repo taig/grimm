@@ -75,7 +75,7 @@ object Command:
       * path into the input: `.reads(i => (seats = Seats.of(i.session), agenda = Agenda.of(i.user)))`.
       */
     inline def reads[Ns <: Tuple, Vs <: Tuple](declare: Path[I, I] => NamedTuple.NamedTuple[Ns, Vs])(using
-        read: Tuple.Union[Vs] <:< Read[I, ?, M]
+        read: Tuple.Union[Vs] <:< Read.OfProjection[I, ?, M]
     ): Builder[N, I, Rep, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], E, Rej, Sup, M] =
       val model = DecisionModel.inline[I, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], M](
         name,

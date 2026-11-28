@@ -31,7 +31,7 @@ object StoreRunnerTest extends ZIOSpecDefault:
       val count = command("Count", input = borrowInput)
         .reads(i => (stock = Stock.of(i.shelf)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
-      val invalid = EventModel("Library")(Events(shelfBuilt, borrowed), commands = (borrow, count))
+      val invalid = EventModel("Library")(Events(shelfBuilt, borrowed, returned), commands = (borrow, count))
       val runner = StoreRunner(invalid, Store.memory[Task](invalid))
       for result <- runner.run(LibraryScenarios.all.head)
       yield assertTrue(

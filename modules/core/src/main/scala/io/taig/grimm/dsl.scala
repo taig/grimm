@@ -12,8 +12,15 @@ import scala.annotation.unused
 
 def metadata[M](schema: Json[M]): Metadata[M] = Metadata(schema)
 
-def tagType[N <: String & Singleton, V](name: N, schema: Json.Primitive.Text[V]): TagType[N, V] =
+/** A valued tag type, whose values are printed through `schema`. Its name has no colon. */
+inline def tagType[N <: String & Singleton, V](name: N, schema: Json.Primitive.Text[V]): TagType[N, V] =
+  colonless[N]
   TagType(name, schema, description = None)
+
+/** A bare tag type, whose one tag is carried by the events it concerns. Its name has no colon. */
+inline def tagType[N <: String & Singleton](name: N): BareTagType[N] =
+  colonless[N]
+  BareTagType(name, description = None)
 
 def event[N <: String & Singleton, A](name: N, version: Int = 1)(schema: Json[A]): EventType[N, A, Nothing] =
   EventType(name, version, schema, selectors = Nil, description = None)
@@ -22,15 +29,18 @@ def projection[N <: String & Singleton, S, K <: String, V, M](name: N, by: TagTy
     @unused metadata: Metadata[M]
 ): Projection[N, S, K, V, Nothing, M] = Projection(name, by, initial, Map.empty)
 
-/** A decision model with its parameters, a named tuple of valued tag types: `(session = Session, user = User)`. */
+/** A decision model with its parameters, a named tuple of valued tag types, each taking one value, at most one or a set
+  * of them: `(session = Session, voucher = Voucher.optional, donors = User.each)`.
+  */
 inline def decisionModel[N <: String & Singleton, Ns <: Tuple, Vs <: Tuple, M](
     name: N,
     parameters: NamedTuple.NamedTuple[Ns, Vs]
 )(using
-    tagType: Tuple.Union[Vs] <:< TagType[?, ?],
+    declared: Tuple.Union[Vs] <:< Parameter.Declared,
     @unused metadata: Metadata[M]
 ): DecisionModel[N, NamedTuple.NamedTuple[Ns, Vs], NamedTuple.Empty, M] =
-  DecisionModel(name, Several.named(parameters), reads = Nil)
+  val declarations = Several.named(parameters).map((name, parameter) => name -> Parameter.declaration(parameter))
+  DecisionModel(name, declarations, reads = Nil)
 
 def command[N <: String & Singleton, I, Rep, M](name: N, input: Json[I], reply: Json[Rep])(using
     metadata: Metadata[M]

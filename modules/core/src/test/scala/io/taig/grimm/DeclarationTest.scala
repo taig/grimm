@@ -64,6 +64,87 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(matching.isEmpty, mismatching.nonEmpty)
     ,
+    test("a bare tag type tags every event of a type, or those whose field is true, and selects no value"):
+      val always = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Shelved")(location).tags(e => (Shelf.of(e.shelf), Rare.always))
+      """)
+      val when = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Given")(donation).tags(e => Rare.when(e.rare))
+      """)
+      val notBoolean = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Given")(donation).tags(e => Rare.when(e.shelf))
+      """)
+      val valued = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Given")(donation).tags(e => Rare.of(e.shelf))
+      """)
+      val bare = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Given")(donation).tags(e => Shelf.always)
+      """)
+      assertTrue(always.isEmpty, when.isEmpty, notBoolean.nonEmpty, valued.nonEmpty, bare.nonEmpty)
+    ,
+    test("a valued tag type selects one value, at most one, or each of a collection, as the field's type allows"):
+      val one = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Given")(donation).tags(e => Shelf.of(e.shelf))
+      """)
+      val optional = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Back")(returning).tags(e => Member.optional(e.member))
+      """)
+      val each = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Given")(donation).tags(e => Member.each(e.donors))
+      """)
+      val oneOfOptional = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Back")(returning).tags(e => Member.of(e.member))
+      """)
+      val optionalOfOne = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Back")(returning).tags(e => Shelf.optional(e.shelf))
+      """)
+      val eachOfOne = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Given")(donation).tags(e => Shelf.each(e.shelf))
+      """)
+      val oneOfEach = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Given")(donation).tags(e => Member.of(e.donors))
+      """)
+      assertTrue(
+        one.isEmpty,
+        optional.isEmpty,
+        each.isEmpty,
+        oneOfOptional.nonEmpty,
+        optionalOfOne.nonEmpty,
+        eachOfOne.nonEmpty,
+        oneOfEach.nonEmpty
+      )
+    ,
+    test("a tag type's name has no colon, which separates it from the value in a stored tag"):
+      val plain = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        (tagType("ShelfRow", shelfId), tagType("Rare"))
+      """)
+      val valued = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        tagType("Shelf:Row", shelfId)
+      """)
+      val bare = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        tagType("Rare:Book")
+      """)
+      assertTrue(
+        plain.isEmpty,
+        messages(valued) == "A tag type's name can't contain a colon: Shelf:Row",
+        messages(bare) == "A tag type's name can't contain a colon: Rare:Book"
+      )
+    ,
     test("a projection only consumes event types that declare the tag type it is kept by, naming both"):
       val carried = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
@@ -99,6 +180,74 @@ object DeclarationTest extends ZIOSpecDefault:
         decisionModel("Lending", (member = Member, lender = Lender)).reads(p => (loans = Loans.of(p.lender.value)))
       """)
       assertTrue(same.isEmpty, other.nonEmpty, through.nonEmpty)
+    ,
+    test("a parameter is bound with exactly its shape: a value, an optional value or a set of values"):
+      val optional = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        command("Return", input = returning).reads(Returning)(i => (shelf = i.shelf, member = i.member))
+      """)
+      val each = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        command("Donate", input = donation).reads(Donating)(i => (shelf = i.shelf, donors = i.donors))
+      """)
+      val optionalByValue = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        command("Borrow", input = borrowInput).reads(Returning)(i => (shelf = i.shelf, member = i.member))
+      """)
+      val eachByValue = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        command("Borrow", input = borrowInput).reads(Donating)(i => (shelf = i.shelf, donors = i.member))
+      """)
+      val valueByOptional = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        command("Return", input = returning).reads(Lending)(i => (member = i.member, shelf = i.shelf))
+      """)
+      assertTrue(
+        optional.isEmpty,
+        each.isEmpty,
+        optionalByValue.nonEmpty,
+        eachByValue.nonEmpty,
+        valueByOptional.nonEmpty
+      )
+    ,
+    test("a read of an optional parameter is an option, and of an each parameter a map keyed by the value"):
+      val optional = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        command("Return", input = returning)
+          .reads(Returning)(i => (shelf = i.shelf, member = i.member))
+          .decide((_, state, _, _) => Right(Accept(Nil, state.loans: Option[Int])))
+      """)
+      val each = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        command("Donate", input = donation)
+          .reads(Donating)(i => (shelf = i.shelf, donors = i.donors))
+          .decide((_, state, _, _) => Right(Accept(Nil, state.loans: Map[MemberId, Int])))
+      """)
+      val optionalOfAnotherTagType = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        decisionModel("Returning", (member = Member.optional)).reads(p => (shelf = Shelves.of(p.member)))
+      """)
+      assertTrue(optional.isEmpty, each.isEmpty, optionalOfAnotherTagType.nonEmpty)
+    ,
+    test("a nested model binds each parameter to a parameter of the same tag type and cardinality"):
+      val same = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        decisionModel("Outer", (who = Member, where = Shelf)).reads(p => (inner = Lending(member = p.who, shelf = p.where)))
+      """)
+      val tagType = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        decisionModel("Outer", (who = Member, where = Shelf)).reads(p => (inner = Lending(member = p.who, shelf = p.who)))
+      """)
+      val cardinality = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        decisionModel("Outer", (who = Member.optional, where = Shelf))
+          .reads(p => (inner = Lending(member = p.who, shelf = p.where)))
+      """)
+      val missing = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        decisionModel("Outer", (who = Member, where = Shelf)).reads(p => (inner = Lending(member = p.who)))
+      """)
+      assertTrue(same.isEmpty, tagType.nonEmpty, cardinality.nonEmpty, missing.nonEmpty)
     ,
     test("an inline model reads a projection for a field of the input with the value type of its tag type"):
       val matching = typeCheckErrors("""
@@ -144,11 +293,11 @@ object DeclarationTest extends ZIOSpecDefault:
     test("the commands of an event model only emit event types of its event set"):
       val contained = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        EventModel("Library")(Events(shelfBuilt, borrowed, joined, bookMoved), commands = (borrow, move))
+        EventModel("Library")(Events(shelfBuilt, borrowed, joined, bookMoved, returned), commands = (borrow, move))
       """)
       val missing = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        EventModel("Library")(Events(shelfBuilt, borrowed, joined), commands = (borrow, move))
+        EventModel("Library")(Events(shelfBuilt, borrowed, joined, returned), commands = (borrow, move))
       """)
       assertTrue(
         contained.isEmpty,

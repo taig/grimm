@@ -3,15 +3,17 @@ package io.taig.grimm
 import cats.data.NonEmptyList
 
 import scala.NamedTuple.AnyNamedTuple
+import scala.annotation.implicitNotFound
 import scala.annotation.publicInBinary
 
 /** A named, reusable selection of reads: a permanent literal name `N`, parameters `P` (a named tuple of valued tag
-  * types) and reads `R` (a named tuple of [[Read]]s over the parameters). A command reads exactly one of these, bound
-  * to its input, or declares one inline that is named after it.
+  * types, each taking one value, an optional one or a set of them) and reads `R` (a named tuple of [[Read]]s over the
+  * parameters: projections and other decision models). A command reads exactly one of these, bound to its input, or
+  * declares one inline that is named after it.
   */
 final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M] @publicInBinary private[grimm] (
     val name: N,
-    val parameters: List[(String, TagType[?, ?])],
+    val parameters: List[(String, Parameter.Declaration)],
     val reads: List[(String, Read[DecisionModel.Arguments[P], ?, M])]
 ):
   /** Declares what the model reads, each read keyed by a path into the parameters:
@@ -24,23 +26,39 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
   ): DecisionModel[N, P, NamedTuple.NamedTuple[Ns, Vs], M] =
     DecisionModel(name, parameters, Several.named(declare(Path.root)))
 
+  /** This model nested in another one, whose state it joins under the entry it is read as. Every parameter is bound to
+    * a parameter of the other model with the same tag type and cardinality:
+    * `.reads(p => (planning = SessionPlanning(conference = p.conference, session = p.session)))`. Scala tuples two or
+    * more named arguments into one named tuple, but not a single one, which needs the tuple's own parentheses:
+    * `OrganizerView((conference = p.conference))`.
+    */
+  def apply[X <: AnyNamedTuple](bindings: X)(using
+      DecisionModel.Binds[X, P]
+  ): Read.OfModel[DecisionModel.Root[X], DecisionModel.State[R], M] =
+    Read.OfModel(bound(bindings))
+
   /** Binds every parameter to a path into the reader's input `I`, with exactly the parameter's shape. */
-  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private[grimm] def bind[I](
       bindings: Path[I, I] => NamedTuple.Map[DecisionModel.Values[P], [x] =>> Path[I, x]]
-  ): DecisionModel.Bound[I, P, DecisionModel.State[R], M] =
+  ): DecisionModel.Bound[I, P, DecisionModel.State[R], M] = bound(bindings(Path.root))
+
+  /** Every projection this model reads, through every model it nests, in declaration order. */
+  private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]] = reads.flatMap(_._2.projections)
+
+  /** Every decision model this one reaches, itself first, then each it nests, depth first in declaration order. */
+  private[grimm] def reached: List[DecisionModel[?, ?, ?, M]] = this :: reads.flatMap(_._2.models)
+
+  /** This model with its parameters bound to `paths`, a named tuple of a `Path[I, ?]` for each parameter in order. */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private def bound[I, S](paths: Any): DecisionModel.Bound[I, P, S, M] =
     // Read through the named tuple's run-time `Product`: inlining `toTuple` over the abstract `Values[P]` crashes the
-    // compiler. Every element is a `Path[I, ?]`, which the parameter type above already checked.
-    val paths = bindings(Path.root).asInstanceOf[Product].productIterator.toList.map(_.asInstanceOf[Path[I, ?]])
-    DecisionModel.Bound(this, parameters.map(_._1).zip(paths))
+    // compiler. Every element is a `Path[I, ?]`, which the callers' parameter types already checked.
+    val bindings = paths.asInstanceOf[Product].productIterator.toList.map(_.asInstanceOf[Path[I, ?]])
+    DecisionModel.Bound(this, parameters.map(_._1).zip(bindings))
 
 object DecisionModel:
-  /** The value type of a tag type. */
-  type Value[X] = X match
-    case TagType[?, v] => v
-
   /** What the parameters are bound to: their tag values, under their names. */
-  type Values[P <: AnyNamedTuple] = NamedTuple.Map[P, Value]
+  type Values[P <: AnyNamedTuple] = NamedTuple.Map[P, Parameter.Value]
 
   /** The parameters as the model's reads see them: each value with its tag type, under its name. */
   type Arguments[P <: AnyNamedTuple] = NamedTuple.Map[P, Parameter.Of]
@@ -48,22 +66,41 @@ object DecisionModel:
   /** The state a model with reads `R` gives `decide`: every read's state under its name. */
   type State[R <: AnyNamedTuple] = NamedTuple.Map[R, Read.State]
 
+  /** What the paths of the bindings `X` start from: the parameters of the model that nests another one. Bindings
+    * without paths start from anything.
+    */
+  type Root[X <: AnyNamedTuple] = NamedTuple.DropNames[X] match
+    case Path[r, ?] *: ? => r
+    case EmptyTuple      => Any
+
+  /** Proof that the bindings `X` bind every parameter of `P`, in order, to a path from one root to a parameter of the
+    * same tag type and cardinality.
+    */
+  @implicitNotFound(
+    "The bindings ${X} must bind every parameter of the nested model to a parameter of the same tag type and cardinality, in the order ${P} declares them"
+  )
+  sealed trait Binds[X <: AnyNamedTuple, P <: AnyNamedTuple]
+
+  object Binds:
+    given [X <: AnyNamedTuple, P <: AnyNamedTuple]
+      => (X <:< NamedTuple.Map[Arguments[P], [x] =>> Path[Root[X], x]])
+      => Binds[X, P] = new Binds[X, P] {}
+
   /** The model a command declares inline, `.reads(i => (seats = Seats.of(i.session)))`, named `name` after it: one
-    * parameter per read, under the read's name and of the tag type its projection is kept by, bound to the read's path
-    * into the input.
+    * parameter per read, under the read's name, of the tag type its projection is kept by and with its cardinality,
+    * bound to the read's path into the input.
     */
   private[grimm] def inline[I, S, M](
       name: String,
-      reads: List[(String, Read[I, ?, M])]
+      reads: List[(String, Read.OfProjection[I, ?, M])]
   ): Bound[I, AnyNamedTuple, S, M] =
-    val desugared = reads.map:
-      case (entry, read: Read.OfProjection[I, ?, M]) =>
-        val parameter = Path.root[Arguments[AnyNamedTuple]].selectDynamic(entry)
-        (
-          entry -> read.projection.by,
-          entry -> Read.OfProjection(read.projection, parameter.names, parameter.read),
-          entry -> Path(read.path, read.key)
-        )
+    val desugared = reads.map: (entry, read) =>
+      val parameter = Path.root[Arguments[AnyNamedTuple]].selectDynamic(entry)
+      (
+        entry -> Parameter.Declaration(read.projection.by, read.cardinality),
+        entry -> Read.OfProjection(read.projection, parameter.names, read.cardinality, parameter.read),
+        entry -> Path(read.path, read.key)
+      )
     Bound(DecisionModel(name, desugared.map(_._1), desugared.map(_._2)), desugared.map(_._3))
 
   /** A model with its parameters bound to paths into a reader's input `I`, giving the state `S`. */

@@ -7,8 +7,42 @@ package io.taig.grimm
 opaque type Parameter[K <: String, V] = V
 
 object Parameter:
-  /** The parameter of a tag type. */
-  type Of[X] = X match
-    case TagType[k, v] => Parameter[k, v]
+  /** An optional parameter's value, if it is bound to one, labelled like [[Parameter]]. */
+  opaque type Optional[K <: String, V] = Option[V]
 
-  extension [K <: String, V](parameter: Parameter[K, V]) private[grimm] def value: V = parameter
+  /** An each parameter's values, labelled like [[Parameter]]. */
+  opaque type Each[K <: String, V] = Set[V]
+
+  /** How many values of its tag type a parameter takes, and so what a projection read for it gives. */
+  enum Cardinality:
+    /** Exactly one value, which the read folds for. */
+    case One
+
+    /** At most one value, so the read gives an `Option`: empty when the parameter is bound to no value. */
+    case Optional
+
+    /** A set of values, so the read gives a `Map` with the state for each of them. */
+    case Each
+
+  /** A parameter as a decision model declares it: its tag type and how many values it takes. */
+  final case class Declaration(tagType: TagType[?, ?], cardinality: Cardinality)
+
+  /** How a decision model takes a parameter: `Session`, `Voucher.optional` or `User.each`. */
+  type Declared = TagType[?, ?] | TagType.Optional[?, ?] | TagType.Each[?, ?]
+
+  private[grimm] def declaration(declared: Declared): Declaration = declared match
+    case tagType: TagType[?, ?]           => Declaration(tagType, Cardinality.One)
+    case optional: TagType.Optional[?, ?] => Declaration(optional.tagType, Cardinality.Optional)
+    case each: TagType.Each[?, ?]         => Declaration(each.tagType, Cardinality.Each)
+
+  /** The parameter that a declaration `X` takes, as the model's reads see it. */
+  type Of[X] = X match
+    case TagType[k, v]          => Parameter[k, v]
+    case TagType.Optional[k, v] => Optional[k, v]
+    case TagType.Each[k, v]     => Each[k, v]
+
+  /** What a binding of the declaration `X` reads: a value, an optional value or a set of values. */
+  type Value[X] = X match
+    case TagType[?, v]          => v
+    case TagType.Optional[?, v] => Option[v]
+    case TagType.Each[?, v]     => Set[v]

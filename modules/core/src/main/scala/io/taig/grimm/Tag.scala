@@ -3,19 +3,30 @@ package io.taig.grimm
 import io.taig.otter.Json
 import io.taig.otter.codec.JsonTextEncoder
 
-/** A tag as it is stored and matched: its tag type's name and the printed value, `Shelf:7`. Matching is exact equality.
+import scala.annotation.publicInBinary
+import scala.compiletime.constValue
+import scala.compiletime.error
+import scala.compiletime.ops.string.Matches
+
+/** A tag as it is stored and matched: its tag type's name and, unless the tag type is bare, the printed value. Shown as
+  * `Shelf:7` or `Rare`. Matching is exact equality.
   */
-final case class Tag(tagType: String, value: String):
-  def show: String = s"$tagType:$value"
+final case class Tag(tagType: String, value: Option[String]):
+  def show: String = value.fold(tagType)(value => s"$tagType:$value")
 
 object Tag:
-  /** The tag that `show` printed as `shown`: split at its first colon, so a value may contain colons. */
-  def parse(shown: String): Tag =
-    val (tagType, value) = shown.span(_ != ':')
-    Tag(tagType, value.drop(1))
+  /** The tag of a valued tag type. */
+  def apply(tagType: String, value: String): Tag = Tag(tagType, Some(value))
+
+  /** The tag that `show` printed as `shown`: split at its first colon, so a value may contain colons, and bare when it
+    * has none. A tag type's name never contains one.
+    */
+  def parse(shown: String): Tag = shown.indexOf(':') match
+    case -1    => Tag(shown, None)
+    case colon => Tag(shown.take(colon), Some(shown.drop(colon + 1)))
 
 /** A valued tag type: a permanent literal name `N`, and the text schema its values of type `V` are printed with. */
-final class TagType[N <: String, V] private[grimm] (
+final class TagType[N <: String, V] @publicInBinary private[grimm] (
     val name: N,
     val schema: Json.Primitive.Text[V],
     val description: Option[String]
@@ -23,20 +34,78 @@ final class TagType[N <: String, V] private[grimm] (
   def apply(value: V): Tag = Tag(name, JsonTextEncoder.encode(schema, value))
 
   /** Tags an event with the value at `path`, exactly one per event. */
-  def of[R](path: Path[R, V]): TagSelector[R, N] = TagSelector(name, path.names, root => apply(path.read(root)))
+  def of[R](path: Path[R, V]): TagSelector[R, N] =
+    TagSelector(name, path.names, TagSelector.Cardinality.One, root => List(apply(path.read(root))))
+
+  /** Tags an event with the value at `path` if there is one. */
+  def optional[R](path: Path[R, Option[V]]): TagSelector[R, N] =
+    TagSelector(name, path.names, TagSelector.Cardinality.Optional, root => path.read(root).map(apply).toList)
+
+  /** Tags an event with every value of the collection at `path`. */
+  def each[R, C](path: Path[R, C])(using values: C <:< Iterable[V]): TagSelector[R, N] =
+    TagSelector(name, path.names, TagSelector.Cardinality.Each, root => values(path.read(root)).map(apply).toList)
+
+  /** This tag type as a decision model's parameter that takes at most one value: `(voucher = Voucher.optional)`. */
+  def optional: TagType.Optional[N, V] = TagType.Optional(this)
+
+  /** This tag type as a decision model's parameter that takes a set of values: `(donors = User.each)`. */
+  def each: TagType.Each[N, V] = TagType.Each(this)
 
   def description(text: String): TagType[N, V] = TagType(name, schema, Some(text))
 
-/** How an `R` derives one tag of the tag type `N`: through a declared field path. */
-final class TagSelector[R, N <: String] private[grimm] (
+object TagType:
+  /** A parameter of the tag type `tagType` that takes at most one value. */
+  final class Optional[N <: String, V] private[grimm] (val tagType: TagType[N, V])
+
+  /** A parameter of the tag type `tagType` that takes a set of values. */
+  final class Each[N <: String, V] private[grimm] (val tagType: TagType[N, V])
+
+/** A bare tag type: a permanent literal name `N` and no values. Its one tag is carried by the events it concerns. */
+final class BareTagType[N <: String] @publicInBinary private[grimm] (val name: N, val description: Option[String]):
+  /** The tag of this tag type. */
+  val tag: Tag = Tag(name, None)
+
+  /** Tags every event of the event type. */
+  def always: TagSelector[Any, N] = TagSelector(name, Nil, TagSelector.Cardinality.Always, _ => List(tag))
+
+  /** Tags the events whose field at `path` is true. */
+  def when[R](path: Path[R, Boolean]): TagSelector[R, N] =
+    TagSelector(name, path.names, TagSelector.Cardinality.When, root => if path.read(root) then List(tag) else Nil)
+
+  def description(text: String): BareTagType[N] = BareTagType(name, Some(text))
+
+/** How an `R` derives the tags of the tag type `N`: through a declared field path, with a cardinality. */
+final class TagSelector[-R, N <: String] private[grimm] (
     val tagType: N,
     val path: List[String],
-    private[grimm] val derive: R => Tag
+    val cardinality: TagSelector.Cardinality,
+    private[grimm] val derive: R => List[Tag]
 )
 
 object TagSelector:
+  /** How many tags a selector derives from the field at its path. */
+  enum Cardinality:
+    /** Exactly one, the field's value. */
+    case One
+
+    /** At most one, the value of an optional field. */
+    case Optional
+
+    /** One per value of a collection field. */
+    case Each
+
+    /** The bare tag, on every event. The selector has no path. */
+    case Always
+
+    /** The bare tag, on the events whose boolean field is true. */
+    case When
+
   /** The names of the tag types a single selector or a tuple of selectors declares, as a union. */
   type Names[X] = Tuple.Union[Tuple.Map[Several.Tupled[X], Name]]
 
   type Name[X] = X match
     case TagSelector[?, n] => n
+
+/** Fails to compile if the literal name `N` contains a colon, which separates a stored tag's type from its value. */
+private[grimm] inline def colonless[N <: String]: Unit =
+  inline if constValue[Matches[N, ".*:.*"]] then error("A tag type's name can't contain a colon: " + constValue[N])

@@ -1,5 +1,6 @@
 package io.taig.grimm
 
+import io.taig.otter.Convert
 import io.taig.otter.Json
 import io.taig.otter.component.JsonComponent.*
 
@@ -47,16 +48,49 @@ object Fixture:
     (field("book", bookId) :* field("from", shelfId) :* field("to", shelfId)).to[BookMoved]
   ).tags(e => (Shelf.of(e.from), Shelf.of(e.to)))
 
-  val events = Events(shelfBuilt, borrowed, joined, bookMoved)
+  /** Bare: a book worth more than the others. */
+  val Rare = tagType("Rare")
+
+  /** Bare: every donation carries it. */
+  val Gift = tagType("Gift")
+
+  given [A] => Convert[List[A], Set[A]]:
+    override def to(list: List[A]): Set[A] = list.toSet
+    override def from(set: Set[A]): List[A] = set.toList
+
+  val memberIds: Json.Collection[Set[MemberId]] = collection.list(memberId).to[Set[MemberId]]
+
+  /** A book given to a shelf by any number of members together. */
+  final case class Donated(book: BookId, shelf: ShelfId, donors: Set[MemberId], rare: Boolean)
+
+  val donation: Json.Record[Donated] =
+    (field("book", bookId) :* field("shelf", shelfId) :* field("donors", memberIds) :* field("rare", boolean))
+      .to[Donated]
+
+  val donated = event("Donated")(donation)
+    .tags(e => (Shelf.of(e.shelf), Member.each(e.donors), Rare.when(e.rare), Gift.always))
+
+  /** A book brought back to a shelf, by a member or, through the drop box, by nobody known. */
+  final case class Returned(book: BookId, shelf: ShelfId, member: Option[MemberId])
+
+  val returning: Json.Record[Returned] =
+    (field("book", bookId) :* field("shelf", shelfId) :* field("member", memberId).nullable).to[Returned]
+
+  val returned = event("Returned")(returning).tags(e => (Shelf.of(e.shelf), Member.optional(e.member)))
+
+  val events = Events(shelfBuilt, borrowed, joined, bookMoved, donated, returned)
 
   final case class ShelfState(capacity: Int, taken: Int)
 
   val Shelves = projection("Shelves", by = Shelf)(ShelfState(capacity = 0, taken = 0))
     .on(shelfBuilt)((state, event) => state.copy(capacity = event.data.capacity))
     .on(borrowed)((state, _) => state.copy(taken = state.taken + 1))
+    .on(returned)((state, _) => state.copy(taken = state.taken - 1))
 
+  /** How many books a member has out. A book returned through the drop box carries no member. */
   val Loans = projection("Loans", by = Member)(0)
     .on(borrowed)((count, _) => count + 1)
+    .on(returned)((count, _) => count - 1)
 
   val Lending = decisionModel("Lending", (member = Member, shelf = Shelf))
     .reads(p => (shelf = Shelves.of(p.shelf), loans = Loans.of(p.member)))
@@ -102,5 +136,70 @@ object Fixture:
   val peek = command("Peek", input = borrowInput)
     .reads(i => (shelf = Shelves.of(i.shelf), loans = Loans.of(i.member)))
     .decide((_, _, _, _) => Right(Accept(Nil, ())))
+
+  /** Reads the member's loans only if a member brings the book back. */
+  val Returning = decisionModel("Returning", (shelf = Shelf, member = Member.optional))
+    .reads(p => (shelf = Shelves.of(p.shelf), loans = Loans.of(p.member)))
+
+  val NothingToReturn = rejection("NothingToReturn")
+
+  val giveBack = command("Return", input = returning)
+    .reads(Returning)(i => (shelf = i.shelf, member = i.member))
+    .emits(returned)
+    .rejects(NothingToReturn)
+    .decide: (input, state, _, _) =>
+      if state.loans.contains(0) then Left(NothingToReturn) else Right(Accept(List(returned(input)), ()))
+
+  /** Reads the loans of every donor. */
+  val Donating = decisionModel("Donating", (shelf = Shelf, donors = Member.each))
+    .reads(p => (shelf = Shelves.of(p.shelf), loans = Loans.of(p.donors)))
+
+  /** A donor who still has books out, the first by id. */
+  val Owing = rejection("Owing", memberId)
+
+  /** Nobody known accepted the gift: the author in the metadata is no member. */
+  val Unaccepted = rejection("Unaccepted")
+
+  val donate = command("Donate", input = donation)
+    .reads(Donating)(i => (shelf = i.shelf, donors = i.donors))
+    .emits(donated)
+    .rejects(Owing, Unaccepted)
+    .decide: (input, state, _, author) =>
+      state.loans.filter(_._2 > 0).keys.minByOption(_.value) match
+        case Some(member)                   => Left(Owing(member))
+        case None if author.member.isEmpty => Left(Unaccepted)
+        case None                           => Right(Accept(List(donated(input)), ()))
+
+  /** Lending at two shelves: the same model, nested twice under different names. */
+  val Exchanging = decisionModel("Exchanging", (member = Member, from = Shelf, to = Shelf))
+    .reads(p => (from = Lending(member = p.member, shelf = p.from), to = Lending(member = p.member, shelf = p.to)))
+
+  /** A member brings `back` to the shelf `from` and takes `take` from the shelf `to`. */
+  final case class Exchange(member: MemberId, back: BookId, take: BookId, from: ShelfId, to: ShelfId)
+
+  val exchanging: Json.Record[Exchange] =
+    (field("member", memberId) :*
+      field("back", bookId) :*
+      field("take", bookId) :*
+      field("from", shelfId) :*
+      field("to", shelfId)).to[Exchange]
+
+  val exchange = command("Exchange", input = exchanging)
+    .reads(Exchanging)(i => (member = i.member, from = i.from, to = i.to))
+    .emits(returned, borrowed)
+    .rejects(NothingToReturn, ShelfFull)
+    .decide: (input, state, _, _) =>
+      if state.from.loans == 0 then Left(NothingToReturn)
+      else if state.to.shelf.taken >= state.to.shelf.capacity then Left(ShelfFull)
+      else
+        Right(
+          Accept(
+            List(
+              returned(Returned(input.back, input.from, Some(input.member))),
+              borrowed(Borrowed(input.member, input.take, Location(input.to)))
+            ),
+            ()
+          )
+        )
 
   val loanId: UUID = UUID.fromString("00000000-0000-0000-0000-00000000000a")

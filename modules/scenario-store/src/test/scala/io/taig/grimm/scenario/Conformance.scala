@@ -147,6 +147,13 @@ object Conformance:
           .foreach(List.range(0, 100))(_ => race)
           .map(runs => assertTrue(runs.forall((succeeded, stored) => succeeded == 1 && (stored == 1 || stored == 2))))
       ,
+      on("a bare tag is stored and matched like a valued one"): backend =>
+        val rare = Tag("Rare", None)
+        for
+          _ <- backend.append(NonEmptyList.of(event(1, "A", rare, red), event(2, "A", red)), condition = None)
+          head <- backend.head
+          marked <- backend.read(query(item("A")(rare)), Position.start, head).compile.toList
+        yield assertTrue(marked.map(event => (event.id, event.tags)) == List(UUID(0, 1) -> List(rare, red))),
       on("an id that is stored already is a defect, and nothing is appended"): backend =>
         for
           _ <- backend.append(NonEmptyList.of(event(1, "A")), condition = None)

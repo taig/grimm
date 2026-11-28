@@ -139,7 +139,7 @@ object PureTest extends ZIOSpecDefault:
         .command("Count", input = borrowInput)
         .reads(i => (stock = Stock.of(i.shelf)))
         .decide((_, _, _, _) => Right(io.taig.grimm.Accept(Nil, ())))
-      val invalid = Pure(EventModel("Library")(Events(shelfBuilt, borrowed), commands = (borrow, count)))
+      val invalid = Pure(EventModel("Library")(Events(shelfBuilt, borrowed, returned), commands = (borrow, count)))
       assertTrue(
         invalid.run(accepted) == Result.InvalidModel(
           NonEmptyList.of(EventModel.Violation.UnknownEventType("projection:Stock", "BookMoved"))

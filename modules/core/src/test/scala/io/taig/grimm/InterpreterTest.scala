@@ -39,8 +39,8 @@ object InterpreterTest extends ZIOSpecDefault:
         query == Some(
           Query.Items(
             NonEmptyList.of(
-              QueryItem(NonEmptySet.of("ShelfBuilt", "Borrowed"), Set(Tag("Shelf", "front"))),
-              QueryItem(NonEmptySet.of("Borrowed"), Set(Tag("Member", "alice")))
+              QueryItem(NonEmptySet.of("ShelfBuilt", "Borrowed", "Returned"), Set(Tag("Shelf", "front"))),
+              QueryItem(NonEmptySet.of("Borrowed", "Returned"), Set(Tag("Member", "alice")))
             )
           )
         )
@@ -88,13 +88,100 @@ object InterpreterTest extends ZIOSpecDefault:
         Interpreter.query(Fixture.peek)(input) == Some(
           Query.Items(
             NonEmptyList.of(
-              QueryItem(NonEmptySet.of("ShelfBuilt", "Borrowed"), Set(Tag("Shelf", "front"))),
-              QueryItem(NonEmptySet.of("Borrowed"), Set(Tag("Member", "alice")))
+              QueryItem(NonEmptySet.of("ShelfBuilt", "Borrowed", "Returned"), Set(Tag("Shelf", "front"))),
+              QueryItem(NonEmptySet.of("Borrowed", "Returned"), Set(Tag("Member", "alice")))
             )
           )
         ),
         state.shelf == ShelfState(capacity = 2, taken = 1),
         state.loans == 1
+      )
+    ,
+    test("each selector derives its tags by its cardinality, in declaration order, bare tags without a value"):
+      val rare = donated(Donated(BookId("1"), front, donors = Set(alice, bob), rare = true))
+      val common = donated(Donated(BookId("2"), front, donors = Set.empty, rare = false))
+      val byAlice = returned(Returned(BookId("1"), front, member = Some(alice)))
+      val dropped = returned(Returned(BookId("1"), front, member = None))
+      assertTrue(
+        rare.tags == List(
+          Tag("Shelf", "front"),
+          Tag("Member", "alice"),
+          Tag("Member", "bob"),
+          Tag("Rare", None),
+          Tag("Gift", None)
+        ),
+        common.tags == List(Tag("Shelf", "front"), Tag("Gift", None)),
+        byAlice.tags == List(Tag("Shelf", "front"), Tag("Member", "alice")),
+        dropped.tags == List(Tag("Shelf", "front")),
+        rare.tags.map(_.show) == List("Shelf:front", "Member:alice", "Member:bob", "Rare", "Gift")
+      )
+    ,
+    test("an optional parameter reads its projection only when bound to a value"):
+      val history = stored(
+        List(shelfBuilt(ShelfBuilt(front, capacity = 2)), borrowed(Borrowed(alice, BookId("1"), Location(front))))
+      )
+      val byAlice = Returned(BookId("1"), front, member = Some(alice))
+      val dropped = Returned(BookId("1"), front, member = None)
+      val shelf = QueryItem(NonEmptySet.of("ShelfBuilt", "Borrowed", "Returned"), Set(Tag("Shelf", "front")))
+      assertTrue(
+        Interpreter.state(giveBack)(byAlice, history).loans == Some(1),
+        Interpreter.state(giveBack)(dropped, history).loans == None,
+        Interpreter.state(giveBack)(dropped, history).shelf == ShelfState(capacity = 2, taken = 1),
+        Interpreter.query(giveBack)(byAlice) == Some(
+          Query.Items(
+            NonEmptyList.of(shelf, QueryItem(NonEmptySet.of("Borrowed", "Returned"), Set(Tag("Member", "alice"))))
+          )
+        ),
+        Interpreter.query(giveBack)(dropped) == Some(Query.Items(NonEmptyList.of(shelf)))
+      )
+    ,
+    test("an each parameter reads its projection once per value, each from its own query item, keyed by the value"):
+      val input = Donated(BookId("9"), front, donors = Set(alice, bob), rare = false)
+      val state = Interpreter.state(donate)(
+        input,
+        stored(
+          List(
+            borrowed(Borrowed(alice, BookId("1"), Location(front))),
+            borrowed(Borrowed(alice, BookId("2"), Location(back))),
+            returned(Returned(BookId("2"), back, member = Some(alice)))
+          )
+        )
+      )
+      val loans = NonEmptySet.of("Borrowed", "Returned")
+      assertTrue(
+        state.loans == Map(alice -> 1, bob -> 0),
+        Interpreter.query(donate)(input).collect { case Query.Items(items) => items.toList.drop(1) } == Some(
+          List(QueryItem(loans, Set(Tag("Member", "alice"))), QueryItem(loans, Set(Tag("Member", "bob"))))
+        ),
+        Interpreter.state(donate)(input.copy(donors = Set.empty), Nil).loans == Map.empty
+      )
+    ,
+    test("a nested model's state is under its entry name, and a model read twice folds each read for its own bindings"):
+      val input = Exchange(alice, back = BookId("1"), take = BookId("2"), from = front, to = back)
+      val state = Interpreter.state(exchange)(
+        input,
+        stored(
+          List(
+            shelfBuilt(ShelfBuilt(front, capacity = 3)),
+            shelfBuilt(ShelfBuilt(back, capacity = 1)),
+            borrowed(Borrowed(alice, BookId("1"), Location(front))),
+            borrowed(Borrowed(bob, BookId("3"), Location(back)))
+          )
+        )
+      )
+      assertTrue(
+        state.from == (shelf = ShelfState(capacity = 3, taken = 1), loans = 1),
+        state.to == (shelf = ShelfState(capacity = 1, taken = 1), loans = 1),
+        // Lending's item for the member is read twice, and appears once
+        Interpreter.query(exchange)(input) == Some(
+          Query.Items(
+            NonEmptyList.of(
+              QueryItem(NonEmptySet.of("ShelfBuilt", "Borrowed", "Returned"), Set(Tag("Shelf", "front"))),
+              QueryItem(NonEmptySet.of("Borrowed", "Returned"), Set(Tag("Member", "alice"))),
+              QueryItem(NonEmptySet.of("ShelfBuilt", "Borrowed", "Returned"), Set(Tag("Shelf", "back")))
+            )
+          )
+        )
       )
     ,
     test("decide accepts with the events and the reply it returns"):

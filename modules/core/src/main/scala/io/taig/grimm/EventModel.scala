@@ -20,11 +20,13 @@ final class EventModel[N <: String, T <: Tuple, C <: Tuple, M] @publicInBinary p
   /** The command named `name`, if the model has one. */
   def command(name: String): Option[Command[?, ?, ?, ?, ?, ?, ?, M]] = commands.find(_.name == name)
 
-  /** Every decision model a command reads, once, in the order the commands are declared. */
-  def decisionModels: List[DecisionModel[?, ?, ?, M]] = once(commands.flatMap(_.model.map(_.model)))
+  /** Every decision model a command reads, and every model those nest, once, in the order the commands are declared
+    * and each model before the ones it nests.
+    */
+  def decisionModels: List[DecisionModel[?, ?, ?, M]] = once(commands.flatMap(_.model.toList.flatMap(_.model.reached)))
 
   /** Every projection a decision model reads, once, in the order the decision models are reached. */
-  def projections: List[Projection[?, ?, ?, ?, ?, M]] = once(decisionModels.flatMap(_.reads.flatMap(_._2.projections)))
+  def projections: List[Projection[?, ?, ?, ?, ?, M]] = once(commands.flatMap(_.model.toList.flatMap(_.model.projections)))
 
   /** Every rule of the model that the types can't check and that doesn't hold, in no particular order of importance.
     * Empty when the model is valid.

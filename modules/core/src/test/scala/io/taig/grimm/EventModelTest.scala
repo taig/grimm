@@ -15,6 +15,30 @@ object EventModelTest extends ZIOSpecDefault:
         library.projections.map(_.name) == List("Shelves", "Loans", "Stock")
       )
     ,
+    test("decision models are reached through nesting too, each once, before the projections they read"):
+      val lending = EventModel("Library")(events, commands = exchange)
+      assertTrue(
+        lending.decisionModels.map(_.name) == List("Exchanging", "Lending"),
+        lending.projections.map(_.name) == List("Shelves", "Loans"),
+        lending.validate.isEmpty
+      )
+    ,
+    test("two different decision models reached only through nesting can't share a name"):
+      val first = decisionModel("Inner", (member = Member)).reads(p => (loans = Loans.of(p.member)))
+      val second = decisionModel("Inner", (shelf = Shelf)).reads(p => (shelf = Shelves.of(p.shelf)))
+      val left = command("Left", input = borrowInput)
+        .reads(decisionModel("Left", (member = Member)).reads(p => (inner = first((member = p.member)))))(i =>
+          (member = i.member)
+        )
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val right = command("Right", input = borrowInput)
+        .reads(decisionModel("Right", (shelf = Shelf)).reads(p => (inner = second((shelf = p.shelf)))))(i =>
+          (shelf = i.shelf)
+        )
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val model = EventModel("Library")(events, commands = (left, right))
+      assertTrue(model.validate == List(Violation.DuplicateName("decisionModel:Inner")))
+    ,
     test("a command is found by its name"):
       assertTrue(library.command("Move").map(_.name) == Some("Move"), library.command("Burn").isEmpty)
     ,
@@ -42,6 +66,6 @@ object EventModelTest extends ZIOSpecDefault:
       val count = command("Count", input = borrowInput)
         .reads(i => (stock = Stock.of(i.shelf)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
-      val model = EventModel("Library")(Events(shelfBuilt, borrowed, joined), commands = (borrow, count))
+      val model = EventModel("Library")(Events(shelfBuilt, borrowed, joined, returned), commands = (borrow, count))
       assertTrue(model.validate == List(Violation.UnknownEventType("projection:Stock", "BookMoved")))
   )
