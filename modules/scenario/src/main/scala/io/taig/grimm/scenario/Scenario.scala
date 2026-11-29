@@ -153,8 +153,9 @@ object Outcome:
     val schema: otter.Json.Record[Outcome.Fetched] =
       (field("key", collection.list(string)) :* field("state", payload)).to[Outcome.Fetched]
 
-  /** The states of the rows the read model's lookup named `lookup` finds with `arguments`, one per filter, as a set
-    * unless the lookup orders its rows, which no lookup kind does yet: at most one for a `single` lookup.
+  /** The states of the rows the read model's lookup named `lookup` finds with `arguments`, one per filter: at most one
+    * for a `single` lookup, and those of every page, one after another, for a `paged` one. In order if the lookup
+    * orders its rows, and a set if it doesn't.
     */
   final case class Found(lookup: String, arguments: List[Json], states: List[Json]) extends Read:
     /** This outcome with its states in an order that only depends on what they are, so two sets of rows compare equal

@@ -18,8 +18,13 @@ final class BeforeAppend(backend: Backend[Task], before: Task[Unit]) extends Bac
   override def append(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
     before *> backend.append(events, condition)
   override def get(id: ReadModel.Id, key: List[String]) = backend.get(id, key)
-  override def lookup(id: ReadModel.Id, lookup: String, arguments: List[io.circe.Json], limit: Option[Int]) =
-    backend.lookup(id, lookup, arguments, limit)
+  override def lookup(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[io.circe.Json],
+      after: Option[Backend.After],
+      limit: Option[Int]
+  ) = backend.lookup(id, lookup, arguments, after, limit)
   override def versions = backend.versions
   override def register(readModel: Backend.ReadModel) = backend.register(readModel)
   override def catchUp(readModel: Backend.ReadModel, upTo: Position) = backend.catchUp(readModel, upTo)

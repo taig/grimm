@@ -5,6 +5,7 @@ import cats.effect.Concurrent
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.Json
+import io.taig.grimm.Lookup
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
@@ -74,6 +75,7 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
       id: ReadModel.Id,
       lookup: String,
       arguments: List[Json],
+      after: Option[Backend.After],
       limit: Option[Int]
   ): F[List[Backend.Row]] =
     readModels
@@ -82,10 +84,19 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
       .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
       .flatMap: lookup =>
         state.get.map: current =>
-          val rows =
-            current.versions.get(id).toList.flatMap(_.rows.values).filter(MemoryBackend.matches(lookup, arguments))
-          val ordered = rows.map(_.row).sortBy(_.key)(using Backend.keys)
-          limit.fold(ordered)(ordered.take)
+          val order = MemoryBackend.order(lookup.ordering)
+          val rows = current.versions
+            .get(id)
+            .toList
+            .flatMap(_.rows.values)
+            .filter(MemoryBackend.matches(lookup, arguments))
+            .map(row => (lookup.ordering.flatMap(ordering => row.columns.get(ordering.column)), row.row))
+            .filter((ordering, row) =>
+              after.forall(after => order.gt((ordering, row.key), (after.ordering, after.key)))
+            )
+            .sortBy((ordering, row) => (ordering, row.key))(using order)
+            .map(_._2)
+          limit.fold(rows)(rows.take)
 
   override def versions: F[List[Backend.Version]] =
     state.get.map(_.versions.toList.map: (id, version) =>
@@ -121,14 +132,47 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
 
 object MemoryBackend:
   /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument
-    * with.
+    * with. A row without a value in a filter's column matches no argument.
     */
   private def matches(lookup: Backend.Lookup, arguments: List[Json])(row: Backend.Folded): Boolean =
     lookup.filters
       .zip(arguments)
       .forall: (filter, argument) =>
-        filter.kind match
-          case io.taig.grimm.Lookup.Kind.Equal => row.columns.get(filter.column).contains(argument)
+        row.columns
+          .get(filter.column)
+          .exists: value =>
+            filter.kind match
+              case Lookup.Kind.Equal    => value == argument
+              case Lookup.Kind.Range    => within(value, argument)
+              case Lookup.Kind.Contains => value.asArray.exists(_.contains(argument))
+              // An ordering is never among the filters
+              case Lookup.Kind.Ascending | Lookup.Kind.Descending => true
+
+  /** Whether `value` lies within `bounds`, `{"lower": {"value": …, "inclusive": …} | null, "upper": … | null}`. */
+  private def within(value: Json, bounds: Json): Boolean =
+    def bound(side: String)(holds: Int => Boolean): Boolean =
+      bounds.hcursor
+        .downField(side)
+        .focus
+        .filterNot(_.isNull)
+        .forall: bound =>
+          val compared = bound.hcursor.downField("value").focus.map(Backend.values.compare(value, _))
+          val inclusive = bound.hcursor.downField("inclusive").focus.flatMap(_.asBoolean).contains(true)
+          compared.exists(compared => holds(compared) || (inclusive && compared == 0))
+    bound("lower")(_ > 0) && bound("upper")(_ < 0)
+
+  /** The order of rows by their value in `ordering`'s column, those without one last, then by their keys in the same
+    * direction. Without an ordering, by their keys.
+    */
+  private def order(ordering: Option[Backend.Part]): Ordering[(Option[Json], List[String])] =
+    val direction = if ordering.exists(_.kind == Lookup.Kind.Descending) then -1 else 1
+    (left, right) =>
+      val byValue = (left._1, right._1) match
+        case (Some(left), Some(right)) => direction * Backend.values.compare(left, right)
+        case (Some(_), None)           => -1
+        case (None, Some(_))           => 1
+        case (None, None)              => 0
+      if byValue != 0 then byValue else direction * Backend.keys.compare(left._2, right._2)
 
   /** A backend over `database`, keeping the rows of `readModels`. */
   def apply[F[_]](readModels: List[Backend.ReadModel], database: MemoryDatabase[F])(using

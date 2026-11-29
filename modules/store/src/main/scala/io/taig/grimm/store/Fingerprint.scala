@@ -35,11 +35,16 @@ object Fingerprint:
         Json.obj(
           "name" := lookup.name,
           "answer" := lookup.answer.toString,
-          "filters" := lookup.filters.map(filter => Json.obj("kind" := filter.kind.toString, "path" := filter.path))
+          "filters" := lookup.filters.map(part),
+          "ordering" := lookup.ordering.map(part)
         ),
-      "columns" := Columns(readModel).map(filter => Json.obj("path" := filter.path, "schema" := render(filter.schema)))
+      "columns" := Columns(readModel).map(part => Json.obj("path" := part.path, "schema" := render(part.column.schema)))
     )
     hash(description.printWith(Printer.noSpacesSortKeys))
+
+  /** A lookup's part as the fingerprint describes it: its kind and its path. */
+  private def part(part: io.taig.grimm.Lookup.Part[?]): Json =
+    Json.obj("kind" := part.kind.toString, "path" := part.path)
 
   /** `schema` as otter renders it to JSON Schema, which tells two schemas apart. */
   private[store] def render[A](schema: io.taig.otter.Json[A]): Json =

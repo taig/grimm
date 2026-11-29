@@ -110,12 +110,15 @@ val Directory = projection("Directory", by = Conference)(DirectoryEntry(slug = N
 val directoryEntry: Json.Record[DirectoryEntry] =
   (field("slug", Slug.schema).nullable :* field("title", string) :* field("published", boolean)).to[DirectoryEntry]
 
-/** Every conference, found by the slug it goes by now. Inline, so a conference is found by a new slug as soon as the
-  * rename returns. The slug constraint keeps a slug to one conference, so `bySlug` is `single`.
+/** Every conference, found by the slug it goes by now, or listed by title, published or not, a page at a time. Inline,
+  * so a conference is found by a new slug as soon as the rename returns. The slug constraint keeps a slug to one
+  * conference, so `bySlug` is `single`.
   */
 val ConferenceDirectory = readModel(Directory, directoryEntry, version = 1, Inline)
   .lookup("bySlug")(entry => Equal(entry.slug, Slug.schema))
   .single
+  .lookup("byTitle")(entry => (Equal(entry.published, boolean), Ascending(entry.title, string)))
+  .paged
 
 /** What every organizer's command needs about a conference: its status and who chairs it. */
 val Organizing = decisionModel("Organizing", (conference = Conference))

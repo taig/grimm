@@ -46,13 +46,28 @@ trait Backend[F[_]]:
   def get(id: ReadModel.Id, key: List[String]): F[Option[Json]]
 
   /** The rows of the read model `id` that its lookup named `lookup` matches with `arguments`, one per filter in the
-    * order they are declared, in the order of the rows' keys, compared value by value and code point by code point: at
-    * most `limit` of them.
+    * order they are declared, in the lookup's order: at most `limit` of them, and only those past `after` in that
+    * order.
     *
-    * A row matches an [[io.taig.grimm.Lookup.Kind.Equal]] filter if its derived column for the filter's path holds a
-    * value equal to the argument as JSON. A row whose column holds none matches no argument.
+    * A row matches a filter by its derived column for the filter's path, and a row whose column holds no value matches
+    * no argument:
+    *
+    *   - [[io.taig.grimm.Lookup.Kind.Equal]]: the column holds a value equal to the argument as JSON
+    *   - [[io.taig.grimm.Lookup.Kind.Range]]: the column's scalar lies within the argument's bounds, `{"lower":
+    *     {"value": …, "inclusive": …} | null, "upper": … | null}`, compared by [[Backend.values]]
+    *   - [[io.taig.grimm.Lookup.Kind.Contains]]: the column holds an array with an element equal to the argument
+    *
+    * Rows come in the order of the ordering's column by [[Backend.values]], ascending or descending, rows without a
+    * value last, and then by their keys by [[Backend.keys]] in the same direction. Without an ordering, they come in
+    * the ascending order of their keys.
     */
-  def lookup(id: ReadModel.Id, lookup: String, arguments: List[Json], limit: Option[Int]): F[List[Backend.Row]]
+  def lookup(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Json],
+      after: Option[Backend.After],
+      limit: Option[Int]
+  ): F[List[Backend.Row]]
 
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
@@ -103,30 +118,67 @@ object Backend:
     */
   final case class Folded(row: Row, columns: Map[List[String], Json])
 
-  /** A lookup as a backend answers it: its `name` and its filters, in the order their arguments come. */
-  final case class Lookup(name: String, filters: List[Filter])
-
-  /** A filter of the lookup kind `kind` over the derived column at `column`, the path into the state it is named after.
+  /** A lookup as a backend answers it: its `name`, its filters, in the order their arguments come, and its ordering, if
+    * any.
     */
-  final case class Filter(kind: io.taig.grimm.Lookup.Kind, column: List[String])
+  final case class Lookup(name: String, filters: List[Part], ordering: Option[Part]):
+    /** The filters and then the ordering. */
+    def parts: List[Part] = filters ++ ordering.toList
+
+  /** A part of the lookup kind `kind` over the derived column at `column`, the path into the state it is named after.
+    */
+  final case class Part(kind: io.taig.grimm.Lookup.Kind, column: List[String])
+
+  /** A derived column: the path into the state it is named after, and the scalar its values are, if its schema writes
+    * one. A column of any other values is only ever compared for equality.
+    */
+  final case class Column(path: List[String], scalar: Option[Scalar])
+
+  /** What a column's values are when its schema writes one JSON type that has an order. */
+  enum Scalar:
+    /** Text, compared code point by code point. */
+    case Text
+
+    /** A number, compared by value. */
+    case Number
+
+    /** A boolean, `false` before `true`. */
+    case Boolean
+
+  /** Where a page ended: at a row whose ordering's value is `ordering`, none if it has none or the lookup doesn't
+    * order, and whose key is `key`.
+    */
+  final case class After(ordering: Option[Json], key: List[String])
+
+  /** The order of a column's scalars: text code point by code point, as Postgres compares text in the `C` collation,
+    * numbers by value, and `false` before `true`. Values of different JSON types are never compared.
+    */
+  val values: Ordering[Json] = (left, right) =>
+    (left.asString, right.asString) match
+      case (Some(left), Some(right)) => text.compare(left, right)
+      case _                         =>
+        (left.asNumber.flatMap(_.toBigDecimal), right.asNumber.flatMap(_.toBigDecimal)) match
+          case (Some(left), Some(right)) => left.compare(right)
+          case _ => java.lang.Boolean.compare(left.asBoolean.contains(true), right.asBoolean.contains(true))
+
+  /** Text compared code point by code point, as Postgres compares it in the `C` collation. */
+  private val text: Ordering[String] = (left, right) =>
+    @tailrec
+    def compare(l: Int, r: Int): Int =
+      if l >= left.length || r >= right.length then java.lang.Boolean.compare(l < left.length, r < right.length)
+      else
+        val (a, b) = (left.codePointAt(l), right.codePointAt(r))
+        if a != b then Integer.compare(a, b) else compare(l + Character.charCount(a), r + Character.charCount(b))
+    compare(0, 0)
 
   /** The order of rows by their keys: value by value, each code point by code point, as Postgres compares text in the
     * `C` collation.
     */
-  val keys: Ordering[List[String]] =
-    val text: Ordering[String] = (left, right) =>
-      @tailrec
-      def compare(l: Int, r: Int): Int =
-        if l >= left.length || r >= right.length then java.lang.Boolean.compare(l < left.length, r < right.length)
-        else
-          val (a, b) = (left.codePointAt(l), right.codePointAt(r))
-          if a != b then Integer.compare(a, b) else compare(l + Character.charCount(a), r + Character.charCount(b))
-      compare(0, 0)
-    Ordering.Implicits.seqOrdering(using text)
+  val keys: Ordering[List[String]] = Ordering.Implicits.seqOrdering(using text)
 
   /** A read model as a backend keeps it: the rows of its `id`, keyed by one text value per tag type in `keys` (none for
     * a global projection's single row), maintained by its `delivery`, and the [[Fingerprint]] of its declaration. Its
-    * `lookups` filter on its derived `columns`, each named by its path into the state.
+    * `lookups` filter on and order by its derived `columns`, each named by its path into the state.
     *
     * The store derives it from the declaration, so a backend never sees a typed value: it asks which rows an event
     * routes to, and steps a row's JSON state with an event, which also writes the row's columns.
@@ -137,7 +189,7 @@ object Backend:
       val delivery: Delivery,
       val keys: List[String],
       val handles: Set[String],
-      val columns: List[List[String]],
+      val columns: List[Column],
       val lookups: List[Lookup],
       route: StoredEvent => List[List[String]],
       step: (Option[Json], StoredEvent, List[String]) => Either[String, (Json, Map[List[String], Json])]

@@ -112,14 +112,16 @@ final private class PostgresBackend[F[_]](
           readModel.keys.zip(key).foldMap((column, value) => sql" AND #${quote(snake(column))} = $text".apply(value))
         sessions.use(_.option(statement.fragment.query(jsonb))(statement.argument))
 
-  /** One statement: the rows whose column of each filter equals that filter's argument, the `n`th element of one
-    * `jsonb` array, ordered by their keys in the `C` collation, which compares code points as [[Backend.keys]] does.
-    * `NULL` equals nothing, so a row without a value matches no argument.
+  /** One statement: the rows that match every filter, each comparing the filter's column with its argument, the `n`th
+    * element of one `jsonb` array, past the cursor `after`, in the lookup's order. Keys compare in the `C` collation,
+    * as text columns are declared, which compares code points as [[Backend.keys]] does. `NULL` matches nothing and
+    * sorts last in either direction.
     */
   override def lookup(
       id: ReadModel.Id,
       lookup: String,
       arguments: List[Json],
+      after: Option[Backend.After],
       limit: Option[Int]
   ): F[List[Backend.Row]] =
     readModels
@@ -128,16 +130,24 @@ final private class PostgresBackend[F[_]](
       .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
       .flatMap: (readModel, lookup) =>
         val conditions = lookup.filters.zipWithIndex.map: (filter, index) =>
-          filter.kind match
-            case io.taig.grimm.Lookup.Kind.Equal => s"t.${quote(column(filter.column))} = (a.arguments -> $index)"
-        val order = readModel.keys.map(key => s"t.${quote(snake(key))} COLLATE \"C\"")
+          matches(readModel, filter, s"(a.arguments -> $index)")
+        val seek = after.map(PostgresBackend.seek(readModel, lookup.ordering, _))
+        // A global read model's one row has no key to order by
+        val ordered = order(readModel, lookup.ordering)
         val statement =
-          sql"""SELECT #${key(readModel)}, t.state, t.position FROM #${table(
-              readModel
-            )} t, (SELECT $jsonb AS arguments) a
-                WHERE #${("TRUE" :: conditions).mkString(" AND ")}
-                #${if order.isEmpty then "" else order.mkString("ORDER BY ", ", ", "")}
-                #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(Json.arr(arguments*))
+          sql"""SELECT #${key(readModel)}, t.state, t.position
+                FROM #${table(readModel)} t, (SELECT $jsonb AS arguments, $jsonb AS seek) a
+                WHERE #${("TRUE" :: conditions ++ seek.toList).mkString(" AND ")}
+                #${if ordered.isEmpty then "" else ordered.mkString("ORDER BY ", ", ", "")}
+                #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(
+            (
+              Json.arr(arguments*),
+              Json.obj(
+                "ordering" -> after.flatMap(_.ordering).getOrElse(Json.Null),
+                "key" -> Json.fromValues(after.toList.flatMap(_.key).map(Json.fromString))
+              )
+            )
+          )
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
 
   /** Folds `appended` into the rows of every inline read model that handles them, inside the append's transaction:
@@ -210,9 +220,9 @@ final private class PostgresBackend[F[_]](
     yield ()
 
   /** Under the DDL lock and in one transaction: unless `readModel`'s version is current already, creates its lookups'
-    * indexes, now that its rows are built, and replaces the view, then drops every other version of its name and makes
-    * this one current. Refuses, rolling all of it back, if the application's objects depend on the view or on a table
-    * it drops.
+    * indexes, now that its rows are built, with `btree_gin` if a GIN index joins equality columns, and replaces the
+    * view, then drops every other version of its name and makes this one current. Refuses, rolling all of it back, if
+    * the application's objects depend on the view or on a table it drops.
     */
   override def replace(readModel: Backend.ReadModel): F[Unit] =
     val view = s"${quote(config.schema)}.${quote(snake(readModel.id.name))}"
@@ -228,8 +238,11 @@ final private class PostgresBackend[F[_]](
           )((readModel.id.name, readModel.id.version))
           _ <- F.unlessA(current):
             val columns = (readModel.keys.map(column => quote(snake(column))) ++ List("state", "position") ++
-              readModel.columns.map(path => quote(column(path)))).mkString(", ")
-            indexes(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command)) *>
+              readModel.columns.map(derived => quote(column(derived.path)))).mkString(", ")
+            // The extension is the database's, so stores of other schemas may be creating it at the same time
+            (session.unique(lock)((Lock.Extension, "btree_gin")) *>
+              session.execute(sql"CREATE EXTENSION IF NOT EXISTS btree_gin".command)).whenA(gin(readModel)) *>
+              indexes(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command)) *>
               unused(session, view) *>
               session.execute(sql"DROP VIEW IF EXISTS #$view".command) *>
               session.execute(sql"CREATE VIEW #$view AS SELECT #$columns FROM #${table(readModel)}".command)
@@ -274,14 +287,17 @@ final private class PostgresBackend[F[_]](
   /** Writes `rows` of `readModel`, each only over a row whose position is below its own: the fold-once rule. */
   private def upsert(session: Session[F], readModel: Backend.ReadModel, rows: NonEmptyList[Backend.Folded]): F[Unit] =
     val columns = readModel.keys.map(column => quote(snake(column)))
-    val derived = readModel.columns.map(path => quote(column(path)))
-    val selected = columns.indices.map(index => s"r.k$index") ++ derived.indices.map(index => s"r.c$index")
+    val derived = readModel.columns.map(derived => quote(column(derived.path)))
+    val selected = columns.indices.map(index => s"r.k$index") ++
+      readModel.columns.zipWithIndex.map((derived, index) => cast(derived.scalar, s"r.c$index"))
     val target = if columns.isEmpty then "((true))" else columns.mkString("(", ", ", ")")
     val records = rows.toList.map:
       case Backend.Folded(row, written) =>
         Json.fromFields(
           row.key.zipWithIndex.map((value, index) => s"k$index" -> Json.fromString(value)) ++
-            readModel.columns.zipWithIndex.flatMap((path, index) => written.get(path).map(s"c$index" -> _)) ++
+            readModel.columns.zipWithIndex.flatMap((derived, index) =>
+              written.get(derived.path).map(s"c$index" -> _)
+            ) ++
             List("state" -> row.state, "position" -> Json.fromLong(row.position.value))
         )
     val json = Json.arr(records*)
@@ -297,6 +313,26 @@ final private class PostgresBackend[F[_]](
     session.execute(statement.fragment.command)(statement.argument).void
 
   private def table(readModel: Backend.ReadModel): String = PostgresBackend.table(config.schema, readModel)
+
+  /** The condition under which a row of `readModel`, aliased `t`, matches `filter` with the `jsonb` `argument`. */
+  private def matches(readModel: Backend.ReadModel, filter: Backend.Part, argument: String): String =
+    val (name, scalar) = derived(readModel, filter.column)
+    filter.kind match
+      case io.taig.grimm.Lookup.Kind.Equal => s"t.$name = ${cast(scalar, argument)}"
+      case io.taig.grimm.Lookup.Kind.Range =>
+        // `x >= v AND (inclusive OR x <> v)` rather than a `CASE`, so the index serves the comparison
+        def bound(side: String, operator: String) =
+          val value = cast(scalar, s"($argument -> '$side' -> 'value')")
+          s"(coalesce(jsonb_typeof($argument -> '$side'), 'null') = 'null' OR " +
+            s"(t.$name $operator= $value AND (($argument -> '$side' ->> 'inclusive')::boolean OR t.$name <> $value)))"
+        // Unbounded on both sides, a row without a value still matches nothing
+        s"t.$name IS NOT NULL AND ${bound("lower", ">")} AND ${bound("upper", "<")}"
+      case io.taig.grimm.Lookup.Kind.Contains =>
+        // The GIN index serves `@>`, which also holds for an element that merely contains the argument
+        s"(t.$name @> jsonb_build_array($argument) AND " +
+          s"EXISTS (SELECT FROM jsonb_array_elements(t.$name) e WHERE e = $argument))"
+      // An ordering is never among the filters
+      case io.taig.grimm.Lookup.Kind.Ascending | io.taig.grimm.Lookup.Kind.Descending => "TRUE"
 
   private val rowOf: Decoder[Backend.Row] =
     (_text *: jsonb *: int8).map((key, state, position) => Backend.Row(key.flattenTo(List), state, Position(position)))
@@ -338,10 +374,13 @@ final private class PostgresBackend[F[_]](
       .map(stored => Defect.DuplicateId.among(ids, stored.toSet).getOrElse(Defect.DuplicateId(ids.head)))
 
 object PostgresBackend:
-  /** The first keys of the two-int advisory locks a store takes, each with `hashtext` of its schema as the second. */
+  /** The first keys of the two-int advisory locks a store takes, each with `hashtext` of its schema as the second, or
+    * of the extension it creates, which every schema of the database shares.
+    */
   private[postgres] object Lock:
     val Append: Int = 0x6772696d
     val Ddl: Int = 0x6772696e
+    val Extension: Int = 0x6772696f
 
   private val configure: skunk.Query[String, (String, String)] =
     sql"SELECT set_config('lock_timeout', $text, true), set_config('plan_cache_mode', 'force_custom_plan', true)"
@@ -417,6 +456,74 @@ object PostgresBackend:
   /** The column derived from the path `path` into a read model's state. */
   private[postgres] def column(path: List[String]): String = Names.column(path)
 
+  /** The quoted name of `readModel`'s derived column at `path`, and the scalar it holds, if any. */
+  private def derived(readModel: Backend.ReadModel, path: List[String]): (String, Option[Backend.Scalar]) =
+    (quote(column(path)), readModel.columns.find(_.path == path).flatMap(_.scalar))
+
+  /** The SQL type of a derived column of `scalar`: text in the `C` collation, so it compares code points. */
+  private def columnType(scalar: Option[Backend.Scalar]): String = scalar match
+    case Some(Backend.Scalar.Text)    => "text COLLATE \"C\""
+    case Some(Backend.Scalar.Number)  => "numeric"
+    case Some(Backend.Scalar.Boolean) => "boolean"
+    case None                         => "jsonb"
+
+  /** The `jsonb` expression `json` as a value of a derived column of `scalar`. */
+  private def cast(scalar: Option[Backend.Scalar], json: String): String = scalar match
+    case Some(Backend.Scalar.Text)    => s"($json #>> '{}')"
+    case Some(Backend.Scalar.Number)  => s"($json)::numeric"
+    case Some(Backend.Scalar.Boolean) => s"($json)::boolean"
+    case None                         => json
+
+  /** Whether `ordering` orders descending. */
+  private def descending(ordering: Option[Backend.Part]): Boolean =
+    ordering.exists(_.kind == io.taig.grimm.Lookup.Kind.Descending)
+
+  /** The order of `readModel`'s rows, aliased `t`, for `ordering`: its column, nulls last, then the keys, all in its
+    * direction. Without an ordering, the keys ascending.
+    */
+  private def order(readModel: Backend.ReadModel, ordering: Option[Backend.Part]): List[String] =
+    val direction = if descending(ordering) then "DESC" else "ASC"
+    ordering.toList.map(ordering => s"t.${derived(readModel, ordering.column)._1} $direction NULLS LAST") ++
+      readModel.keys.map(key => s"t.${quote(snake(key))} COLLATE \"C\" $direction")
+
+  /** The condition under which a row of `readModel`, aliased `t`, comes past `after` in `ordering`'s order, with the
+    * cursor as the `jsonb` `a.seek`.
+    */
+  private def seek(readModel: Backend.ReadModel, ordering: Option[Backend.Part], after: Backend.After): String =
+    val operator = if descending(ordering) then "<" else ">"
+    val keys =
+      if readModel.keys.isEmpty then "FALSE"
+      else
+        val columns = readModel.keys.map(key => s"t.${quote(snake(key))} COLLATE \"C\"")
+        val values = readModel.keys.indices.map(index => s"(a.seek -> 'key' ->> $index)")
+        s"(${columns.mkString(", ")}) $operator (${values.mkString(", ")})"
+    ordering match
+      case None           => keys
+      case Some(ordering) =>
+        val (name, scalar) = derived(readModel, ordering.column)
+        if after.ordering.isEmpty then s"(t.$name IS NULL AND $keys)"
+        else
+          val value = cast(scalar, "(a.seek -> 'ordering')")
+          s"(t.$name $operator $value OR (t.$name = $value AND $keys) OR t.$name IS NULL)"
+
+  /** Whether one of `readModel`'s GIN indexes joins equality columns, which takes `btree_gin`. */
+  private def gin(readModel: Backend.ReadModel): Boolean =
+    readModel.lookups.exists: lookup =>
+      lookup.filters.exists(contains) && gins(readModel, lookup).sizeIs > lookup.filters.count(contains)
+
+  /** Whether `part` is a membership filter, which a GIN index serves. */
+  private def contains(part: Backend.Part): Boolean = part.kind == io.taig.grimm.Lookup.Kind.Contains
+
+  /** The columns of `lookup`'s GIN index: its scalar equality columns, then its membership columns. An equality column
+    * of `jsonb` has no GIN operator class for `=`, so it is left out.
+    */
+  private def gins(readModel: Backend.ReadModel, lookup: Backend.Lookup): List[String] =
+    val equal = lookup.filters
+      .filter(_.kind == io.taig.grimm.Lookup.Kind.Equal)
+      .map(filter => derived(readModel, filter.column))
+      .collect { case (name, Some(_)) => name }
+    (equal ++ lookup.filters.filter(contains).map(filter => derived(readModel, filter.column)._1)).distinct
+
   /** The key of a row of `readModel`, aliased `t`, as one `text[]`. */
   private def key(readModel: Backend.ReadModel): String =
     readModel.keys.map(column => s"t.${quote(snake(column))}").mkString("ARRAY[", ", ", "]::text[]")
@@ -489,13 +596,13 @@ object PostgresBackend:
       yield ()
 
   /** The statements that create the table of `readModel` in the schema `schema` if it doesn't exist, with a text key
-    * column per kept-by tag type and a `jsonb` column per path its lookups filter on. A global projection's single row
-    * is kept unique by an index on a constant.
+    * column per kept-by tag type and a column per path its lookups use: of the scalar its schema writes, or `jsonb`. A
+    * global projection's single row is kept unique by an index on a constant.
     */
   private def tables(schema: String, readModel: Backend.ReadModel): List[String] =
     val table = PostgresBackend.table(schema, readModel)
     val columns = readModel.keys.map(column => quote(snake(column)))
-    val derived = readModel.columns.map(path => quote(column(path)) + " jsonb")
+    val derived = readModel.columns.map(derived => quote(column(derived.path)) + " " + columnType(derived.scalar))
     val definition = (columns.map(_ + " text NOT NULL") ++ List("state jsonb NOT NULL", "position bigint NOT NULL") ++
       derived ++ Option.when(columns.nonEmpty)(columns.mkString("PRIMARY KEY (", ", ", ")"))).mkString(", ")
     val unique = Option.when(columns.isEmpty):
@@ -503,13 +610,22 @@ object PostgresBackend:
       s"CREATE UNIQUE INDEX IF NOT EXISTS $index ON $table ((true))"
     List(s"CREATE TABLE IF NOT EXISTS $table ($definition)") ++ unique.toList
 
-  /** The statements that create an index per lookup of `readModel` in the schema `schema` if it doesn't exist: one
-    * B-tree, the only index method an equality needs, over the lookup's columns in the order of its filters, then the
-    * key columns in the `C` collation its rows are ordered in.
+  /** The statements that create the indexes of each lookup of `readModel` in the schema `schema` if they don't exist,
+    * one per index method it needs:
+    *
+    *   - a B-tree over its equality columns, its other filters' columns, its ordering's column in its direction with
+    *     nulls last, and then the key columns in the `C` collation its rows are ordered in, in the same direction
+    *   - a GIN over its scalar equality columns, through `btree_gin`, and its membership columns
     */
   private def indexes(schema: String, readModel: Backend.ReadModel): List[String] =
-    readModel.lookups.map: lookup =>
-      val index = quote(Names.index(readModel, lookup))
-      val columns = lookup.filters.map(filter => quote(column(filter.column))).distinct ++
-        readModel.keys.map(key => quote(snake(key)) + " COLLATE \"C\"")
-      s"CREATE INDEX IF NOT EXISTS $index ON ${PostgresBackend.table(schema, readModel)} (${columns.mkString(", ")})"
+    val table = PostgresBackend.table(schema, readModel)
+    readModel.lookups.flatMap: lookup =>
+      val names = Names.indexes(readModel, lookup)
+      val direction = if descending(lookup.ordering) then " DESC" else ""
+      val (equal, others) = lookup.filters.filterNot(contains).partition(_.kind == io.taig.grimm.Lookup.Kind.Equal)
+      val btree = ((equal ++ others).map(filter => derived(readModel, filter.column)._1).distinct ++
+        lookup.ordering.map(ordering => derived(readModel, ordering.column)._1 + direction + " NULLS LAST") ++
+        readModel.keys.map(key => quote(snake(key)) + " COLLATE \"C\"" + direction)).mkString(", ")
+      names.btree.map(name => s"CREATE INDEX IF NOT EXISTS ${quote(name)} ON $table ($btree)").toList ++
+        names.gin.map: name =>
+          s"CREATE INDEX IF NOT EXISTS ${quote(name)} ON $table USING gin (${gins(readModel, lookup).mkString(", ")})"

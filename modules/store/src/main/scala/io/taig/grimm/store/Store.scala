@@ -6,6 +6,7 @@ import cats.effect.Sync
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import io.taig.grimm.Command
+import io.taig.grimm.Cursor
 import io.taig.grimm.Delivery
 import io.taig.grimm.Emitted
 import io.taig.grimm.Event
@@ -15,6 +16,8 @@ import io.taig.grimm.Events
 import io.taig.grimm.Interpreter
 import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
+import io.taig.grimm.Page
+import io.taig.grimm.Paged
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
@@ -69,16 +72,28 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
   ): F[S] = get(readModel, ())
 
   /** The rows of `lookup`'s read model that it matches with `arguments`, one per filter: the value itself for one
-    * filter, a tuple of them for several. A `single` lookup answers with the one row it matches, if any, and two rows
-    * are a [[Defect.Ambiguous]]. A `list` answers with every row it matches, in the order of their keys. An inline read
-    * model reflects every command that returned before.
+    * filter, a tuple of them for several, `()` for none. A `single` lookup answers with the one row it matches, if any,
+    * and two rows are a [[Defect.Ambiguous]]. A `list` answers with every row it matches, in the lookup's order. An
+    * inline read model reflects every command that returned before.
     *
     * Compiles only for a lookup of a read model of this store's event model. A row that doesn't decode is a [[Defect]].
     */
   def lookup[N <: String, K, S, A, Q[_]](lookup: Lookup[N, K, S, A, Q])(using
-      Store.Looks[X, N, S, K]
+      Store.Looks[X, N, S, K],
+      Store.Whole[Q]
   )(arguments: A): F[Q[Lookup.Row[K, S]]] =
-    rows(lookup, Columns.arguments(lookup, arguments)).map(lookup.answer.of)
+    rows(lookup, Columns.arguments(lookup, arguments)).map(Store.Whole[Q].of)
+
+  /** The `page` of rows of `lookup`'s read model that it matches with `arguments`, in the lookup's order, and a cursor
+    * at its last row if more rows follow, which the next page starts after. The rows of a cursor's page that changed
+    * since are where they are now: a row that moved to before the cursor is skipped, one that moved past it comes
+    * again. A page of fewer than one row is a [[Defect.Unpageable]], and a cursor that doesn't point into this lookup's
+    * rows a [[Defect.ForeignCursor]].
+    */
+  def lookup[N <: String, K, S, A](lookup: Lookup[N, K, S, A, Paged])(using
+      Store.Looks[X, N, S, K]
+  )(arguments: A, page: Page): F[Paged[Lookup.Row[K, S]]] =
+    this.page(lookup, Columns.arguments(lookup, arguments), page)
 
   /** The rows `lookup` matches with `arguments` as JSON, as a scenario holds them, in the order it answers with them.
     */
@@ -86,14 +101,45 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
       lookup: Lookup[?, K, S, ?, ?],
       arguments: List[io.circe.Json]
   ): F[List[Lookup.Row[K, S]]] =
-    val readModel = lookup.readModel
     val single = lookup.answer == Lookup.Answer.Single
-    backend
-      // Two rows are enough to tell a single lookup's defect apart
-      .lookup(readModel.id, lookup.name, arguments, limit = Option.when(single)(2))
-      .flatMap(_.traverse(row => F.fromEither(Store.decoded(readModel, row))))
+    // Two rows are enough to tell a single lookup's defect apart
+    found(lookup, arguments, after = None, limit = Option.when(single)(2))
+      .map(_.map(_._2))
       .flatTap: rows =>
-        F.raiseWhen(single && rows.sizeIs > 1)(Defect.Ambiguous(readModel.id, lookup.name))
+        F.raiseWhen(single && rows.sizeIs > 1)(Defect.Ambiguous(lookup.readModel.id, lookup.name))
+
+  /** The `page` of rows `lookup` matches with `arguments` as JSON, as a scenario holds them. */
+  private[grimm] def page[K, S](
+      lookup: Lookup[?, K, S, ?, ?],
+      arguments: List[io.circe.Json],
+      page: Page
+  ): F[Paged[Lookup.Row[K, S]]] =
+    val after = page.after.map(cursor => Backend.After(cursor.ordering.map(Columns.json), cursor.key))
+    val foreign = page.after.exists(cursor => !Columns.points(lookup, cursor))
+    F.raiseWhen(page.size < 1)(Defect.Unpageable(page.size)) *>
+      F.raiseWhen(foreign)(Defect.ForeignCursor(lookup.readModel.id, lookup.name)) *>
+      // One more row than the page holds tells whether another page follows
+      found(lookup, arguments, after, limit = Some(page.size + 1)).map: found =>
+        val (rows, rest) = found.splitAt(page.size)
+        val next = Option
+          .when(rest.nonEmpty)(rows.lastOption)
+          .flatten
+          .map: (row, decoded) =>
+            val ordering = lookup.ordering.flatMap(Columns.value(_, decoded.state)).flatMap(Columns.cursor)
+            Cursor(ordering, row.key)
+        Paged(rows.map(_._2), next)
+
+  /** The rows `lookup` matches, each as the backend answered it and decoded. */
+  private def found[K, S](
+      lookup: Lookup[?, K, S, ?, ?],
+      arguments: List[io.circe.Json],
+      after: Option[Backend.After],
+      limit: Option[Int]
+  ): F[List[(Backend.Row, Lookup.Row[K, S])]] =
+    val readModel = lookup.readModel
+    backend
+      .lookup(readModel.id, lookup.name, arguments, after, limit)
+      .flatMap(_.traverse(row => F.fromEither(Store.decoded(readModel, row)).tupleLeft(row)))
 
   /** The state of `readModel`'s row for the printed `key`, as a scenario names it. */
   private[grimm] def fetch[S](readModel: ReadModel[?, S, ?, ?, ?, ?], key: List[String]): F[S] =
@@ -285,15 +331,15 @@ object Store:
   ): Backend.ReadModel =
     val projection = readModel.projection
     val columns = Columns(readModel)
+    def part(part: Lookup.Part[S]) = Backend.Part(part.kind, part.path)
     Backend.ReadModel(
       readModel.id,
       Fingerprint(readModel),
       readModel.delivery,
       projection.keptBy.map(_.name),
       projection.handles,
-      columns.map(_.path),
-      readModel.lookups.map: lookup =>
-        Backend.Lookup(lookup.name, lookup.filters.map(filter => Backend.Filter(filter.kind, filter.path))),
+      Columns.backend(readModel),
+      readModel.lookups.map(lookup => Backend.Lookup(lookup.name, lookup.filters.map(part), lookup.ordering.map(part))),
       event => projection.keys(event.tags),
       (row, stored, key) =>
         for
@@ -332,9 +378,10 @@ object Store:
     val default: Settings = Settings(retries = 3)
 
   /** The store of `model` over the backend `backend` builds for the model's read models, ready to serve. Refuses an
-    * event model that [[EventModel#validate]] finds violations in, a read model with two filters that would write one
-    * column in two ways, as a [[Defect.Conflicting]], or one whose columns can't be named apart, as a
-    * [[Defect.Unnameable]], all before it acquires the backend. Then:
+    * event model that [[EventModel#validate]] finds violations in, a read model with two parts that would write one
+    * column in two ways, as a [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as
+    * a [[Defect.Unorderable]], or one whose columns can't be named apart, as a [[Defect.Unnameable]], all before it
+    * acquires the backend. Then:
     *
     *   1. refuses to start if a declared read model's stored version has another fingerprint, as a
     *      [[Defect.Unversioned]]
@@ -358,7 +405,10 @@ object Store:
       case Some(violations) => Resource.raiseError[F, Store[F, X], Throwable](Defect.InvalidModel(violations))
       case None             =>
         val declared = readModels(model)
-        model.readModels.collectFirstSome(Columns.conflict).orElse(declared.collectFirstSome(Names.refusal)) match
+        model.readModels
+          .collectFirstSome(Columns.conflict)
+          .orElse(model.readModels.collectFirstSome(Columns.unorderable))
+          .orElse(declared.collectFirstSome(Names.refusal)) match
           case Some(refused) => Resource.raiseError[F, Store[F, X], Throwable](refused)
           case None          => serve(model, backend, declared, settings, signals)
 
@@ -395,6 +445,23 @@ object Store:
         val current = stored.get(readModel.id).exists(_.current)
         backend.replace(readModel) *> signal(Signal.Startup.Built(readModel.id)).unlessA(current)
     yield ()
+
+  /** Proof that a lookup answered by `Q` answers with every row it matches at once, as `of` gathers them. */
+  @implicitNotFound("A lookup answered by ${Q} is paged: it takes the page it answers with")
+  sealed trait Whole[Q[_]]:
+    def of[X](rows: List[X]): Q[X]
+
+  object Whole:
+    /** The evidence for `Q` in scope. */
+    def apply[Q[_]](using whole: Whole[Q]): Whole[Q] = whole
+
+    /** A `single` lookup answers with the first row, the only one it doesn't raise a defect for. */
+    given Whole[Option]:
+      override def of[X](rows: List[X]): Option[X] = rows.headOption
+
+    /** A `list` lookup answers with every row. */
+    given Whole[List]:
+      override def of[X](rows: List[X]): List[X] = rows
 
   /** Proof that `C` is one of the commands of the event model `X`. */
   @implicitNotFound("${C} isn't a command of the event model ${X}")

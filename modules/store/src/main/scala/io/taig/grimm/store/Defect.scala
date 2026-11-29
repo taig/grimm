@@ -78,13 +78,32 @@ object Defect:
   final case class Ambiguous(readModel: ReadModel.Id, lookup: String)
       extends Defect(s"The single lookup $lookup of the read model ${readModel.show} matched more than one row")
 
-  /** Two filters of the read model `readModel` read `path` through different schemas, which would write its column in
-    * two ways. Acquiring the store refused to start.
+  /** Two parts of the read model `readModel`'s lookups read `path` through different schemas, which would write its
+    * column in two ways. Acquiring the store refused to start.
     */
   final case class Conflicting(readModel: ReadModel.Id, path: List[String])
       extends Defect(
         s"The read model ${readModel.show} filters on ${path.mkString(".")} through two different schemas"
       )
+
+  /** The lookup `lookup` of the read model `readModel` ranges over or orders by `path`, whose schema writes something
+    * other than text, a number or a boolean, which no two stores compare alike. Acquiring the store refused to start,
+    * in memory as on Postgres.
+    */
+  final case class Unorderable(readModel: ReadModel.Id, lookup: String, path: List[String])
+      extends Defect(
+        s"The lookup $lookup of the read model ${readModel.show} compares ${path.mkString(".")}, which isn't text, a number or a boolean"
+      )
+
+  /** The lookup `lookup` of the read model `readModel` was given a cursor that doesn't point into its rows: one with
+    * another number of key values than its keys, or with an ordering's value its ordering can't hold. Each store would
+    * seek past it differently, so neither does.
+    */
+  final case class ForeignCursor(readModel: ReadModel.Id, lookup: String)
+      extends Defect(s"The lookup $lookup of the read model ${readModel.show} was given a cursor of another lookup")
+
+  /** A paged lookup was asked for a page of `size` rows, which is fewer than one. */
+  final case class Unpageable(size: Int) extends Defect(s"A page holds at least one row, not $size")
 
   /** The read model `readModel` derives the identifier `name`, which another of its columns has as well, or which is
     * longer than Postgres keeps whole. Acquiring the store refused to start, in memory as on Postgres.

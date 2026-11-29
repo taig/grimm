@@ -1,29 +1,40 @@
 package io.taig.grimm
 
 import io.taig.otter.Json
+import io.taig.otter.component.JsonComponent.collection
 
 import scala.annotation.targetName
+import scala.compiletime.ops.int.S as Succ
 
 /** A named read of the read model named `N`, declared with it: filters over its state `S` that must all hold, taking
-  * the arguments `A`, answered by `Q` of rows: [[Option]] for a `single` lookup, [[List]] for a `list`, in the order of
-  * the rows' keys. A row is its key `K` and its state.
+  * the arguments `A`, and at most one ordering, answered by `Q` of rows: [[Option]] for a `single` lookup, [[List]] for
+  * a `list`, and [[Paged]] for a `paged` one. A row is its key `K` and its state.
+  *
+  * Rows come in the order of the ordering's value, rows without one last, and then of the rows' keys in the ordering's
+  * direction. Without an ordering, they come in the order of the rows' keys.
   *
   * A store exposes it as a function, `store.lookup(Directory.bySlug)(slug)`, whose arguments are one value per filter,
-  * in the order they are declared: the value itself for one filter, a tuple of them for several.
+  * in the order they are declared: the value itself for one filter, a tuple of them for several, and `()` for none. An
+  * ordering takes no argument. A paged lookup takes the [[Page]] it answers with besides.
   */
 final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     val name: String,
     val readModel: ReadModel[N, S, K, ?, ?, ?],
     val filters: List[Lookup.Filter[S, ?]],
+    val ordering: Option[Lookup.Ordering[S]],
     val answer: Lookup.Answer[Q]
 ):
+  /** Every part, the filters and then the ordering. */
+  def parts: List[Lookup.Part[S]] = filters ++ ordering.toList
+
   /** The arguments, one per filter in the order the filters are declared, each written by `write` through its filter's
-    * schema.
+    * argument schema.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private[grimm] def arguments[J](arguments: A)(write: [X] => (Json[X], X) => J): List[J] =
-    // `A` is the one filter's argument, or the tuple of every filter's argument
+    // `A` is `Unit` without a filter, the one filter's argument, or the tuple of every filter's argument
     val spread = filters match
+      case Nil     => Nil
       case List(_) => List(arguments)
       case _       => arguments.asInstanceOf[Product].productIterator.toList
     filters.zip(spread).map((filter, argument) => Lookup.written(filter, argument, write))
@@ -32,68 +43,196 @@ object Lookup:
   // Each argument has the type of the filter it is spread to
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def written[X, J](filter: Filter[?, X], argument: Any, write: [Y] => (Json[Y], Y) => J): J =
-    write(filter.schema, argument.asInstanceOf[X])
+    write(filter.argument, argument.asInstanceOf[X])
 
   /** A row a lookup answers with: its key and its state. */
   type Row[K, S] = (key: K, state: S)
 
-  /** The arguments of a lookup of the filters `P`: the one filter's argument, or a tuple of every filter's. */
-  type Arguments[P] = P match
-    case h *: t       => Tuple.Map[h *: t, Argument]
-    case Filter[?, a] => a
-
-  /** The argument of the filter `F`. */
-  type Argument[F] = F match
-    case Filter[?, a] => a
-
-  /** A filter of a lookup over the state `S`, taking an argument of type `A`, made of one lookup kind. Its `path` into
-    * the state is a derived column, named after the path, which the store writes with every row: the value `read` finds
-    * there, written through `schema`, or none, which no argument matches.
+  /** The arguments of a lookup of the parts `P`: `Unit` without a filter, the one filter's argument, or a tuple of
+    * every filter's, in the order of the parts.
     */
-  sealed trait Filter[S, A]:
+  type Arguments[P] = Collapsed[Taken[Several.Tupled[P]]]
+
+  /** The argument of each filter among the parts `T`. */
+  type Taken[T <: Tuple] <: Tuple = T match
+    case EmptyTuple        => EmptyTuple
+    case Filter[?, a] *: t => a *: Taken[t]
+    case Ordering[?] *: t  => Taken[t]
+
+  /** `T` as one argument: `Unit` if it is empty, its one element, or `T` itself. */
+  type Collapsed[T <: Tuple] = T match
+    case EmptyTuple      => Unit
+    case a *: EmptyTuple => a
+    case _               => T
+
+  /** How many orderings there are among the parts `T`. */
+  type Orderings[T <: Tuple] <: Int = T match
+    case EmptyTuple        => 0
+    case Ordering[?] *: t  => Succ[Orderings[t]]
+    case Filter[?, ?] *: t => Orderings[t]
+
+  /** What a scenario expects a lookup answered by `Q` to find: the states of every page, in order, for a paged one. */
+  type Expected[Q[_], X] = Q[X] match
+    case Paged[x] => List[x]
+    case _        => Q[X]
+
+  /** A part of a lookup over the state `S`, made of one lookup kind. Its `path` into the state is a derived column,
+    * named after the path, which the store writes with every row: the value `column` finds there, or none, which no
+    * argument matches and which sorts last.
+    */
+  sealed trait Part[S]:
     def kind: Kind
     def path: List[String]
-    def schema: Json[A]
-    private[grimm] def read: S => Option[A]
+    private[grimm] def column: Column[S, ?]
+
+  /** A part that rows must match, taking an argument of type `A`, written through `argument`. */
+  sealed trait Filter[S, A] extends Part[S]:
+    def argument: Json[A]
+
+  /** A part that orders rows by the value at its path, taking no argument. */
+  sealed trait Ordering[S] extends Part[S]
+
+  /** What a part writes beside every row: the value `read` finds in the state, written through `schema`, if any. */
+  final class Column[S, C] private[grimm] (val schema: Json[C], private[grimm] val read: S => Option[C])
+
+  object Column:
+    /** The column of the value at `path`, written through `schema`. */
+    private[grimm] def at[S, A](path: Path[S, A], schema: Json[A]): Column[S, A] =
+      Column(schema, state => Some(path.read(state)))
+
+    /** The column of the value at `path`, written through `schema`, which none is wherever the path is absent. */
+    private[grimm] def through[S, A](path: Path[S, Option[A]], schema: Json[A]): Column[S, A] =
+      Column(schema, path.read)
 
   /** A lookup kind, from the closed set Grimm ships with the same behaviour in every store. */
   enum Kind:
     /** A row matches if its value at the path equals the argument. */
     case Equal
 
-  /** How a lookup answers: with at most one row, or with every row that matches. */
+    /** A row matches if its value at the path lies within the argument's [[Bounds]]. */
+    case Range
+
+    /** A row matches if its collection at the path holds an element equal to the argument. */
+    case Contains
+
+    /** Rows come in the ascending order of their values at the path. */
+    case Ascending
+
+    /** Rows come in the descending order of their values at the path. */
+    case Descending
+
+  /** How a lookup answers: with at most one row, with every row that matches, or with them one page at a time. */
   enum Answer[Q[_]]:
     /** At most one row. Two rows that match are a defect: what the declaration says is unique isn't. */
     case Single extends Answer[Option]
 
-    /** Every row that matches, in the order of their keys. */
+    /** Every row that matches, in order. */
     case Every extends Answer[List]
 
-    /** The rows of an answer, in order. */
-    def toList[X](answer: Q[X]): List[X] = this match
-      case Single => answer.toList
-      case Every  => answer
+    /** The rows that match, in order, one [[Page]] at a time. */
+    case Pages extends Answer[Paged]
 
-    /** The answer of `rows`, which are at most one for a `Single` answer. */
-    def of[X](rows: List[X]): Q[X] = this match
-      case Single => rows.headOption
-      case Every  => rows
+    /** The states a scenario expects, in order. */
+    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+    def expected[X](states: Expected[Q, X]): List[X] = this match
+      case Single => states.asInstanceOf[Option[X]].toList
+      case Every  => states.asInstanceOf[List[X]]
+      case Pages  => states.asInstanceOf[List[X]]
+
+// The lookup kinds, a closed set Grimm ships with the same behaviour in every store (ADR 0011). Each part names the
+// schema of the value at its path (ADR 0019). A value inside an absent `Option` matches no argument and sorts last.
 
 /** The equality filter: a row matches if the value at `path` in its state equals the argument, written through
-  * `schema`. A value inside an absent `Option` matches no argument.
+  * `argument`.
   */
-final class Equal[S, A] private (
-    val path: List[String],
-    val schema: Json[A],
-    private[grimm] val read: S => Option[A]
-) extends Lookup.Filter[S, A]:
+final class Equal[S, A] private (val path: List[String], private[grimm] val column: Lookup.Column[S, A])
+    extends Lookup.Filter[S, A]:
   override def kind: Lookup.Kind = Lookup.Kind.Equal
+  override def argument: Json[A] = column.schema
 
 object Equal:
   /** Rows whose value at `path` equals the argument, written through `schema`. */
   def apply[S, A](path: Path[S, A], schema: Json[A]): Equal[S, A] =
-    new Equal(path.names, schema, state => Some(path.read(state)))
+    new Equal(path.names, Lookup.Column.at(path, schema))
 
   /** Rows whose value at `path`, which may be absent, is present and equals the argument, written through `schema`. */
   @targetName("optional")
-  def apply[S, A](path: Path[S, Option[A]], schema: Json[A]): Equal[S, A] = new Equal(path.names, schema, path.read)
+  def apply[S, A](path: Path[S, Option[A]], schema: Json[A]): Equal[S, A] =
+    new Equal(path.names, Lookup.Column.through(path, schema))
+
+/** The range filter: a row matches if the value at `path` in its state lies within the argument's [[Bounds]]. Values
+  * compare as their schema writes them: text code point by code point, numbers by value, `false` before `true`. A store
+  * refuses a range over a value written as anything else.
+  */
+final class Range[S, A] private (val path: List[String], private[grimm] val column: Lookup.Column[S, A])
+    extends Lookup.Filter[S, Bounds[A]]:
+  override def kind: Lookup.Kind = Lookup.Kind.Range
+  override val argument: Json[Bounds[A]] = Bounds.schema(column.schema)
+
+object Range:
+  /** Rows whose value at `path`, written through `schema`, lies within the argument's bounds. */
+  def apply[S, A](path: Path[S, A], schema: Json[A]): Range[S, A] =
+    new Range(path.names, Lookup.Column.at(path, schema))
+
+  /** Rows whose value at `path`, which may be absent, is present and lies within the argument's bounds. */
+  @targetName("optional")
+  def apply[S, A](path: Path[S, Option[A]], schema: Json[A]): Range[S, A] =
+    new Range(path.names, Lookup.Column.through(path, schema))
+
+/** The membership filter: a row matches if the collection at `path` in its state holds an element equal to the
+  * argument, both written through the element's schema.
+  */
+final class Contains[S, A] private (
+    val path: List[String],
+    override val argument: Json[A],
+    private[grimm] val column: Lookup.Column[S, List[A]]
+) extends Lookup.Filter[S, A]:
+  override def kind: Lookup.Kind = Lookup.Kind.Contains
+
+object Contains:
+  /** Rows whose collection at `path` holds the argument, an element written through `schema`. */
+  def apply[S, C, A](path: Path[S, C], schema: Json[A])(using elements: C <:< Iterable[A]): Contains[S, A] =
+    new Contains(
+      path.names,
+      schema,
+      Lookup.Column(collection.list(schema), state => Some(elements(path.read(state)).toList))
+    )
+
+  /** Rows whose collection at `path`, which may be absent, is present and holds the argument. */
+  @targetName("optional")
+  def apply[S, C, A](path: Path[S, Option[C]], schema: Json[A])(using elements: C <:< Iterable[A]): Contains[S, A] =
+    new Contains(path.names, schema, Lookup.Column(collection.list(schema), path.read(_).map(elements(_).toList)))
+
+/** The ascending ordering: rows come in the ascending order of the value at `path` in their state, those without one
+  * last, and rows with equal values in the ascending order of their keys. Values compare as for [[Range]].
+  */
+final class Ascending[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, ?])
+    extends Lookup.Ordering[S]:
+  override def kind: Lookup.Kind = Lookup.Kind.Ascending
+
+object Ascending:
+  /** Rows in the ascending order of their value at `path`, written through `schema`. */
+  def apply[S, A](path: Path[S, A], schema: Json[A]): Ascending[S] =
+    new Ascending(path.names, Lookup.Column.at(path, schema))
+
+  /** Rows in the ascending order of their value at `path`, those whose value is absent last. */
+  @targetName("optional")
+  def apply[S, A](path: Path[S, Option[A]], schema: Json[A]): Ascending[S] =
+    new Ascending(path.names, Lookup.Column.through(path, schema))
+
+/** The descending ordering: rows come in the descending order of the value at `path` in their state, those without one
+  * last, and rows with equal values in the descending order of their keys. Values compare as for [[Range]].
+  */
+final class Descending[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, ?])
+    extends Lookup.Ordering[S]:
+  override def kind: Lookup.Kind = Lookup.Kind.Descending
+
+object Descending:
+  /** Rows in the descending order of their value at `path`, written through `schema`. */
+  def apply[S, A](path: Path[S, A], schema: Json[A]): Descending[S] =
+    new Descending(path.names, Lookup.Column.at(path, schema))
+
+  /** Rows in the descending order of their value at `path`, those whose value is absent last. */
+  @targetName("optional")
+  def apply[S, A](path: Path[S, Option[A]], schema: Json[A]): Descending[S] =
+    new Descending(path.names, Lookup.Column.through(path, schema))

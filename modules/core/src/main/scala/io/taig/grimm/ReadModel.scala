@@ -37,7 +37,8 @@ final class ReadModel[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple] p
     lookups.find(_.name == name).getOrElse(throw new NoSuchElementException(s"${this.name} has no lookup $name"))
 
   /** Declares the lookup `name`, unique among this read model's lookups and none of its other members:
-    * `.lookup("bySlug")(s => Equal(s.slug, Slug.schema)).single`.
+    * `.lookup("bySlug")(s => Equal(s.slug, Slug.schema)).single`, or `.lookup("byTitle")(s => (Equal(s.published,
+    * boolean), Ascending(s.title, string))).paged`.
     */
   inline def lookup[LN <: String & Singleton](name: LN): ReadModel.Declaring[N, S, K, D, M, L, LN] =
     inline if constValue[Tuple.Contains[NamedTuple.Names[L], LN]] then
@@ -83,7 +84,7 @@ object ReadModel:
       "asInstanceOf"
   )
 
-  /** A lookup named `LN` of `readModel`, before its filters. */
+  /** A lookup named `LN` of `readModel`, before its parts. */
   final class Declaring[
       N <: String,
       S,
@@ -96,31 +97,49 @@ object ReadModel:
       readModel: ReadModel[N, S, K, D, M, L],
       name: LN
   ):
-    /** Its filters, from the state's root: one filter or a tuple of them, all of which must hold. */
-    def apply[P](filters: Path[S, S] => P)(using
-        several: Several[P, Lookup.Filter[S, ?]]
+    /** Its parts, from the state's root: one filter or ordering, or a tuple of them. Every filter must hold, and at
+      * most one part orders the rows.
+      */
+    inline def apply[P](parts: Path[S, S] => P)(using
+        several: Several[P, Lookup.Part[S]]
     ): Filtered[N, S, K, D, M, L, LN, Lookup.Arguments[P]] =
-      Filtered(readModel, name, several.toList(filters(Path.root[S])))
+      inline if constValue[Lookup.Orderings[Several.Tupled[P]]] > 1 then
+        error("The lookup " + constValue[LN] + " orders its rows more than once")
+      else Filtered(readModel, name, several.toList(parts(Path.root[S])))
 
-  /** A lookup named `LN` of `readModel` with its filters, taking the arguments `A`, before its answer. */
-  final class Filtered[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple, LN <: String, A] private[ReadModel] (
+  /** A lookup named `LN` of `readModel` with its parts, taking the arguments `A`, before its answer. */
+  final class Filtered[
+      N <: String,
+      S,
+      K,
+      D <: Delivery,
+      M,
+      L <: AnyNamedTuple,
+      LN <: String,
+      A
+  ] @publicInBinary private[ReadModel] (
       readModel: ReadModel[N, S, K, D, M, L],
       name: LN,
-      filters: List[Lookup.Filter[S, ?]]
+      parts: List[Lookup.Part[S]]
   ):
     /** Answered by the one row that matches, if any. */
     def single: ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, Option]]] = answer(Lookup.Answer.Single)
 
-    /** Answered by every row that matches, in the order of their keys. */
+    /** Answered by every row that matches, in order. */
     def list: ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, List]]] = answer(Lookup.Answer.Every)
 
+    /** Answered by the rows that match, in order, one page at a time. */
+    def paged: ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, Paged]]] = answer(Lookup.Answer.Pages)
+
     private def answer[Q[_]](answer: Lookup.Answer[Q]): ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, Q]]] =
+      val filters = parts.collect { case filter: Lookup.Filter[S, ?] => filter }
+      val ordering = parts.collectFirst { case ordering: Lookup.Ordering[S] => ordering }
       ReadModel(
         readModel.projection,
         readModel.schema,
         readModel.version,
         readModel.delivery,
-        readModel.lookups :+ Lookup(name, readModel, filters, answer)
+        readModel.lookups :+ Lookup(name, readModel, filters, ordering, answer)
       )
 
   /** The lookups `L` and one more, `X` named `LN`. */

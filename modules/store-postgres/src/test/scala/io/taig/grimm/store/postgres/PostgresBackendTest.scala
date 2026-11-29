@@ -128,7 +128,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         old <- exists(config, "mentions_v1")
       yield assertTrue(first.contains(Json.fromInt(1)), second.contains(Json.fromInt(10)), !old)
     ,
-    test("the view of a read model shows the columns its lookups derive, named after their paths"):
+    test("the view of a read model shows the columns its lookups derive, named after their paths, of their scalars"):
       import io.taig.grimm.scenario.Visitors
       for
         config <- TestPostgres.fresh
@@ -141,18 +141,18 @@ object PostgresBackendTest extends ZIOSpecDefault:
             _.use(
               _.execute(
                 sql"SELECT member, last_shelf, loans FROM #${config.schema}.visiting ORDER BY member"
-                  .query(skunk.codec.all.text *: jsonb.opt *: jsonb.opt)
+                  .query(skunk.codec.all.text *: skunk.codec.all.text.opt *: skunk.codec.all.numeric.opt)
               )
             )
           )
       yield assertTrue(
         shelves == List(
-          ("ada", Some(Json.fromString("front")), Some(Json.fromInt(0))),
-          ("bob", None, Some(Json.fromInt(1)))
+          ("ada", Some("front"), Some(BigDecimal(0))),
+          ("bob", None, Some(BigDecimal(1)))
         )
       )
     ,
-    test("each lookup has one B-tree index over its columns in the order of its filters, then the key"):
+    test("each lookup has an index per method: a B-tree over its columns and then the key, in its direction, or a GIN"):
       import io.taig.grimm.scenario.Visitors
       for
         config <- TestPostgres.fresh
@@ -163,18 +163,22 @@ object PostgresBackendTest extends ZIOSpecDefault:
             _.use(
               _.execute(
                 sql"""SELECT indexname::text, indexdef FROM pg_indexes
-                      WHERE schemaname = ${skunk.codec.all.text} AND tablename = 'visiting_v1' AND indexname <> 'visiting_v1_pkey'
+                      WHERE schemaname = ${skunk.codec.all.text} AND tablename IN ('visiting_v1', 'donors_v1')
+                      AND indexname NOT IN ('visiting_v1_pkey', 'donors_v1_pkey')
                       ORDER BY indexname""".query(skunk.codec.all.text *: skunk.codec.all.text)
               )(config.schema)
             )
           )
       yield assertTrue(
-        indexes.map(_._1) ==
-          List("visiting_v1_lookup_by_loans", "visiting_v1_lookup_last_at", "visiting_v1_lookup_only_at"),
-        indexes.map(_._2.replaceAll(".* USING ", "")) == List(
-          "btree (loans, member COLLATE \"C\")",
-          "btree (last_shelf, member COLLATE \"C\")",
-          "btree (last_shelf, loans, member COLLATE \"C\")"
+        indexes.map((name, definition) => name -> definition.replaceAll(".* USING ", "")) == List(
+          "donors_v1_lookup_donated_by_gin" -> "gin (members)",
+          "visiting_v1_lookup_by_loans" -> "btree (loans, member COLLATE \"C\")",
+          "visiting_v1_lookup_by_shelf" -> "btree (last_shelf, member COLLATE \"C\")",
+          "visiting_v1_lookup_by_shelf_descending" -> "btree (last_shelf DESC NULLS LAST, member COLLATE \"C\" DESC)",
+          "visiting_v1_lookup_last_at" -> "btree (last_shelf, member COLLATE \"C\")",
+          "visiting_v1_lookup_loans_within" -> "btree (loans, member COLLATE \"C\")",
+          "visiting_v1_lookup_most_loans" -> "btree (loans DESC NULLS LAST, member COLLATE \"C\" DESC)",
+          "visiting_v1_lookup_only_at" -> "btree (last_shelf, loans, member COLLATE \"C\")"
         )
       )
     ,

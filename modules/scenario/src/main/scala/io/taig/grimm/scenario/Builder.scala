@@ -208,9 +208,10 @@ object ReadScenario:
     def thenFetched(state: S)(using unit: Unit =:= K): Scenario.Read = thenFetched(unit(()), state)
 
     /** `lookup` of this read model finds the rows that hold `states` with `arguments`: the one state of the row a
-      * `single` lookup finds, if any, or the states of every row a `list` finds, in any order.
+      * `single` lookup finds, if any, the states of every row a `list` finds, or of every page a `paged` one finds, one
+      * after the other. They are in the lookup's order if it orders its rows, and in any order if it doesn't.
       */
-    def thenFound[A, Q[_]](lookup: Lookup[N, K, S, A, Q])(arguments: A, states: Q[S]): Scenario.Read =
+    def thenFound[A, Q[_]](lookup: Lookup[N, K, S, A, Q])(arguments: A, states: Lookup.Expected[Q, S]): Scenario.Read =
       Scenario.Read(
         readModel.name,
         title,
@@ -218,6 +219,6 @@ object ReadScenario:
         Outcome.Found(
           lookup.name,
           Encode.arguments(lookup, arguments),
-          lookup.answer.toList(states).map(Encode(readModel.schema, _))
+          lookup.answer.expected(states).map(Encode(readModel.schema, _))
         )
       )

@@ -1,5 +1,7 @@
 # A lookup filter names the schema of its argument
 
+Amended by ADR 0020: a column of a scalar has that scalar's SQL type rather than `jsonb`, and a list answers in its ordering's order before its keys'.
+
 Implements lookups (#65) for the closed set of ADR 0011, amending the spec's `.lookup("bySlug")(Equal(_.slug))` (#54) to `.lookup("bySlug")(s => Equal(s.slug, Slug.schema))`.
 
 A lookup's filters compare the value at a path into the state with an argument, and both cross the backend as JSON: the store writes each derived column with the row, and sends the arguments as one JSON array. So each filter needs the schema of the value at its path, and declares it. We chose this over deriving that schema from the state's, because an otter record converts to a case class through functions, so its fields can't be matched to the Scala field names a path selects. We also rejected reading the column out of the state's JSON by the path's names, which silently finds nothing wherever a JSON name differs from the Scala one, and a structural encoding without a schema, which would write values differently from everything else Grimm stores.

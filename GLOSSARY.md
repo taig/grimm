@@ -138,7 +138,7 @@ _Avoid_: Lifecycle, mode, consistency level
 
 **Checkpoint**:
 The sequence position up to which a read model, or any other consumer of the event store, has processed it.
-_Avoid_: Offset, cursor, bookmark, subscription position
+_Avoid_: Offset, cursor (where a page ended), bookmark, subscription position
 
 **Runner**:
 A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock.
@@ -161,12 +161,16 @@ A declared external system that an automation calls, given by the shape of its r
 _Avoid_: Algebra, adapter, integration, external service
 
 **Lookup**:
-A named read of a read model, declared with it: filters that must all hold, at most one ordering, and whether it answers with one row, every row or pages of rows. Each filter reads a path into the state, which the store keeps beside every row as a derived column. Two rows found by a lookup that answers with one row are a defect.
+A named read of a read model, declared with it: its parts, filters that must all hold and at most one ordering, and whether it answers with one row, every row or pages of rows. Each part reads a path into the state, which the store keeps beside every row as a derived column. Rows come in the order of the ordering's value, rows without one last, then of their keys in the same direction, or in the order of their keys without an ordering. Two rows found by a lookup that answers with one row are a defect.
 _Avoid_: Query (that selects events), finder, search
 
 **Lookup Kind**:
-A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store.
+A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store. A range or an ordering compares scalars only: text code point by code point, numbers by value, booleans.
 _Avoid_: Operator, index type, query type
+
+**Cursor**:
+Where a page of a paged lookup ended: the ordering's value and the key of the page's last row, which the next page starts past. Opaque to the application, which hands it out as text and reads it back.
+_Avoid_: Page token, offset, checkpoint
 
 ### Operation
 

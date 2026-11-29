@@ -5,7 +5,10 @@ import cats.effect.MonadCancelThrow
 import cats.effect.Resource
 import cats.syntax.all.*
 import io.taig.grimm.Command
+import io.taig.grimm.Cursor
 import io.taig.grimm.EventModel
+import io.taig.grimm.Lookup
+import io.taig.grimm.Page
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Rejected
 import io.taig.grimm.store.Conflict
@@ -37,35 +40,47 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](model: X, acqui
           Resolve.read(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), read(_, scenario))
 
   /** Seeds the history, then fetches the row the scenario names, or runs its lookup, which an inline read model answers
-    * by then.
+    * by then. A paged lookup is read page by page, a row at a time, so every cursor is followed. Its rows are compared
+    * in order if the lookup orders them, and as a set if it doesn't.
     */
   private def read[S](readModel: ReadModel[?, S, ?, ?, ?, ?], scenario: Scenario.Read): F[Result] =
-    def observe(answer: Store[F, X] => F[Outcome.Read]): F[Result] =
+    /** Runs `answer` after the history and compares it with the expected outcome, both as `normal` leaves them. */
+    def observe[O <: Outcome.Read](answer: Store[F, X] => F[O], normal: Outcome.Read => Outcome.Read): F[Result] =
       acquire
         .use(store => store.seed(history(scenario.history)).flatMap(_.traverse(_ => answer(store))))
         .map:
-          case Left(reason)                 => Result.Invalid(reason)
-          case Right(actual: Outcome.Found) =>
-            scenario.expected match
-              case expected: Outcome.Found => compare(expected.unordered, Right(actual.unordered))
-              case expected                => compare(expected, Right(actual))
-          case Right(actual) => compare(scenario.expected, Right(actual))
+          case Left(reason)  => Result.Invalid(reason)
+          case Right(actual) => compare(normal(scenario.expected), Right(normal(actual)))
 
     scenario.expected match
       case Outcome.Fetched(key, _) =>
-        observe(store =>
+        val fetched = (store: Store[F, X]) =>
           store.fetch(readModel, key).map(state => Outcome.Fetched(key, Encode(readModel.schema, state)))
-        )
+        observe(fetched, identity)
       case Outcome.Found(name, arguments, _) =>
         Resolve
           .lookup(readModel, name, arguments)
           .fold(
             reason => F.pure(Result.Invalid(reason)),
             lookup =>
-              observe: store =>
+              def found(states: List[S]): Outcome.Found =
+                Outcome.Found(name, arguments, states.map(Encode(readModel.schema, _)))
+              def pages(store: Store[F, X], after: Option[Cursor]): F[List[S]] =
                 store
-                  .rows(lookup, arguments)
-                  .map(rows => Outcome.Found(name, arguments, rows.map(row => Encode(readModel.schema, row.state))))
+                  .page(lookup, arguments, Page(size = 1, after))
+                  .flatMap: page =>
+                    val states = page.rows.map(_.state)
+                    page.next.fold(F.pure(states))(next => pages(store, Some(next)).map(states ++ _))
+              val answer =
+                if lookup.answer == Lookup.Answer.Pages then
+                  (store: Store[F, X]) => pages(store, after = None).map(found)
+                else (store: Store[F, X]) => store.rows(lookup, arguments).map(rows => found(rows.map(_.state)))
+              val normal: Outcome.Read => Outcome.Read =
+                if lookup.ordering.isDefined then identity
+                else
+                  case found: Outcome.Found => found.unordered
+                  case outcome              => outcome
+              observe(answer, normal)
           )
 
   /** The events of a scenario's history, stored as the scenario holds them, at their versions, so that the store reads

@@ -585,6 +585,47 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(single.isEmpty, unknown.nonEmpty)
     ,
+    test("a range lookup takes the bounds of the field's type, and a membership lookup one of its elements"):
+      val typed = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        val Shelved = projection("Shelved", by = Shelf)(Set.empty[MemberId]).on(borrowed)((members, event) => members + event.data.member)
+        val Visited = readModel(Visiting, visits, version = 1, Inline)
+          .lookup("loansWithin")(s => Range(s.loans, int)).list
+          .lookup("shelvedWithin")(s => Range(s.last.present.shelf, shelfId)).list
+        val Members = readModel(Shelved, memberIds, version = 1, Inline)
+          .lookup("holding")(s => Contains(s, memberId)).list
+        val within: Lookup["Visiting", MemberId, Visits, Bounds[Int], List] = Visited.loansWithin
+        val shelved: Lookup["Visiting", MemberId, Visits, Bounds[ShelfId], List] = Visited.shelvedWithin
+        val holding: Lookup["Shelved", ShelfId, Set[MemberId], MemberId, List] = Members.holding
+      """)
+      val element = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        val Shelved = projection("Shelved", by = Shelf)(Set.empty[MemberId]).on(borrowed)((members, event) => members + event.data.member)
+        readModel(Shelved, memberIds, version = 1, Inline).lookup("holding")(s => Contains(s, shelfId)).list
+      """)
+      assertTrue(typed.isEmpty, element.nonEmpty)
+    ,
+    test("an ordering takes no argument, and a lookup has at most one"):
+      val ordered = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        val Visited = readModel(Visiting, visits, version = 1, Inline)
+          .lookup("mostLoans")(s => Descending(s.loans, int)).paged
+          .lookup("atByLoans")(s => (Equal(s.last.present.shelf, shelfId), Ascending(s.loans, int))).list
+          .lookup("byShelf")(s => (Ascending(s.last.present.shelf, shelfId), Range(s.loans, int))).paged
+        val most: Lookup["Visiting", MemberId, Visits, Unit, Paged] = Visited.mostLoans
+        val at: Lookup["Visiting", MemberId, Visits, ShelfId, List] = Visited.atByLoans
+        val shelf: Lookup["Visiting", MemberId, Visits, Bounds[Int], Paged] = Visited.byShelf
+      """)
+      val twice = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        readModel(Visiting, visits, version = 1, Inline)
+          .lookup("twice")(s => (Ascending(s.loans, int), Descending(s.last.present.shelf, shelfId))).list
+      """)
+      assertTrue(ordered.isEmpty, messages(twice) == "The lookup twice orders its rows more than once")
+    ,
     test("no two lookups of a read model share a name, nor take one of its members"):
       val distinct = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}

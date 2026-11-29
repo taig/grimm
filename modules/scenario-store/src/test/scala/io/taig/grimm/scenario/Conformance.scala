@@ -5,13 +5,22 @@ import cats.data.NonEmptySet
 import cats.effect.Resource
 import io.circe.Json
 import io.taig.grimm.Accept
+import io.taig.grimm.Ascending
+import io.taig.grimm.Bound
+import io.taig.grimm.Bounds
+import io.taig.grimm.Contains
+import io.taig.grimm.Cursor
+import io.taig.grimm.Descending
 import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
 import io.taig.grimm.Inline
 import io.taig.grimm.Lockers
+import io.taig.grimm.Page
+import io.taig.grimm.Paged
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
+import io.taig.grimm.Range
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Staff
 import io.taig.grimm.Tag
@@ -365,13 +374,103 @@ object Conformance:
           returned <- store.execute(giveBack)(Returned(BookId("1"), back, Some(ada)), author)
           atBack <- store.lookup(Visited.lastAt)(back)
         yield assertTrue(returned.isRight, atBack.map(_.key) == List(ada)),
-      test("a read model whose columns can't be named apart, or not in 63 bytes, refuses to start"):
+      on("a range lookup answers the rows whose value lies within the bounds, each bound inclusive or exclusive"):
+        store =>
+          for
+            _ <- store
+              .seed(author)(lend(ada), lend(ada), lend(bob), lend(dora), lend(dora), lend(dora), visit(cleo, back))
+            halfOpen <- store.lookup(Visited.loansWithin)(Bounds.between(1, 3))
+            halfClosed <- store.lookup(Visited.loansWithin)(Bounds(Some(Bound.exclusive(1)), Some(Bound.inclusive(3))))
+            unbounded <- store.lookup(Visited.loansWithin)(Bounds())
+            none <- store.lookup(Visited.loansWithin)(Bounds.atMost(0))
+          yield assertTrue(
+            halfOpen.map(_.key) == List(ada, bob),
+            halfClosed.map(_.key) == List(ada, dora),
+            unbounded.map(_.key) == List(ada, bob, cleo, dora),
+            none.map(_.key) == List(cleo)
+          )
+      ,
+      on("a membership lookup answers the rows whose collection holds the argument"): store =>
+        for
+          _ <- store.seed(author)(
+            give(front, ada, bob),
+            give(back, bob),
+            give(attic, cleo)
+          )
+          byBob <- store.lookup(Donations.donatedBy)(bob)
+          byDora <- store.lookup(Donations.donatedBy)(dora)
+        yield assertTrue(byBob.map(_.key) == List(back, front), byDora.isEmpty),
+      on("an ordered lookup answers in the order of the value, ties in the order of the keys, both in its direction"):
+        store =>
+          for
+            _ <- store.seed(author)(lend(ada), lend(ada), lend(bob), lend(eve), lend(dora), lend(dora), lend(dora))
+            most <- store.lookup(Visited.mostLoans)((), Page(size = 10))
+          yield assertTrue(most.rows.map(_.key) == List(dora, ada, eve, bob), most.next.isEmpty)
+      ,
+      on("rows without a value to order by come last in either direction, in the order of their keys"): store =>
+        for
+          _ <- store.seed(author)(lend(ada), visit(bob, front), visit(cleo, back), lend(dora), lend(eve))
+          ascending <- store.lookup(Visited.byShelf)(())
+          descending <- store.lookup(Visited.byShelfDescending)(())
+        yield assertTrue(
+          ascending.map(_.key) == List(cleo, bob, ada, dora, eve),
+          descending.map(_.key) == List(bob, cleo, eve, dora, ada)
+        ),
+      on("a paged lookup answers one page at a time, each past the cursor of the one before, printed and parsed back"):
+        store =>
+          for
+            _ <- store.seed(author)(lend(ada), lend(ada), lend(bob), lend(eve), lend(dora), lend(dora), lend(dora))
+            _ <- store.seed(author)(visit(cleo, back))
+            first <- store.lookup(Visited.mostLoans)((), Page(size = 2))
+            printed = first.next.map(_.print)
+            second <- store.lookup(Visited.mostLoans)((), Page(size = 2, printed.flatMap(Cursor.parse)))
+            third <- store.lookup(Visited.mostLoans)((), Page(size = 2, second.next))
+          yield assertTrue(
+            first.rows.map(_.key) == List(dora, ada),
+            second.rows.map(_.key) == List(eve, bob),
+            third.rows.map(_.key) == List(cleo),
+            third.next.isEmpty
+          )
+      ,
+      on("a lookup of a global read model answers its one row, a page at a time"): store =>
+        for
+          _ <- store.seed(author)(lend(ada), lend(bob))
+          lent <- store.lookup(Tally.lent)(Bounds.atLeast(2), Page(size = 1))
+          none <- store.lookup(Tally.lent)(Bounds.atLeast(3), Page(size = 1))
+        yield assertTrue(lent == Paged(List((key = (), state = Visits(2, None))), next = None), none.rows.isEmpty),
+      on("a cursor that doesn't point into the lookup it is given to is a defect"): store =>
+        for
+          _ <- store.seed(author)(lend(ada), lend(ada), lend(bob))
+          first <- store.lookup(Visited.mostLoans)((), Page(size = 1))
+          cursor = first.next
+          global <- store.lookup(Tally.lent)(Bounds(), Page(size = 1, cursor)).exit
+          keyless <- store.lookup(Visited.mostLoans)((), Page(size = 1, Cursor.parse(""))).exit
+          followed <- store.lookup(Visited.mostLoans)((), Page(size = 1, cursor))
+        yield assertTrue(
+          global == Exit.fail(Defect.ForeignCursor(ReadModel.Id("Tally", 1), "lent")),
+          keyless == Exit.fail(Defect.ForeignCursor(ReadModel.Id("Visiting", 1), "mostLoans")),
+          followed.rows.map(_.key) == List(bob)
+        ),
+      on("a page of fewer than one row is a defect"): store =>
+        store
+          .lookup(Visited.mostLoans)((), Page(size = 0))
+          .exit
+          .map: failed =>
+            assertTrue(failed == Exit.fail(Defect.Unpageable(0))),
+      test("a read model that ranges over or orders by a value that isn't a scalar refuses to start"):
+        database.flatMap: factory =>
+          Store[Task](Visitors.unorderable, factory).use_.exit.map: refused =>
+            assertTrue(refused == Exit.fail(Defect.Unorderable(ReadModel.Id("Visiting", 1), "byPlace", List("last"))))
+      ,
+      test("a read model whose columns can't be named apart, not in 63 bytes, or not at all, refuses to start"):
         database.flatMap: factory =>
           for
             shared <- Store[Task](Visitors.Unnameable.shared, factory).use_.exit
             long <- Store[Task](Visitors.Unnameable.long, factory).use_.exit
+            root <- Store[Task](Visitors.Unnameable.root, factory).use_.exit
           yield assertTrue(
             shared == Exit.fail(Defect.Unnameable(ReadModel.Id("Places", 1), "shelf")),
+            root == Exit.fail(Defect.Unnameable(ReadModel.Id("Loans", 1), "")),
             long == Exit.fail(
               Defect.Unnameable(ReadModel.Id("Visiting", 1), "visiting_v1_lookup_" + "by_loans" * 6)
             )
@@ -485,6 +584,7 @@ object Visitors:
   val bob: MemberId = MemberId("bob")
   val cleo: MemberId = MemberId("cleo")
   val dora: MemberId = MemberId("dora")
+  val eve: MemberId = MemberId("eve")
 
   val Visited = readModel(Visiting, visits, version = 1, Inline)
     .lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId))
@@ -493,6 +593,38 @@ object Visitors:
     .list
     .lookup("onlyAt")(s => (Equal(s.last.present.shelf, shelfId), Equal(s.loans, int)))
     .single
+    .lookup("loansWithin")(s => Range(s.loans, int))
+    .list
+    .lookup("mostLoans")(s => Descending(s.loans, int))
+    .paged
+    .lookup("byShelf")(s => Ascending(s.last.present.shelf, shelfId))
+    .list
+    .lookup("byShelfDescending")(s => Descending(s.last.present.shelf, shelfId))
+    .list
+
+  /** Every member who ever donated a book to a shelf. */
+  final case class Donors(members: Set[MemberId])
+
+  val donors: io.taig.otter.Json.Record[Donors] = field("members", memberIds).toRecord.to[Donors]
+
+  val Donating = projection("Donors", by = Shelf)(Donors(Set.empty))
+    .on(donated)((donors, event) => Donors(donors.members ++ event.data.donors))
+
+  val Donations = readModel(Donating, donors, version = 1, Inline)
+    .lookup("donatedBy")(s => Contains(s.members, memberId))
+    .list
+
+  /** How many books were ever borrowed, from any shelf. */
+  val Tallying =
+    projection("Tally", global)(Visits(0, None)).on(borrowed)((tally, _) => tally.copy(loans = tally.loans + 1))
+
+  val Tally = readModel(Tallying, visits, version = 1, Inline)
+    .lookup("lent")(s => Range(s.loans, int))
+    .paged
+
+  /** `members` donate a book to `shelf` together. */
+  def give(shelf: ShelfId, members: MemberId*) =
+    donated(Donated(BookId("1"), shelf, members.toSet, rare = false))
 
   /** `member` borrows a book, which leaves where they last brought one back as it was. */
   def lend(member: MemberId) = borrowed(Borrowed(member, BookId("1"), Location(front)))
@@ -500,10 +632,16 @@ object Visitors:
   /** `member` borrows a book and brings it back to `shelf`. */
   def visit(member: MemberId, shelf: ShelfId) = returned(Returned(BookId("1"), shelf, Some(member)))
 
-  val model = EventModel("Visitors")(events, constraints = EmptyTuple, commands = giveBack, readModels = Visited)
+  val model =
+    EventModel("Visitors")(
+      events,
+      constraints = EmptyTuple,
+      commands = giveBack,
+      readModels = (Visited, Donations, Tally)
+    )
 
-  /** Read models a store refuses: a filtered path named like the key, a lookup with a long name, and two filters that
-    * read one path through different schemas.
+  /** Read models a store refuses: a filtered path named like the key, a lookup with a long name, a lookup of the whole
+    * state, and two filters that read one path through different schemas.
     */
   object Unnameable:
     val Places = projection("Places", by = Shelf)(Location(ShelfId("")))
@@ -525,6 +663,14 @@ object Visitors:
         .list
     )
 
+    /** A lookup of the whole state, whose column has no name. */
+    val root = EventModel("Loans")(
+      events,
+      constraints = EmptyTuple,
+      commands = giveBack,
+      readModels = readModel(Loans, int, version = 1, Inline).lookup("having")(s => Equal(s, int)).list
+    )
+
     /** A location written under another key than `location` writes it. */
     val place: io.taig.otter.Json.Record[Location] = field("place", shelfId).toRecord.to[Location]
 
@@ -538,6 +684,15 @@ object Visitors:
         .lookup("lastPlace")(s => Equal(s.last, place))
         .list
     )
+
+  /** The visitors ordered by where they last brought a book back, which is a record. */
+  val unorderable = EventModel("Visitors")(
+    events,
+    constraints = EmptyTuple,
+    commands = giveBack,
+    readModels =
+      readModel(Visiting, visits, version = 1, Inline).lookup("byPlace")(s => Ascending(s.last, location)).list
+  )
 
   /** The model with the visitors' lookups changed, at the same version. */
   val relooked = EventModel("Visitors")(

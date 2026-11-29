@@ -52,7 +52,7 @@ private object Resolve:
       )
       _ <- lookup.filters
         .zip(arguments)
-        .traverse_((filter, argument) => Decode(filter.schema, argument, s"argument of $name"))
+        .traverse_((filter, argument) => Decode(filter.argument, argument, s"argument of $name"))
     yield lookup
 
   /** The event type of `model` that `scenario` is tied to, if it has the version the scenario's data is stored in. */

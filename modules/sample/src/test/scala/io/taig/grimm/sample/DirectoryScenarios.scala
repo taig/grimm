@@ -3,7 +3,7 @@ package io.taig.grimm.sample
 import io.taig.grimm.scenario.Scenario
 import io.taig.grimm.scenario.scenario
 
-/** Examples of finding a conference in the directory by its slug. */
+/** Examples of finding a conference in the directory by its slug, and of listing it by title. */
 object DirectoryScenarios:
   import ConferenceScenarios.{created, slug, thirdconf}
   import RegistrationScenarios.{byAda, devconf, otherconf}
@@ -42,5 +42,20 @@ object DirectoryScenarios:
       .thenFound(ConferenceDirectory.bySlug)(
         slug("devconf"),
         Some(DirectoryEntry(Some(slug("devconf")), "DevConf Reloaded", published = false))
+      ),
+    scenario(ConferenceDirectory, "Published conferences are listed by title, page by page")
+      .givenEvents(byAda)(
+        conferenceCreated(ConferenceCreated(devconf, slug("devconf"), "DevConf")),
+        conferenceCreated(ConferenceCreated(otherconf, slug("apiconf"), "APIConf")),
+        conferenceCreated(ConferenceCreated(thirdconf, slug("zconf"), "ZConf")),
+        conferencePublished(ConferencePublished(devconf)),
+        conferencePublished(ConferencePublished(otherconf))
+      )
+      .thenFound(ConferenceDirectory.byTitle)(
+        true,
+        List(
+          DirectoryEntry(Some(slug("apiconf")), "APIConf", published = true),
+          DirectoryEntry(Some(slug("devconf")), "DevConf", published = true)
+        )
       )
   )
