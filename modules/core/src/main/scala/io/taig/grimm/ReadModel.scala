@@ -2,24 +2,49 @@ package io.taig.grimm
 
 import io.taig.otter.Json
 
+import scala.NamedTuple.AnyNamedTuple
+import scala.annotation.publicInBinary
+import scala.compiletime.constValue
+import scala.compiletime.error
+
 /** Durable state kept up to date by a projection, one row per key of the tag types the projection is kept by, or one
   * row for a global projection, so the application can answer lookups. Its name is its projection's, `N`, and `K` is
   * what it is fetched by: a value of the kept-by tag type, or `Unit` for a global projection.
   *
   * A row is its key, the state as JSON through `schema`, and the position of the last event folded into it. Every
   * change to the declaration is a new `version`.
+  *
+  * Its lookups `L` are its members, each under its name: `Directory.bySlug`.
   */
-final class ReadModel[N <: String, S, K, D <: Delivery, M] private[grimm] (
+final class ReadModel[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple] private[grimm] (
     val projection: Projection[N, S, ?, M],
     val schema: Json[S],
     val version: Int,
-    val delivery: D
-):
+    val delivery: D,
+    val lookups: List[Lookup[N, K, S, ?, ?]]
+) extends Selectable:
+  type Fields = L
+
   /** The name, its projection's. */
   def name: N = projection.name
 
   /** The name and version, which identify the stored rows. */
   def id: ReadModel.Id = ReadModel.Id(name, version)
+
+  /** The lookup named `name`, which `Fields` only offers for a lookup this read model declares. */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
+  def selectDynamic(name: String): Lookup[N, K, S, ?, ?] =
+    lookups.find(_.name == name).getOrElse(throw new NoSuchElementException(s"${this.name} has no lookup $name"))
+
+  /** Declares the lookup `name`, unique among this read model's lookups and none of its other members:
+    * `.lookup("bySlug")(s => Equal(s.slug, Slug.schema)).single`.
+    */
+  inline def lookup[LN <: String & Singleton](name: LN): ReadModel.Declaring[N, S, K, D, M, L, LN] =
+    inline if constValue[Tuple.Contains[NamedTuple.Names[L], LN]] then
+      error("The read model " + constValue[N] + " has two lookups named " + constValue[LN])
+    else inline if constValue[Tuple.Contains[ReadModel.Members, LN]] then
+      error("A lookup can't be named " + constValue[LN] + ", which is a member of every read model")
+    else ReadModel.Declaring(this, name)
 
 object ReadModel:
   /** A read model's identity: its name and version. */
@@ -29,7 +54,78 @@ object ReadModel:
 
   /** The name of a read model, from its type. */
   type Name[X] <: String = X match
-    case ReadModel[n, ?, ?, ?, ?] => n
+    case ReadModel[n, ?, ?, ?, ?, ?] => n
+
+  /** What a lookup can't be named, because a read model has a member of that name already, its own or inherited, which
+    * a member selection would find instead.
+    */
+  type Members = (
+      "projection",
+      "schema",
+      "version",
+      "delivery",
+      "lookups",
+      "name",
+      "id",
+      "selectDynamic",
+      "lookup",
+      "toString",
+      "hashCode",
+      "equals",
+      "getClass",
+      "eq",
+      "ne",
+      "wait",
+      "notify",
+      "notifyAll",
+      "synchronized",
+      "isInstanceOf",
+      "asInstanceOf"
+  )
+
+  /** A lookup named `LN` of `readModel`, before its filters. */
+  final class Declaring[
+      N <: String,
+      S,
+      K,
+      D <: Delivery,
+      M,
+      L <: AnyNamedTuple,
+      LN <: String
+  ] @publicInBinary private[ReadModel] (
+      readModel: ReadModel[N, S, K, D, M, L],
+      name: LN
+  ):
+    /** Its filters, from the state's root: one filter or a tuple of them, all of which must hold. */
+    def apply[P](filters: Path[S, S] => P)(using
+        several: Several[P, Lookup.Filter[S, ?]]
+    ): Filtered[N, S, K, D, M, L, LN, Lookup.Arguments[P]] =
+      Filtered(readModel, name, several.toList(filters(Path.root[S])))
+
+  /** A lookup named `LN` of `readModel` with its filters, taking the arguments `A`, before its answer. */
+  final class Filtered[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple, LN <: String, A] private[ReadModel] (
+      readModel: ReadModel[N, S, K, D, M, L],
+      name: LN,
+      filters: List[Lookup.Filter[S, ?]]
+  ):
+    /** Answered by the one row that matches, if any. */
+    def single: ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, Option]]] = answer(Lookup.Answer.Single)
+
+    /** Answered by every row that matches, in the order of their keys. */
+    def list: ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, List]]] = answer(Lookup.Answer.Every)
+
+    private def answer[Q[_]](answer: Lookup.Answer[Q]): ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, Q]]] =
+      ReadModel(
+        readModel.projection,
+        readModel.schema,
+        readModel.version,
+        readModel.delivery,
+        readModel.lookups :+ Lookup(name, readModel, filters, answer)
+      )
+
+  /** The lookups `L` and one more, `X` named `LN`. */
+  type With[L <: AnyNamedTuple, LN <: String, X] =
+    NamedTuple.Concat[L, NamedTuple.NamedTuple[LN *: EmptyTuple, X *: EmptyTuple]]
 
 /** How a read model is kept up to date. */
 sealed trait Delivery

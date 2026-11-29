@@ -5,6 +5,7 @@ import cats.data.NonEmptySet
 import cats.effect.Resource
 import io.circe.Json
 import io.taig.grimm.Accept
+import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
 import io.taig.grimm.Inline
 import io.taig.grimm.Lockers
@@ -55,6 +56,7 @@ object Conformance:
       scenarios(database),
       constraints(database),
       readModels(database),
+      lookups(database),
       versions(database)
     )
 
@@ -319,6 +321,75 @@ object Conformance:
         yield assertTrue(atFront == 4, atBack == 2, moves == 3)
     )
 
+  def lookups(database: Database): Spec[Any, Throwable] =
+    import io.taig.grimm.Fixture.*
+    import Visitors.*
+    def on(name: String)(f: Store[Task, Visitors.model.type] => Task[TestResult]) =
+      test(name)(store(database, Visitors.model).use(f))
+
+    suite("Lookups")(
+      on("a list answers every row whose value equals the argument, in the order of their keys"): store =>
+        for
+          _ <- store.seed(author)(visit(bob, front), visit(ada, back), visit(cleo, front), lend(dora))
+          atFront <- store.lookup(Visited.lastAt)(front)
+          atBack <- store.lookup(Visited.lastAt)(back)
+          atAttic <- store.lookup(Visited.lastAt)(attic)
+        yield assertTrue(
+          atFront == List(
+            (key = bob, state = Visits(0, Some(Location(front)))),
+            (key = cleo, state = Visits(0, Some(Location(front))))
+          ),
+          atBack.map(_.key) == List(ada),
+          atAttic.isEmpty
+        ),
+      on("a value inside an absent Option matches no argument"): store =>
+        for
+          _ <- store.seed(author)(lend(dora), visit(ada, front))
+          lent <- store.lookup(Visited.byLoans)(1)
+          atFront <- store.lookup(Visited.lastAt)(front)
+        yield assertTrue(lent.map(_.key) == List(dora), atFront.map(_.key) == List(ada)),
+      on("a lookup of several filters answers the rows that match all of them"): store =>
+        for
+          _ <- store.seed(author)(visit(ada, front), visit(bob, front), lend(bob), visit(cleo, back))
+          found <- store.lookup(Visited.onlyAt)((front, 1))
+          none <- store.lookup(Visited.onlyAt)((back, 1))
+        yield assertTrue(found.map(_.key) == Some(bob), none.isEmpty),
+      on("a single lookup that finds two rows is a defect"): store =>
+        for
+          _ <- store.seed(author)(visit(ada, front), visit(bob, front), lend(bob), lend(ada))
+          failed <- store.lookup(Visited.onlyAt)((front, 1)).exit
+        yield assertTrue(failed == Exit.fail(Defect.Ambiguous(ReadModel.Id("Visiting", 1), "onlyAt"))),
+      on("an inline read model's lookups reflect a command's events when execute returns"): store =>
+        for
+          _ <- store.seed(author)(lend(ada))
+          returned <- store.execute(giveBack)(Returned(BookId("1"), back, Some(ada)), author)
+          atBack <- store.lookup(Visited.lastAt)(back)
+        yield assertTrue(returned.isRight, atBack.map(_.key) == List(ada)),
+      test("a read model whose columns can't be named apart, or not in 63 bytes, refuses to start"):
+        database.flatMap: factory =>
+          for
+            shared <- Store[Task](Visitors.Unnameable.shared, factory).use_.exit
+            long <- Store[Task](Visitors.Unnameable.long, factory).use_.exit
+          yield assertTrue(
+            shared == Exit.fail(Defect.Unnameable(ReadModel.Id("Places", 1), "shelf")),
+            long == Exit.fail(
+              Defect.Unnameable(ReadModel.Id("Visiting", 1), "visiting_v1_lookup_" + "by_loans" * 6)
+            )
+          )
+      ,
+      test("a read model with two filters that read one path through different schemas refuses to start"):
+        database.flatMap: factory =>
+          Store[Task](Visitors.Unnameable.conflicting, factory).use_.exit.map: refused =>
+            assertTrue(refused == Exit.fail(Defect.Conflicting(ReadModel.Id("Visiting", 1), List("last"))))
+      ,
+      test("a changed lookup without a version bump refuses to start"):
+        database.flatMap: factory =>
+          for
+            _ <- Store[Task](Visitors.model, factory).use(_.seed(author)(visit(ada, front)))
+            refused <- Store[Task](Visitors.relooked, factory).use_.exit
+          yield assertTrue(refused == Exit.fail(Defect.Unversioned(NonEmptyList.one(ReadModel.Id("Visiting", 1)))))
+    )
+
   def versions(database: Database): Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
     import Inventory.*
@@ -400,6 +471,81 @@ object Conformance:
           .use(_.get(AllMoves))
           .map(moves => assertTrue(moves == 0))
     )
+
+/** An inline read model of the fixture library's members, with lookups over where they last brought a book back. */
+object Visitors:
+  import io.taig.grimm.Fixture.{*, given}
+  import io.taig.otter.component.JsonComponent.*
+
+  val author: Author = Author(member = None)
+  val front: ShelfId = ShelfId("front")
+  val back: ShelfId = ShelfId("back")
+  val attic: ShelfId = ShelfId("attic")
+  val ada: MemberId = MemberId("ada")
+  val bob: MemberId = MemberId("bob")
+  val cleo: MemberId = MemberId("cleo")
+  val dora: MemberId = MemberId("dora")
+
+  val Visited = readModel(Visiting, visits, version = 1, Inline)
+    .lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId))
+    .list
+    .lookup("byLoans")(s => Equal(s.loans, int))
+    .list
+    .lookup("onlyAt")(s => (Equal(s.last.present.shelf, shelfId), Equal(s.loans, int)))
+    .single
+
+  /** `member` borrows a book, which leaves where they last brought one back as it was. */
+  def lend(member: MemberId) = borrowed(Borrowed(member, BookId("1"), Location(front)))
+
+  /** `member` borrows a book and brings it back to `shelf`. */
+  def visit(member: MemberId, shelf: ShelfId) = returned(Returned(BookId("1"), shelf, Some(member)))
+
+  val model = EventModel("Visitors")(events, constraints = EmptyTuple, commands = giveBack, readModels = Visited)
+
+  /** Read models a store refuses: a filtered path named like the key, a lookup with a long name, and two filters that
+    * read one path through different schemas.
+    */
+  object Unnameable:
+    val Places = projection("Places", by = Shelf)(Location(ShelfId("")))
+      .on(shelfBuilt)((_, event) => Location(event.data.shelf))
+
+    val shared = EventModel("Places")(
+      events,
+      constraints = EmptyTuple,
+      commands = giveBack,
+      readModels = readModel(Places, location, version = 1, Inline).lookup("byShelf")(s => Equal(s.shelf, shelfId)).list
+    )
+
+    val long = EventModel("Visitors")(
+      events,
+      constraints = EmptyTuple,
+      commands = giveBack,
+      readModels = readModel(Visiting, visits, version = 1, Inline)
+        .lookup("byLoansbyLoansbyLoansbyLoansbyLoansbyLoans")(s => Equal(s.loans, int))
+        .list
+    )
+
+    /** A location written under another key than `location` writes it. */
+    val place: io.taig.otter.Json.Record[Location] = field("place", shelfId).toRecord.to[Location]
+
+    val conflicting = EventModel("Visitors")(
+      events,
+      constraints = EmptyTuple,
+      commands = giveBack,
+      readModels = readModel(Visiting, visits, version = 1, Inline)
+        .lookup("lastAt")(s => Equal(s.last, location))
+        .list
+        .lookup("lastPlace")(s => Equal(s.last, place))
+        .list
+    )
+
+  /** The model with the visitors' lookups changed, at the same version. */
+  val relooked = EventModel("Visitors")(
+    events,
+    constraints = EmptyTuple,
+    commands = giveBack,
+    readModels = readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(s => Equal(s.loans, int)).list
+  )
 
 /** Inline read models over the fixture library: one kept by shelf, one global, and one whose fold fails on a shelf
   * built without capacity.

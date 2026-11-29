@@ -6,6 +6,7 @@ import io.taig.grimm.Delivery
 import io.taig.grimm.Emitted
 import io.taig.grimm.EventType
 import io.taig.grimm.Held
+import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Rejected
@@ -29,7 +30,7 @@ def scenario[A](eventType: EventType[?, A, ?], title: String): DecodeScenario.Se
 
 /** Starts a scenario of `readModel`, titled uniquely among the scenarios of that read model. */
 def scenario[N <: String, S, K, D <: Delivery, M](
-    readModel: ReadModel[N, S, K, D, M],
+    readModel: ReadModel[N, S, K, D, M, ?],
     title: String
 ): ReadScenario.Setup[N, S, K, D, M] = ReadScenario.Setup(readModel, title, history = Nil)
 
@@ -177,11 +178,11 @@ object DecodeScenario:
       Scenario.Decode(title, stored, Outcome.Decoded(Encode(eventType.schema, value)))
 
 /** The typed builder of a read scenario. The events and the state are checked against the declarations at compile time,
-  * and the key against the tag type the read model's projection is kept by.
+  * the key against the tag type the read model's projection is kept by, and a lookup's arguments against its filters.
   */
 object ReadScenario:
   final class Setup[N <: String, S, K, D <: Delivery, M] private[scenario] (
-      readModel: ReadModel[N, S, K, D, M],
+      readModel: ReadModel[N, S, K, D, M, ?],
       title: String,
       history: List[Given]
   ):
@@ -205,3 +206,18 @@ object ReadScenario:
 
     /** The one row of a read model over a global projection holds `state`. */
     def thenFetched(state: S)(using unit: Unit =:= K): Scenario.Read = thenFetched(unit(()), state)
+
+    /** `lookup` of this read model finds the rows that hold `states` with `arguments`: the one state of the row a
+      * `single` lookup finds, if any, or the states of every row a `list` finds, in any order.
+      */
+    def thenFound[A, Q[_]](lookup: Lookup[N, K, S, A, Q])(arguments: A, states: Q[S]): Scenario.Read =
+      Scenario.Read(
+        readModel.name,
+        title,
+        history,
+        Outcome.Found(
+          lookup.name,
+          Encode.arguments(lookup, arguments),
+          lookup.answer.toList(states).map(Encode(readModel.schema, _))
+        )
+      )

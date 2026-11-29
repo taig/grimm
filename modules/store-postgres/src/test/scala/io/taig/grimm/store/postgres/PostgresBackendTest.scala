@@ -128,6 +128,56 @@ object PostgresBackendTest extends ZIOSpecDefault:
         old <- exists(config, "mentions_v1")
       yield assertTrue(first.contains(Json.fromInt(1)), second.contains(Json.fromInt(10)), !old)
     ,
+    test("the view of a read model shows the columns its lookups derive, named after their paths"):
+      import io.taig.grimm.scenario.Visitors
+      for
+        config <- TestPostgres.fresh
+        _ <- Store
+          .postgres[Task](Visitors.model, config)
+          .use(_.seed(Visitors.author)(Visitors.visit(Visitors.ada, front), Visitors.lend(Visitors.bob)))
+        shelves <- PostgresBackend
+          .pool[Task](config)
+          .use(
+            _.use(
+              _.execute(
+                sql"SELECT member, last_shelf, loans FROM #${config.schema}.visiting ORDER BY member"
+                  .query(skunk.codec.all.text *: jsonb.opt *: jsonb.opt)
+              )
+            )
+          )
+      yield assertTrue(
+        shelves == List(
+          ("ada", Some(Json.fromString("front")), Some(Json.fromInt(0))),
+          ("bob", None, Some(Json.fromInt(1)))
+        )
+      )
+    ,
+    test("each lookup has one B-tree index over its columns in the order of its filters, then the key"):
+      import io.taig.grimm.scenario.Visitors
+      for
+        config <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Visitors.model, config).use_
+        indexes <- PostgresBackend
+          .pool[Task](config)
+          .use(
+            _.use(
+              _.execute(
+                sql"""SELECT indexname::text, indexdef FROM pg_indexes
+                      WHERE schemaname = ${skunk.codec.all.text} AND tablename = 'visiting_v1' AND indexname <> 'visiting_v1_pkey'
+                      ORDER BY indexname""".query(skunk.codec.all.text *: skunk.codec.all.text)
+              )(config.schema)
+            )
+          )
+      yield assertTrue(
+        indexes.map(_._1) ==
+          List("visiting_v1_lookup_by_loans", "visiting_v1_lookup_last_at", "visiting_v1_lookup_only_at"),
+        indexes.map(_._2.replaceAll(".* USING ", "")) == List(
+          "btree (loans, member COLLATE \"C\")",
+          "btree (last_shelf, member COLLATE \"C\")",
+          "btree (last_shelf, loans, member COLLATE \"C\")"
+        )
+      )
+    ,
     test(
       "a view the application's own objects depend on is never replaced: acquire refuses, naming them, and leaves it"
     ):

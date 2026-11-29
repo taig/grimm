@@ -126,6 +126,15 @@ object Fixture:
   val Restocking = decisionModel("Restocking", (from = Shelf, to = Shelf))
     .reads(p => (from = Stock.of(p.from), to = Stock.of(p.to)))
 
+  /** How many books a member ever borrowed, and where they last brought one back, if they ever did. */
+  final case class Visits(loans: Int, last: Option[Location])
+
+  val visits: Json.Record[Visits] = (field("loans", int) :* field("last", location).nullable).to[Visits]
+
+  val Visiting = projection("Visiting", by = Member)(Visits(loans = 0, last = None))
+    .on(borrowed)((visits, _) => visits.copy(loans = visits.loans + 1))
+    .on(returned)((visits, event) => visits.copy(last = Some(Location(event.data.shelf))))
+
   final case class Move(book: BookId, from: ShelfId, to: ShelfId)
 
   val move = command(

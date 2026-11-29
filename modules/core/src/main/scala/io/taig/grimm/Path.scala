@@ -5,6 +5,9 @@ package io.taig.grimm
   * Selecting a field is the only thing a path can do. Its members are exactly the fields of `A`, each again a path, so
   * anything but field access fails to compile and a tag or binding can never disagree with the data it reads. The names
   * it selected are kept, because a path is a declared edge that the event model exports, not an opaque function.
+  *
+  * A path to an `Option[A]` selects through it with `present`: `s => s.slot.present.start` is a path to an
+  * `Option[Instant]` if `slot` is optional, absent wherever `slot` is.
   */
 final class Path[R, A] private (private[grimm] val names: List[String], private[grimm] val read: R => A)
     extends Selectable:
@@ -18,6 +21,21 @@ object Path:
 
   /** The path that selected `names`, reading them with `read`. */
   private[grimm] def apply[R, A](names: List[String], read: R => A): Path[R, A] = new Path(names, read)
+
+  extension [R, A](path: Path[R, Option[A]])
+    /** The value the `Option` holds, whose fields are optional in turn. Not a member selection, so a field named
+      * `present` is still selected as one.
+      */
+    def present: Path.Through[R, A] = Through(path)
+
+  /** A path to an `Option[A]`, whose members are the fields of `A`, each optional: absent wherever the `Option` is. A
+    * field that is optional itself is optional twice, so that a path never reads less than its type says.
+    */
+  final class Through[R, A] private[Path] (path: Path[R, Option[A]]) extends Selectable:
+    type Fields = NamedTuple.Map[NamedTuple.From[A], [x] =>> Path[R, Option[x]]]
+
+    def selectDynamic(name: String): Path[R, Option[Any]] =
+      new Path(path.names :+ name, root => path.read(root).map(field(_, name)))
 
   /** A field of a case class, or of a value that names its members the same way, such as [[Parameters]]. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))

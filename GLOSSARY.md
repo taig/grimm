@@ -149,7 +149,7 @@ Computing a read model version, or some of its rows, again from the event store.
 _Avoid_: Replay, reprojection, reset
 
 **Fingerprint**:
-A hash of the part of the event model a read model's rows depend on: its name, the tag types it is kept by, the event types it handles, its state schema and its initial state. A store refuses to start on a stored version whose fingerprint differs from its declaration's, because that change needs a new version.
+A hash of the part of the event model a read model's rows depend on: its name, the tag types it is kept by, the event types it handles, its state schema, its initial state, and its lookups with the columns they derive. A store refuses to start on a stored version whose fingerprint differs from its declaration's, because that change needs a new version.
 _Avoid_: Checksum, signature, schema hash
 
 **Automation**:
@@ -161,7 +161,7 @@ A declared external system that an automation calls, given by the shape of its r
 _Avoid_: Algebra, adapter, integration, external service
 
 **Lookup**:
-A named read of a read model, declared with it: filters that must all hold, at most one ordering, and whether it answers with one row, every row or pages of rows.
+A named read of a read model, declared with it: filters that must all hold, at most one ordering, and whether it answers with one row, every row or pages of rows. Each filter reads a path into the state, which the store keeps beside every row as a derived column. Two rows found by a lookup that answers with one row are a defect.
 _Avoid_: Query (that selects events), finder, search
 
 **Lookup Kind**:

@@ -45,13 +45,13 @@ object MemoryDatabase:
       fingerprint: Fingerprint,
       checkpoint: Position,
       current: Boolean,
-      rows: Map[List[String], Backend.Row]
+      rows: Map[List[String], Backend.Folded]
   ):
     /** This version with `rows` replacing its old ones at their keys, folded up to `upTo`. */
-    def folded(rows: List[Backend.Row], upTo: Position): Version =
+    def folded(rows: List[Backend.Folded], upTo: Position): Version =
       copy(
         checkpoint = if upTo > checkpoint then upTo else checkpoint,
-        rows = rows.foldLeft(this.rows)((table, row) => table.updated(row.key, row))
+        rows = rows.foldLeft(this.rows)((table, folded) => table.updated(folded.row.key, folded))
       )
 
   /** Everything the database holds: the events in position order, their ids, and the read model versions. */
@@ -65,7 +65,7 @@ object MemoryDatabase:
 
     /** The rows of the read model version `id` at `keys`, those that exist. */
     def rows(id: ReadModel.Id, keys: List[List[String]]): List[Backend.Row] =
-      versions.get(id).toList.flatMap(version => keys.distinct.flatMap(version.rows.get))
+      versions.get(id).toList.flatMap(version => keys.distinct.flatMap(version.rows.get).map(_.row))
 
     /** This state with the version `id` changed by `f`, if it is stored. */
     def version(id: ReadModel.Id)(f: Version => Version): State =

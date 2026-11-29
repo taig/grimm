@@ -59,10 +59,10 @@ object Scenario:
       (field("title", string) :* field("given", Given.schema) :* field("then", Outcome.Decoded.schema))
         .to[Scenario.Decode]
 
-  /** A scenario of the read model named `readModel`: the events before it, and the state its row for a key holds once
-    * they are folded in.
+  /** A scenario of the read model named `readModel`: the events before it, and, once they are folded in, the state its
+    * row for a key holds or the rows one of its lookups finds.
     */
-  final case class Read(readModel: String, title: String, history: List[Given], expected: Outcome.Fetched)
+  final case class Read(readModel: String, title: String, history: List[Given], expected: Outcome.Read)
       extends Scenario:
     override def element: String = s"readModel:$readModel"
 
@@ -71,7 +71,7 @@ object Scenario:
       (field("readModel", string) :*
         field("title", string) :*
         field("given", collection.list(Given.schema)) :*
-        field("then", Outcome.Fetched.schema)).to[Scenario.Read]
+        field("then", Outcome.Read.schema)).to[Scenario.Read]
 
   // Before `schema`, which reads it while the object initializes
   private val kind = JsonDiscriminator.Merged("kind")
@@ -112,15 +112,15 @@ object When:
     (field("input", payload) :* field("metadata", payload) :* field("supplied", dictionary.map(payload))).to[When]
 
 /** The outcome of a scenario, expected or observed: what a command was decided as, what stored data decoded to, or what
-  * a read model's row holds. Event ids, times recorded and positions are not part of it, so comparing two outcomes
-  * ignores them.
+  * a read model's row or lookup holds. Event ids, times recorded and positions are not part of it, so comparing two
+  * outcomes ignores them.
   */
 sealed trait Outcome:
   /** The outcome as one JSON document, for a reader comparing an expected and an actual outcome. */
   def toJson: Json = this match
     case decided: Outcome.Decided => JsonCirce.encoder(Outcome.Decided.schema)(decided)
     case Outcome.Decoded(data)    => data
-    case fetched: Outcome.Fetched => JsonCirce.encoder(Outcome.Fetched.schema)(fetched)
+    case read: Outcome.Read       => JsonCirce.encoder(Outcome.Read.schema)(read)
 
 object Outcome:
   /** What a command was decided as. */
@@ -141,14 +141,32 @@ object Outcome:
       override def to(data: Json): Outcome.Decoded = Outcome.Decoded(data)
       override def from(decoded: Outcome.Decoded): Json = decoded.data
 
+  /** What a read model holds. */
+  sealed trait Read extends Outcome
+
   /** The state of a read model's row for `key`, one printed value per tag type its projection is kept by (none for a
     * global projection): the projection's initial state if no event was folded into it.
     */
-  final case class Fetched(key: List[String], state: Json) extends Outcome
+  final case class Fetched(key: List[String], state: Json) extends Read
 
   object Fetched:
     val schema: otter.Json.Record[Outcome.Fetched] =
       (field("key", collection.list(string)) :* field("state", payload)).to[Outcome.Fetched]
+
+  /** The states of the rows the read model's lookup named `lookup` finds with `arguments`, one per filter, as a set
+    * unless the lookup orders its rows, which no lookup kind does yet: at most one for a `single` lookup.
+    */
+  final case class Found(lookup: String, arguments: List[Json], states: List[Json]) extends Read:
+    /** This outcome with its states in an order that only depends on what they are, so two sets of rows compare equal
+      * however each was ordered.
+      */
+    def unordered: Found = copy(states = states.sortBy(_.printWith(io.circe.Printer.noSpacesSortKeys)))
+
+  object Found:
+    val schema: otter.Json.Record[Outcome.Found] =
+      (field("lookup", string) :*
+        field("arguments", collection.list(payload)) :*
+        field("states", collection.list(payload))).to[Outcome.Found]
 
   /** An emitted event, with the tags derived from its data and the metadata it was stamped with. */
   final case class Event(eventType: String, data: Json, tags: List[String], metadata: Json)
@@ -169,6 +187,11 @@ object Outcome:
 
   // Before `schema`, which reads it while the object initializes
   private val tag = JsonDiscriminator.Merged("outcome")
+
+  object Read:
+    /** Flat and tagged: `{"outcome": "fetched", "key": […], "state": …}` or `{"outcome": "found", …}`. */
+    val schema: otter.Json.Union[Outcome.Read] =
+      (branch.merged("fetched", Fetched.schema, tag) :+ branch.merged("found", Found.schema, tag)).to[Outcome.Read]
 
   object Decided:
     /** Flat and tagged: `{"outcome": "accepted", "events": […], "reply": …}` or `{"outcome": "rejected", …}`. */

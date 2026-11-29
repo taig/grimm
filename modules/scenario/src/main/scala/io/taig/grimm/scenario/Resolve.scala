@@ -4,12 +4,14 @@ import cats.syntax.all.*
 import io.taig.grimm.Command
 import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
+import io.taig.grimm.Lookup
 import io.taig.grimm.ReadModel
 
 /** Whether every name a scenario holds resolves in an event model: its element, the event types and versions of the
   * events it is given, the values it supplies, the event types or the rejection it expects, which is the command's own
-  * or that of a constraint guarding it, and the values of a read model's key, one of each kept-by tag type. Payloads
-  * are left to the runners, which decode them through the declarations the names resolve to.
+  * or that of a constraint guarding it, the values of a read model's key, one of each kept-by tag type, and a read
+  * model's lookup with an argument that each of its filters reads. Payloads are left to the runners, which decode them
+  * through the declarations the names resolve to.
   *
   * The decoder and every runner ask here, so a scenario that names something the model doesn't have is refused the same
   * way whether it was read from JSON or built in code.
@@ -21,14 +23,37 @@ private object Resolve:
     case scenario: Scenario.Read    => read(model, scenario).void
 
   /** The read model of `model` that `scenario` is tied to, once every name the scenario holds resolves. */
-  def read[M](model: EventModel[?, ?, ?, ?, ?, M], scenario: Scenario.Read): Either[String, ReadModel[?, ?, ?, ?, M]] =
+  def read[M](
+      model: EventModel[?, ?, ?, ?, ?, M],
+      scenario: Scenario.Read
+  ): Either[String, ReadModel[?, ?, ?, ?, M, ?]] =
     for
       readModel <- model
         .readModel(scenario.readModel)
         .toRight(s"The event model ${model.name} has no read model ${scenario.readModel}")
       _ <- scenario.history.traverse_(event => Decode.eventType(model.events, event.eventType, event.version))
-      _ <- readModel.projection.key(scenario.expected.key)
+      _ <- scenario.expected match
+        case Outcome.Fetched(key, _)           => readModel.projection.key(key).void
+        case Outcome.Found(name, arguments, _) => lookup(readModel, name, arguments).void
     yield readModel
+
+  /** The lookup of `readModel` named `name`, if each of its filters reads one of `arguments`. */
+  def lookup[N <: String, S, K](
+      readModel: ReadModel[N, S, K, ?, ?, ?],
+      name: String,
+      arguments: List[io.circe.Json]
+  ): Either[String, Lookup[N, K, S, ?, ?]] =
+    for
+      lookup <- readModel.lookups.find(_.name == name).toRight(s"The read model ${readModel.name} has no lookup $name")
+      _ <- Either.cond(
+        arguments.sizeIs == lookup.filters.size,
+        (),
+        s"The lookup $name takes ${lookup.filters.size} arguments, not ${arguments.size}"
+      )
+      _ <- lookup.filters
+        .zip(arguments)
+        .traverse_((filter, argument) => Decode(filter.schema, argument, s"argument of $name"))
+    yield lookup
 
   /** The event type of `model` that `scenario` is tied to, if it has the version the scenario's data is stored in. */
   def decode(model: EventModel[?, ?, ?, ?, ?, ?], scenario: Scenario.Decode): Either[String, EventType[?, ?, ?]] =

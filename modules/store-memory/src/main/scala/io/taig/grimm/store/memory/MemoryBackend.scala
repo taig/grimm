@@ -68,7 +68,24 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
                   state.set(updated).as(Right(appended.map(_.position)))
 
   override def get(id: ReadModel.Id, key: List[String]): F[Option[Json]] =
-    state.get.map(_.versions.get(id).flatMap(_.rows.get(key)).map(_.state))
+    state.get.map(_.versions.get(id).flatMap(_.rows.get(key)).map(_.row.state))
+
+  override def lookup(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Json],
+      limit: Option[Int]
+  ): F[List[Backend.Row]] =
+    readModels
+      .find(_.id == id)
+      .flatMap(_.lookup(lookup))
+      .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
+      .flatMap: lookup =>
+        state.get.map: current =>
+          val rows =
+            current.versions.get(id).toList.flatMap(_.rows.values).filter(MemoryBackend.matches(lookup, arguments))
+          val ordered = rows.map(_.row).sortBy(_.key)(using Backend.keys)
+          limit.fold(ordered)(ordered.take)
 
   override def versions: F[List[Backend.Version]] =
     state.get.map(_.versions.toList.map: (id, version) =>
@@ -103,6 +120,16 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
         current.copy(versions = kept).version(readModel.id)(_.copy(current = true))
 
 object MemoryBackend:
+  /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument
+    * with.
+    */
+  private def matches(lookup: Backend.Lookup, arguments: List[Json])(row: Backend.Folded): Boolean =
+    lookup.filters
+      .zip(arguments)
+      .forall: (filter, argument) =>
+        filter.kind match
+          case io.taig.grimm.Lookup.Kind.Equal => row.columns.get(filter.column).contains(argument)
+
   /** A backend over `database`, keeping the rows of `readModels`. */
   def apply[F[_]](readModels: List[Backend.ReadModel], database: MemoryDatabase[F])(using
       Concurrent[F]

@@ -21,6 +21,7 @@ import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
+import io.taig.grimm.store.Names
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.StoredEvent
 import org.typelevel.otel4s.metrics.MeterProvider
@@ -37,7 +38,8 @@ import scala.collection.immutable.SortedSet
 
 /** The backend that keeps its events in one Postgres schema, in `grimm_event`, each read model version in a
   * `<name>_v<n>` table, the current one behind a `<name>` view, and the registry of those versions in
-  * `grimm_read_model`.
+  * `grimm_read_model`. A version's table has a `jsonb` column per path its lookups filter on, named after the path and
+  * written with the row, and an index per lookup, created before the version is made current.
   *
   * An append is one transaction: it takes the store-wide advisory lock, then inserts its events with a single statement
   * that inserts nothing when its condition selects an event, then folds them into the inline read models' rows. A read
@@ -110,6 +112,34 @@ final private class PostgresBackend[F[_]](
           readModel.keys.zip(key).foldMap((column, value) => sql" AND #${quote(snake(column))} = $text".apply(value))
         sessions.use(_.option(statement.fragment.query(jsonb))(statement.argument))
 
+  /** One statement: the rows whose column of each filter equals that filter's argument, the `n`th element of one
+    * `jsonb` array, ordered by their keys in the `C` collation, which compares code points as [[Backend.keys]] does.
+    * `NULL` equals nothing, so a row without a value matches no argument.
+    */
+  override def lookup(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Json],
+      limit: Option[Int]
+  ): F[List[Backend.Row]] =
+    readModels
+      .find(_.id == id)
+      .flatMap(readModel => readModel.lookup(lookup).tupleLeft(readModel))
+      .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
+      .flatMap: (readModel, lookup) =>
+        val conditions = lookup.filters.zipWithIndex.map: (filter, index) =>
+          filter.kind match
+            case io.taig.grimm.Lookup.Kind.Equal => s"t.${quote(column(filter.column))} = (a.arguments -> $index)"
+        val order = readModel.keys.map(key => s"t.${quote(snake(key))} COLLATE \"C\"")
+        val statement =
+          sql"""SELECT #${key(readModel)}, t.state, t.position FROM #${table(
+              readModel
+            )} t, (SELECT $jsonb AS arguments) a
+                WHERE #${("TRUE" :: conditions).mkString(" AND ")}
+                #${if order.isEmpty then "" else order.mkString("ORDER BY ", ", ", "")}
+                #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(Json.arr(arguments*))
+        sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
+
   /** Folds `appended` into the rows of every inline read model that handles them, inside the append's transaction:
     * reads the rows they route to, folds, and upserts the rows that changed. A failing fold raises its defect, which
     * rolls the append back.
@@ -179,9 +209,10 @@ final private class PostgresBackend[F[_]](
       _ <- sessions.use(advance(_, readModel, upTo))
     yield ()
 
-  /** Under the DDL lock and in one transaction: unless `readModel`'s version is current already, replaces the view,
-    * then drops every other version of its name and makes this one current. Refuses, rolling all of it back, if the
-    * application's objects depend on the view or on a table it drops.
+  /** Under the DDL lock and in one transaction: unless `readModel`'s version is current already, creates its lookups'
+    * indexes, now that its rows are built, and replaces the view, then drops every other version of its name and makes
+    * this one current. Refuses, rolling all of it back, if the application's objects depend on the view or on a table
+    * it drops.
     */
   override def replace(readModel: Backend.ReadModel): F[Unit] =
     val view = s"${quote(config.schema)}.${quote(snake(readModel.id.name))}"
@@ -196,8 +227,10 @@ final private class PostgresBackend[F[_]](
             sql"SELECT version FROM #$registry WHERE name = $text AND version <> $int4".query(int4)
           )((readModel.id.name, readModel.id.version))
           _ <- F.unlessA(current):
-            val columns = (readModel.keys.map(column => quote(snake(column))) :+ "state" :+ "position").mkString(", ")
-            unused(session, view) *>
+            val columns = (readModel.keys.map(column => quote(snake(column))) ++ List("state", "position") ++
+              readModel.columns.map(path => quote(column(path)))).mkString(", ")
+            indexes(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command)) *>
+              unused(session, view) *>
               session.execute(sql"DROP VIEW IF EXISTS #$view".command) *>
               session.execute(sql"CREATE VIEW #$view AS SELECT #$columns FROM #${table(readModel)}".command)
           // Once the view no longer reads them, so it isn't among what depends on them
@@ -227,7 +260,7 @@ final private class PostgresBackend[F[_]](
       keys: NonEmptyList[List[String]]
   ): F[List[Backend.Row]] =
     val columns = readModel.keys.map(column => s"t.${quote(snake(column))}")
-    val key = columns.mkString("ARRAY[", ", ", "]::text[]")
+    val key = PostgresBackend.key(readModel)
     val statement =
       if columns.isEmpty then sql"SELECT #$key, t.state, t.position FROM #${table(readModel)} t".apply(Void)
       else
@@ -239,21 +272,27 @@ final private class PostgresBackend[F[_]](
     session.execute(statement.fragment.query(rowOf))(statement.argument)
 
   /** Writes `rows` of `readModel`, each only over a row whose position is below its own: the fold-once rule. */
-  private def upsert(session: Session[F], readModel: Backend.ReadModel, rows: NonEmptyList[Backend.Row]): F[Unit] =
+  private def upsert(session: Session[F], readModel: Backend.ReadModel, rows: NonEmptyList[Backend.Folded]): F[Unit] =
     val columns = readModel.keys.map(column => quote(snake(column)))
-    val selected = columns.indices.map(index => s"r.k$index")
+    val derived = readModel.columns.map(path => quote(column(path)))
+    val selected = columns.indices.map(index => s"r.k$index") ++ derived.indices.map(index => s"r.c$index")
     val target = if columns.isEmpty then "((true))" else columns.mkString("(", ", ", ")")
-    val records = rows.toList.map: row =>
-      Json.fromFields(
-        row.key.zipWithIndex.map((value, index) => s"k$index" -> Json.fromString(value)) ++
-          List("state" -> row.state, "position" -> Json.fromLong(row.position.value))
-      )
+    val records = rows.toList.map:
+      case Backend.Folded(row, written) =>
+        Json.fromFields(
+          row.key.zipWithIndex.map((value, index) => s"k$index" -> Json.fromString(value)) ++
+            readModel.columns.zipWithIndex.flatMap((path, index) => written.get(path).map(s"c$index" -> _)) ++
+            List("state" -> row.state, "position" -> Json.fromLong(row.position.value))
+        )
     val json = Json.arr(records*)
-    val types = (recordset(columns.size) :: "state jsonb" :: "position bigint" :: Nil).filter(_.nonEmpty)
-    val statement = sql"""INSERT INTO #${table(readModel)} AS t (#${(columns :+ "state" :+ "position").mkString(", ")})
+    val types = (recordset(columns.size) :: derived.indices.map(index => s"c$index jsonb").toList :::
+      "state jsonb" :: "position bigint" :: Nil).filter(_.nonEmpty)
+    val updated = ("state" :: "position" :: derived).map(column => s"$column = excluded.$column")
+    val statement =
+      sql"""INSERT INTO #${table(readModel)} AS t (#${(columns ++ derived :+ "state" :+ "position").mkString(", ")})
           SELECT #${(selected :+ "r.state" :+ "r.position").mkString(", ")}
           FROM jsonb_to_recordset($jsonb) AS r(#${types.mkString(", ")})
-          ON CONFLICT #$target DO UPDATE SET state = excluded.state, position = excluded.position
+          ON CONFLICT #$target DO UPDATE SET #${updated.mkString(", ")}
           WHERE t.position < excluded.position""".apply(json)
     session.execute(statement.fragment.command)(statement.argument).void
 
@@ -364,10 +403,8 @@ object PostgresBackend:
   /** `name` as a quoted identifier. */
   private def quote(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""
 
-  /** A declared name, such as a read model's or a tag type's, as a Postgres identifier: `ShelfStock` is `shelf_stock`.
-    */
-  private[postgres] def snake(name: String): String =
-    name.replaceAll("([a-z0-9])([A-Z])", "$1_$2").replaceAll("([A-Z]+)([A-Z][a-z])", "$1_$2").toLowerCase
+  /** A declared name, such as a read model's or a tag type's, as a Postgres identifier. */
+  private[postgres] def snake(name: String): String = Names.snake(name)
 
   /** The quoted table of `readModel`'s version in the schema `schema`: `<name>_v<n>`. */
   private[postgres] def table(schema: String, readModel: Backend.ReadModel): String =
@@ -376,6 +413,13 @@ object PostgresBackend:
   /** The quoted table of the version `version` of the read model `name` in the schema `schema`. */
   private def table(schema: String, name: String, version: Int): String =
     s"${quote(schema)}.${quote(s"${snake(name)}_v$version")}"
+
+  /** The column derived from the path `path` into a read model's state. */
+  private[postgres] def column(path: List[String]): String = Names.column(path)
+
+  /** The key of a row of `readModel`, aliased `t`, as one `text[]`. */
+  private def key(readModel: Backend.ReadModel): String =
+    readModel.keys.map(column => s"t.${quote(snake(column))}").mkString("ARRAY[", ", ", "]::text[]")
 
   /** The column list of a `jsonb_to_recordset` of `n` keys, `k0 text, k1 text, …`. */
   private def recordset(n: Int): String = List.tabulate(n)(index => s"k$index text").mkString(", ")
@@ -445,14 +489,27 @@ object PostgresBackend:
       yield ()
 
   /** The statements that create the table of `readModel` in the schema `schema` if it doesn't exist, with a text key
-    * column per kept-by tag type. A global projection's single row is kept unique by an index on a constant.
+    * column per kept-by tag type and a `jsonb` column per path its lookups filter on. A global projection's single row
+    * is kept unique by an index on a constant.
     */
   private def tables(schema: String, readModel: Backend.ReadModel): List[String] =
     val table = PostgresBackend.table(schema, readModel)
     val columns = readModel.keys.map(column => quote(snake(column)))
+    val derived = readModel.columns.map(path => quote(column(path)) + " jsonb")
     val definition = (columns.map(_ + " text NOT NULL") ++ List("state jsonb NOT NULL", "position bigint NOT NULL") ++
-      Option.when(columns.nonEmpty)(columns.mkString("PRIMARY KEY (", ", ", ")"))).mkString(", ")
+      derived ++ Option.when(columns.nonEmpty)(columns.mkString("PRIMARY KEY (", ", ", ")"))).mkString(", ")
     val unique = Option.when(columns.isEmpty):
       val index = quote(s"${snake(readModel.id.name)}_v${readModel.id.version}_global")
       s"CREATE UNIQUE INDEX IF NOT EXISTS $index ON $table ((true))"
     List(s"CREATE TABLE IF NOT EXISTS $table ($definition)") ++ unique.toList
+
+  /** The statements that create an index per lookup of `readModel` in the schema `schema` if it doesn't exist: one
+    * B-tree, the only index method an equality needs, over the lookup's columns in the order of its filters, then the
+    * key columns in the `C` collation its rows are ordered in.
+    */
+  private def indexes(schema: String, readModel: Backend.ReadModel): List[String] =
+    readModel.lookups.map: lookup =>
+      val index = quote(Names.index(readModel, lookup))
+      val columns = lookup.filters.map(filter => quote(column(filter.column))).distinct ++
+        readModel.keys.map(key => quote(snake(key)) + " COLLATE \"C\"")
+      s"CREATE INDEX IF NOT EXISTS $index ON ${PostgresBackend.table(schema, readModel)} (${columns.mkString(", ")})"

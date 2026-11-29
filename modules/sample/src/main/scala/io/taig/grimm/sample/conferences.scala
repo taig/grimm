@@ -99,6 +99,24 @@ val ConferenceStatus = projection("ConferenceStatus", by = Conference)(Conferenc
   .on(conferenceRenamed)((state, event) => state.copy(slug = Some(event.data.to)))
   .on(conferencePublished)((state, _) => state.copy(published = true))
 
+/** A conference as the directory lists it: the slug it goes by, its title and whether it is published. */
+final case class DirectoryEntry(slug: Option[Slug], title: String, published: Boolean)
+
+val Directory = projection("Directory", by = Conference)(DirectoryEntry(slug = None, title = "", published = false))
+  .on(conferenceCreated)((_, event) => DirectoryEntry(Some(event.data.slug), event.data.title, published = false))
+  .on(conferenceRenamed)((entry, event) => entry.copy(slug = Some(event.data.to)))
+  .on(conferencePublished)((entry, _) => entry.copy(published = true))
+
+val directoryEntry: Json.Record[DirectoryEntry] =
+  (field("slug", Slug.schema).nullable :* field("title", string) :* field("published", boolean)).to[DirectoryEntry]
+
+/** Every conference, found by the slug it goes by now. Inline, so a conference is found by a new slug as soon as the
+  * rename returns. The slug constraint keeps a slug to one conference, so `bySlug` is `single`.
+  */
+val ConferenceDirectory = readModel(Directory, directoryEntry, version = 1, Inline)
+  .lookup("bySlug")(entry => Equal(entry.slug, Slug.schema))
+  .single
+
 /** What every organizer's command needs about a conference: its status and who chairs it. */
 val Organizing = decisionModel("Organizing", (conference = Conference))
   .reads(p => (status = ConferenceStatus.of(p.conference), chair = Chair.holder.of(p.conference)))

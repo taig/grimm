@@ -17,13 +17,13 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
     val events: Events[T, M],
     val constraints: List[Constraint[?, ?, ?, ?, ?, ?]],
     val commands: List[Command[?, ?, ?, ?, ?, ?, ?, M]],
-    val readModels: List[ReadModel[?, ?, ?, ?, M]]
+    val readModels: List[ReadModel[?, ?, ?, ?, M, ?]]
 ):
   /** The command named `name`, if the model has one. */
   def command(name: String): Option[Command[?, ?, ?, ?, ?, ?, ?, M]] = commands.find(_.name == name)
 
   /** The read model named `name`, if the model has one. */
-  def readModel(name: String): Option[ReadModel[?, ?, ?, ?, M]] = readModels.find(_.name == name)
+  def readModel(name: String): Option[ReadModel[?, ?, ?, ?, M, ?]] = readModels.find(_.name == name)
 
   /** Every decision model a command reads, and every model those nest, once, in the order the commands are declared and
     * each model before the ones it nests.
@@ -162,7 +162,7 @@ object EventModel:
     inline def apply[T <: Tuple, M, Y, X, Z](events: Events[T, M], constraints: Y, commands: X, readModels: Z)(using
         constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]],
-        read: Several[Z, ReadModel[?, ?, ?, ?, M]]
+        read: Several[Z, ReadModel[?, ?, ?, ?, M, ?]]
     ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], Several.Tupled[Z], M] =
       distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]

@@ -536,4 +536,83 @@ object DeclarationTest extends ZIOSpecDefault:
         EventModel("Lockers")(Lockers.events, constraints = (Occupancy, unique("Occupancy", value = Locker, holder = Member).rejects("Taken")), commands = take)
       """)
       assertTrue(distinct.isEmpty, messages(duplicate) == "Two constraints are named Occupancy")
+    ,
+    test("an equality lookup compares a field of the state with an argument of the field's type"):
+      val matching = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(s => Equal(s.loans, int)).list
+      """)
+      val mismatching = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(s => Equal(s.loans, shelfId)).list
+      """)
+      val computed = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(s => Equal(s.loans + 1, int)).list
+      """)
+      assertTrue(matching.isEmpty, mismatching.nonEmpty, computed.nonEmpty)
+    ,
+    test("a lookup path through an Option compares with an argument of the type inside it"):
+      val leaf = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(s => Equal(s.last, location)).list
+      """)
+      val through = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId)).list
+      """)
+      val optional = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        val path: Path[Visits, Option[ShelfId]] = Path.root[Visits].last.present.shelf
+      """)
+      assertTrue(leaf.isEmpty, through.isEmpty, optional.isEmpty)
+    ,
+    test("a lookup is a member of its read model, typed by its arguments and its answer"):
+      val single = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        val Visited = readModel(Visiting, visits, version = 1, Inline)
+          .lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId)).single
+          .lookup("byBoth")(s => (Equal(s.last.present.shelf, shelfId), Equal(s.loans, int))).list
+        val one: Lookup["Visiting", MemberId, Visits, ShelfId, Option] = Visited.lastAt
+        val both: Lookup["Visiting", MemberId, Visits, (ShelfId, Int), List] = Visited.byBoth
+      """)
+      val unknown = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId)).single.byLoans
+      """)
+      assertTrue(single.isEmpty, unknown.nonEmpty)
+    ,
+    test("no two lookups of a read model share a name, nor take one of its members"):
+      val distinct = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        readModel(Visiting, visits, version = 1, Inline)
+          .lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId)).list
+          .lookup("byLoans")(s => Equal(s.loans, int)).list
+      """)
+      val duplicate = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        readModel(Visiting, visits, version = 1, Inline)
+          .lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId)).list
+          .lookup("lastAt")(s => Equal(s.loans, int)).list
+      """)
+      val member = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        readModel(Visiting, visits, version = 1, Inline).lookup("version")(s => Equal(s.last.present.shelf, shelfId)).list
+      """)
+      val inherited = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        readModel(Visiting, visits, version = 1, Inline).lookup("toString")(s => Equal(s.loans, int)).list
+      """)
+      assertTrue(
+        distinct.isEmpty,
+        messages(duplicate) == "The read model Visiting has two lookups named lastAt",
+        messages(member) == "A lookup can't be named version, which is a member of every read model",
+        messages(inherited) == "A lookup can't be named toString, which is a member of every read model"
+      )
   )

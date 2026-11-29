@@ -11,8 +11,8 @@ import io.taig.otter.codec.JsonSchemaRenderer
 import java.nio.charset.StandardCharsets
 
 /** A hash of the part of the event model a read model's rows depend on: its name, the tag types it is kept by, the
-  * event types it handles, its state schema and its initial state. A version whose fingerprint changed holds rows the
-  * declaration no longer describes, so a store refuses to start on it.
+  * event types it handles, its state schema, its initial state, and its lookups with the columns they derive. A version
+  * whose fingerprint changed holds rows the declaration no longer describes, so a store refuses to start on it.
   *
   * The handlers are code and can't be hashed, so changing what one computes still needs a version bump by hand. The
   * versions of the event types it handles are left out on purpose: upcasting keeps the current version's shape what a
@@ -23,16 +23,27 @@ opaque type Fingerprint = String
 
 object Fingerprint:
   /** The fingerprint of `readModel`'s declaration. */
-  private[grimm] def apply[S](readModel: ReadModel[?, S, ?, ?, ?]): Fingerprint =
+  private[grimm] def apply[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): Fingerprint =
     val projection = readModel.projection
     val description = Json.obj(
       "name" := (readModel.name: String),
       "keptBy" := projection.keptBy.map(_.name),
       "handles" := projection.handles.toList.sorted,
-      "state" := JsonSchemaRenderer.writer(JsonSchemaProfile.Draft202012).render(readModel.schema).value,
-      "initial" := JsonCirce.encoder(readModel.schema)(projection.initial)
+      "state" := render(readModel.schema),
+      "initial" := JsonCirce.encoder(readModel.schema)(projection.initial),
+      "lookups" := readModel.lookups.map: lookup =>
+        Json.obj(
+          "name" := lookup.name,
+          "answer" := lookup.answer.toString,
+          "filters" := lookup.filters.map(filter => Json.obj("kind" := filter.kind.toString, "path" := filter.path))
+        ),
+      "columns" := Columns(readModel).map(filter => Json.obj("path" := filter.path, "schema" := render(filter.schema)))
     )
     hash(description.printWith(Printer.noSpacesSortKeys))
+
+  /** `schema` as otter renders it to JSON Schema, which tells two schemas apart. */
+  private[store] def render[A](schema: io.taig.otter.Json[A]): Json =
+    JsonSchemaRenderer.writer(JsonSchemaProfile.Draft202012).render(schema).value
 
   /** A fingerprint as a backend stored it. */
   private[grimm] def stored(text: String): Fingerprint = text

@@ -72,6 +72,28 @@ object Defect:
         s"The row ${key.mkString("[", ", ", "]")} of the read model ${readModel.show} doesn't decode: $reason"
       )
 
+  /** The `single` lookup `lookup` of the read model `readModel` matched more than one row: what its declaration says is
+    * unique isn't.
+    */
+  final case class Ambiguous(readModel: ReadModel.Id, lookup: String)
+      extends Defect(s"The single lookup $lookup of the read model ${readModel.show} matched more than one row")
+
+  /** Two filters of the read model `readModel` read `path` through different schemas, which would write its column in
+    * two ways. Acquiring the store refused to start.
+    */
+  final case class Conflicting(readModel: ReadModel.Id, path: List[String])
+      extends Defect(
+        s"The read model ${readModel.show} filters on ${path.mkString(".")} through two different schemas"
+      )
+
+  /** The read model `readModel` derives the identifier `name`, which another of its columns has as well, or which is
+    * longer than Postgres keeps whole. Acquiring the store refused to start, in memory as on Postgres.
+    */
+  final case class Unnameable(readModel: ReadModel.Id, name: String)
+      extends Defect(
+        s"The read model ${readModel.show} derives $name, which another of its columns is named, or which is too long"
+      )
+
   /** A supplied value couldn't be minted, because its schema doesn't read what the runtime mints. */
   final case class Unsuppliable(name: String, reason: String)
       extends Defect(s"The supplied value $name can't be minted: $reason")

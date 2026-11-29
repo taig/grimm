@@ -6,9 +6,13 @@ import io.taig.grimm.EventModel
 import io.taig.grimm.Events
 import io.taig.grimm.Fixture.{*, given}
 import io.taig.grimm.command
+import io.circe.Json
 import io.taig.grimm.scenario.LibraryScenarios
+import io.taig.grimm.scenario.Outcome
 import io.taig.grimm.scenario.Result
+import io.taig.grimm.scenario.Scenario
 import io.taig.grimm.scenario.StoreRunner
+import io.taig.grimm.scenario.Visitors
 import io.taig.grimm.store.Store
 import zio.Task
 import zio.ZIO
@@ -45,4 +49,23 @@ object StoreRunnerTest extends ZIOSpecDefault:
       val runner = StoreRunner(small, Store.memory[Task](small))
       for result <- runner.run(LibraryScenarios.commands.filter(_.command == "Peek").head)
       yield assertTrue(result == Result.Invalid("The event model Library has no command Peek"))
+    ,
+    test("a read scenario of a lookup the read model doesn't declare, or with an argument it doesn't read, is invalid"):
+      val runner = StoreRunner(Visitors.model, Store.memory[Task](Visitors.model))
+      def found(lookup: String, arguments: Json*) =
+        Scenario.Read("Visiting", "Nobody", history = Nil, Outcome.Found(lookup, arguments.toList, states = Nil))
+      for
+        unknown <- runner.run(found("nearby", Json.fromString("front")))
+        missing <- runner.run(found("byLoans"))
+        undecodable <- runner.run(found("byLoans", Json.fromString("many")))
+        valid <- runner.run(found("byLoans", Json.fromInt(1)))
+      yield assertTrue(
+        unknown == Result.Invalid("The read model Visiting has no lookup nearby"),
+        missing == Result.Invalid("The lookup byLoans takes 1 arguments, not 0"),
+        undecodable match
+          case Result.Invalid(reason) => reason.startsWith("Can't decode the argument of byLoans")
+          case _                      => false
+        ,
+        valid == Result.Passed
+      )
   )

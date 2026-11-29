@@ -10,6 +10,8 @@ import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 
+import scala.annotation.tailrec
+
 /** The port a store's backend implements: events as JSON, in one total order, the rows of the read models it is built
   * with, and the registry of every read model version stored.
   *
@@ -42,6 +44,15 @@ trait Backend[F[_]]:
     * folded into it.
     */
   def get(id: ReadModel.Id, key: List[String]): F[Option[Json]]
+
+  /** The rows of the read model `id` that its lookup named `lookup` matches with `arguments`, one per filter in the
+    * order they are declared, in the order of the rows' keys, compared value by value and code point by code point: at
+    * most `limit` of them.
+    *
+    * A row matches an [[io.taig.grimm.Lookup.Kind.Equal]] filter if its derived column for the filter's path holds a
+    * value equal to the argument as JSON. A row whose column holds none matches no argument.
+    */
+  def lookup(id: ReadModel.Id, lookup: String, arguments: List[Json], limit: Option[Int]): F[List[Backend.Row]]
 
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
@@ -87,11 +98,38 @@ object Backend:
     */
   final case class Row(key: List[String], state: Json, position: Position)
 
+  /** A row as a fold wrote it, with its derived `columns` by path: each value the row's state holds there, written as
+    * JSON. A column without a value is missing.
+    */
+  final case class Folded(row: Row, columns: Map[List[String], Json])
+
+  /** A lookup as a backend answers it: its `name` and its filters, in the order their arguments come. */
+  final case class Lookup(name: String, filters: List[Filter])
+
+  /** A filter of the lookup kind `kind` over the derived column at `column`, the path into the state it is named after.
+    */
+  final case class Filter(kind: io.taig.grimm.Lookup.Kind, column: List[String])
+
+  /** The order of rows by their keys: value by value, each code point by code point, as Postgres compares text in the
+    * `C` collation.
+    */
+  val keys: Ordering[List[String]] =
+    val text: Ordering[String] = (left, right) =>
+      @tailrec
+      def compare(l: Int, r: Int): Int =
+        if l >= left.length || r >= right.length then java.lang.Boolean.compare(l < left.length, r < right.length)
+        else
+          val (a, b) = (left.codePointAt(l), right.codePointAt(r))
+          if a != b then Integer.compare(a, b) else compare(l + Character.charCount(a), r + Character.charCount(b))
+      compare(0, 0)
+    Ordering.Implicits.seqOrdering(using text)
+
   /** A read model as a backend keeps it: the rows of its `id`, keyed by one text value per tag type in `keys` (none for
-    * a global projection's single row), maintained by its `delivery`, and the [[Fingerprint]] of its declaration.
+    * a global projection's single row), maintained by its `delivery`, and the [[Fingerprint]] of its declaration. Its
+    * `lookups` filter on its derived `columns`, each named by its path into the state.
     *
     * The store derives it from the declaration, so a backend never sees a typed value: it asks which rows an event
-    * routes to, and steps a row's JSON state with an event.
+    * routes to, and steps a row's JSON state with an event, which also writes the row's columns.
     */
   final class ReadModel private[grimm] (
       val id: io.taig.grimm.ReadModel.Id,
@@ -99,8 +137,10 @@ object Backend:
       val delivery: Delivery,
       val keys: List[String],
       val handles: Set[String],
+      val columns: List[List[String]],
+      val lookups: List[Lookup],
       route: StoredEvent => List[List[String]],
-      step: (Option[Json], StoredEvent, List[String]) => Either[String, Json]
+      step: (Option[Json], StoredEvent, List[String]) => Either[String, (Json, Map[List[String], Json])]
   ):
     /** The keys of the rows `event` folds into: none unless the read model handles its event type. */
     def routes(event: StoredEvent): List[List[String]] = if handled(event) then route(event) else Nil
@@ -108,26 +148,30 @@ object Backend:
     /** Whether this read model handles `event`'s type. */
     def handled(event: StoredEvent): Boolean = handles.contains(event.eventType)
 
-    /** Folds `events`, in order, into the rows they route to, starting from `rows`, and returns every row that changed.
-      * A row missing from `rows` starts at the projection's initial state.
+    /** Folds `events`, in order, into the rows they route to, starting from `rows`, and returns every row that changed,
+      * with its columns. A row missing from `rows` starts at the projection's initial state.
       *
       * The fold-once rule holds: an event is only folded into a row whose position is below the event's. A failing
       * handler or a row that doesn't decode fails the whole fold, naming the read model's version and the event's
       * position.
       */
-    def fold(rows: List[Row], events: Iterable[StoredEvent]): Either[Defect.Unfoldable, List[Row]] =
-      val start = (rows.map(row => row.key -> row).toMap, List.empty[List[String]])
+    def fold(rows: List[Row], events: Iterable[StoredEvent]): Either[Defect.Unfoldable, List[Folded]] =
+      val start = (rows.map(row => row.key -> Folded(row, Map.empty)).toMap, List.empty[List[String]])
       events.toList
         .foldLeftM(start): (folded, event) =>
           routes(event).foldLeftM(folded):
             case ((current, changed), key) =>
-              val row = current.get(key)
+              val row = current.get(key).map(_.row)
               if row.exists(_.position >= event.position) then Right((current, changed))
               else
                 step(row.map(_.state), event, key)
                   .leftMap(Defect.Unfoldable(id, event.position, _))
-                  .map(state => (current.updated(key, Row(key, state, event.position)), key :: changed))
+                  .map: (state, columns) =>
+                    (current.updated(key, Folded(Row(key, state, event.position), columns)), key :: changed)
         .map((current, changed) => changed.distinct.reverse.flatMap(current.get))
+
+    /** The lookup named `name`, if this read model declares one. */
+    def lookup(name: String): Option[Lookup] = lookups.find(_.name == name)
 
     /** Whether the backend folds this read model inside the append. */
     def inline: Boolean = delivery == Delivery.Inline

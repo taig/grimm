@@ -36,16 +36,37 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](model: X, acqui
         case scenario: Scenario.Read =>
           Resolve.read(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), read(_, scenario))
 
-  /** Seeds the history, then fetches the row the scenario names, which an inline read model holds by then. */
-  private def read[S](readModel: ReadModel[?, S, ?, ?, ?], scenario: Scenario.Read): F[Result] =
-    acquire
-      .use(store =>
-        store.seed(history(scenario.history)).flatMap(_.traverse(_ => store.fetch(readModel, scenario.expected.key)))
-      )
-      .map:
-        case Left(reason) => Result.Invalid(reason)
-        case Right(state) =>
-          compare(scenario.expected, Right(Outcome.Fetched(scenario.expected.key, Encode(readModel.schema, state))))
+  /** Seeds the history, then fetches the row the scenario names, or runs its lookup, which an inline read model answers
+    * by then.
+    */
+  private def read[S](readModel: ReadModel[?, S, ?, ?, ?, ?], scenario: Scenario.Read): F[Result] =
+    def observe(answer: Store[F, X] => F[Outcome.Read]): F[Result] =
+      acquire
+        .use(store => store.seed(history(scenario.history)).flatMap(_.traverse(_ => answer(store))))
+        .map:
+          case Left(reason)                 => Result.Invalid(reason)
+          case Right(actual: Outcome.Found) =>
+            scenario.expected match
+              case expected: Outcome.Found => compare(expected.unordered, Right(actual.unordered))
+              case expected                => compare(expected, Right(actual))
+          case Right(actual) => compare(scenario.expected, Right(actual))
+
+    scenario.expected match
+      case Outcome.Fetched(key, _) =>
+        observe(store =>
+          store.fetch(readModel, key).map(state => Outcome.Fetched(key, Encode(readModel.schema, state)))
+        )
+      case Outcome.Found(name, arguments, _) =>
+        Resolve
+          .lookup(readModel, name, arguments)
+          .fold(
+            reason => F.pure(Result.Invalid(reason)),
+            lookup =>
+              observe: store =>
+                store
+                  .rows(lookup, arguments)
+                  .map(rows => Outcome.Found(name, arguments, rows.map(row => Encode(readModel.schema, row.state))))
+          )
 
   /** The events of a scenario's history, stored as the scenario holds them, at their versions, so that the store reads
     * and upcasts them.

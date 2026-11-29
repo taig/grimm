@@ -5,6 +5,7 @@ import io.taig.grimm.Emitted
 import io.taig.grimm.Event
 import io.taig.grimm.EventType
 import io.taig.grimm.Events
+import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
 import io.taig.grimm.Rejected
 import io.taig.grimm.Rejection
@@ -40,6 +41,10 @@ private object Encode:
   // An envelope's data was decoded through, or emitted as, the event type its type names
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def data[A](eventType: EventType[?, A, ?], value: Any): Json = Encode(eventType.schema, value.asInstanceOf[A])
+
+  /** The `arguments` of `lookup`, one per filter, written through the filters' schemas. */
+  def arguments[A](lookup: Lookup[?, ?, ?, A, ?], arguments: A): List[Json] =
+    lookup.arguments(arguments)([X] => (schema: io.taig.otter.Json[X], argument: X) => Encode(schema, argument))
 
   def rejection(rejected: Rejected[String]): Outcome.Rejected = rejected match
     case plain: Rejection.Plain[?] => Outcome.Rejected(plain.name, data = None)

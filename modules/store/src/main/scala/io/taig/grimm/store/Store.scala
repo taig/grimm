@@ -13,6 +13,7 @@ import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
 import io.taig.grimm.Events
 import io.taig.grimm.Interpreter
+import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
 import io.taig.grimm.Position
 import io.taig.grimm.Query
@@ -58,17 +59,44 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     *
     * Compiles only for a read model of this store's event model. A row that doesn't decode is a [[Defect]].
     */
-  def get[N <: String, S, K, D <: Delivery, M](readModel: ReadModel[N, S, K, D, M], key: K)(using
-      Store.Reads[X, ReadModel[N, S, K, D, M]]
+  def get[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple](readModel: ReadModel[N, S, K, D, M, L], key: K)(using
+      Store.Reads[X, ReadModel[N, S, K, D, M, L]]
   ): F[S] = fetch(readModel, readModel.projection.printed(key))
 
   /** The state of the one row of `readModel`, whose projection is global. */
-  def get[N <: String, S, D <: Delivery, M](readModel: ReadModel[N, S, Unit, D, M])(using
-      Store.Reads[X, ReadModel[N, S, Unit, D, M]]
+  def get[N <: String, S, D <: Delivery, M, L <: AnyNamedTuple](readModel: ReadModel[N, S, Unit, D, M, L])(using
+      Store.Reads[X, ReadModel[N, S, Unit, D, M, L]]
   ): F[S] = get(readModel, ())
 
+  /** The rows of `lookup`'s read model that it matches with `arguments`, one per filter: the value itself for one
+    * filter, a tuple of them for several. A `single` lookup answers with the one row it matches, if any, and two rows
+    * are a [[Defect.Ambiguous]]. A `list` answers with every row it matches, in the order of their keys. An inline read
+    * model reflects every command that returned before.
+    *
+    * Compiles only for a lookup of a read model of this store's event model. A row that doesn't decode is a [[Defect]].
+    */
+  def lookup[N <: String, K, S, A, Q[_]](lookup: Lookup[N, K, S, A, Q])(using
+      Store.Looks[X, N, S, K]
+  )(arguments: A): F[Q[Lookup.Row[K, S]]] =
+    rows(lookup, Columns.arguments(lookup, arguments)).map(lookup.answer.of)
+
+  /** The rows `lookup` matches with `arguments` as JSON, as a scenario holds them, in the order it answers with them.
+    */
+  private[grimm] def rows[K, S](
+      lookup: Lookup[?, K, S, ?, ?],
+      arguments: List[io.circe.Json]
+  ): F[List[Lookup.Row[K, S]]] =
+    val readModel = lookup.readModel
+    val single = lookup.answer == Lookup.Answer.Single
+    backend
+      // Two rows are enough to tell a single lookup's defect apart
+      .lookup(readModel.id, lookup.name, arguments, limit = Option.when(single)(2))
+      .flatMap(_.traverse(row => F.fromEither(Store.decoded(readModel, row))))
+      .flatTap: rows =>
+        F.raiseWhen(single && rows.sizeIs > 1)(Defect.Ambiguous(readModel.id, lookup.name))
+
   /** The state of `readModel`'s row for the printed `key`, as a scenario names it. */
-  private[grimm] def fetch[S](readModel: ReadModel[?, S, ?, ?, ?], key: List[String]): F[S] =
+  private[grimm] def fetch[S](readModel: ReadModel[?, S, ?, ?, ?, ?], key: List[String]): F[S] =
     backend
       .get(readModel.id, key)
       .flatMap:
@@ -253,15 +281,19 @@ object Store:
   private def backend[N <: String, S, K, D <: Delivery, M](
       events: Events[?, ?],
       metadata: Metadata[M],
-      readModel: ReadModel[N, S, K, D, M]
+      readModel: ReadModel[N, S, K, D, M, ?]
   ): Backend.ReadModel =
     val projection = readModel.projection
+    val columns = Columns(readModel)
     Backend.ReadModel(
       readModel.id,
       Fingerprint(readModel),
       readModel.delivery,
       projection.keptBy.map(_.name),
       projection.handles,
+      columns.map(_.path),
+      readModel.lookups.map: lookup =>
+        Backend.Lookup(lookup.name, lookup.filters.map(filter => Backend.Filter(filter.kind, filter.path))),
       event => projection.keys(event.tags),
       (row, stored, key) =>
         for
@@ -271,11 +303,25 @@ object Store:
             Store.row(readModel, _).leftMap(f => s"The row doesn't decode: $f")
           )
           folded <- Either.catchNonFatal(projection.fold(state, event, typed)).leftMap(e => s"The handler failed: $e")
-        yield JsonCirce.encoder(readModel.schema)(folded)
+          written <- Either.catchNonFatal(Columns.write(columns, folded)).leftMap(e => s"A column failed: $e")
+        yield (JsonCirce.encoder(readModel.schema)(folded), written)
     )
 
+  /** `row` of `readModel` with its key and state decoded, or a [[Defect.UndecodableRow]]. */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private def decoded[K, S](
+      readModel: ReadModel[?, S, K, ?, ?, ?],
+      row: Backend.Row
+  ): Either[Defect.UndecodableRow, Lookup.Row[K, S]] =
+    val decoded = for
+      // The projection reads a key of the tag type it is kept by, which is what the read model is fetched by
+      key <- readModel.projection.key(row.key).map(_.asInstanceOf[K])
+      state <- Store.row(readModel, row.state)
+    yield (key = key, state = state)
+    decoded.leftMap(Defect.UndecodableRow(readModel.id, row.key, _))
+
   /** The state a row of `readModel` holds as `state`, read through the read model's state schema. */
-  private def row[S](readModel: ReadModel[?, S, ?, ?, ?], state: io.circe.Json): Either[String, S] =
+  private def row[S](readModel: ReadModel[?, S, ?, ?, ?, ?], state: io.circe.Json): Either[String, S] =
     JsonCirce.decoder(readModel.schema).decodeJson(state).leftMap(_.getMessage)
 
   /** Operational settings, which are kept out of the event model. */
@@ -286,7 +332,9 @@ object Store:
     val default: Settings = Settings(retries = 3)
 
   /** The store of `model` over the backend `backend` builds for the model's read models, ready to serve. Refuses an
-    * event model that [[EventModel#validate]] finds violations in, before it acquires the backend. Then:
+    * event model that [[EventModel#validate]] finds violations in, a read model with two filters that would write one
+    * column in two ways, as a [[Defect.Conflicting]], or one whose columns can't be named apart, as a
+    * [[Defect.Unnameable]], all before it acquires the backend. Then:
     *
     *   1. refuses to start if a declared read model's stored version has another fingerprint, as a
     *      [[Defect.Unversioned]]
@@ -310,11 +358,22 @@ object Store:
       case Some(violations) => Resource.raiseError[F, Store[F, X], Throwable](Defect.InvalidModel(violations))
       case None             =>
         val declared = readModels(model)
-        for
-          backend <- backend(declared)
-          _ <- Resource.eval(acquire(backend, declared, signal => signals(signal).voidError))
-          random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
-        yield new Store(model, backend, settings, Ids(random))
+        model.readModels.collectFirstSome(Columns.conflict).orElse(declared.collectFirstSome(Names.refusal)) match
+          case Some(refused) => Resource.raiseError[F, Store[F, X], Throwable](refused)
+          case None          => serve(model, backend, declared, settings, signals)
+
+  private def serve[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](
+      model: X,
+      backend: Backend.Factory[F],
+      declared: List[Backend.ReadModel],
+      settings: Settings,
+      signals: Signal => F[Unit]
+  )(using F: Sync[F]): Resource[F, Store[F, X]] =
+    for
+      backend <- backend(declared)
+      _ <- Resource.eval(acquire(backend, declared, signal => signals(signal).voidError))
+      random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
+    yield new Store(model, backend, settings, Ids(random))
 
   /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */
   private def acquire[F[_]](backend: Backend[F], declared: List[Backend.ReadModel], signal: Signal => F[Unit])(using
@@ -343,6 +402,22 @@ object Store:
 
   object Executes:
     given [X, C] => (C <:< Tuple.Union[EventModel.Commands[X]]) => Executes[X, C] = new Executes[X, C] {}
+
+  /** Proof that the event model `X` has a read model named `N` whose state is `S` and whose key is `K`: its lookups are
+    * among those a store of `X` answers. Read model names are unique within an event model.
+    */
+  @implicitNotFound("The event model ${X} has no read model named ${N} with the state ${S} and the key ${K}")
+  sealed trait Looks[X, N, S, K]
+
+  object Looks:
+    given [X, N, S, K] => (Has[EventModel.ReadModels[X], N, S, K] =:= true) => Looks[X, N, S, K] =
+      new Looks[X, N, S, K] {}
+
+    /** Whether one of the read models `R` is named `N`, with the state `S` and the key `K`. */
+    type Has[R <: Tuple, N, S, K] <: Boolean = R match
+      case ReadModel[N, S, K, ?, ?, ?] *: ? => true
+      case ? *: t                           => Has[t, N, S, K]
+      case EmptyTuple                       => false
 
   /** Proof that `R` is one of the read models of the event model `X`. */
   @implicitNotFound("${R} isn't a read model of the event model ${X}")

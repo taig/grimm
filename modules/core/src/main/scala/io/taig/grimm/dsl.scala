@@ -57,7 +57,8 @@ def readModel[N <: String, S, K <: String, V, E <: String, M, Ver <: Int & Singl
     schema: Json[S],
     version: Ver,
     delivery: D
-)(using EventType.Positive[Ver]): ReadModel[N, S, V, D, M] = ReadModel(projection, schema, version, delivery)
+)(using EventType.Positive[Ver]): ReadModel[N, S, V, D, M, NamedTuple.Empty] =
+  ReadModel(projection, schema, version, delivery, lookups = Nil)
 
 /** A read model kept up to date by the global `projection`: one row, fetched without a key. */
 def readModel[N <: String, S, E <: String, M, Ver <: Int & Singleton, D <: Delivery](
@@ -65,7 +66,8 @@ def readModel[N <: String, S, E <: String, M, Ver <: Int & Singleton, D <: Deliv
     schema: Json[S],
     version: Ver,
     delivery: D
-)(using EventType.Positive[Ver]): ReadModel[N, S, Unit, D, M] = ReadModel(projection, schema, version, delivery)
+)(using EventType.Positive[Ver]): ReadModel[N, S, Unit, D, M, NamedTuple.Empty] =
+  ReadModel(projection, schema, version, delivery, lookups = Nil)
 
 /** Inline delivery: a read model kept up to date in the same commit as the append that writes its events. */
 val Inline: Delivery.Inline.type = Delivery.Inline

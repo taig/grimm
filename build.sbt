@@ -74,8 +74,7 @@ lazy val modules: List[CrossProject] = List(
 lazy val jvmModules: List[CrossProject] = List(
   geoPostgres,
   sample,
-  storePostgres,
-  storePostgresTestkit
+  storePostgres
 )
 
 /** Declarations, the pure interpreter and the export document
@@ -116,7 +115,9 @@ lazy val store = module(identifier = Some("store"))
 lazy val storeMemory = module(identifier = Some("store-memory"))
   .dependsOn(store, scenarioStore % "test->test")
 
-/** The Postgres backend on skunk, held to the conformance suite in `scenario-store`'s test sources */
+/** The Postgres backend on skunk, held to the conformance suite in `scenario-store`'s test sources, and to the same
+  * lookup answers as the in-memory backend
+  */
 lazy val storePostgres = module(identifier = Some("store-postgres"), jvmOnly = true)
   .settings(
     libraryDependencies ++=
@@ -125,17 +126,7 @@ lazy val storePostgres = module(identifier = Some("store-postgres"), jvmOnly = t
         "org.testcontainers" % "testcontainers-postgresql" % Version.Testcontainers % Test ::
         Nil
   )
-  .dependsOn(store, scenarioStore % "test->test")
-
-/** The agreement kit that holds a lookup kind's in-memory and Postgres implementations to the same results */
-lazy val storePostgresTestkit = module(identifier = Some("store-postgres-testkit"), jvmOnly = true)
-  .settings(
-    libraryDependencies ++=
-      "dev.zio" %% "zio-test" % Version.Zio ::
-        "org.testcontainers" % "testcontainers-postgresql" % Version.Testcontainers ::
-        Nil
-  )
-  .dependsOn(storePostgres)
+  .dependsOn(store, scenarioStore % "test->test", storeMemory % Test)
 
 /** Points and the `Near` lookup kind, with its in-memory implementation */
 lazy val geo = module(identifier = Some("geo"))
@@ -186,8 +177,7 @@ lazy val sample = module(identifier = Some("sample"), jvmOnly = true)
     storeMemory,
     // The Postgres scenarios run on `store-postgres`'s shared test container
     storePostgres % "compile->compile;test->test",
-    scenarioZioTest % Test,
-    storePostgresTestkit % Test
+    scenarioZioTest % Test
   )
 
 // One CI job per platform. `testFull` because `test` in sbt 2 is testQuick and would report most of this as nothing to
