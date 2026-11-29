@@ -165,7 +165,7 @@ A named read of a read model, declared with it: its parts, filters that must all
 _Avoid_: Query (that selects events), finder, search
 
 **Lookup Kind**:
-A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store. A range or an ordering compares scalars only: text code point by code point, numbers by value, booleans.
+A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store. A range or an ordering compares scalars only: text code point by code point, numbers by value, booleans, and date-times chronologically to the microsecond.
 _Avoid_: Operator, index type, query type
 
 **Cursor**:

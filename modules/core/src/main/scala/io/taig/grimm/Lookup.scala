@@ -143,7 +143,7 @@ object Lookup:
 // schema of the value at its path (ADR 0019). A value inside an absent `Option` matches no argument and sorts last.
 
 /** The equality filter: a row matches if the value at `path` in its state equals the argument, written through
-  * `argument`.
+  * `argument`. A JSON Schema `date-time` equals one that names the same instant, truncated to the microsecond.
   */
 final class Equal[S, A] private (val path: List[String], private[grimm] val column: Lookup.Column[S, A])
     extends Lookup.Filter[S, A]:
@@ -161,8 +161,9 @@ object Equal:
     new Equal(path.names, Lookup.Column.through(path, schema))
 
 /** The range filter: a row matches if the value at `path` in its state lies within the argument's [[Bounds]]. Values
-  * compare as their schema writes them: text code point by code point, numbers by value, `false` before `true`. A store
-  * refuses a range over a value written as anything else.
+  * compare as their schema writes them: text code point by code point, numbers by value, `false` before `true`, and a
+  * JSON Schema `date-time` chronologically, truncated to the microsecond. A store refuses a range over a value written
+  * as anything else, and a date-time before the year 1 or after 9999.
   */
 final class Range[S, A] private (val path: List[String], private[grimm] val column: Lookup.Column[S, A])
     extends Lookup.Filter[S, Bounds[A]]:

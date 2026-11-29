@@ -87,13 +87,19 @@ object Defect:
       )
 
   /** The lookup `lookup` of the read model `readModel` ranges over or orders by `path`, whose schema writes something
-    * other than text, a number or a boolean, which no two stores compare alike. Acquiring the store refused to start,
-    * in memory as on Postgres.
+    * other than text, a number, a boolean or a date-time, which no two stores compare alike. Acquiring the store
+    * refused to start, in memory as on Postgres.
     */
   final case class Unorderable(readModel: ReadModel.Id, lookup: String, path: List[String])
       extends Defect(
-        s"The lookup $lookup of the read model ${readModel.show} compares ${path.mkString(".")}, which isn't text, a number or a boolean"
+        s"The lookup $lookup of the read model ${readModel.show} compares ${path.mkString(".")}, which isn't text, a number, a boolean or a date-time"
       )
+
+  /** The lookup `lookup` of the read model `readModel` was given an argument no two stores compare alike: a date-time
+    * before the year 1 or after the year 9999, as `reason` says.
+    */
+  final case class Incomparable(readModel: ReadModel.Id, lookup: String, reason: String)
+      extends Defect(s"The lookup $lookup of the read model ${readModel.show} can't compare its argument: $reason")
 
   /** The lookup `lookup` of the read model `readModel` was given a cursor that doesn't point into its rows: one with
     * another number of key values than its keys, or with an ordering's value its ordering can't hold. Each store would

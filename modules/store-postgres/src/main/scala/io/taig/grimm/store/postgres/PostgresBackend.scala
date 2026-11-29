@@ -38,8 +38,9 @@ import scala.collection.immutable.SortedSet
 
 /** The backend that keeps its events in one Postgres schema, in `grimm_event`, each read model version in a
   * `<name>_v<n>` table, the current one behind a `<name>` view, and the registry of those versions in
-  * `grimm_read_model`. A version's table has a `jsonb` column per path its lookups filter on, named after the path and
-  * written with the row, and an index per lookup, created before the version is made current.
+  * `grimm_read_model`. A version's table has a column per path its lookups use, of the scalar its schema writes or
+  * `jsonb`, named after the path and written with the row, and an index per lookup, created before the version is made
+  * current.
   *
   * An append is one transaction: it takes the store-wide advisory lock, then inserts its events with a single statement
   * that inserts nothing when its condition selects an event, then folds them into the inline read models' rows. A read
@@ -460,18 +461,24 @@ object PostgresBackend:
   private def derived(readModel: Backend.ReadModel, path: List[String]): (String, Option[Backend.Scalar]) =
     (quote(column(path)), readModel.columns.find(_.path == path).flatMap(_.scalar))
 
-  /** The SQL type of a derived column of `scalar`: text in the `C` collation, so it compares code points. */
+  /** The SQL type of a derived column of `scalar`: text in the `C` collation, so it compares code points, and a
+    * date-time as a `timestamptz`, which holds its canonical text's six fraction digits exactly.
+    */
   private def columnType(scalar: Option[Backend.Scalar]): String = scalar match
     case Some(Backend.Scalar.Text)    => "text COLLATE \"C\""
     case Some(Backend.Scalar.Number)  => "numeric"
     case Some(Backend.Scalar.Boolean) => "boolean"
+    case Some(Backend.Scalar.Instant) => "timestamptz"
     case None                         => "jsonb"
 
-  /** The `jsonb` expression `json` as a value of a derived column of `scalar`. */
+  /** The `jsonb` expression `json` as a value of a derived column of `scalar`. A date-time's canonical text names its
+    * offset, so it reads the same whatever the session's time zone.
+    */
   private def cast(scalar: Option[Backend.Scalar], json: String): String = scalar match
     case Some(Backend.Scalar.Text)    => s"($json #>> '{}')"
     case Some(Backend.Scalar.Number)  => s"($json)::numeric"
     case Some(Backend.Scalar.Boolean) => s"($json)::boolean"
+    case Some(Backend.Scalar.Instant) => s"($json #>> '{}')::timestamptz"
     case None                         => json
 
   /** Whether `ordering` orders descending. */

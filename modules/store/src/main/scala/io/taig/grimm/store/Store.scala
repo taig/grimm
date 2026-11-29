@@ -76,7 +76,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     * and two rows are a [[Defect.Ambiguous]]. A `list` answers with every row it matches, in the lookup's order. An
     * inline read model reflects every command that returned before.
     *
-    * Compiles only for a lookup of a read model of this store's event model. A row that doesn't decode is a [[Defect]].
+    * Compiles only for a lookup of a read model of this store's event model. A row that doesn't decode is a [[Defect]],
+    * and so is a date-time argument before the year 1 or after 9999, a [[Defect.Incomparable]].
     */
   def lookup[N <: String, K, S, A, Q[_]](lookup: Lookup[N, K, S, A, Q])(using
       Store.Looks[X, N, S, K],
@@ -87,8 +88,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
   /** The `page` of rows of `lookup`'s read model that it matches with `arguments`, in the lookup's order, and a cursor
     * at its last row if more rows follow, which the next page starts after. The rows of a cursor's page that changed
     * since are where they are now: a row that moved to before the cursor is skipped, one that moved past it comes
-    * again. A page of fewer than one row is a [[Defect.Unpageable]], and a cursor that doesn't point into this lookup's
-    * rows a [[Defect.ForeignCursor]].
+    * again. A page of fewer than one row is a [[Defect.Unpageable]], a cursor that doesn't point into this lookup's
+    * rows a [[Defect.ForeignCursor]], and a date-time argument before the year 1 or after 9999 a
+    * [[Defect.Incomparable]].
     */
   def lookup[N <: String, K, S, A](lookup: Lookup[N, K, S, A, Paged])(using
       Store.Looks[X, N, S, K]
@@ -114,20 +116,27 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
       arguments: List[io.circe.Json],
       page: Page
   ): F[Paged[Lookup.Row[K, S]]] =
-    val after = page.after.map(cursor => Backend.After(cursor.ordering.map(Columns.json), cursor.key))
-    val foreign = page.after.exists(cursor => !Columns.points(lookup, cursor))
+    val ordering = lookup.ordering.map(ordering => ordering -> Columns.scalar(ordering.column.schema))
     F.raiseWhen(page.size < 1)(Defect.Unpageable(page.size)) *>
-      F.raiseWhen(foreign)(Defect.ForeignCursor(lookup.readModel.id, lookup.name)) *>
-      // One more row than the page holds tells whether another page follows
-      found(lookup, arguments, after, limit = Some(page.size + 1)).map: found =>
-        val (rows, rest) = found.splitAt(page.size)
-        val next = Option
-          .when(rest.nonEmpty)(rows.lastOption)
-          .flatten
-          .map: (row, decoded) =>
-            val ordering = lookup.ordering.flatMap(Columns.value(_, decoded.state)).flatMap(Columns.cursor)
-            Cursor(ordering, row.key)
-        Paged(rows.map(_._2), next)
+      page.after
+        .traverse(Columns.after(lookup, _))
+        .liftTo[F](Defect.ForeignCursor(lookup.readModel.id, lookup.name))
+        .flatMap: after =>
+          // One more row than the page holds tells whether another page follows
+          found(lookup, arguments, after, limit = Some(page.size + 1)).flatMap: found =>
+            val (rows, rest) = found.splitAt(page.size)
+            Option
+              .when(rest.nonEmpty)(rows.lastOption)
+              .flatten
+              .traverse: (row, decoded) =>
+                ordering
+                  .flatTraverse((ordering, scalar) =>
+                    Columns.value(ordering, scalar, decoded.state).map(_.flatMap(Columns.cursor(scalar, _)))
+                  )
+                  .map(Cursor(_, row.key))
+                  .leftMap(Defect.UndecodableRow(lookup.readModel.id, row.key, _))
+                  .liftTo[F]
+              .map(Paged(rows.map(_._2), _))
 
   /** The rows `lookup` matches, each as the backend answered it and decoded. */
   private def found[K, S](
@@ -137,8 +146,11 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
       limit: Option[Int]
   ): F[List[(Backend.Row, Lookup.Row[K, S])]] =
     val readModel = lookup.readModel
-    backend
-      .lookup(readModel.id, lookup.name, arguments, after, limit)
+    Columns
+      .comparable(lookup, arguments)
+      .leftMap(Defect.Incomparable(readModel.id, lookup.name, _))
+      .liftTo[F]
+      .flatMap(backend.lookup(readModel.id, lookup.name, _, after, limit))
       .flatMap(_.traverse(row => F.fromEither(Store.decoded(readModel, row)).tupleLeft(row)))
 
   /** The state of `readModel`'s row for the printed `key`, as a scenario names it. */
@@ -330,7 +342,7 @@ object Store:
       readModel: ReadModel[N, S, K, D, M, ?]
   ): Backend.ReadModel =
     val projection = readModel.projection
-    val columns = Columns(readModel)
+    val columns = Columns.derived(readModel)
     def part(part: Lookup.Part[S]) = Backend.Part(part.kind, part.path)
     Backend.ReadModel(
       readModel.id,
@@ -349,7 +361,11 @@ object Store:
             Store.row(readModel, _).leftMap(f => s"The row doesn't decode: $f")
           )
           folded <- Either.catchNonFatal(projection.fold(state, event, typed)).leftMap(e => s"The handler failed: $e")
-          written <- Either.catchNonFatal(Columns.write(columns, folded)).leftMap(e => s"A column failed: $e")
+          written <- Either
+            .catchNonFatal(Columns.write(columns, folded))
+            .leftMap(_.toString)
+            .flatten
+            .leftMap(reason => s"A column failed: $reason")
         yield (JsonCirce.encoder(readModel.schema)(folded), written)
     )
 

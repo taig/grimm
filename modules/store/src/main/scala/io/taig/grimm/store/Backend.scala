@@ -145,13 +145,20 @@ object Backend:
     /** A boolean, `false` before `true`. */
     case Boolean
 
+    /** A date-time, compared chronologically to the microsecond. The store writes every value, argument and cursor of
+      * one as canonical text, `uuuu-MM-ddTHH:mm:ss.SSSSSSZ` in UTC between the years 1 and 9999, which has one width,
+      * so it compares chronologically as text, code point by code point, and holds no more precision than Postgres.
+      */
+    case Instant
+
   /** Where a page ended: at a row whose ordering's value is `ordering`, none if it has none or the lookup doesn't
     * order, and whose key is `key`.
     */
   final case class After(ordering: Option[Json], key: List[String])
 
   /** The order of a column's scalars: text code point by code point, as Postgres compares text in the `C` collation,
-    * numbers by value, and `false` before `true`. Values of different JSON types are never compared.
+    * numbers by value, and `false` before `true`. A date-time's canonical text is text that compares chronologically.
+    * Values of different JSON types are never compared.
     */
   val values: Ordering[Json] = (left, right) =>
     (left.asString, right.asString) match

@@ -22,9 +22,11 @@ import io.taig.grimm.event
 import io.taig.grimm.metadata
 import io.taig.grimm.projection
 import io.taig.grimm.readModel
+import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Store
 import io.taig.grimm.tagType
 import io.taig.otter.Json
+import io.taig.otter.component.JavaTimeComponent
 import io.taig.otter.component.JsonComponent.*
 import zio.Task
 import zio.ZIO
@@ -38,13 +40,17 @@ import zio.test.check
 import zio.test.suite
 import zio.test.test
 
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+
 /** Grimm's own proof that two stores agree on every lookup kind: on generated rows, every lookup answers with the same
   * rows, in the same order, with the same pages and cursors, or fails with the same defect, on both. A lookup kind is
   * added to the closed set together with its cases here.
   *
   * Keys and values are drawn from text that orders differently by UTF-16 code unit than by code point, from few numbers
-  * and booleans, so many rows tie, and from values inside an absent `Option`, so the cases are where stores tend to
-  * disagree.
+  * and booleans, so many rows tie, from date-times whose text has differing fraction digits and digits below the
+  * microsecond, so their text order isn't chronological and some tie only to the microsecond, and from values inside an
+  * absent `Option`, so the cases are where stores tend to disagree.
   */
 object Agreement:
   final case class Label(
@@ -53,7 +59,8 @@ object Agreement:
       size: Int,
       tags: List[String],
       flagged: Boolean,
-      groups: List[List[String]]
+      groups: List[List[String]],
+      start: Option[Instant]
   )
 
   final case class Labels(
@@ -61,8 +68,12 @@ object Agreement:
       size: Int,
       tags: List[String],
       flagged: Boolean,
-      groups: List[List[String]]
+      groups: List[List[String]],
+      start: Option[Instant]
   )
+
+  /** Otter's `Instant`, written as a JSON Schema `date-time`. */
+  val instant: Json[Instant] = new JavaTimeComponent[Json.Primitive.Text.Schema] {}.instant
 
   given Metadata[Unit] = metadata(RNil)
 
@@ -74,7 +85,8 @@ object Agreement:
       field("size", int) :*
       field("tags", collection.list(string)) :*
       field("flagged", boolean) :*
-      field("groups", collection.list(collection.list(string)))).to[Label]
+      field("groups", collection.list(collection.list(string))) :*
+      field("start", instant).nullable).to[Label]
   ).tags(e => Item.of(e.item))
 
   val labels: Json.Record[Labels] =
@@ -82,11 +94,19 @@ object Agreement:
       field("size", int) :*
       field("tags", collection.list(string)) :*
       field("flagged", boolean) :*
-      field("groups", collection.list(collection.list(string)))).to[Labels]
+      field("groups", collection.list(collection.list(string))) :*
+      field("start", instant).nullable).to[Labels]
 
-  val Labelling = projection("Labelling", by = Item)(Labels(None, 0, Nil, flagged = false, Nil))
+  val Labelling = projection("Labelling", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
     .on(labelled): (_, event) =>
-      Labels(event.data.label, event.data.size, event.data.tags, event.data.flagged, event.data.groups)
+      Labels(
+        event.data.label,
+        event.data.size,
+        event.data.tags,
+        event.data.flagged,
+        event.data.groups,
+        event.data.start
+      )
 
   val Labelled = readModel(Labelling, labels, version = 1, Inline)
     .lookup("byLabel")(s => Equal(s.label, string))
@@ -118,6 +138,16 @@ object Agreement:
     .paged
     .lookup("flaggedDescending")(s => (Descending(s.flagged, boolean), Contains(s.tags, string)))
     .paged
+    .lookup("startsAt")(s => Equal(s.start, instant))
+    .list
+    .lookup("startWithin")(s => Range(s.start, instant))
+    .list
+    .lookup("startAscending")(s => Ascending(s.start, instant))
+    .paged
+    .lookup("startDescending")(s => Descending(s.start, instant))
+    .paged
+    .lookup("sizedByStart")(s => (Range(s.size, int), Descending(s.start, instant)))
+    .paged
 
   val label = command("Label", input = labelled.schema)
     .emits(labelled)
@@ -137,6 +167,25 @@ object Agreement:
 
   private val sizes: List[Int] = List(0, 1, 2)
 
+  /** Date-times whose text, as `Instant` writes it, has none, three, six or nine fraction digits, so it sorts `.5Z`
+    * before `Z` and isn't chronological, some only apart below the microsecond, and the first and last that every store
+    * holds.
+    */
+  val instants: List[Instant] = List(
+    "0001-01-01T00:00:00Z",
+    "2024-01-01T09:59:59.999999999Z",
+    "2024-01-01T10:00:00Z",
+    "2024-01-01T10:00:00.000000500Z",
+    "2024-01-01T10:00:00.000001Z",
+    "2024-01-01T10:00:00.000001999Z",
+    "2024-01-01T10:00:00.250Z",
+    "2024-01-01T10:00:00.500Z",
+    "9999-12-31T23:59:59.999999999Z"
+  ).map(Instant.parse)
+
+  /** Date-times no two stores compare alike: before the year 1 and after the year 9999. */
+  val incomparable: List[Instant] = List("0000-12-31T23:59:59Z", "+10000-01-01T00:00:00Z").map(Instant.parse)
+
   private val labelling: Gen[Any, Label] =
     for
       item <- Gen.listOfBounded(1, 2)(Gen.elements(texts*)).map(_.mkString)
@@ -145,7 +194,8 @@ object Agreement:
       tags <- Gen.listOfBounded(0, 3)(Gen.elements(texts*))
       flagged <- Gen.boolean
       groups <- Gen.listOfBounded(0, 2)(Gen.listOfBounded(0, 2)(Gen.elements("a", "b")))
-    yield Label(item, label, size, tags, flagged, groups)
+      start <- Gen.option(Gen.elements(instants*))
+    yield Label(item, label, size, tags, flagged, groups, start)
 
   /** Every bounds over `values`: unbounded, or bounded at each value, inclusive or exclusive, on either side. */
   private def bounds[A](values: List[A]): List[Bounds[A]] =
@@ -177,7 +227,9 @@ object Agreement:
         bounds(List("B", "a", "é", "😀")).map(store.lookup(Labelled.labelWithin)(_)) ++
         strings.map(store.lookup(Labelled.tagged)(_)) ++
         (sizes, strings).mapN((size, tag) => store.lookup(Labelled.taggedSized)((size, tag))) ++
-        List(Nil, List("a"), List("b"), List("a", "b"), List("b", "a")).map(store.lookup(Labelled.grouped)(_))
+        List(Nil, List("a"), List("b"), List("a", "b"), List("b", "a")).map(store.lookup(Labelled.grouped)(_)) ++
+        (instants ++ incomparable).map(store.lookup(Labelled.startsAt)(_)) ++
+        bounds(instants ++ incomparable).map(store.lookup(Labelled.startWithin)(_))
     ZIO.foreach(lookups)(_.either)
 
   /** Every paged lookup of `Labelled`, each page size's pages one after another. */
@@ -191,7 +243,12 @@ object Agreement:
         List(Bounds.atLeast(1), Bounds.below(2)).map(bounds =>
           paged(store.lookup(Labelled.sizedAscending)(bounds, _))
         ) ++
-        List("a", "").map(tag => paged(store.lookup(Labelled.flaggedDescending)(tag, _)))
+        List("a", "").map(tag => paged(store.lookup(Labelled.flaggedDescending)(tag, _))) ++
+        List(
+          paged(store.lookup(Labelled.startAscending)((), _)),
+          paged(store.lookup(Labelled.startDescending)((), _))
+        ) ++
+        List(Bounds.atLeast(1), Bounds.below(2)).map(bounds => paged(store.lookup(Labelled.sizedByStart)(bounds, _)))
     ZIO.foreach(lookups)(_.either)
 
   /** The cases that hold `left` and `right`, a fresh store each, to the same answers. */
@@ -208,6 +265,21 @@ object Agreement:
         val whole = answers.map(_.map(_.map(_.flatMap(_.rows)).distinct))
         assertTrue(whole.forall(_.exists(_.sizeIs == 1)))
 
+    /** Whether both stores answer date-time orderings chronologically to the microsecond, rows without one last. */
+    def chronological(rows: List[Label]): Task[TestResult] =
+      def starts(rows: List[Row]): List[Option[Instant]] = rows.map(_.state.start.map(_.truncatedTo(ChronoUnit.MICROS)))
+      def ordered(starts: List[Option[Instant]], before: (Instant, Instant) => Boolean): Boolean =
+        val (present, absent) = starts.span(_.isDefined)
+        absent.forall(_.isEmpty) && present.flatten.zip(present.flatten.drop(1)).forall((a, b) => !before(b, a))
+      def answer(store: Of) =
+        store.lookup(Labelled.startAscending)((), Page(rows.size + 1)) <*>
+          store.lookup(Labelled.startDescending)((), Page(rows.size + 1))
+      ZIO
+        .foreach(List(left, right))(seeded(rows)(answer))
+        .map: answers =>
+          assertTrue(answers.forall: (ascending, descending) =>
+            ordered(starts(ascending.rows), _.isBefore(_)) && ordered(starts(descending.rows), _.isAfter(_)))
+
     suite("Lookup kinds agree")(
       test(
         "Equal, Range and Contains, single and list, over keys and values that order differently by code unit and by code point"
@@ -219,4 +291,16 @@ object Agreement:
       ,
       test("the pages of a paged lookup, one after another, hold the same rows whatever their size"):
         check(Gen.listOfBounded(0, 12)(labelling))(concatenated)
+      ,
+      test("date-times range and order chronologically to the microsecond, whatever their fraction digits"):
+        check(Gen.listOfBounded(0, 12)(labelling))(chronological)
+      ,
+      test("a date-time outside the years 1 to 9999 refuses the fold alike"):
+        def reason(start: Instant)(acquire: Resource[Task, Of]): Task[Option[String]] =
+          val row = Label("a", None, 0, Nil, flagged = false, Nil, Some(start))
+          seeded(List(row))(_ => ZIO.unit)(acquire).either.map(_.left.toOption.collect:
+            case refused: Defect.Unfoldable => refused.reason)
+        ZIO
+          .foreach(incomparable)(start => reason(start)(left) <*> reason(start)(right))
+          .map(reasons => assertTrue(reasons.forall((left, right) => left.isDefined && left == right)))
     ) @@ TestAspect.samples(20)

@@ -15,6 +15,7 @@ import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
 import io.taig.grimm.Inline
 import io.taig.grimm.Lockers
+import io.taig.grimm.Lookup
 import io.taig.grimm.Page
 import io.taig.grimm.Paged
 import io.taig.grimm.Position
@@ -457,6 +458,45 @@ object Conformance:
           .exit
           .map: failed =>
             assertTrue(failed == Exit.fail(Defect.Unpageable(0))),
+      test("date-times range, equal and order chronologically to the microsecond, whatever their fraction digits"):
+        import Agreement.*
+        def at(item: String, start: Option[String]) =
+          labelled(Label(item, None, 0, Nil, flagged = false, Nil, start.map(Instant.parse)))
+        def keys(rows: List[Lookup.Row[String, Labels]]) = rows.map(_.key)
+        store(database, Agreement.model).use: store =>
+          for
+            _ <- store.seed(())(
+              at("a", Some("2024-01-01T10:00:00Z")),
+              at("b", Some("2024-01-01T10:00:00.500Z")),
+              // Ties `a` to the microsecond
+              at("c", Some("2024-01-01T10:00:00.000000500Z")),
+              at("d", Some("2024-01-01T09:59:59.999999999Z")),
+              at("e", None),
+              at("f", Some("2024-01-01T10:00:00.250Z"))
+            )
+            first <- store.lookup(Labelled.startAscending)((), Page(size = 2))
+            second <- store
+              .lookup(Labelled.startAscending)((), Page(size = 2, first.next.map(_.print).flatMap(Cursor.parse)))
+            third <- store.lookup(Labelled.startAscending)((), Page(size = 2, second.next))
+            descending <- store.lookup(Labelled.startDescending)((), Page(size = 10))
+            within <- store.lookup(Labelled.startWithin)(
+              Bounds.between(Instant.parse("2024-01-01T10:00:00Z"), Instant.parse("2024-01-01T10:00:00.500Z"))
+            )
+            above <- store.lookup(Labelled.startWithin)(Bounds.above(Instant.parse("2024-01-01T10:00:00Z")))
+            equal <- store.lookup(Labelled.startsAt)(Instant.parse("2024-01-01T10:00:00.000000999Z"))
+            incomparable <- store.lookup(Labelled.startsAt)(Instant.parse("+10000-01-01T00:00:00Z")).either
+          yield assertTrue(
+            keys(first.rows ++ second.rows ++ third.rows) == List("d", "a", "c", "f", "b", "e"),
+            third.next.isEmpty,
+            keys(descending.rows) == List("b", "f", "c", "a", "d", "e"),
+            keys(within) == List("a", "c", "f"),
+            keys(above) == List("b", "f"),
+            keys(equal) == List("a", "c"),
+            incomparable.left.toOption.collect { case refused: Defect.Incomparable => refused.lookup } == Some(
+              "startsAt"
+            )
+          )
+      ,
       test("a read model that ranges over or orders by a value that isn't a scalar refuses to start"):
         database.flatMap: factory =>
           Store[Task](Visitors.unorderable, factory).use_.exit.map: refused =>

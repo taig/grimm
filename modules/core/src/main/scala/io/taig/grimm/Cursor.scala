@@ -21,6 +21,9 @@ object Cursor:
     case Number(value: BigDecimal)
     case Boolean(value: scala.Boolean)
 
+    /** A date-time, which a store holds to the microsecond. */
+    case Instant(value: java.time.Instant)
+
   /** The cursor at a row with the ordering's value `ordering` and the key `key`. */
   private[grimm] def apply(ordering: Option[Value], key: List[String]): Cursor = At(ordering, key)
 
@@ -29,12 +32,14 @@ object Cursor:
     text.split("\\.", -1).toList.traverse(decoded) match
       case Some(ordering :: key) =>
         val value = ordering match
-          case ""          => Some(None)
-          case s"t$text"   => Some(Some(Value.Text(text)))
-          case s"n$number" => Try(BigDecimal(number)).toOption.map(number => Some(Value.Number(number)))
-          case "btrue"     => Some(Some(Value.Boolean(true)))
-          case "bfalse"    => Some(Some(Value.Boolean(false)))
-          case _           => None
+          case ""           => Some(None)
+          case s"t$text"    => Some(Some(Value.Text(text)))
+          case s"n$number"  => Try(BigDecimal(number)).toOption.map(number => Some(Value.Number(number)))
+          case "btrue"      => Some(Some(Value.Boolean(true)))
+          case "bfalse"     => Some(Some(Value.Boolean(false)))
+          case s"i$instant" =>
+            Try(java.time.Instant.parse(instant)).toOption.map(instant => Some(Value.Instant(instant)))
+          case _ => None
         value.map(At(_, key))
       case _ => None
 
@@ -47,6 +52,7 @@ object Cursor:
         case Value.Text(text)     => s"t$text"
         case Value.Number(number) => s"n${number.bigDecimal.toString}"
         case Value.Boolean(value) => s"b$value"
+        case Value.Instant(value) => s"i$value"
       (ordering :: cursor.key).map(encoded).mkString(".")
 
     /** The ordering's value at the row the cursor points at, if it has one. */
