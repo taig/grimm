@@ -1,22 +1,20 @@
 package io.taig.grimm.store.postgres
 
 import cats.data.NonEmptyList
-import io.taig.grimm.EventModel
-import io.taig.grimm.Fixture.{*, given}
-import io.taig.grimm.Inline
+import io.circe.Json
+import io.taig.grimm.Fixture.*
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
-import io.taig.grimm.projection
-import io.taig.grimm.readModel
+import io.taig.grimm.scenario.BeforeAppend
 import io.taig.grimm.scenario.Conformance.event
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.scenario.LibraryScenarios
-import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
-import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.Store
+import skunk.circe.codec.all.jsonb
+import skunk.codec.all.bool
 import skunk.codec.all.int4
 import skunk.implicits.*
 import zio.*
@@ -40,28 +38,35 @@ object PostgresBackendTest extends ZIOSpecDefault:
 
   /** `backend`, counting its appends in `appends`. */
   def counting(backend: Backend.Factory[Task], appends: Ref[Int]): Backend.Factory[Task] = readModels =>
-    backend(readModels).map: backend =>
-      new Backend[Task]:
-        override def head = backend.head
-        override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
-        override def append(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
-          appends.update(_ + 1) *> backend.append(events, condition)
-        override def get(id: ReadModel.Id, key: List[String]) = backend.get(id, key)
+    backend(readModels).map(BeforeAppend(_, appends.update(_ + 1)))
 
   val timeout: FiniteDuration = FiniteDuration(200, MILLISECONDS)
 
-  /** `Inventory`'s read model of mentions, at the same version, but with its state as text: what a changed declaration
-    * without a version bump would read from the rows the old one wrote.
-    */
-  object Retyped:
-    import io.taig.otter.component.JsonComponent.string
+  /** Runs `statement` on `config`'s database, as the application's own SQL would. */
+  def execute(config: PostgresConfig)(statement: String): Task[Unit] =
+    PostgresBackend.pool[Task](config).use(_.use(_.execute(sql"#$statement".command))).unit
 
-    val Mentions = projection("Mentions", by = Shelf)("").on(shelfBuilt)((marks, _) => marks + "|")
+  /** The state of the row at `shelf` that the view of mentions shows, if any. */
+  def viewed(config: PostgresConfig, shelf: String): Task[Option[Json]] =
+    PostgresBackend
+      .pool[Task](config)
+      .use(
+        _.use(
+          _.option(
+            sql"SELECT state FROM #${config.schema}.mentions WHERE shelf = ${skunk.codec.all.text}".query(jsonb)
+          )(shelf)
+        )
+      )
 
-    val ShelfMentions = readModel(Mentions, string, version = 1, Inline)
-
-    val model =
-      EventModel("Inventory")(events, constraints = EmptyTuple, commands = Inventory.limitedMove, ShelfMentions)
+  /** Whether `config`'s schema has a table or view named `name`. */
+  def exists(config: PostgresConfig, name: String): Task[Boolean] =
+    PostgresBackend
+      .pool[Task](config)
+      .use(
+        _.use(
+          _.unique(sql"SELECT to_regclass(${skunk.codec.all.text}) IS NOT NULL".query(bool))(s"${config.schema}.$name")
+        )
+      )
 
   override def spec: Spec[TestEnvironment, Any] = suite("PostgresBackendTest")(
     test("an append that waits longer than its lock timeout is a defect, and the command isn't retried"):
@@ -83,12 +88,16 @@ object PostgresBackendTest extends ZIOSpecDefault:
         _ <- Store
           .postgres[Task](Inventory.model, config)
           .use(_.seed(Inventory.author)(shelfBuilt(ShelfBuilt(front, 4))))
-        (fetched, appended) <- Store
-          .postgres[Task](Retyped.model, config)
+        _ <- execute(config)(s"""UPDATE ${config.schema}.mentions_v1 SET state = '"text"'::jsonb""")
+        (fetched, appended, before, after) <- Store
+          .postgres[Task](Inventory.model, config)
           .use: store =>
-            store.get(Retyped.ShelfMentions, front).exit <*>
-              store.seed(Inventory.author)(shelfBuilt(ShelfBuilt(front, 5))).exit
-        mentions <- Store.postgres[Task](Inventory.model, config).use(_.get(Inventory.ShelfMentions, front))
+            for
+              fetched <- store.get(Inventory.ShelfMentions, front).exit
+              before <- PostgresBackend[Task](config, Nil).use(_.head)
+              appended <- store.seed(Inventory.author)(shelfBuilt(ShelfBuilt(front, 5))).exit
+              after <- PostgresBackend[Task](config, Nil).use(_.head)
+            yield (fetched, appended, before, after)
       yield assertTrue(
         fetched match
           case Exit.Failure(cause) =>
@@ -104,7 +113,76 @@ object PostgresBackendTest extends ZIOSpecDefault:
               case _                                  => false
           case Exit.Success(_) => false
         ,
+        after == before
+      )
+    ,
+    test("the view of a read model shows its current version, and a new version replaces it and drops the old table"):
+      for
+        config <- TestPostgres.fresh
+        _ <- Store
+          .postgres[Task](Inventory.model, config)
+          .use(_.seed(Inventory.author)(shelfBuilt(ShelfBuilt(front, 4))))
+        first <- viewed(config, "front")
+        _ <- Store.postgres[Task](Inventory.Versions.bumped, config).use_
+        second <- viewed(config, "front")
+        old <- exists(config, "mentions_v1")
+      yield assertTrue(first.contains(Json.fromInt(1)), second.contains(Json.fromInt(10)), !old)
+    ,
+    test(
+      "a view the application's own objects depend on is never replaced: acquire refuses, naming them, and leaves it"
+    ):
+      for
+        config <- TestPostgres.fresh
+        _ <- Store
+          .postgres[Task](Inventory.model, config)
+          .use(_.seed(Inventory.author)(shelfBuilt(ShelfBuilt(front, 4))))
+        _ <- execute(config)(
+          s"CREATE VIEW ${config.schema}.shelf_report AS SELECT shelf FROM ${config.schema}.mentions"
+        )
+        refused <- Store.postgres[Task](Inventory.Versions.bumped, config).use_.exit
+        report <- exists(config, "shelf_report")
+        shown <- viewed(config, "front")
+        versions <- PostgresBackend[Task](config, Nil).use(_.versions)
+        mentions <- Store.postgres[Task](Inventory.model, config).use(_.get(Inventory.ShelfMentions, front))
+      yield assertTrue(
+        refused == Exit.fail(
+          Defect.InUse(s"\"${config.schema}\".\"mentions\"", NonEmptyList.one(s"${config.schema}.shelf_report"))
+        ),
+        report,
+        shown.contains(Json.fromInt(1)),
+        versions.filter(_.id.name == "Mentions").map(version => version.id.version -> version.current).sorted ==
+          List(1 -> true, 2 -> false),
         mentions == 1
+      )
+    ,
+    test("a function returning the view's rows, or a view on the table of the version replaced, is named too"):
+      for
+        returning <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Inventory.model, returning).use_
+        _ <- execute(returning)(
+          s"CREATE FUNCTION ${returning.schema}.report() RETURNS SETOF ${returning.schema}.mentions " +
+            s"LANGUAGE sql BEGIN ATOMIC SELECT * FROM ${returning.schema}.mentions; END"
+        )
+        byFunction <- Store.postgres[Task](Inventory.Versions.bumped, returning).use_.exit
+        reading <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Inventory.model, reading).use_
+        _ <- execute(reading)(s"CREATE VIEW ${reading.schema}.raw AS SELECT state FROM ${reading.schema}.mentions_v1")
+        byTable <- Store.postgres[Task](Inventory.Versions.bumped, reading).use_.exit
+        shown <- viewed(reading, "front")
+        versions <- PostgresBackend[Task](reading, Nil).use(_.versions)
+      yield assertTrue(
+        byFunction == Exit.fail(
+          Defect.InUse(
+            s"\"${returning.schema}\".\"mentions\"",
+            NonEmptyList.one(s"function ${returning.schema}.report()")
+          )
+        ),
+        byTable == Exit.fail(
+          Defect.InUse(s"\"${reading.schema}\".\"mentions_v1\"", NonEmptyList.one(s"${reading.schema}.raw"))
+        ),
+        shown.isEmpty,
+        versions.filter(_.id.name == "Mentions").map(version => version.id.version -> version.current).sorted ==
+          List(1 -> true, 2 -> false)
       )
     ,
     test("stores that start together on one new schema all start, and share its events"):

@@ -2,6 +2,7 @@ package io.taig.grimm.store.postgres
 
 import cats.Show
 import cats.data.NonEmptyList
+import cats.data.NonEmptySet
 import cats.effect.Async
 import cats.effect.Resource
 import cats.effect.std.Console
@@ -19,6 +20,7 @@ import io.taig.grimm.Tag
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
+import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.StoredEvent
 import org.typelevel.otel4s.metrics.MeterProvider
@@ -31,9 +33,11 @@ import skunk.implicits.*
 
 import java.nio.charset.Charset
 import java.util.UUID
+import scala.collection.immutable.SortedSet
 
-/** The backend that keeps its events in one Postgres schema, in `grimm_event`, and each read model version in a
-  * `<name>_v<n>` table behind a `<name>` view.
+/** The backend that keeps its events in one Postgres schema, in `grimm_event`, each read model version in a
+  * `<name>_v<n>` table, the current one behind a `<name>` view, and the registry of those versions in
+  * `grimm_read_model`.
   *
   * An append is one transaction: it takes the store-wide advisory lock, then inserts its events with a single statement
   * that inserts nothing when its condition selects an event, then folds them into the inline read models' rows. A read
@@ -49,6 +53,9 @@ final private class PostgresBackend[F[_]](
   import PostgresBackend.*
 
   private val table: String = s"${quote(config.schema)}.grimm_event"
+
+  /** The registry of read model versions. */
+  private val registry: String = s"${quote(config.schema)}.grimm_read_model"
 
   override def head: F[Position] =
     sessions.use(_.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))).map(Position(_))
@@ -109,16 +116,109 @@ final private class PostgresBackend[F[_]](
     */
   private def fold(session: Session[F], appended: NonEmptyList[StoredEvent]): F[Unit] =
     readModels
-      .filter(_.inline)
-      .traverse_ : readModel =>
-        NonEmptyList
-          .fromList(appended.toList.flatMap(readModel.routes).distinct)
-          .traverse_ : keys =>
-            for
-              rows <- select(session, readModel, keys)
-              changed <- F.fromEither(readModel.fold(rows, appended.toList))
-              _ <- NonEmptyList.fromList(changed).traverse_(upsert(session, readModel, _))
-            yield ()
+      .filter(readModel => readModel.inline && appended.exists(readModel.handled))
+      .traverse_(readModel => fold(session, readModel, appended.toList, appended.last.position))
+
+  /** Folds `events` into the rows of `readModel` they route to, upserts the rows that changed, and moves its checkpoint
+    * to `upTo`.
+    */
+  private def fold(session: Session[F], readModel: Backend.ReadModel, events: List[StoredEvent], upTo: Position) =
+    NonEmptyList
+      .fromList(events.flatMap(readModel.routes).distinct)
+      .traverse_ : keys =>
+        for
+          rows <- select(session, readModel, keys)
+          changed <- F.fromEither(readModel.fold(rows, events))
+          _ <- NonEmptyList.fromList(changed).traverse_(upsert(session, readModel, _))
+        yield ()
+      .productR(advance(session, readModel, upTo))
+
+  /** Moves the checkpoint of `readModel`'s version to `upTo`, unless it is past it already. */
+  private def advance(session: Session[F], readModel: Backend.ReadModel, upTo: Position): F[Unit] =
+    session
+      .execute(
+        sql"UPDATE #$registry SET position = greatest(position, $int8) WHERE (name, version) = ($id)".command
+      )((upTo.value, readModel.id))
+      .void
+
+  override def versions: F[List[Backend.Version]] =
+    sessions.use(
+      _.execute(sql"SELECT name, version, fingerprint, position, current FROM #$registry".query(version))
+    )
+
+  override def register(readModel: Backend.ReadModel): F[Unit] =
+    sessions.use: session =>
+      session.transaction.use: _ =>
+        for
+          _ <- session.unique(lock)((Lock.Ddl, config.schema))
+          _ <- tables(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command))
+          _ <- session.execute(
+            sql"""INSERT INTO #$registry (name, version, fingerprint, position, current)
+                  VALUES ($id, $text, 0, false) ON CONFLICT DO NOTHING""".command
+          )((readModel.id, readModel.fingerprint.value))
+        yield ()
+
+  /** Reads the events after the checkpoint in batches, each on a connection of its own, and folds each batch in a
+    * transaction of its own that moves the checkpoint to its last event. Nothing holds the store-wide lock: the
+    * fold-once rule keeps an append racing it from folding an event twice.
+    */
+  override def catchUp(readModel: Backend.ReadModel, upTo: Position): F[Unit] =
+    val handled = NonEmptySet.fromSet(SortedSet.from(readModel.handles)).map(types => QueryItem(types, Set.empty))
+    for
+      checkpoint <- sessions.use(
+        _.unique(sql"SELECT position FROM #$registry WHERE (name, version) = ($id)".query(int8))(readModel.id)
+      )
+      _ <- handled
+        .fold(Stream.empty)(item => read(Query.Items(NonEmptyList.one(item)), Position(checkpoint), upTo))
+        .chunks
+        .evalMap: batch =>
+          batch.last.traverse_ : last =>
+            sessions.use(session => session.transaction.use(_ => fold(session, readModel, batch.toList, last.position)))
+        .compile
+        .drain
+      _ <- sessions.use(advance(_, readModel, upTo))
+    yield ()
+
+  /** Under the DDL lock and in one transaction: unless `readModel`'s version is current already, replaces the view,
+    * then drops every other version of its name and makes this one current. Refuses, rolling all of it back, if the
+    * application's objects depend on the view or on a table it drops.
+    */
+  override def replace(readModel: Backend.ReadModel): F[Unit] =
+    val view = s"${quote(config.schema)}.${quote(snake(readModel.id.name))}"
+    sessions.use: session =>
+      session.transaction.use: _ =>
+        for
+          _ <- session.unique(lock)((Lock.Ddl, config.schema))
+          current <- session.unique(sql"SELECT current FROM #$registry WHERE (name, version) = ($id)".query(bool))(
+            readModel.id
+          )
+          others <- session.execute(
+            sql"SELECT version FROM #$registry WHERE name = $text AND version <> $int4".query(int4)
+          )((readModel.id.name, readModel.id.version))
+          _ <- F.unlessA(current):
+            val columns = (readModel.keys.map(column => quote(snake(column))) :+ "state" :+ "position").mkString(", ")
+            unused(session, view) *>
+              session.execute(sql"DROP VIEW IF EXISTS #$view".command) *>
+              session.execute(sql"CREATE VIEW #$view AS SELECT #$columns FROM #${table(readModel)}".command)
+          // Once the view no longer reads them, so it isn't among what depends on them
+          _ <- others.traverse_ : other =>
+            val replaced = PostgresBackend.table(config.schema, readModel.id.name, other)
+            unused(session, replaced) *>
+              session.execute(sql"DROP TABLE #$replaced".command) *>
+              session.execute(sql"DELETE FROM #$registry WHERE (name, version) = ($id)".command)(
+                ReadModel.Id(readModel.id.name, other)
+              )
+          // Only now that the version it replaces is gone, so the index of current versions never sees two
+          _ <- session.execute(sql"UPDATE #$registry SET current = true WHERE (name, version) = ($id)".command)(
+            readModel.id
+          )
+        yield ()
+
+  /** Raises [[Defect.InUse]] if anything depends on the quoted `relation`, so it is never dropped from under them. */
+  private def unused(session: Session[F], relation: String): F[Unit] =
+    session
+      .execute(PostgresBackend.dependents)(relation)
+      .flatMap(found => NonEmptyList.fromList(found).traverse_(found => F.raiseError(Defect.InUse(relation, found))))
 
   /** The rows of `readModel` at `keys`. */
   private def select(
@@ -211,6 +311,30 @@ object PostgresBackend:
   private[postgres] val lock: skunk.Query[(Int, String), Boolean] =
     sql"SELECT true FROM pg_advisory_xact_lock($int4, hashtext($text))".query(bool)
 
+  /** A read model version's identity, as the `name` and `version` columns of the registry. */
+  private val id: Encoder[ReadModel.Id] = (text *: int4).contramap(id => (id.name, id.version))
+
+  /** A row of the registry. */
+  private val version: Decoder[Backend.Version] =
+    (text *: int4 *: text *: int8 *: bool).map: (name, version, fingerprint, position, current) =>
+      Backend.Version(ReadModel.Id(name, version), Fingerprint.stored(fingerprint), Position(position), current)
+
+  /** What depends on the table or view the argument names, or on its row type, other than the view itself: views by
+    * their names, anything else, such as a function returning its rows, as Postgres describes it. Nothing if there is
+    * no such relation.
+    */
+  private val dependents: skunk.Query[String, String] =
+    sql"""WITH target AS (SELECT oid, reltype FROM pg_class WHERE oid = to_regclass($text))
+          SELECT DISTINCT coalesce(r.ev_class::regclass::text, pg_describe_object(d.classid, d.objid, d.objsubid))
+          FROM target
+          JOIN pg_depend d ON d.deptype = 'n' AND (
+            (d.refclassid = 'pg_class'::regclass AND d.refobjid = target.oid) OR
+            (d.refclassid = 'pg_type'::regclass AND d.refobjid = target.reltype)
+          )
+          LEFT JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
+          WHERE r.ev_class IS DISTINCT FROM target.oid
+          ORDER BY 1""".query(text)
+
   private val row: Decoder[StoredEvent] =
     (int8 *: uuid *: text *: int4 *: _text *: jsonb *: jsonb *: timestamptz).map:
       (position, id, eventType, version, tags, data, metadata, recorded) =>
@@ -247,7 +371,11 @@ object PostgresBackend:
 
   /** The quoted table of `readModel`'s version in the schema `schema`: `<name>_v<n>`. */
   private[postgres] def table(schema: String, readModel: Backend.ReadModel): String =
-    s"${quote(schema)}.${quote(s"${snake(readModel.id.name)}_v${readModel.id.version}")}"
+    table(schema, readModel.id.name, readModel.id.version)
+
+  /** The quoted table of the version `version` of the read model `name` in the schema `schema`. */
+  private def table(schema: String, name: String, version: Int): String =
+    s"${quote(schema)}.${quote(s"${snake(name)}_v$version")}"
 
   /** The column list of a `jsonb_to_recordset` of `n` keys, `k0 text, k1 text, …`. */
   private def recordset(n: Int): String = List.tabulate(n)(index => s"k$index text").mkString(", ")
@@ -257,13 +385,13 @@ object PostgresBackend:
     Json.arr(keys.map(key => Json.fromFields(key.zipWithIndex.map((v, index) => s"k$index" -> Json.fromString(v))))*)
 
   /** A backend on its own pool of `config.poolSize` connections, keeping the rows of `readModels`, once its schema is
-    * created and migrated and every read model has its table and view.
+    * created and migrated.
     */
   def apply[F[_]](config: PostgresConfig, readModels: List[Backend.ReadModel])(using
       Async[F]
   ): Resource[F, Backend[F]] =
     pool(config)
-      .evalTap(_.use(migrate(_, config.schema, readModels)))
+      .evalTap(_.use(migrate(_, config.schema)))
       .map(new PostgresBackend(_, config, readModels))
 
   /** A pool of up to `config.poolSize` sessions that plan every statement for its arguments. */
@@ -290,11 +418,9 @@ object PostgresBackend:
     override def errorln[A](a: A)(using Show[A]): F[Unit] = F.unit
 
   /** Creates the schema `name` and applies every migration it lacks, under the DDL lock, so stores that start together
-    * on one schema migrate it once. Refuses a schema that a newer release migrated, leaving it as it is. Then creates
-    * the table of every read model version that lacks one, with a text key column per kept-by tag type (a global
-    * projection's single row is kept unique by an index on a constant), and its view.
+    * on one schema migrate it once. Refuses a schema that a newer release migrated, leaving it as it is.
     */
-  private def migrate[F[_]](session: Session[F], name: String, readModels: List[Backend.ReadModel])(using
+  private def migrate[F[_]](session: Session[F], name: String)(using
       F: Async[F]
   ): F[Unit] =
     val schema = quote(name)
@@ -316,10 +442,11 @@ object PostgresBackend:
         _ <- session.execute(
           sql"INSERT INTO #$meta (version) VALUES ($int4) ON CONFLICT (singleton) DO UPDATE SET version = excluded.version".command
         )(Migrations.version)
-        _ <- readModels.flatMap(tables(name, _)).traverse_(statement => session.execute(sql"#$statement".command))
       yield ()
 
-  /** The statements that create the table and view of `readModel` in the schema `schema` if they don't exist. */
+  /** The statements that create the table of `readModel` in the schema `schema` if it doesn't exist, with a text key
+    * column per kept-by tag type. A global projection's single row is kept unique by an index on a constant.
+    */
   private def tables(schema: String, readModel: Backend.ReadModel): List[String] =
     val table = PostgresBackend.table(schema, readModel)
     val columns = readModel.keys.map(column => quote(snake(column)))
@@ -328,6 +455,4 @@ object PostgresBackend:
     val unique = Option.when(columns.isEmpty):
       val index = quote(s"${snake(readModel.id.name)}_v${readModel.id.version}_global")
       s"CREATE UNIQUE INDEX IF NOT EXISTS $index ON $table ((true))"
-    val view = s"${quote(schema)}.${quote(snake(readModel.id.name))}"
-    List(s"CREATE TABLE IF NOT EXISTS $table ($definition)") ++ unique.toList ++
-      List(s"CREATE OR REPLACE VIEW $view AS SELECT ${(columns :+ "state" :+ "position").mkString(", ")} FROM $table")
+    List(s"CREATE TABLE IF NOT EXISTS $table ($definition)") ++ unique.toList

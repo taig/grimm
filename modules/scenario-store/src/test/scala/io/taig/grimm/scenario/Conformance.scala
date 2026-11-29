@@ -23,8 +23,10 @@ import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
+import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import zio.Exit
+import zio.Ref
 import zio.Task
 import zio.ZIO
 import zio.interop.catz.*
@@ -37,13 +39,31 @@ import zio.test.test
 import java.time.Instant
 import java.util.UUID
 
-/** The contract every backend keeps, as fixed interleavings of its operations, plus the fixture library's scenarios and
-  * inline read models run on a store over it. A backend passes when every test here passes on a fresh instance from
-  * `backend`.
+/** The contract every backend keeps, as fixed interleavings of its operations, plus the fixture library's scenarios,
+  * inline read models and read model versions run on a store over it. A backend passes when every test here passes on a
+  * fresh database from `database`.
   */
 object Conformance:
-  def apply(backend: Backend.Factory[Task]): Spec[Any, Throwable] =
-    suite("Conformance")(interleavings(backend(Nil)), scenarios(backend), constraints(backend), readModels(backend))
+  /** A fresh database, empty and used by nothing else, which the factory opens as a backend any number of times: one
+    * after another, as successive deploys do.
+    */
+  type Database = Task[Backend.Factory[Task]]
+
+  def apply(database: Database): Spec[Any, Throwable] =
+    suite("Conformance")(
+      interleavings(Resource.eval(database).flatMap(_(Nil))),
+      scenarios(database),
+      constraints(database),
+      readModels(database),
+      versions(database)
+    )
+
+  /** A store of `model` over a fresh database from `database`. */
+  def store[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](
+      database: Database,
+      model: X
+  ): Resource[Task, Store[Task, X]] =
+    Resource.eval(database).flatMap(Store[Task](model, _))
 
   /** An event of `eventType` with `tags` and the id `n`, so ids are unique unless a test repeats one on purpose. */
   def event(n: Long, eventType: String, tags: Tag*): NewEvent =
@@ -205,18 +225,18 @@ object Conformance:
         yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), head == Position.start)
     )
 
-  def scenarios(backend: Backend.Factory[Task]): Spec[Any, Throwable] =
+  def scenarios(database: Database): Spec[Any, Throwable] =
     import LibraryScenarios.library
-    val runner = StoreRunner(library, Store[Task](library, backend))
+    val runner = StoreRunner(library, store(database, library))
     suite("The fixture library on a store")(
       LibraryScenarios.commands.map(scenario =>
         test(scenario.title)(runner.run(scenario).map(result => assertTrue(result == Result.Passed)))
       )*
     )
 
-  def constraints(backend: Backend.Factory[Task]): Spec[Any, Throwable] =
-    val lockers = StoreRunner(Lockers.model, Store[Task](Lockers.model, backend))
-    val staff = StoreRunner(Staff.model, Store[Task](Staff.model, backend))
+  def constraints(database: Database): Spec[Any, Throwable] =
+    val lockers = StoreRunner(Lockers.model, store(database, Lockers.model))
+    val staff = StoreRunner(Staff.model, store(database, Staff.model))
     suite("The fixture's constraints on a store")(
       (LockerScenarios.commands.map(scenario =>
         test(scenario.title)(lockers.run(scenario).map(result => assertTrue(result == Result.Passed)))
@@ -225,11 +245,11 @@ object Conformance:
       ))*
     )
 
-  def readModels(backend: Backend.Factory[Task]): Spec[Any, Throwable] =
+  def readModels(database: Database): Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
     import Inventory.*
     def on(name: String)(f: Store[Task, Inventory.model.type] => Task[TestResult]) =
-      test(name)(Store[Task](Inventory.model, backend).use(f))
+      test(name)(store(database, Inventory.model).use(f))
 
     suite("Inline read models")(
       on("a command's events are in the rows of every inline read model when execute returns"): store =>
@@ -299,6 +319,88 @@ object Conformance:
         yield assertTrue(atFront == 4, atBack == 2, moves == 3)
     )
 
+  def versions(database: Database): Spec[Any, Throwable] =
+    import io.taig.grimm.Fixture.*
+    import Inventory.*
+    import Inventory.Versions.*
+
+    /** The versions of the read model `name` stored in the database `factory` opens, and whether each is current. */
+    def stored(factory: Backend.Factory[Task], name: String): Task[List[(ReadModel.Id, Boolean)]] =
+      factory(Nil).use(_.versions).map(_.filter(_.id.name == name).map(version => version.id -> version.current))
+
+    def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
+
+    suite("Read model versions")(
+      on("a read model whose declaration changed without a version bump refuses to start, and its rows stay"):
+        factory =>
+          for
+            _ <- Store[Task](Inventory.model, factory).use(_.seed(author)(shelfBuilt(ShelfBuilt(front, 4))))
+            refused <- Store[Task](unbumped, factory).use_.exit
+            mentions <- Store[Task](Inventory.model, factory).use(_.get(ShelfMentions, front))
+          yield assertTrue(
+            refused == Exit.fail(Defect.Unversioned(NonEmptyList.one(ReadModel.Id("Mentions", 1)))),
+            mentions == 1
+          )
+      ,
+      on("a version bump builds the new version from the start before the store serves, and drops the old one"):
+        factory =>
+          for
+            _ <- Store[Task](Inventory.model, factory).use:
+              _.seed(author)(shelfBuilt(ShelfBuilt(front, 4)), bookMoved(BookMoved(BookId("1"), front, back)))
+            (atFront, atBack) <- Store[Task](bumped, factory).use: store =>
+              store.get(TenfoldMentions, front) <*> store.get(TenfoldMentions, back)
+            versions <- stored(factory, "Mentions")
+          yield assertTrue(atFront == 20, atBack == 10, versions == List(ReadModel.Id("Mentions", 2) -> true))
+      ,
+      on("a rollback to a lower version rebuilds it, with the events appended while the higher one was current"):
+        factory =>
+          for
+            _ <- Store[Task](Inventory.model, factory).use(_.seed(author)(shelfBuilt(ShelfBuilt(front, 4))))
+            _ <- Store[Task](bumped, factory).use(_.seed(author)(bookMoved(BookMoved(BookId("1"), front, back))))
+            (atFront, atBack) <- Store[Task](Inventory.model, factory).use: store =>
+              store.get(ShelfMentions, front) <*> store.get(ShelfMentions, back)
+            versions <- stored(factory, "Mentions")
+          yield assertTrue(atFront == 2, atBack == 1, versions == List(ReadModel.Id("Mentions", 1) -> true))
+      ,
+      on("a stored version left behind while it wasn't declared is caught up to the head before the store serves"):
+        factory =>
+          for
+            _ <- Store[Task](Inventory.model, factory).use(_.seed(author)(shelfBuilt(ShelfBuilt(front, 4))))
+            _ <- Store[Task](undeclared, factory).use(_.seed(author)(bookMoved(BookMoved(BookId("1"), front, back))))
+            (atFront, atBack) <- Store[Task](Inventory.model, factory).use: store =>
+              store.get(ShelfMentions, front) <*> store.get(ShelfMentions, back)
+          yield assertTrue(atFront == 2, atBack == 1)
+      ,
+      on("a stored read model the event model doesn't declare is reported, and kept as it is"): factory =>
+        for
+          _ <- Store[Task](Inventory.model, factory).use(_.seed(author)(shelfBuilt(ShelfBuilt(front, 4))))
+          signals <- Ref.make(List.empty[Signal])
+          _ <- Store[Task](undeclared, factory, signals = signal => signals.update(_ :+ signal)).use_
+          reported <- signals.get
+          versions <- stored(factory, "Mentions")
+        yield assertTrue(
+          reported.contains(Signal.Startup.Undeclared(ReadModel.Id("Mentions", 1))),
+          versions == List(ReadModel.Id("Mentions", 1) -> true)
+        ),
+      on("acquiring reports each version it made current, and only those"): factory =>
+        for
+          signals <- Ref.make(List.empty[Signal])
+          record = (signal: Signal) => signals.update(_ :+ signal)
+          _ <- Store[Task](Inventory.model, factory, signals = record).use_
+          first <- signals.getAndSet(Nil)
+          _ <- Store[Task](bumped, factory, signals = record).use_
+          second <- signals.get
+        yield assertTrue(
+          first.toSet == Set(ReadModel.Id("Mentions", 1), ReadModel.Id("Moves", 1), ReadModel.Id("Density", 2))
+            .map(Signal.Startup.Built(_)),
+          second == List(Signal.Startup.Built(ReadModel.Id("Mentions", 2)))
+        ),
+      on("a signal handler that fails doesn't fail acquiring"): factory =>
+        Store[Task](Inventory.model, factory, signals = _ => ZIO.fail(new IllegalStateException("handler")))
+          .use(_.get(AllMoves))
+          .map(moves => assertTrue(moves == 0))
+    )
+
 /** Inline read models over the fixture library: one kept by shelf, one global, and one whose fold fails on a shelf
   * built without capacity.
   */
@@ -346,3 +448,41 @@ object Inventory:
     commands = limitedMove,
     readModels = (ShelfMentions, AllMoves, ShelfDensity)
   )
+
+  /** The inventory as later deploys declare it: with mentions at another version, changed without a bump, or gone. */
+  object Versions:
+    /** Ten for every event that concerns a shelf, so a version built from the start differs from version 1 at every
+      * shelf.
+      */
+    val Tenfold = projection("Mentions", by = Shelf)(0)
+      .on(shelfBuilt)((count, _) => count + 10)
+      .on(bookMoved)((count, _) => count + 10)
+
+    val TenfoldMentions = readModel(Tenfold, int, version = 2, Inline)
+
+    /** Mentions counted from one: a changed initial state, at the same version. */
+    val FromOne = projection("Mentions", by = Shelf)(1)
+      .on(shelfBuilt)((count, _) => count + 1)
+      .on(bookMoved)((count, _) => count + 1)
+
+    val bumped = EventModel("Inventory")(
+      events,
+      constraints = EmptyTuple,
+      commands = limitedMove,
+      readModels = (TenfoldMentions, AllMoves, ShelfDensity)
+    )
+
+    val unbumped = EventModel("Inventory")(
+      events,
+      constraints = EmptyTuple,
+      commands = limitedMove,
+      readModels = (readModel(FromOne, int, version = 1, Inline), AllMoves, ShelfDensity)
+    )
+
+    val undeclared =
+      EventModel("Inventory")(
+        events,
+        constraints = EmptyTuple,
+        commands = limitedMove,
+        readModels = (AllMoves, ShelfDensity)
+      )

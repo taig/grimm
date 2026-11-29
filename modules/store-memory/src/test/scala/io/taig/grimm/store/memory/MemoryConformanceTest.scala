@@ -8,4 +8,6 @@ import zio.test.*
 
 object MemoryConformanceTest extends ZIOSpecDefault:
   override def spec: Spec[TestEnvironment, Any] =
-    Conformance(readModels => Resource.eval(MemoryBackend[Task](readModels)))
+    Conformance(
+      MemoryDatabase.empty[Task].map(database => readModels => Resource.pure(MemoryBackend(readModels, database)))
+    )

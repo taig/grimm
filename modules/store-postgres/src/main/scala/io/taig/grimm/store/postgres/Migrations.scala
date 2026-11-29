@@ -19,6 +19,18 @@ private[postgres] object Migrations:
       // With a pending list, whichever append happens to fill it would flush it while holding the store-wide lock
       schema => s"CREATE INDEX grimm_event_tags ON $schema.grimm_event USING gin (tags) WITH (fastupdate = off)",
       schema => s"CREATE INDEX grimm_event_type_position ON $schema.grimm_event (type, position)"
+    ),
+    List(
+      schema => s"""CREATE TABLE $schema.grimm_read_model (
+                   |  name text NOT NULL,
+                   |  version integer NOT NULL,
+                   |  fingerprint text NOT NULL,
+                   |  position bigint NOT NULL,
+                   |  current boolean NOT NULL,
+                   |  PRIMARY KEY (name, version)
+                   |)""".stripMargin,
+      // Exactly one current version per read model, which its view shows
+      schema => s"CREATE UNIQUE INDEX grimm_read_model_current ON $schema.grimm_read_model (name) WHERE current"
     )
   )
 

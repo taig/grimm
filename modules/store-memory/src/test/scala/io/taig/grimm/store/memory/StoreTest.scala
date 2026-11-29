@@ -14,6 +14,7 @@ import io.taig.grimm.Tag
 import io.taig.grimm.command
 import io.taig.grimm.fresh
 import io.taig.grimm.projection
+import io.taig.grimm.scenario.BeforeAppend
 import io.taig.grimm.store.Accepted
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
@@ -72,15 +73,8 @@ object StoreTest extends ZIOSpecDefault:
     */
   def interleaved(interleave: Ref[Task[Unit]]): Backend.Factory[Task] = readModels =>
     Resource
-      .eval(MemoryBackend[Task](readModels))
-      .map: backend =>
-        new Backend[Task]:
-          override def head = backend.head
-          override def read(query: io.taig.grimm.Query, after: Position, upTo: Position) =
-            backend.read(query, after, upTo)
-          override def append(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
-            interleave.getAndSet(ZIO.unit).flatten *> backend.append(events, condition)
-          override def get(id: ReadModel.Id, key: List[String]) = backend.get(id, key)
+      .eval(MemoryDatabase.empty[Task])
+      .map(database => BeforeAppend(MemoryBackend(readModels, database), interleave.getAndSet(ZIO.unit).flatten))
 
   def seeded(store: Store[Task, library.type], capacity: Int): Task[Unit] =
     store.seed(author)(shelfBuilt(ShelfBuilt(front, capacity)))
@@ -182,7 +176,7 @@ object StoreTest extends ZIOSpecDefault:
         recorded = Instant.EPOCH
       )
       for
-        backend <- MemoryBackend[Task](Nil)
+        backend <- MemoryDatabase.empty[Task].map(MemoryBackend(Nil, _))
         _ <- backend.append(NonEmptyList.of(stored), condition = None)
         _ <- ZIO.succeed(seen.clear())
         result <- Store[Task](library, _ => Resource.pure(backend))

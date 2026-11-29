@@ -148,6 +148,10 @@ _Avoid_: Worker, processor, subscription, consumer group
 Computing a read model version, or some of its rows, again from the event store.
 _Avoid_: Replay, reprojection, reset
 
+**Fingerprint**:
+A hash of the part of the event model a read model's rows depend on: its name, the tag types it is kept by, the event types it handles, its state schema and its initial state. A store refuses to start on a stored version whose fingerprint differs from its declaration's, because that change needs a new version.
+_Avoid_: Checksum, signature, schema hash
+
 **Automation**:
 A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both.
 _Avoid_: Process step, processor, policy, saga, process manager
@@ -167,7 +171,7 @@ _Avoid_: Operator, index type, query type
 ### Operation
 
 **Signal**:
-A typed report of something that happened while the store served or ran, such as a runner stopping or an automation dropping an event. It belongs to operation, not to the event model.
+A typed report of something that happened while the store started, served or ran, such as a runner stopping or an automation dropping an event. It belongs to operation, not to the event model.
 _Avoid_: Log event, notification, hook, alert
 
 ### The whole

@@ -49,6 +49,23 @@ object Defect:
   final case class Unfoldable(readModel: ReadModel.Id, position: Position, reason: String)
       extends Defect(s"The read model ${readModel.show} can't fold the event at position ${position.value}: $reason")
 
+  /** The declarations of `readModels` changed what their stored versions' fingerprints cover, without a version bump:
+    * their rows were folded for a declaration that no longer exists. Acquiring the store refused to start.
+    */
+  final case class Unversioned(readModels: NonEmptyList[ReadModel.Id])
+      extends Defect(
+        readModels.map(_.show).toList.mkString("", ", ", " changed without a version bump: declare a new version")
+      )
+
+  /** The view of a read model, or the table of a version it replaces, `relation`, can't be replaced or dropped, because
+    * `dependents`, which the application created, depend on it. Grimm never drops them with `CASCADE`: the new version
+    * isn't made current, and the old one stays.
+    */
+  final case class InUse(relation: String, dependents: NonEmptyList[String])
+      extends Defect(
+        dependents.toList.mkString(s"$relation can't be replaced or dropped, because these depend on it: ", ", ", "")
+      )
+
   /** The row of the read model `readModel` at `key` doesn't decode through its state schema. */
   final case class UndecodableRow(readModel: ReadModel.Id, key: List[String], reason: String)
       extends Defect(

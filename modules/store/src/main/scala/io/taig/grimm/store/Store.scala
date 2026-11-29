@@ -258,6 +258,7 @@ object Store:
     val projection = readModel.projection
     Backend.ReadModel(
       readModel.id,
+      Fingerprint(readModel),
       readModel.delivery,
       projection.keptBy.map(_.name),
       projection.handles,
@@ -284,23 +285,57 @@ object Store:
     /** Three retries, so a command makes up to four attempts. */
     val default: Settings = Settings(retries = 3)
 
-  /** The store of `model` over the backend `backend` builds for the model's read models. Refuses an event model that
-    * [[EventModel#validate]] finds violations in, before it acquires the backend.
+  /** The store of `model` over the backend `backend` builds for the model's read models, ready to serve. Refuses an
+    * event model that [[EventModel#validate]] finds violations in, before it acquires the backend. Then:
+    *
+    *   1. refuses to start if a declared read model's stored version has another fingerprint, as a
+    *      [[Defect.Unversioned]]
+    *   1. reports every stored version of a read model that isn't declared, as a [[Signal.Startup.Undeclared]], and
+    *      keeps it
+    *   1. builds each declared version that isn't stored from the start, and catches the stored ones up to the head
+    *   1. makes each declared version current and drops the version it replaces
+    *
+    * One code version writes to a store at a time (ADR 0010): nodes of the old code are stopped before this runs.
+    * `signals` receives what acquiring reports; anything it raises is ignored.
     */
   def apply[F[_]](using
       F: Sync[F]
   )[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
       backend: Backend.Factory[F],
-      settings: Settings = Settings.default
+      settings: Settings = Settings.default,
+      signals: Signal => F[Unit] = Signal.ignore[F]
   ): Resource[F, Store[F, X]] =
     NonEmptyList.fromList(model.validate) match
       case Some(violations) => Resource.raiseError[F, Store[F, X], Throwable](Defect.InvalidModel(violations))
       case None             =>
+        val declared = readModels(model)
         for
-          backend <- backend(readModels(model))
+          backend <- backend(declared)
+          _ <- Resource.eval(acquire(backend, declared, signal => signals(signal).voidError))
           random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
         yield new Store(model, backend, settings, Ids(random))
+
+  /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */
+  private def acquire[F[_]](backend: Backend[F], declared: List[Backend.ReadModel], signal: Signal => F[Unit])(using
+      F: Sync[F]
+  ): F[Unit] =
+    for
+      stored <- backend.versions.map(_.map(version => version.id -> version).toMap)
+      changed = declared.filter(readModel => stored.get(readModel.id).exists(_.fingerprint != readModel.fingerprint))
+      _ <- NonEmptyList.fromList(changed.map(_.id)).traverse_(ids => F.raiseError(Defect.Unversioned(ids)))
+      _ <- stored.keys.toList
+        .filterNot(id => declared.exists(_.id.name == id.name))
+        .traverse_(id => signal(Signal.Startup.Undeclared(id)))
+      head <- backend.head
+      _ <- declared.traverse_ : readModel =>
+        backend.register(readModel).unlessA(stored.contains(readModel.id)) *> backend.catchUp(readModel, head)
+      // Only once every version is built, so a failing build replaces nothing. A failing replacement leaves the read
+      // models replaced before it current: each one's replacement is atomic, acquire as a whole isn't
+      _ <- declared.traverse_ : readModel =>
+        val current = stored.get(readModel.id).exists(_.current)
+        backend.replace(readModel) *> signal(Signal.Startup.Built(readModel.id)).unlessA(current)
+    yield ()
 
   /** Proof that `C` is one of the commands of the event model `X`. */
   @implicitNotFound("${C} isn't a command of the event model ${X}")
