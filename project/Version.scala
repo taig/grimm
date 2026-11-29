@@ -2,6 +2,7 @@ object Version:
   val Cats = "2.13.0"
   val CatsEffect = "3.7.1"
   val Circe = "0.14.17"
+  val Data = "0.0.5"
   val Fs2 = "3.16.0"
   val Java = "17"
   val Otel4s = "1.2.0"

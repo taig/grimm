@@ -129,10 +129,16 @@ lazy val storePostgres = module(identifier = Some("store-postgres"), jvmOnly = t
 /** Scenarios as data, their typed builder and the Pure runner
   *
   * A scenario holds its payloads as circe `Json`, the same documents a backend moves, so encoding through the
-  * declarations' otter schemas needs otter's circe interpreter here, where `core` stays free of any JSON library.
+  * declarations' otter schemas needs otter's circe interpreter here, where `core` stays free of any JSON library. A
+  * payload crosses otter's dynamic JSON as `data`'s documents, which keep every decimal exact from 0.0.5 on.
   */
 lazy val scenario = module(identifier = Some("scenario"))
-  .settings(libraryDependencies += "io.taig" %% "otter-core-json-circe" % Version.Otter)
+  .settings(
+    libraryDependencies ++=
+      "io.taig" %% "data-circe" % Version.Data ::
+        "io.taig" %% "otter-core-json-circe" % Version.Otter ::
+        Nil
+  )
   // Its tests run scenarios over the fixture event model in `core`'s test sources
   .dependsOn(core % "compile->compile;test->test")
 
