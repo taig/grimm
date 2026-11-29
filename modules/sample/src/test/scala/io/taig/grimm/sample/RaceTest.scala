@@ -5,6 +5,7 @@ import cats.effect.Resource
 import io.taig.grimm.Held
 import io.taig.grimm.Position
 import io.taig.grimm.Query
+import io.taig.grimm.ReadModel
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Conflict
@@ -22,15 +23,16 @@ object RaceTest extends ZIOSpecDefault:
   import RegistrationScenarios.*
 
   /** An in-memory backend that runs what `interleave` holds, once, right before the next append. */
-  def interleaved(interleave: Ref[Task[Unit]]): Resource[Task, Backend[Task]] =
+  def interleaved(interleave: Ref[Task[Unit]]): Backend.Factory[Task] = readModels =>
     Resource
-      .eval(MemoryBackend[Task])
+      .eval(MemoryBackend[Task](readModels))
       .map: backend =>
         new Backend[Task]:
           override def head = backend.head
           override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
           override def append(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
             interleave.getAndSet(ZIO.unit).flatten *> backend.append(events, condition)
+          override def get(id: ReadModel.Id, key: List[String]) = backend.get(id, key)
 
   /** Ada registers for the keynote's only seat, while grace takes it between ada's read and her append. */
   def race(settings: Store.Settings) =

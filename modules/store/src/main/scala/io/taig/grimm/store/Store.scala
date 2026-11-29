@@ -6,14 +6,17 @@ import cats.effect.Sync
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import io.taig.grimm.Command
+import io.taig.grimm.Delivery
 import io.taig.grimm.Emitted
 import io.taig.grimm.Event
 import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
+import io.taig.grimm.Events
 import io.taig.grimm.Interpreter
 import io.taig.grimm.Metadata
 import io.taig.grimm.Position
 import io.taig.grimm.Query
+import io.taig.grimm.ReadModel
 import io.taig.grimm.Recorded
 import io.taig.grimm.Rejected
 import io.taig.grimm.Supply
@@ -25,10 +28,11 @@ import java.util.UUID
 import scala.NamedTuple.AnyNamedTuple
 import scala.annotation.implicitNotFound
 
-/** The typed store of the event model `X` over a [[Backend]]: everything the application does with its events goes
-  * through the model's declarations, which encode, decode and derive the tags. There is no raw append or read.
+/** The typed store of the event model `X` over a [[Backend]]: everything the application does with its events and read
+  * models goes through the model's declarations, which encode, decode and derive the tags. There is no raw append or
+  * read.
   */
-final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?]] private (
+final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     model: X,
     backend: Backend[F],
     settings: Store.Settings,
@@ -49,6 +53,29 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?]] private (
   )(input: I, metadata: M): F[Either[Rej | EventModel.Refusals[X, E] | Conflict, Accepted[Rep, M]]] =
     supply(command).flatMap(run(command)(input, _, metadata))
 
+  /** The state of `readModel`'s row for `key`, a value of the tag type its projection is kept by: the projection's
+    * initial state if no event was folded into it. An inline read model reflects every command that returned before.
+    *
+    * Compiles only for a read model of this store's event model. A row that doesn't decode is a [[Defect]].
+    */
+  def get[N <: String, S, K, D <: Delivery, M](readModel: ReadModel[N, S, K, D, M], key: K)(using
+      Store.Reads[X, ReadModel[N, S, K, D, M]]
+  ): F[S] = fetch(readModel, readModel.projection.printed(key))
+
+  /** The state of the one row of `readModel`, whose projection is global. */
+  def get[N <: String, S, D <: Delivery, M](readModel: ReadModel[N, S, Unit, D, M])(using
+      Store.Reads[X, ReadModel[N, S, Unit, D, M]]
+  ): F[S] = get(readModel, ())
+
+  /** The state of `readModel`'s row for the printed `key`, as a scenario names it. */
+  private[grimm] def fetch[S](readModel: ReadModel[?, S, ?, ?, ?], key: List[String]): F[S] =
+    backend
+      .get(readModel.id, key)
+      .flatMap:
+        case None        => F.pure(readModel.projection.initial)
+        case Some(state) =>
+          F.fromEither(Store.row(readModel, state).leftMap(Defect.UndecodableRow(readModel.id, key, _)))
+
   /** Executes `command` with the `supplied` values pinned, as a scenario does. */
   private[grimm] def run[I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[?, I, Rep, S, E, Rej, Sup, M]
@@ -59,7 +86,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?]] private (
         decided <- Interpreter.execute(model)(command)(input, supplied, metadata): items =>
           backend
             .read(Query.Items(items), after = Position.start, upTo = head)
-            .evalMap(decode(command.metadata))
+            .evalMap(event => F.fromEither(Store.decode(model.events, command.metadata)(event)))
             .compile
             .toList
         result <- decided match
@@ -111,8 +138,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?]] private (
       .traverse(stored => NonEmptyList.fromList(stored).traverse_(backend.append(_, condition = None)))
 
   private def tagged[A](eventType: EventType[?, A, ?], event: Store.Stored): Either[String, NewEvent] =
-    upcast(eventType, model.events.metadata, event.version, event.data, event.metadata, event.id, event.recorded).map:
-      (data, _) =>
+    Store
+      .upcast(eventType, model.events.metadata, event.version, event.data, event.metadata, event.id, event.recorded)
+      .map: (data, _) =>
         NewEvent(
           event.id,
           event.eventType,
@@ -154,35 +182,6 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?]] private (
         recorded = recorded
       )
 
-  /** A stored event as the interpreter receives it: read through its event type at the version it is stored in and
-    * upcast to the current one, with its stored tags.
-    */
-  private def decode[M](schema: Metadata[M])(event: StoredEvent): F[Event[Any, M]] =
-    val decoded = for
-      eventType <- model.events.find(event.eventType).toRight(s"The event set has no event type ${event.eventType}")
-      (data, metadata) <- upcast(eventType, schema, event.version, event.data, event.metadata, event.id, event.recorded)
-    yield Event(event.id, event.eventType, data, event.tags, event.position, event.recorded, metadata)
-    F.fromEither(decoded.leftMap(Defect.Undecodable(event.position, _)))
-
-  /** The current version's data of an event of `eventType` whose `data` is stored at `version`, read by that version's
-    * reader and upcast with the envelope it is stored with, and its decoded metadata.
-    */
-  private def upcast[A, M](
-      eventType: EventType[?, A, ?],
-      schema: Metadata[M],
-      version: Int,
-      data: io.circe.Json,
-      metadata: io.circe.Json,
-      id: UUID,
-      recorded: Instant
-  ): Either[String, (A, M)] =
-    val decode: [S] => io.taig.otter.Json.Reader[S] => Either[String, S] =
-      [S] => (reader: io.taig.otter.Json.Reader[S]) => JsonCirce.decoder(reader).decodeJson(data).leftMap(_.getMessage)
-    for
-      meta <- JsonCirce.decoder(schema.schema).decodeJson(metadata).leftMap(_.getMessage)
-      current <- eventType.read(version, Recorded(id, recorded, meta))(decode)
-    yield (current, meta)
-
   /** The clock's time. `Clock#realTimeInstant` exists on the JVM only. */
   private def now: F[Instant] = F.realTime.map(time => Instant.EPOCH.plusNanos(time.toNanos))
 
@@ -213,6 +212,71 @@ object Store:
       recorded: Instant
   )
 
+  /** A stored event as the interpreter and every fold receive it: read through its event type at the version it is
+    * stored in and upcast to the current one, with its stored tags. Undecodable is a [[Defect]].
+    */
+  private[store] def decode[M](events: Events[?, ?], schema: Metadata[M])(
+      event: StoredEvent
+  ): Either[Defect.Undecodable, Event[Any, M]] =
+    val decoded = for
+      eventType <- events.find(event.eventType).toRight(s"The event set has no event type ${event.eventType}")
+      (data, metadata) <- upcast(eventType, schema, event.version, event.data, event.metadata, event.id, event.recorded)
+    yield Event(event.id, event.eventType, data, event.tags, event.position, event.recorded, metadata)
+    decoded.leftMap(Defect.Undecodable(event.position, _))
+
+  /** The current version's data of an event of `eventType` whose `data` is stored at `version`, read by that version's
+    * reader and upcast with the envelope it is stored with, and its decoded metadata.
+    */
+  private def upcast[A, M](
+      eventType: EventType[?, A, ?],
+      schema: Metadata[M],
+      version: Int,
+      data: io.circe.Json,
+      metadata: io.circe.Json,
+      id: UUID,
+      recorded: Instant
+  ): Either[String, (A, M)] =
+    val decode: [S] => io.taig.otter.Json.Reader[S] => Either[String, S] =
+      [S] => (reader: io.taig.otter.Json.Reader[S]) => JsonCirce.decoder(reader).decodeJson(data).leftMap(_.getMessage)
+    for
+      meta <- JsonCirce.decoder(schema.schema).decodeJson(metadata).leftMap(_.getMessage)
+      current <- eventType.read(version, Recorded(id, recorded, meta))(decode)
+    yield (current, meta)
+
+  /** The read models of `model` as a backend keeps them: each routes an event to every combination of its values of the
+    * projection's kept-by tag types, or to the one row of a global projection, and steps a row by decoding the event
+    * and the row, folding, and encoding the state again.
+    */
+  private def readModels[M](model: EventModel[?, ?, ?, ?, ?, M]): List[Backend.ReadModel] =
+    model.readModels.map(backend(model.events, model.events.metadata, _))
+
+  private def backend[N <: String, S, K, D <: Delivery, M](
+      events: Events[?, ?],
+      metadata: Metadata[M],
+      readModel: ReadModel[N, S, K, D, M]
+  ): Backend.ReadModel =
+    val projection = readModel.projection
+    Backend.ReadModel(
+      readModel.id,
+      readModel.delivery,
+      projection.keptBy.map(_.name),
+      projection.handles,
+      event => projection.keys(event.tags),
+      (row, stored, key) =>
+        for
+          event <- decode(events, metadata)(stored).leftMap(_.getMessage)
+          typed <- projection.key(key)
+          state <- row.fold(Right(projection.initial))(
+            Store.row(readModel, _).leftMap(f => s"The row doesn't decode: $f")
+          )
+          folded <- Either.catchNonFatal(projection.fold(state, event, typed)).leftMap(e => s"The handler failed: $e")
+        yield JsonCirce.encoder(readModel.schema)(folded)
+    )
+
+  /** The state a row of `readModel` holds as `state`, read through the read model's state schema. */
+  private def row[S](readModel: ReadModel[?, S, ?, ?, ?], state: io.circe.Json): Either[String, S] =
+    JsonCirce.decoder(readModel.schema).decodeJson(state).leftMap(_.getMessage)
+
   /** Operational settings, which are kept out of the event model. */
   final case class Settings(retries: Int)
 
@@ -220,21 +284,21 @@ object Store:
     /** Three retries, so a command makes up to four attempts. */
     val default: Settings = Settings(retries = 3)
 
-  /** The store of `model` over `backend`. Refuses an event model that [[EventModel#validate]] finds violations in,
-    * before it acquires the backend.
+  /** The store of `model` over the backend `backend` builds for the model's read models. Refuses an event model that
+    * [[EventModel#validate]] finds violations in, before it acquires the backend.
     */
   def apply[F[_]](using
       F: Sync[F]
-  )[X <: EventModel[?, ?, ?, ?, ?] & Singleton](
+  )[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
-      backend: Resource[F, Backend[F]],
+      backend: Backend.Factory[F],
       settings: Settings = Settings.default
   ): Resource[F, Store[F, X]] =
     NonEmptyList.fromList(model.validate) match
       case Some(violations) => Resource.raiseError[F, Store[F, X], Throwable](Defect.InvalidModel(violations))
       case None             =>
         for
-          backend <- backend
+          backend <- backend(readModels(model))
           random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
         yield new Store(model, backend, settings, Ids(random))
 
@@ -244,3 +308,10 @@ object Store:
 
   object Executes:
     given [X, C] => (C <:< Tuple.Union[EventModel.Commands[X]]) => Executes[X, C] = new Executes[X, C] {}
+
+  /** Proof that `R` is one of the read models of the event model `X`. */
+  @implicitNotFound("${R} isn't a read model of the event model ${X}")
+  sealed trait Reads[X, R]
+
+  object Reads:
+    given [X, R] => (R <:< Tuple.Union[EventModel.ReadModels[X]]) => Reads[X, R] = new Reads[X, R] {}

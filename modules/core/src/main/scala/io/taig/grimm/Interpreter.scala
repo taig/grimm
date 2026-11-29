@@ -22,7 +22,9 @@ object Interpreter:
 
   /** Decides `command` of `model` over `events`, a plain list in position order, and guards the model's constraints.
     */
-  def decide[X <: EventModel[?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
+  def decide[X <: EventModel[?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
+    String
+  ], Sup <: AnyNamedTuple, M](
       model: X
   )(command: Command[?, I, Rep, S, E, Rej, Sup, M])(
       input: I,
@@ -39,7 +41,7 @@ object Interpreter:
     * of every value the decision can take out of a constraint's bound, except what the model already read, at the same
     * head.
     */
-  def execute[F[_], X <: EventModel[?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
+  def execute[F[_], X <: EventModel[?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
     String
   ], Sup <: AnyNamedTuple, M](
       model: X

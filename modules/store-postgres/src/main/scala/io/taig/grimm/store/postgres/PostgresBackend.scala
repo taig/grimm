@@ -14,6 +14,7 @@ import io.circe.syntax.*
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
+import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
@@ -31,15 +32,20 @@ import skunk.implicits.*
 import java.nio.charset.Charset
 import java.util.UUID
 
-/** The backend that keeps its events in one Postgres schema, in `grimm_event`.
+/** The backend that keeps its events in one Postgres schema, in `grimm_event`, and each read model version in a
+  * `<name>_v<n>` table behind a `<name>` view.
   *
   * An append is one transaction: it takes the store-wide advisory lock, then inserts its events with a single statement
-  * that inserts nothing when its condition selects an event. A read is a series of keyset batches, each one statement
-  * on a connection of its own, so no transaction stays open while a stream is consumed.
+  * that inserts nothing when its condition selects an event, then folds them into the inline read models' rows. A read
+  * is a series of keyset batches, each one statement on a connection of its own, so no transaction stays open while a
+  * stream is consumed.
   */
-final private class PostgresBackend[F[_]](sessions: Resource[F, Session[F]], config: PostgresConfig)(using
-    F: Async[F]
-) extends Backend[F]:
+final private class PostgresBackend[F[_]](
+    sessions: Resource[F, Session[F]],
+    config: PostgresConfig,
+    readModels: List[Backend.ReadModel]
+)(using F: Async[F])
+    extends Backend[F]:
   import PostgresBackend.*
 
   private val table: String = s"${quote(config.schema)}.grimm_event"
@@ -79,14 +85,82 @@ final private class PostgresBackend[F[_]](sessions: Resource[F, Session[F]], con
               _ <- session.unique(lock)((Lock.Append, config.schema))
               statement = insert(events, condition)
               inserted <- session.execute(statement.fragment.query(uuid *: int8))(statement.argument)
-            yield
-              val positions = inserted.toMap
-              NonEmptyList.fromList(ids.toList.flatMap(positions.get)).map(_.map(Position(_)))
+              positions = inserted.toMap
+              appended = NonEmptyList.fromList(ids.toList.flatMap(positions.get)).map(_.map(Position(_)))
+              _ <- appended.traverse_(appended => fold(session, events.zipWith(appended)(_.at(_))))
+            yield appended
         .map(_.toRight(Backend.Conflict))
         .recoverWith:
           case SqlState.LockNotAvailable(_) => F.raiseError(Defect.LockTimeout(config.lockTimeout))
           case SqlState.UniqueViolation(e) if e.constraintName.contains("grimm_event_id_key") =>
             duplicate(ids).flatMap(F.raiseError)
+
+  override def get(id: ReadModel.Id, key: List[String]): F[Option[Json]] =
+    readModels
+      .find(_.id == id)
+      .flatTraverse: readModel =>
+        val statement = sql"SELECT state FROM #${table(readModel)} WHERE TRUE".apply(Void) |+|
+          readModel.keys.zip(key).foldMap((column, value) => sql" AND #${quote(snake(column))} = $text".apply(value))
+        sessions.use(_.option(statement.fragment.query(jsonb))(statement.argument))
+
+  /** Folds `appended` into the rows of every inline read model that handles them, inside the append's transaction:
+    * reads the rows they route to, folds, and upserts the rows that changed. A failing fold raises its defect, which
+    * rolls the append back.
+    */
+  private def fold(session: Session[F], appended: NonEmptyList[StoredEvent]): F[Unit] =
+    readModels
+      .filter(_.inline)
+      .traverse_ : readModel =>
+        NonEmptyList
+          .fromList(appended.toList.flatMap(readModel.routes).distinct)
+          .traverse_ : keys =>
+            for
+              rows <- select(session, readModel, keys)
+              changed <- F.fromEither(readModel.fold(rows, appended.toList))
+              _ <- NonEmptyList.fromList(changed).traverse_(upsert(session, readModel, _))
+            yield ()
+
+  /** The rows of `readModel` at `keys`. */
+  private def select(
+      session: Session[F],
+      readModel: Backend.ReadModel,
+      keys: NonEmptyList[List[String]]
+  ): F[List[Backend.Row]] =
+    val columns = readModel.keys.map(column => s"t.${quote(snake(column))}")
+    val key = columns.mkString("ARRAY[", ", ", "]::text[]")
+    val statement =
+      if columns.isEmpty then sql"SELECT #$key, t.state, t.position FROM #${table(readModel)} t".apply(Void)
+      else
+        val records = columns.indices.map(index => s"r.k$index").mkString(", ")
+        sql"""SELECT #$key, t.state, t.position FROM #${table(readModel)} t
+              WHERE (#${columns.mkString(", ")}) IN (
+                SELECT #$records FROM jsonb_to_recordset($jsonb) AS r(#${recordset(readModel.keys.size)})
+              )""".apply(keyed(keys.toList))
+    session.execute(statement.fragment.query(rowOf))(statement.argument)
+
+  /** Writes `rows` of `readModel`, each only over a row whose position is below its own: the fold-once rule. */
+  private def upsert(session: Session[F], readModel: Backend.ReadModel, rows: NonEmptyList[Backend.Row]): F[Unit] =
+    val columns = readModel.keys.map(column => quote(snake(column)))
+    val selected = columns.indices.map(index => s"r.k$index")
+    val target = if columns.isEmpty then "((true))" else columns.mkString("(", ", ", ")")
+    val records = rows.toList.map: row =>
+      Json.fromFields(
+        row.key.zipWithIndex.map((value, index) => s"k$index" -> Json.fromString(value)) ++
+          List("state" -> row.state, "position" -> Json.fromLong(row.position.value))
+      )
+    val json = Json.arr(records*)
+    val types = (recordset(columns.size) :: "state jsonb" :: "position bigint" :: Nil).filter(_.nonEmpty)
+    val statement = sql"""INSERT INTO #${table(readModel)} AS t (#${(columns :+ "state" :+ "position").mkString(", ")})
+          SELECT #${(selected :+ "r.state" :+ "r.position").mkString(", ")}
+          FROM jsonb_to_recordset($jsonb) AS r(#${types.mkString(", ")})
+          ON CONFLICT #$target DO UPDATE SET state = excluded.state, position = excluded.position
+          WHERE t.position < excluded.position""".apply(json)
+    session.execute(statement.fragment.command)(statement.argument).void
+
+  private def table(readModel: Backend.ReadModel): String = PostgresBackend.table(config.schema, readModel)
+
+  private val rowOf: Decoder[Backend.Row] =
+    (_text *: jsonb *: int8).map((key, state, position) => Backend.Row(key.flattenTo(List), state, Position(position)))
 
   /** The events as one `jsonb` array, inserted in order unless `condition` selects a stored event. An id that is stored
     * already lets the insert go ahead whatever the condition, so that it fails on the unique id as a defect.
@@ -166,11 +240,31 @@ object PostgresBackend:
   /** `name` as a quoted identifier. */
   private def quote(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""
 
-  /** A backend on its own pool of `config.poolSize` connections, once its schema is created and migrated. */
-  def apply[F[_]](config: PostgresConfig)(using Async[F]): Resource[F, Backend[F]] =
+  /** A declared name, such as a read model's or a tag type's, as a Postgres identifier: `ShelfStock` is `shelf_stock`.
+    */
+  private[postgres] def snake(name: String): String =
+    name.replaceAll("([a-z0-9])([A-Z])", "$1_$2").replaceAll("([A-Z]+)([A-Z][a-z])", "$1_$2").toLowerCase
+
+  /** The quoted table of `readModel`'s version in the schema `schema`: `<name>_v<n>`. */
+  private[postgres] def table(schema: String, readModel: Backend.ReadModel): String =
+    s"${quote(schema)}.${quote(s"${snake(readModel.id.name)}_v${readModel.id.version}")}"
+
+  /** The column list of a `jsonb_to_recordset` of `n` keys, `k0 text, k1 text, …`. */
+  private def recordset(n: Int): String = List.tabulate(n)(index => s"k$index text").mkString(", ")
+
+  /** `keys` as one `jsonb` array of records, each value under `k0`, `k1`, …. */
+  private def keyed(keys: List[List[String]]): Json =
+    Json.arr(keys.map(key => Json.fromFields(key.zipWithIndex.map((v, index) => s"k$index" -> Json.fromString(v))))*)
+
+  /** A backend on its own pool of `config.poolSize` connections, keeping the rows of `readModels`, once its schema is
+    * created and migrated and every read model has its table and view.
+    */
+  def apply[F[_]](config: PostgresConfig, readModels: List[Backend.ReadModel])(using
+      Async[F]
+  ): Resource[F, Backend[F]] =
     pool(config)
-      .evalTap(_.use(migrate(_, config.schema)))
-      .map(new PostgresBackend(_, config))
+      .evalTap(_.use(migrate(_, config.schema, readModels)))
+      .map(new PostgresBackend(_, config, readModels))
 
   /** A pool of up to `config.poolSize` sessions that plan every statement for its arguments. */
   private[postgres] def pool[F[_]](config: PostgresConfig)(using Async[F]): Resource[F, Resource[F, Session[F]]] =
@@ -196,9 +290,13 @@ object PostgresBackend:
     override def errorln[A](a: A)(using Show[A]): F[Unit] = F.unit
 
   /** Creates the schema `name` and applies every migration it lacks, under the DDL lock, so stores that start together
-    * on one schema migrate it once. Refuses a schema that a newer release migrated, leaving it as it is.
+    * on one schema migrate it once. Refuses a schema that a newer release migrated, leaving it as it is. Then creates
+    * the table of every read model version that lacks one, with a text key column per kept-by tag type (a global
+    * projection's single row is kept unique by an index on a constant), and its view.
     */
-  private def migrate[F[_]](session: Session[F], name: String)(using F: Async[F]): F[Unit] =
+  private def migrate[F[_]](session: Session[F], name: String, readModels: List[Backend.ReadModel])(using
+      F: Async[F]
+  ): F[Unit] =
     val schema = quote(name)
     val meta = s"$schema.grimm_meta"
     session.transaction.use: _ =>
@@ -218,4 +316,18 @@ object PostgresBackend:
         _ <- session.execute(
           sql"INSERT INTO #$meta (version) VALUES ($int4) ON CONFLICT (singleton) DO UPDATE SET version = excluded.version".command
         )(Migrations.version)
+        _ <- readModels.flatMap(tables(name, _)).traverse_(statement => session.execute(sql"#$statement".command))
       yield ()
+
+  /** The statements that create the table and view of `readModel` in the schema `schema` if they don't exist. */
+  private def tables(schema: String, readModel: Backend.ReadModel): List[String] =
+    val table = PostgresBackend.table(schema, readModel)
+    val columns = readModel.keys.map(column => quote(snake(column)))
+    val definition = (columns.map(_ + " text NOT NULL") ++ List("state jsonb NOT NULL", "position bigint NOT NULL") ++
+      Option.when(columns.nonEmpty)(columns.mkString("PRIMARY KEY (", ", ", ")"))).mkString(", ")
+    val unique = Option.when(columns.isEmpty):
+      val index = quote(s"${snake(readModel.id.name)}_v${readModel.id.version}_global")
+      s"CREATE UNIQUE INDEX IF NOT EXISTS $index ON $table ((true))"
+    val view = s"${quote(schema)}.${quote(snake(readModel.id.name))}"
+    List(s"CREATE TABLE IF NOT EXISTS $table ($definition)") ++ unique.toList ++
+      List(s"CREATE OR REPLACE VIEW $view AS SELECT ${(columns :+ "state" :+ "position").mkString(", ")} FROM $table")

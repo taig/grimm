@@ -17,5 +17,5 @@ object PostgresScenariosTest extends ZIOSpecDefault:
       conferenceModel,
       Resource.eval(TestPostgres.fresh).flatMap(Store.postgres[Task](conferenceModel, _))
     )(
-      SampleScenarios.commands*
+      SampleScenarios.store*
     ) @@ TestAspect.tag("postgres") @@ TestAspect.withLiveClock

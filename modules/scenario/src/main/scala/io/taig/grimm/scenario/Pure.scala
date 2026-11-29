@@ -13,7 +13,8 @@ import scala.NamedTuple.AnyNamedTuple
 
 /** The Pure runner: decides a command scenario with the pure interpreter over its history as a plain list of events,
   * and decodes a decode scenario's stored data through its event type, with no store, no effect type and no
-  * cryptography, so it runs on the JVM and on JS.
+  * cryptography, so it runs on the JVM and on JS. A read scenario needs a store's read model rows, so its type leaves
+  * them to the Store runner.
   *
   * It interprets the event model: a scenario runs the model's own declaration of its element, and an event model that
   * [[EventModel#validate]] finds violations in fails every run before any scenario is decided.
@@ -21,10 +22,10 @@ import scala.NamedTuple.AnyNamedTuple
   * It observes the actual outcome as the same data the expected one is written in and never throws or asserts: a
   * framework adapter turns the [[Result]] into assertions.
   */
-final class Pure[M](model: EventModel[?, ?, ?, ?, M]):
+final class Pure[M](model: EventModel[?, ?, ?, ?, ?, M]):
   private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)
 
-  def run(scenario: Scenario): Result = violations match
+  def run(scenario: Scenario.Command | Scenario.Decode): Result = violations match
     case Some(violations) => Result.InvalidModel(violations)
     case None             =>
       scenario match

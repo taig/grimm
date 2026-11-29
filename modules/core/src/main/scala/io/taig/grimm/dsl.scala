@@ -39,9 +39,36 @@ def event[N <: String & Singleton, V <: Int & Singleton, A](name: N, version: V)
     else EventType.Evolving[N, A, Nothing, V, A](name, version, schema, upcasts = Nil, selectors = Nil, None)
   declared.asInstanceOf[EventType.Upcasting[N, A, Nothing, V, A]]
 
+/** A projection kept by the valued tag type `by`: one state per value, starting at `initial`. */
 def projection[N <: String & Singleton, S, K <: String, V, M](name: N, by: TagType[K, V])(initial: S)(using
     @unused metadata: Metadata[M]
-): Projection[N, S, K, V, Nothing, M] = Projection(name, by, initial, Map.empty)
+): KeyedProjection[N, S, K, V, Nothing, M] = KeyedProjection(name, by, initial, Map.empty)
+
+/** A projection kept by no tag type: one state for the whole event store, starting at `initial`. */
+def projection[N <: String & Singleton, S, M](name: N, by: global.type)(initial: S)(using
+    @unused metadata: Metadata[M]
+): GlobalProjection[N, S, Nothing, M] = GlobalProjection(name, initial, Map.empty)
+
+/** A read model kept up to date by the keyed `projection`, its rows stored through `schema`, at the version `version`,
+  * a positive literal, and by `delivery`. Fetched by a value of the tag type the projection is kept by.
+  */
+def readModel[N <: String, S, K <: String, V, E <: String, M, Ver <: Int & Singleton, D <: Delivery](
+    projection: KeyedProjection[N, S, K, V, E, M],
+    schema: Json[S],
+    version: Ver,
+    delivery: D
+)(using EventType.Positive[Ver]): ReadModel[N, S, V, D, M] = ReadModel(projection, schema, version, delivery)
+
+/** A read model kept up to date by the global `projection`: one row, fetched without a key. */
+def readModel[N <: String, S, E <: String, M, Ver <: Int & Singleton, D <: Delivery](
+    projection: GlobalProjection[N, S, E, M],
+    schema: Json[S],
+    version: Ver,
+    delivery: D
+)(using EventType.Positive[Ver]): ReadModel[N, S, Unit, D, M] = ReadModel(projection, schema, version, delivery)
+
+/** Inline delivery: a read model kept up to date in the same commit as the append that writes its events. */
+val Inline: Delivery.Inline.type = Delivery.Inline
 
 /** A decision model with its parameters, a named tuple of valued tag types, each taking one value, at most one or a set
   * of them: `(session = Session, voucher = Voucher.optional, donors = User.each)`.

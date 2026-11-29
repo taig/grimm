@@ -6,6 +6,7 @@ import cats.effect.Resource
 import cats.syntax.all.*
 import io.taig.grimm.Command
 import io.taig.grimm.EventModel
+import io.taig.grimm.ReadModel
 import io.taig.grimm.Rejected
 import io.taig.grimm.store.Conflict
 import io.taig.grimm.store.Store
@@ -18,7 +19,7 @@ import scala.NamedTuple.AnyNamedTuple
   * Like the Pure runner, it fails every run of an event model that [[EventModel#validate]] finds violations in, and it
   * observes the outcome as data, never asserting. Only a failure of the store itself is raised in `F`.
   */
-final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?]](model: X, acquire: Resource[F, Store[F, X]])(using
+final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](model: X, acquire: Resource[F, Store[F, X]])(using
     F: MonadCancelThrow[F]
 ):
   private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)
@@ -26,10 +27,31 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?]](model: X, acquire:
   /** Runs `scenario` on a fresh store and compares its outcome with the expected one. Decode scenarios need no store,
     * so the Pure runner runs them instead.
     */
-  def run(scenario: Scenario.Command): F[Result] = violations match
+  def run(scenario: Scenario.Command | Scenario.Read): F[Result] = violations match
     case Some(violations) => F.pure(Result.InvalidModel(violations))
     case None             =>
-      Resolve.command(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), command(_, scenario))
+      scenario match
+        case scenario: Scenario.Command =>
+          Resolve.command(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), command(_, scenario))
+        case scenario: Scenario.Read =>
+          Resolve.read(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), read(_, scenario))
+
+  /** Seeds the history, then fetches the row the scenario names, which an inline read model holds by then. */
+  private def read[S](readModel: ReadModel[?, S, ?, ?, ?], scenario: Scenario.Read): F[Result] =
+    acquire
+      .use(store =>
+        store.seed(history(scenario.history)).flatMap(_.traverse(_ => store.fetch(readModel, scenario.expected.key)))
+      )
+      .map:
+        case Left(reason) => Result.Invalid(reason)
+        case Right(state) =>
+          compare(scenario.expected, Right(Outcome.Fetched(scenario.expected.key, Encode(readModel.schema, state))))
+
+  /** The events of a scenario's history, stored as the scenario holds them, at their versions, so that the store reads
+    * and upcasts them.
+    */
+  private def history(events: List[Given]): List[Store.Stored] = events.map: event =>
+    Store.Stored(event.eventType, event.version, event.data, event.metadata, event.id, event.recorded)
 
   private def command[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[N, I, Rep, S, E, Rej, Sup, M],
@@ -40,30 +62,28 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?]](model: X, acquire:
       metadata <- Decode(command.metadata.schema, scenario.when.metadata, "metadata")
       supplied <- Decode.supplied(command, scenario.when)
     yield (input, metadata, supplied)
-    // Stored as the scenario holds them, at their versions, so that the store reads and upcasts them
-    val history = scenario.history.map: event =>
-      Store.Stored(event.eventType, event.version, event.data, event.metadata, event.id, event.recorded)
-
     decoded.fold(
       reason => F.pure(Result.Invalid(reason)),
       (input, metadata, supplied) =>
         acquire
           .use: store =>
-            store.seed(history).flatMap(_.traverse(_ => store.run(command)(input, supplied, metadata)))
+            store
+              .seed(history(scenario.history))
+              .flatMap(_.traverse(_ => store.run(command)(input, supplied, metadata)))
           .flatMap:
             case Left(reason)                    => F.pure(Result.Invalid(reason))
             case Right(Left(Conflict(attempts))) =>
               // The runner is the store's only writer, so nothing can have raced it
               F.raiseError(IllegalStateException(s"A scenario conflicted after $attempts attempts"))
             case Right(Left(rejection: Rejected[String] @unchecked)) =>
-              F.pure(compare(scenario, Right(Encode.rejection(rejection))))
+              F.pure(compare(scenario.expected, Right(Encode.rejection(rejection))))
             case Right(Right(accepted)) =>
               val events = accepted.events.traverse(Encode.envelope(model.events, command.metadata, _))
-              F.pure(compare(scenario, events.map(Outcome.Accepted(_, Encode(command.reply, accepted.reply)))))
+              F.pure(compare(scenario.expected, events.map(Outcome.Accepted(_, Encode(command.reply, accepted.reply)))))
     )
 
-  private def compare(scenario: Scenario.Command, actual: Either[String, Outcome]): Result =
+  private def compare(expected: Outcome, actual: Either[String, Outcome]): Result =
     actual.fold(
       Result.Invalid(_),
-      actual => if actual == scenario.expected then Result.Passed else Result.Failed(scenario.expected, actual)
+      actual => if actual == expected then Result.Passed else Result.Failed(expected, actual)
     )

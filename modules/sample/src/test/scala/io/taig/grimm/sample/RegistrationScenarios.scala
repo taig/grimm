@@ -104,4 +104,4 @@ object RegistrationScenarios:
       .thenDecodes(SessionScheduled(keynote, devconf, TimeSlot(morning.start, morning.start), capacity = 1))
   )
 
-  val all: List[Scenario] = commands ++ decodes
+  val all: List[Scenario.Command | Scenario.Decode] = commands ++ decodes

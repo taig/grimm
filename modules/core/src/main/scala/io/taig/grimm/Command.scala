@@ -72,10 +72,11 @@ object Command:
       Builder(name, input, reply, metadata, Some(model.bind(bindings)), emits, rejects, supplies)
 
     /** The one decision model this command reads, declared inline and named after the command, each read keyed by a
-      * path into the input: `.reads(i => (seats = Seats.of(i.session), owner = UserIdentity.holder.of(i.identity)))`.
+      * path into the input, or a global projection read as it is:
+      * `.reads(i => (seats = Seats.of(i.session), owner = UserIdentity.holder.of(i.identity), totals = Totals))`.
       */
     inline def reads[Ns <: Tuple, Vs <: Tuple](declare: Path[I, I] => NamedTuple.NamedTuple[Ns, Vs])(using
-        read: Tuple.Union[Vs] <:< Read.OfKey[I, ?, M]
+        read: Tuple.Union[Vs] <:< (Read.OfKey[I, ?, M] | GlobalProjection[?, ?, ?, M])
     ): Builder[N, I, Rep, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], E, Rej, Sup, M] =
       val model = DecisionModel.inline[I, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], M](
         name,

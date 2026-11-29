@@ -9,6 +9,7 @@ import io.taig.grimm.EventModel
 import io.taig.grimm.Events
 import io.taig.grimm.Fixture.{*, given}
 import io.taig.grimm.Position
+import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 import io.taig.grimm.command
 import io.taig.grimm.fresh
@@ -69,9 +70,9 @@ object StoreTest extends ZIOSpecDefault:
   /** A backend that runs what `interleave` holds, once, right before the next append: another writer's append that
     * lands between a command's read and its own append.
     */
-  def interleaved(interleave: Ref[Task[Unit]]): Resource[Task, Backend[Task]] =
+  def interleaved(interleave: Ref[Task[Unit]]): Backend.Factory[Task] = readModels =>
     Resource
-      .eval(MemoryBackend[Task])
+      .eval(MemoryBackend[Task](readModels))
       .map: backend =>
         new Backend[Task]:
           override def head = backend.head
@@ -79,6 +80,7 @@ object StoreTest extends ZIOSpecDefault:
             backend.read(query, after, upTo)
           override def append(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
             interleave.getAndSet(ZIO.unit).flatten *> backend.append(events, condition)
+          override def get(id: ReadModel.Id, key: List[String]) = backend.get(id, key)
 
   def seeded(store: Store[Task, library.type], capacity: Int): Task[Unit] =
     store.seed(author)(shelfBuilt(ShelfBuilt(front, capacity)))
@@ -180,10 +182,11 @@ object StoreTest extends ZIOSpecDefault:
         recorded = Instant.EPOCH
       )
       for
-        backend <- MemoryBackend[Task]
+        backend <- MemoryBackend[Task](Nil)
         _ <- backend.append(NonEmptyList.of(stored), condition = None)
         _ <- ZIO.succeed(seen.clear())
-        result <- Store[Task](library, Resource.pure(backend)).use(_.execute(inspect)(borrowing(alice, "1"), author))
+        result <- Store[Task](library, _ => Resource.pure(backend))
+          .use(_.execute(inspect)(borrowing(alice, "1"), author))
       yield seen.toList match
         case List(event: Event[?, ?], metadata) =>
           assertTrue(

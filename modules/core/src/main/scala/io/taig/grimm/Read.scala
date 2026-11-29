@@ -1,11 +1,15 @@
 package io.taig.grimm
 
-/** What a decision model reads from its parameters `R`, giving a state `S`. */
-sealed trait Read[R, S, M]:
+/** What a decision model reads from its parameters `R`, giving a state `S`. A read that needs nothing from them, such
+  * as a [[GlobalProjection]], reads from any parameters.
+  *
+  * Only Grimm implements it: its members are private to Grimm.
+  */
+trait Read[-R, S, M]:
   private[grimm] def start(root: R): Fold[M, S]
 
   /** The projections this read folds, through every model it nests. */
-  private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]]
+  private[grimm] def projections: List[Projection[?, ?, ?, M]]
 
   /** The constraints whose holders this read folds, through every model it nests. */
   private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]]
@@ -27,7 +31,7 @@ object Read:
       val cardinality: Parameter.Cardinality,
       private[grimm] val key: R => Any
   ) extends Read[R, S, M]:
-    override private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]] = keyed.projections
+    override private[grimm] def projections: List[Projection[?, ?, ?, M]] = keyed.projections
 
     override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = keyed.constraints
 
@@ -49,7 +53,7 @@ object Read:
     * read as.
     */
   final class OfModel[R, S, M] private[grimm] (val bound: DecisionModel.Bound[R, ?, S, M]) extends Read[R, S, M]:
-    override private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]] = bound.model.projections
+    override private[grimm] def projections: List[Projection[?, ?, ?, M]] = bound.model.projections
 
     override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = bound.model.constraints
 
@@ -67,7 +71,7 @@ trait Keyed[S, M]:
   /** The fold for one `key`, a value of [[by]]. */
   private[grimm] def folding(key: Any): Fold[M, S]
 
-  private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]]
+  private[grimm] def projections: List[Projection[?, ?, ?, M]]
 
   private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]]
 
@@ -87,7 +91,7 @@ private[grimm] object Fold:
     * event type has no item.
     */
   final case class OfProjection[M, S](
-      projection: Projection[?, S, ?, ?, ?, M],
+      projection: Projection[?, S, ?, M],
       key: Any,
       item: Option[QueryItem],
       state: S

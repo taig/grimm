@@ -59,6 +59,20 @@ object Scenario:
       (field("title", string) :* field("given", Given.schema) :* field("then", Outcome.Decoded.schema))
         .to[Scenario.Decode]
 
+  /** A scenario of the read model named `readModel`: the events before it, and the state its row for a key holds once
+    * they are folded in.
+    */
+  final case class Read(readModel: String, title: String, history: List[Given], expected: Outcome.Fetched)
+      extends Scenario:
+    override def element: String = s"readModel:$readModel"
+
+  object Read:
+    val schema: otter.Json.Record[Scenario.Read] =
+      (field("readModel", string) :*
+        field("title", string) :*
+        field("given", collection.list(Given.schema)) :*
+        field("then", Outcome.Fetched.schema)).to[Scenario.Read]
+
   // Before `schema`, which reads it while the object initializes
   private val kind = JsonDiscriminator.Merged("kind")
 
@@ -66,12 +80,14 @@ object Scenario:
     * knows no event model, so it accepts any names: [[decoder]] is what reads a scenario back against one.
     */
   val schema: otter.Json.Union[Scenario] =
-    (branch.merged("command", Command.schema, kind) :+ branch.merged("decode", Decode.schema, kind)).to[Scenario]
+    (branch.merged("command", Command.schema, kind) :+
+      branch.merged("decode", Decode.schema, kind) :+
+      branch.merged("read", Read.schema, kind)).to[Scenario]
 
   /** Reads a scenario written by [[schema]] and refuses it as a decoding failure unless every name it holds resolves in
     * `model`.
     */
-  def decoder(model: grimm.EventModel[?, ?, ?, ?, ?]): io.circe.Decoder[Scenario] =
+  def decoder(model: grimm.EventModel[?, ?, ?, ?, ?, ?]): io.circe.Decoder[Scenario] =
     JsonCirce.decoder(schema).emap(scenario => Resolve(model, scenario).map(_ => scenario))
 
 /** An event of a scenario's history, at the version its data is written in. Its id and time recorded are pinned, so
@@ -95,14 +111,16 @@ object When:
   val schema: otter.Json.Record[When] =
     (field("input", payload) :* field("metadata", payload) :* field("supplied", dictionary.map(payload))).to[When]
 
-/** The outcome of a scenario, expected or observed: what a command was decided as, or what stored data decoded to.
-  * Event ids, times recorded and positions are not part of it, so comparing two outcomes ignores them.
+/** The outcome of a scenario, expected or observed: what a command was decided as, what stored data decoded to, or what
+  * a read model's row holds. Event ids, times recorded and positions are not part of it, so comparing two outcomes
+  * ignores them.
   */
 sealed trait Outcome:
   /** The outcome as one JSON document, for a reader comparing an expected and an actual outcome. */
   def toJson: Json = this match
     case decided: Outcome.Decided => JsonCirce.encoder(Outcome.Decided.schema)(decided)
     case Outcome.Decoded(data)    => data
+    case fetched: Outcome.Fetched => JsonCirce.encoder(Outcome.Fetched.schema)(fetched)
 
 object Outcome:
   /** What a command was decided as. */
@@ -122,6 +140,15 @@ object Outcome:
     private given Convert[Json, Outcome.Decoded]:
       override def to(data: Json): Outcome.Decoded = Outcome.Decoded(data)
       override def from(decoded: Outcome.Decoded): Json = decoded.data
+
+  /** The state of a read model's row for `key`, one printed value per tag type its projection is kept by (none for a
+    * global projection): the projection's initial state if no event was folded into it.
+    */
+  final case class Fetched(key: List[String], state: Json) extends Outcome
+
+  object Fetched:
+    val schema: otter.Json.Record[Outcome.Fetched] =
+      (field("key", collection.list(string)) :* field("state", payload)).to[Outcome.Fetched]
 
   /** An emitted event, with the tags derived from its data and the metadata it was stamped with. */
   final case class Event(eventType: String, data: Json, tags: List[String], metadata: Json)

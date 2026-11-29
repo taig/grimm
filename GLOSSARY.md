@@ -121,7 +121,7 @@ The value an accepted command answers its caller with, such as the id of the use
 _Avoid_: Return value, response, command result
 
 **Projection**:
-A fold that computes state from events, given as an initial state, a handler per event type it consumes, and the tag types it is kept by, or none.
+A fold that computes state from events, given as an initial state, a handler per event type it consumes, and the tag types it is kept by, or none. A **keyed projection** keeps one state per value of a valued tag type and is read for a key; a **global projection** keeps one state for the whole event store and is read as it is.
 _Avoid_: Event interpreter, reducer, event handler, evolver
 
 **Decision Model**:
@@ -129,7 +129,7 @@ A named, reusable selection of projections, of the holders of constraints' value
 _Avoid_: Aggregate, write model, state
 
 **Read Model**:
-Durable state kept up to date by a projection, one row per value of the tag types the projection is kept by, so the application can answer lookups. Every change to its declaration makes a new version, built from the event store before the store serves, which replaces the old one.
+Durable state kept up to date by a projection, one row per combination of values of the tag types the projection is kept by, or a single row for a global projection, so the application can answer lookups and fetches by key. A row holds its key, the state, and the position of the last event folded into it, and an event is only folded into a row whose position is below its own. Every change to its declaration makes a new version, built from the event store before the store serves, which replaces the old one.
 _Avoid_: View, query model, materialized view
 
 **Delivery**:

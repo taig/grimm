@@ -6,6 +6,7 @@ import io.taig.otter.component.JavaTimeComponent
 import io.taig.otter.component.JsonComponent
 
 import java.time.Instant
+import scala.collection.immutable.SortedMap
 
 // A conference: organizers schedule sessions with a limited number of seats, and users register for them.
 //
@@ -90,8 +91,14 @@ val Seats = projection("Seats", by = Session)(SeatsState(conference = None, slot
   .on(registered)((state, _) => state.copy(taken = state.taken + 1))
 
 /** The slots of the sessions a user registered for. */
-val Agenda = projection("Agenda", by = User)(Map.empty[SessionId, TimeSlot])
+val Agenda = projection("Agenda", by = User)(SortedMap.empty[SessionId, TimeSlot])
   .on(registered)((agenda, event) => agenda.updated(event.data.session, event.data.slot))
+
+/** A user's agenda as a read model stores it: each session's slot under the session's id. */
+val agenda: Json.Dictionary[SortedMap[SessionId, TimeSlot]] = dictionary.map(SessionId.schema, timeSlot)
+
+/** A user's agenda, fetched by the user. Inline, so it holds a registration as soon as the command returns. */
+val MyAgenda = readModel(Agenda, agenda, version = 1, Inline)
 
 /** What deciding a registration needs: the session's seats, the user's agenda and whether the conference is open. */
 val Registration = decisionModel("Registration", (session = Session, user = User, conference = Conference))

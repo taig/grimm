@@ -8,4 +8,10 @@ object SampleScenarios:
     RegistrationScenarios.commands ++ UserScenarios.commands ++ AdministratorScenarios.commands ++
       ConferenceScenarios.commands ++ VoucherScenarios.commands
 
-  val all: List[Scenario] = commands ++ RegistrationScenarios.decodes
+  /** What the Pure runner can run: everything but the reads. */
+  val pure: List[Scenario.Command | Scenario.Decode] = commands ++ RegistrationScenarios.decodes
+
+  /** What the Store runner can run: everything but the decodes. */
+  val store: List[Scenario.Command | Scenario.Read] = commands ++ AgendaScenarios.reads
+
+  val all: List[Scenario] = pure ++ AgendaScenarios.reads

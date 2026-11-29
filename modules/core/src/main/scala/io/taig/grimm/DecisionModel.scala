@@ -43,7 +43,7 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
   ): DecisionModel.Bound[I, P, DecisionModel.State[R], M] = bound(bindings(Path.root))
 
   /** Every projection this model reads, through every model it nests, in declaration order. */
-  private[grimm] def projections: List[Projection[?, ?, ?, ?, ?, M]] = reads.flatMap(_._2.projections)
+  private[grimm] def projections: List[Projection[?, ?, ?, M]] = reads.flatMap(_._2.projections)
 
   /** Every constraint whose holders this model reads, through every model it nests, in declaration order. */
   private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = reads.flatMap(_._2.constraints)
@@ -90,21 +90,26 @@ object DecisionModel:
       => Binds[X, P] = new Binds[X, P] {}
 
   /** The model a command declares inline, `.reads(i => (seats = Seats.of(i.session)))`, named `name` after it: one
-    * parameter per read, under the read's name, of the tag type its read is keyed by and with its cardinality, bound to
-    * the read's path into the input.
+    * parameter per keyed read, under the read's name, of the tag type its read is keyed by and with its cardinality,
+    * bound to the read's path into the input. A global projection is read as it is, with no parameter.
     */
   private[grimm] def inline[I, S, M](
       name: String,
-      reads: List[(String, Read.OfKey[I, ?, M])]
+      reads: List[(String, Read.OfKey[I, ?, M] | GlobalProjection[?, ?, ?, M])]
   ): Bound[I, AnyNamedTuple, S, M] =
-    val desugared = reads.map: (entry, read) =>
-      val parameter = Path.root[Arguments[AnyNamedTuple]].selectDynamic(entry)
-      (
-        entry -> Parameter.Declaration(read.keyed.by, read.cardinality),
-        entry -> Read.OfKey(read.keyed, parameter.names, read.cardinality, parameter.read),
-        entry -> Path(read.path, read.key)
-      )
-    Bound(DecisionModel(name, desugared.map(_._1), desugared.map(_._2)), desugared.map(_._3))
+    val desugared = reads.map:
+      case (entry, read: Read.OfKey[I, ?, M] @unchecked) =>
+        val parameter = Path.root[Arguments[AnyNamedTuple]].selectDynamic(entry)
+        (
+          Some(entry -> Parameter.Declaration(read.keyed.by, read.cardinality)),
+          entry -> Read.OfKey(read.keyed, parameter.names, read.cardinality, parameter.read),
+          Some(entry -> Path(read.path, read.key))
+        )
+      case (entry, global: GlobalProjection[?, ?, ?, M] @unchecked) => (None, entry -> global, None)
+    Bound(
+      DecisionModel(name, desugared.flatMap(_._1), desugared.map(_._2)),
+      desugared.flatMap(_._3)
+    )
 
   /** A model with its parameters bound to paths into a reader's input `I`, giving the state `S`. */
   final class Bound[I, P <: AnyNamedTuple, S, M] private[grimm] (

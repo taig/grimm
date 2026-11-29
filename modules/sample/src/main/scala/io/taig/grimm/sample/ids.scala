@@ -1,5 +1,6 @@
 package io.taig.grimm.sample
 
+import cats.Order
 import io.taig.grimm.sample.json.*
 import io.taig.otter.Json
 
@@ -20,6 +21,12 @@ opaque type SessionId = UUID
 object SessionId:
   def apply(value: UUID): SessionId = value
   val schema: Json.Primitive.Text[SessionId] = uuid
+
+  /** Sessions in the order of their ids, so a map keyed by them is written the same way every time. */
+  given Order[SessionId] = Order.fromComparable[UUID]
+
+  /** The same order, for the standard library's sorted collections. */
+  given Ordering[SessionId] = Order[SessionId].toOrdering
 
 opaque type UserId = UUID
 

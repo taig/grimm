@@ -6,29 +6,35 @@ import scala.compiletime.erasedValue
 import scala.compiletime.summonInline
 
 /** The complete declaration of one bounded context, with a permanent literal name `N`: its event set `T`, its
-  * constraints `K` and its commands `C`, with the metadata `M`. Decision models and projections are reached through the
-  * commands that read them.
+  * constraints `K`, its commands `C` and its read models `R`, with the metadata `M`. Decision models and projections
+  * are reached through the commands and read models that read them.
   *
   * Every store and runner interprets this one value. It can be walked without its types: what a rule needs that the
   * types don't carry, [[validate]] checks.
   */
-final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, M] @publicInBinary private[grimm] (
+final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tuple, M] @publicInBinary private[grimm] (
     val name: N,
     val events: Events[T, M],
     val constraints: List[Constraint[?, ?, ?, ?, ?, ?]],
-    val commands: List[Command[?, ?, ?, ?, ?, ?, ?, M]]
+    val commands: List[Command[?, ?, ?, ?, ?, ?, ?, M]],
+    val readModels: List[ReadModel[?, ?, ?, ?, M]]
 ):
   /** The command named `name`, if the model has one. */
   def command(name: String): Option[Command[?, ?, ?, ?, ?, ?, ?, M]] = commands.find(_.name == name)
+
+  /** The read model named `name`, if the model has one. */
+  def readModel(name: String): Option[ReadModel[?, ?, ?, ?, M]] = readModels.find(_.name == name)
 
   /** Every decision model a command reads, and every model those nest, once, in the order the commands are declared and
     * each model before the ones it nests.
     */
   def decisionModels: List[DecisionModel[?, ?, ?, M]] = once(commands.flatMap(_.model.toList.flatMap(_.model.reached)))
 
-  /** Every projection a decision model reads, once, in the order the decision models are reached. */
-  def projections: List[Projection[?, ?, ?, ?, ?, M]] = once(
-    commands.flatMap(_.model.toList.flatMap(_.model.projections))
+  /** Every projection a decision model or a read model reads, once: the decision models' in the order they are reached,
+    * then the read models'.
+    */
+  def projections: List[Projection[?, ?, ?, M]] = once(
+    commands.flatMap(_.model.toList.flatMap(_.model.projections)) ++ readModels.map(_.projection)
   )
 
   /** The constraints that guard `command`: those it can take out of their bound, with a claim of an at-most-one value
@@ -46,7 +52,8 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, M] @publ
     */
   def validate: List[EventModel.Violation] =
     val names = duplicates(decisionModels.map(_.name), "decisionModel") ++
-      duplicates(projections.map(_.name), "projection")
+      duplicates(projections.map(_.name), "projection") ++
+      duplicates(once(readModels).map(_.name), "readModel")
     // What a command emits is checked at compile time, through its type
     val consumed = projections.flatMap(projection => unknown(s"projection:${projection.name}", projection.handles))
     // The metadata an upcaster reads is typed by whichever `Metadata` was given where it was declared
@@ -98,19 +105,23 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, M] @publ
 object EventModel:
   /** The commands of an event model, as a tuple of their types. */
   type Commands[X] <: Tuple = X match
-    case EventModel[?, ?, ?, c, ?] => c
+    case EventModel[?, ?, ?, c, ?, ?] => c
 
   /** The constraints of an event model, as a tuple of their types. */
   type Constraints[X] <: Tuple = X match
-    case EventModel[?, ?, k, ?, ?] => k
+    case EventModel[?, ?, k, ?, ?, ?] => k
+
+  /** The read models of an event model, as a tuple of their types. */
+  type ReadModels[X] <: Tuple = X match
+    case EventModel[?, ?, ?, ?, r, ?] => r
 
   /** The names of the event types of an event model's event set, as a union. */
   type EventTypeNames[X] = X match
-    case EventModel[?, t, ?, ?, ?] => Tuple.Union[Tuple.Map[t, EventType.Name]]
+    case EventModel[?, t, ?, ?, ?, ?] => Tuple.Union[Tuple.Map[t, EventType.Name]]
 
   /** The metadata of an event model. */
   type Meta[X] = X match
-    case EventModel[?, ?, ?, ?, m] => m
+    case EventModel[?, ?, ?, ?, ?, m] => m
 
   /** The rejections of the constraints of the event model `X` that guard a command emitting the event types named `E`,
     * which join the command's own.
@@ -127,10 +138,10 @@ object EventModel:
     /** The event model of `events` and `commands`, a single command or a tuple of them, without constraints. */
     inline def apply[T <: Tuple, M, X](events: Events[T, M], commands: X)(using
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]]
-    ): EventModel[N, T, EmptyTuple, Several.Tupled[X], M] =
+    ): EventModel[N, T, EmptyTuple, Several.Tupled[X], EmptyTuple, M] =
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
       emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
-      new EventModel(name, events, constraints = Nil, several.toList(commands))
+      new EventModel(name, events, constraints = Nil, several.toList(commands), readModels = Nil)
 
     /** The event model of `events`, `constraints` and `commands`, each a single declaration or a tuple of them. No two
       * of its constraints or of its commands share a name, and its commands only emit event types of `events`, which is
@@ -139,11 +150,25 @@ object EventModel:
     inline def apply[T <: Tuple, M, Y, X](events: Events[T, M], constraints: Y, commands: X)(using
         constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]]
-    ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], M] =
+    ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], EmptyTuple, M] =
       distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
       emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
-      new EventModel(name, events, constrained.toList(constraints), several.toList(commands))
+      new EventModel(name, events, constrained.toList(constraints), several.toList(commands), readModels = Nil)
+
+    /** The event model of `events`, `constraints`, `commands` and `readModels`, each a single declaration or a tuple of
+      * them. No two of its read models share a name, which is checked at compile time like its other names.
+      */
+    inline def apply[T <: Tuple, M, Y, X, Z](events: Events[T, M], constraints: Y, commands: X, readModels: Z)(using
+        constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
+        several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]],
+        read: Several[Z, ReadModel[?, ?, ?, ?, M]]
+    ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], Several.Tupled[Z], M] =
+      distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
+      distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
+      distinct["read models", Tuple.Map[Several.Tupled[Z], ReadModel.Name]]
+      emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
+      new EventModel(name, events, constrained.toList(constraints), several.toList(commands), read.toList(readModels))
 
   /** A rule of the event model that doesn't hold. Elements are named by their ids, such as `command:Borrow`. */
   enum Violation:

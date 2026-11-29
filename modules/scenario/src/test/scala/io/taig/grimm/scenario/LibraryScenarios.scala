@@ -170,4 +170,4 @@ object LibraryScenarios:
       .thenDecodes(Returned(BookId("3"), back, member = None))
   )
 
-  val all: List[Scenario] = commands ++ decodes
+  val all: List[Scenario.Command | Scenario.Decode] = commands ++ decodes

@@ -4,12 +4,21 @@ import cats.data.NonEmptyList
 import cats.data.NonEmptySet
 import cats.effect.Resource
 import io.circe.Json
+import io.taig.grimm.Accept
+import io.taig.grimm.EventModel
+import io.taig.grimm.Inline
 import io.taig.grimm.Lockers
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
+import io.taig.grimm.ReadModel
 import io.taig.grimm.Staff
 import io.taig.grimm.Tag
+import io.taig.grimm.command
+import io.taig.grimm.global
+import io.taig.grimm.projection
+import io.taig.grimm.readModel
+import io.taig.grimm.rejection
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
@@ -28,12 +37,13 @@ import zio.test.test
 import java.time.Instant
 import java.util.UUID
 
-/** The contract every backend keeps, as fixed interleavings of its operations, plus the fixture library's scenarios run
-  * on a store over it. A backend passes when every test here passes on a fresh instance from `backend`.
+/** The contract every backend keeps, as fixed interleavings of its operations, plus the fixture library's scenarios and
+  * inline read models run on a store over it. A backend passes when every test here passes on a fresh instance from
+  * `backend`.
   */
 object Conformance:
-  def apply(backend: Resource[Task, Backend[Task]]): Spec[Any, Throwable] =
-    suite("Conformance")(interleavings(backend), scenarios(backend), constraints(backend))
+  def apply(backend: Backend.Factory[Task]): Spec[Any, Throwable] =
+    suite("Conformance")(interleavings(backend(Nil)), scenarios(backend), constraints(backend), readModels(backend))
 
   /** An event of `eventType` with `tags` and the id `n`, so ids are unique unless a test repeats one on purpose. */
   def event(n: Long, eventType: String, tags: Tag*): NewEvent =
@@ -195,7 +205,7 @@ object Conformance:
         yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), head == Position.start)
     )
 
-  def scenarios(backend: Resource[Task, Backend[Task]]): Spec[Any, Throwable] =
+  def scenarios(backend: Backend.Factory[Task]): Spec[Any, Throwable] =
     import LibraryScenarios.library
     val runner = StoreRunner(library, Store[Task](library, backend))
     suite("The fixture library on a store")(
@@ -204,7 +214,7 @@ object Conformance:
       )*
     )
 
-  def constraints(backend: Resource[Task, Backend[Task]]): Spec[Any, Throwable] =
+  def constraints(backend: Backend.Factory[Task]): Spec[Any, Throwable] =
     val lockers = StoreRunner(Lockers.model, Store[Task](Lockers.model, backend))
     val staff = StoreRunner(Staff.model, Store[Task](Staff.model, backend))
     suite("The fixture's constraints on a store")(
@@ -214,3 +224,125 @@ object Conformance:
         test(scenario.title)(staff.run(scenario).map(result => assertTrue(result == Result.Passed)))
       ))*
     )
+
+  def readModels(backend: Backend.Factory[Task]): Spec[Any, Throwable] =
+    import io.taig.grimm.Fixture.*
+    import Inventory.*
+    def on(name: String)(f: Store[Task, Inventory.model.type] => Task[TestResult]) =
+      test(name)(Store[Task](Inventory.model, backend).use(f))
+
+    suite("Inline read models")(
+      on("a command's events are in the rows of every inline read model when execute returns"): store =>
+        for
+          _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)), shelfBuilt(ShelfBuilt(back, 4)))
+          moved <- store.execute(limitedMove)(Move(BookId("1"), front, back), author)
+          atFront <- store.get(ShelfMentions, front)
+          atBack <- store.get(ShelfMentions, back)
+          moves <- store.get(AllMoves)
+        yield assertTrue(moved.isRight, atFront == 2, atBack == 2, moves == 1),
+      on("a row no event was folded into holds the projection's initial state"): store =>
+        for
+          _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+          attic <- store.get(ShelfMentions, ShelfId("attic"))
+          moves <- store.get(AllMoves)
+        yield assertTrue(attic == 0, moves == 0),
+      on("a decision reads a global projection, folded from every event it handles"): store =>
+        val moving = Move(BookId("1"), front, back)
+        for
+          first <- store.execute(limitedMove)(moving, author)
+          second <- store.execute(limitedMove)(moving.copy(from = back, to = front), author)
+          third <- store.execute(limitedMove)(moving, author)
+          moves <- store.get(AllMoves)
+        yield assertTrue(first.isRight, second.isRight, third == Left(TooManyMoves), moves == 2)
+      ,
+      on("a failing fold rolls the whole append back, as a defect naming the version and the position"): store =>
+        val moving = Move(BookId("2"), front, back)
+        for
+          _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+          // The last event divides by a capacity of zero, so the ones before it are rolled back with it
+          failed <- store
+            .seed(author)(bookMoved(BookMoved(BookId("1"), back, front)), shelfBuilt(ShelfBuilt(attic, 0)))
+            .exit
+          atBack <- store.get(ShelfMentions, back)
+          density <- store.get(ShelfDensity, front)
+          // The decision folds the event store itself: two more moves are allowed only if the first one is gone
+          first <- store.execute(limitedMove)(moving, author)
+          second <- store.execute(limitedMove)(moving, author)
+          after <- store.get(ShelfMentions, back)
+        yield assertTrue(
+          failed match
+            case Exit.Failure(cause) =>
+              cause.failureOption.exists:
+                case Defect.Unfoldable(id, position, _) => id == ReadModel.Id("Density", 2) && position.value > 0
+                case _                                  => false
+            case Exit.Success(_) => false
+          ,
+          atBack == 0,
+          density == 25,
+          first.isRight,
+          second.isRight,
+          after == 2
+        )
+      ,
+      on("each event folds exactly once into each row it routes to, within one append and across appends"): store =>
+        for
+          _ <- store.seed(author)(
+            shelfBuilt(ShelfBuilt(front, 4)),
+            bookMoved(BookMoved(BookId("1"), front, back)),
+            bookMoved(BookMoved(BookId("1"), back, front))
+          )
+          // Within one shelf, the move carries the shelf's tag once
+          _ <- store.seed(author)(bookMoved(BookMoved(BookId("2"), front, front)))
+          atFront <- store.get(ShelfMentions, front)
+          atBack <- store.get(ShelfMentions, back)
+          moves <- store.get(AllMoves)
+        yield assertTrue(atFront == 4, atBack == 2, moves == 3)
+    )
+
+/** Inline read models over the fixture library: one kept by shelf, one global, and one whose fold fails on a shelf
+  * built without capacity.
+  */
+object Inventory:
+  import io.taig.grimm.Fixture.{*, given}
+  import io.taig.otter.component.JsonComponent.*
+
+  val author: Author = Author(member = None)
+  val front: ShelfId = ShelfId("front")
+  val back: ShelfId = ShelfId("back")
+  val attic: ShelfId = ShelfId("attic")
+
+  /** How many events concern each shelf: a move concerns both of its shelves. */
+  val Mentions = projection("Mentions", by = Shelf)(0)
+    .on(shelfBuilt)((count, _) => count + 1)
+    .on(bookMoved)((count, _) => count + 1)
+
+  /** How many moves there were, anywhere. */
+  val Moves = projection("Moves", global)(0).on(bookMoved)((count, _) => count + 1)
+
+  /** A hundred places spread over a shelf's capacity, which divides by zero for a shelf without one. */
+  val Density = projection("Density", by = Shelf)(0).on(shelfBuilt)((_, event) => 100 / event.data.capacity)
+
+  val ShelfMentions = readModel(Mentions, int, version = 1, Inline)
+  val AllMoves = readModel(Moves, int, version = 1, Inline)
+  val ShelfDensity = readModel(Density, int, version = 2, Inline)
+
+  val TooManyMoves = rejection("TooManyMoves")
+
+  /** Moves a book, but only two books in all. */
+  val limitedMove = command(
+    "LimitedMove",
+    input = (field("book", bookId) :* field("from", shelfId) :* field("to", shelfId)).to[Move]
+  )
+    .reads(_ => (moves = Moves))
+    .emits(bookMoved)
+    .rejects(TooManyMoves)
+    .decide: (input, state, _, _) =>
+      if state.moves >= 2 then Left(TooManyMoves)
+      else Right(Accept(List(bookMoved(BookMoved(input.book, input.from, input.to))), ()))
+
+  val model = EventModel("Inventory")(
+    events,
+    constraints = EmptyTuple,
+    commands = limitedMove,
+    readModels = (ShelfMentions, AllMoves, ShelfDensity)
+  )

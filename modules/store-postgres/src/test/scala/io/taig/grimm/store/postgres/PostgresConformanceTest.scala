@@ -9,5 +9,7 @@ import zio.test.*
 object PostgresConformanceTest extends ZIOSpecDefault:
   // Batches of two, so the conformance suite's reads span several of them
   override def spec: Spec[TestEnvironment, Any] =
-    Conformance(Resource.eval(TestPostgres.fresh).flatMap(config => PostgresBackend[Task](config.copy(batchSize = 2))))
+    Conformance(readModels =>
+      Resource.eval(TestPostgres.fresh).flatMap(config => PostgresBackend[Task](config.copy(batchSize = 2), readModels))
+    )
       @@ TestAspect.tag("postgres") @@ TestAspect.withLiveClock

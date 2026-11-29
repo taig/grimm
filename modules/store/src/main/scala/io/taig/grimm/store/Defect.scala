@@ -3,6 +3,7 @@ package io.taig.grimm.store
 import cats.data.NonEmptyList
 import io.taig.grimm.EventModel
 import io.taig.grimm.Position
+import io.taig.grimm.ReadModel
 
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
@@ -41,6 +42,18 @@ object Defect:
   /** The stored event at `position` doesn't decode against the event model. */
   final case class Undecodable(position: Position, reason: String)
       extends Defect(s"The event at position ${position.value} doesn't decode: $reason")
+
+  /** Folding the event at `position` into a row of the read model `readModel` failed: its handler failed, the row's
+    * state doesn't decode, or the event doesn't. The append that wrote the event rolled back.
+    */
+  final case class Unfoldable(readModel: ReadModel.Id, position: Position, reason: String)
+      extends Defect(s"The read model ${readModel.show} can't fold the event at position ${position.value}: $reason")
+
+  /** The row of the read model `readModel` at `key` doesn't decode through its state schema. */
+  final case class UndecodableRow(readModel: ReadModel.Id, key: List[String], reason: String)
+      extends Defect(
+        s"The row ${key.mkString("[", ", ", "]")} of the read model ${readModel.show} doesn't decode: $reason"
+      )
 
   /** A supplied value couldn't be minted, because its schema doesn't read what the runtime mints. */
   final case class Unsuppliable(name: String, reason: String)

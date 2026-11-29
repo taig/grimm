@@ -4,27 +4,39 @@ import cats.syntax.all.*
 import io.taig.grimm.Command
 import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
+import io.taig.grimm.ReadModel
 
 /** Whether every name a scenario holds resolves in an event model: its element, the event types and versions of the
-  * events it is given, the values it supplies, and the event types or the rejection it expects, which is the command's
-  * own or that of a constraint guarding it. Payloads are left to the runners, which decode them through the
-  * declarations the names resolve to.
+  * events it is given, the values it supplies, the event types or the rejection it expects, which is the command's own
+  * or that of a constraint guarding it, and the values of a read model's key, one of each kept-by tag type. Payloads
+  * are left to the runners, which decode them through the declarations the names resolve to.
   *
   * The decoder and every runner ask here, so a scenario that names something the model doesn't have is refused the same
   * way whether it was read from JSON or built in code.
   */
 private object Resolve:
-  def apply(model: EventModel[?, ?, ?, ?, ?], scenario: Scenario): Either[String, Unit] = scenario match
+  def apply(model: EventModel[?, ?, ?, ?, ?, ?], scenario: Scenario): Either[String, Unit] = scenario match
     case scenario: Scenario.Command => command(model, scenario).void
     case scenario: Scenario.Decode  => decode(model, scenario).void
+    case scenario: Scenario.Read    => read(model, scenario).void
+
+  /** The read model of `model` that `scenario` is tied to, once every name the scenario holds resolves. */
+  def read[M](model: EventModel[?, ?, ?, ?, ?, M], scenario: Scenario.Read): Either[String, ReadModel[?, ?, ?, ?, M]] =
+    for
+      readModel <- model
+        .readModel(scenario.readModel)
+        .toRight(s"The event model ${model.name} has no read model ${scenario.readModel}")
+      _ <- scenario.history.traverse_(event => Decode.eventType(model.events, event.eventType, event.version))
+      _ <- readModel.projection.key(scenario.expected.key)
+    yield readModel
 
   /** The event type of `model` that `scenario` is tied to, if it has the version the scenario's data is stored in. */
-  def decode(model: EventModel[?, ?, ?, ?, ?], scenario: Scenario.Decode): Either[String, EventType[?, ?, ?]] =
+  def decode(model: EventModel[?, ?, ?, ?, ?, ?], scenario: Scenario.Decode): Either[String, EventType[?, ?, ?]] =
     Decode.eventType(model.events, scenario.stored.eventType, scenario.stored.version)
 
   /** The command of `model` that `scenario` is tied to, once every name the scenario holds resolves. */
   def command[M](
-      model: EventModel[?, ?, ?, ?, M],
+      model: EventModel[?, ?, ?, ?, ?, M],
       scenario: Scenario.Command
   ): Either[String, Command[?, ?, ?, ?, ?, ?, ?, M]] =
     for

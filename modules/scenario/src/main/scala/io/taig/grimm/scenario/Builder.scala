@@ -2,17 +2,19 @@ package io.taig.grimm.scenario
 
 import io.taig.grimm.Command
 import io.taig.grimm.Constraint
+import io.taig.grimm.Delivery
 import io.taig.grimm.Emitted
 import io.taig.grimm.EventType
 import io.taig.grimm.Held
 import io.taig.grimm.Metadata
+import io.taig.grimm.ReadModel
 import io.taig.grimm.Rejected
 import io.taig.grimm.Supply
 
 import java.time.Instant
 import java.util.UUID
-import scala.annotation.targetName
 import scala.NamedTuple.AnyNamedTuple
+import scala.annotation.targetName
 import scala.collection.immutable.SortedMap
 
 /** Starts a scenario of `command`, titled uniquely among the scenarios of that command. */
@@ -24,6 +26,12 @@ def scenario[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <
 /** Starts a scenario of `eventType`, titled uniquely among the scenarios of that event type. */
 def scenario[A](eventType: EventType[?, A, ?], title: String): DecodeScenario.Setup[A] =
   DecodeScenario.Setup(eventType, title)
+
+/** Starts a scenario of `readModel`, titled uniquely among the scenarios of that read model. */
+def scenario[N <: String, S, K, D <: Delivery, M](
+    readModel: ReadModel[N, S, K, D, M],
+    title: String
+): ReadScenario.Setup[N, S, K, D, M] = ReadScenario.Setup(readModel, title, history = Nil)
 
 /** An event as a scenario stores it: its event type's name, the version its data is written in, and the data. */
 final private case class Past(eventType: String, version: Int, data: io.circe.Json)
@@ -167,3 +175,33 @@ object DecodeScenario:
     /** The stored data decodes to `value`, the current version's data. */
     def thenDecodes(value: A): Scenario.Decode =
       Scenario.Decode(title, stored, Outcome.Decoded(Encode(eventType.schema, value)))
+
+/** The typed builder of a read scenario. The events and the state are checked against the declarations at compile time,
+  * and the key against the tag type the read model's projection is kept by.
+  */
+object ReadScenario:
+  final class Setup[N <: String, S, K, D <: Delivery, M] private[scenario] (
+      readModel: ReadModel[N, S, K, D, M],
+      title: String,
+      history: List[Given]
+  ):
+    /** The events in the store, after the ones given so far, written in the current version of their event types and
+      * stamped with `metadata`.
+      */
+    def givenEvents(metadata: M)(events: Emitted[String]*)(using schema: Metadata[M]): Setup[N, S, K, D, M] =
+      val meta = Encode(schema.schema, metadata)
+      val stamped = events.toList.zipWithIndex.map: (event, index) =>
+        past(Past(event.eventType.name, event.eventType.version, Encode.data(event)), meta, history.size + index)
+      Setup(readModel, title, history ++ stamped)
+
+    /** Fetched by `key`, a value of the tag type its projection is kept by, the row holds `state`. */
+    def thenFetched(key: K, state: S): Scenario.Read =
+      Scenario.Read(
+        readModel.name,
+        title,
+        history,
+        Outcome.Fetched(readModel.projection.printed(key), Encode(readModel.schema, state))
+      )
+
+    /** The one row of a read model over a global projection holds `state`. */
+    def thenFetched(state: S)(using unit: Unit =:= K): Scenario.Read = thenFetched(unit(()), state)
