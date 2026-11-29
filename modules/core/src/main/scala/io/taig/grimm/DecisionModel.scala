@@ -106,7 +106,8 @@ object DecisionModel:
           Some(entry -> Path(read.path, read.key))
         )
       case (entry, global: GlobalProjection[?, ?, ?, M] @unchecked) => (None, entry -> global, None)
-    Bound(
+    // `new`, because `Bound` alone also names the top-level bound of a range
+    new Bound(
       DecisionModel(name, desugared.flatMap(_._1), desugared.map(_._2)),
       desugared.flatMap(_._3)
     )

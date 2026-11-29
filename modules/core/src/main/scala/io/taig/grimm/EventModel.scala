@@ -206,7 +206,8 @@ object EventModel:
   private inline def emitsOnly[Cs <: Tuple, Names]: Unit = inline erasedValue[Cs] match
     case _: EmptyTuple => ()
     case _: (c *: t)   =>
-      summonInline[Emits[Command.Name[c], Command.Emits[c], Names]]
+      // Only its existence is the proof
+      val _ = summonInline[Emits[Command.Name[c], Command.Emits[c], Names]]
       emitsOnly[t, Names]
 
   /** Proof that the command `C` only emits event types whose names `E` are among the names `T`. */
