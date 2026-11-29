@@ -78,12 +78,13 @@ object Defect:
   final case class Ambiguous(readModel: ReadModel.Id, lookup: String)
       extends Defect(s"The single lookup $lookup of the read model ${readModel.show} matched more than one row")
 
-  /** Two parts of the read model `readModel`'s lookups read `path` through different schemas, which would write its
-    * column in two ways. Acquiring the store refused to start.
+  /** Two parts of the read model `readModel`'s lookups read `path` into different columns, through different schemas,
+    * as different values, such as a point for nearness and a value for equality, or from different paths within it,
+    * which would write its one column in two ways. Acquiring the store refused to start.
     */
   final case class Conflicting(readModel: ReadModel.Id, path: List[String])
       extends Defect(
-        s"The read model ${readModel.show} filters on ${path.mkString(".")} through two different schemas"
+        s"The read model ${readModel.show} reads ${path.mkString(".")} into two different columns"
       )
 
   /** The lookup `lookup` of the read model `readModel` ranges over or orders by `path`, whose schema writes something
@@ -117,6 +118,15 @@ object Defect:
   final case class Unnameable(readModel: ReadModel.Id, name: String)
       extends Defect(
         s"The read model ${readModel.show} derives $name, which another of its columns is named, or which is too long"
+      )
+
+  /** The database lacks extensions that the read models' lookups need: `statements` create them. Grimm never creates an
+    * extension itself, which takes more rights than it should hold, so acquiring the store refused to start, before it
+    * touched the database.
+    */
+  final case class MissingExtensions(statements: NonEmptyList[String])
+      extends Defect(
+        statements.toList.mkString("The database lacks extensions the read models need. Create them with: ", " ", "")
       )
 
   /** A supplied value couldn't be minted, because its schema doesn't read what the runtime mints. */

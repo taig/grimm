@@ -626,6 +626,27 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(ordered.isEmpty, messages(twice) == "The lookup twice orders its rows more than once")
     ,
+    test("a nearness lookup orders by distance, so it takes no other ordering, and takes its circle as an argument"):
+      val near = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        final case class Spot(loans: Int, place: Option[Point])
+        val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
+        val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
+        val Spotted = readModel(Spots, spot, version = 1, Inline)
+          .lookup("near")(s => (Equal(s.loans, int), Near(s.place))).paged
+        val arguments: Lookup.Arguments[(Equal[Spot, Int], Near[Spot])] = (1, Circle(Point(52.5, 13.4), 1000))
+      """)
+      val twice = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        final case class Spot(loans: Int, place: Option[Point])
+        val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
+        val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
+        readModel(Spots, spot, version = 1, Inline).lookup("twice")(s => (Near(s.place), Ascending(s.loans, int))).list
+      """)
+      assertTrue(near.isEmpty, messages(twice) == "The lookup twice orders its rows more than once")
+    ,
     test("no two lookups of a read model share a name, nor take one of its members"):
       val distinct = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}

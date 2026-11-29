@@ -6,6 +6,7 @@ import io.taig.grimm.Accept
 import io.taig.grimm.Ascending
 import io.taig.grimm.Bound
 import io.taig.grimm.Bounds
+import io.taig.grimm.Circle
 import io.taig.grimm.Contains
 import io.taig.grimm.Descending
 import io.taig.grimm.Equal
@@ -14,8 +15,11 @@ import io.taig.grimm.Events
 import io.taig.grimm.Inline
 import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
+import io.taig.grimm.Near
+import io.taig.grimm.Overlaps
 import io.taig.grimm.Page
 import io.taig.grimm.Paged
+import io.taig.grimm.Point
 import io.taig.grimm.Range
 import io.taig.grimm.command
 import io.taig.grimm.event
@@ -49,8 +53,10 @@ import java.time.temporal.ChronoUnit
   *
   * Keys and values are drawn from text that orders differently by UTF-16 code unit than by code point, from few numbers
   * and booleans, so many rows tie, from date-times whose text has differing fraction digits and digits below the
-  * microsecond, so their text order isn't chronological and some tie only to the microsecond, and from values inside an
-  * absent `Option`, so the cases are where stores tend to disagree.
+  * microsecond, so their text order isn't chronological and some tie only to the microsecond, from points on a grid
+  * that lie symmetrically around the centers, at the poles and on both sides of the antimeridian, so that distances tie
+  * and lie on a radius, from spans that are empty or inverted, and from values inside an absent `Option`, so the cases
+  * are where stores tend to disagree.
   */
 object Agreement:
   final case class Label(
@@ -60,7 +66,9 @@ object Agreement:
       tags: List[String],
       flagged: Boolean,
       groups: List[List[String]],
-      start: Option[Instant]
+      start: Option[Instant],
+      place: Option[Point] = None,
+      slot: Option[Slot] = None
   )
 
   final case class Labels(
@@ -69,13 +77,23 @@ object Agreement:
       tags: List[String],
       flagged: Boolean,
       groups: List[List[String]],
-      start: Option[Instant]
+      start: Option[Instant],
+      place: Option[Point] = None,
+      slot: Option[Slot] = None
   )
+
+  /** A span of time, from `from` up to, but excluding, `until`. */
+  final case class Slot(from: Instant, until: Instant)
 
   /** Otter's `Instant`, written as a JSON Schema `date-time`. */
   val instant: Json[Instant] = new JavaTimeComponent[Json.Primitive.Text.Schema] {}.instant
 
   given Metadata[Unit] = metadata(RNil)
+
+  val slot: Json.Record[Slot] =
+    // Two fields of the widened `Json[Instant]` crash the compiler when appended, so they take otter's own type
+    val instant = new JavaTimeComponent[Json.Primitive.Text.Schema] {}.instant
+    (field("from", instant) :* field("until", instant)).to[Slot]
 
   val Item = tagType("Item", string)
 
@@ -86,7 +104,9 @@ object Agreement:
       field("tags", collection.list(string)) :*
       field("flagged", boolean) :*
       field("groups", collection.list(collection.list(string))) :*
-      field("start", instant).nullable).to[Label]
+      field("start", instant).nullable :*
+      field("place", Point.schema).nullable :*
+      field("slot", slot).nullable).to[Label]
   ).tags(e => Item.of(e.item))
 
   val labels: Json.Record[Labels] =
@@ -95,18 +115,16 @@ object Agreement:
       field("tags", collection.list(string)) :*
       field("flagged", boolean) :*
       field("groups", collection.list(collection.list(string))) :*
-      field("start", instant).nullable).to[Labels]
+      field("start", instant).nullable :*
+      field("place", Point.schema).nullable :*
+      field("slot", slot).nullable).to[Labels]
+
+  /** The labels `label` sets. */
+  def labelsOf(label: Label): Labels =
+    Labels(label.label, label.size, label.tags, label.flagged, label.groups, label.start, label.place, label.slot)
 
   val Labelling = projection("Labelling", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
-    .on(labelled): (_, event) =>
-      Labels(
-        event.data.label,
-        event.data.size,
-        event.data.tags,
-        event.data.flagged,
-        event.data.groups,
-        event.data.start
-      )
+    .on(labelled)((_, event) => labelsOf(event.data))
 
   val Labelled = readModel(Labelling, labels, version = 1, Inline)
     .lookup("byLabel")(s => Equal(s.label, string))
@@ -149,12 +167,35 @@ object Agreement:
     .lookup("sizedByStart")(s => (Range(s.size, int), Descending(s.start, instant)))
     .paged
 
+  /** The labels again, under another name, for the nearness and overlap lookups: each lookup lengthens the type of the
+    * read model that declares it, and the compiler takes far longer for one long read model than for two short ones.
+    */
+  val Placing = projection("Placing", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
+    .on(labelled)((_, event) => labelsOf(event.data))
+
+  val Placed = readModel(Placing, labels, version = 1, Inline)
+    .lookup("nearby")(s => Near(s.place))
+    .list
+    .lookup("nearbySized")(s => (Equal(s.size, int), Near(s.place)))
+    .paged
+    .lookup("nearbyWithin")(s => (Near(s.place), Range(s.size, int)))
+    .paged
+    .lookup("during")(s => Overlaps(s.slot)(_.from, _.until))
+    .list
+    .lookup("duringByStart")(s => (Equal(s.size, int), Overlaps(s.slot)(_.from, _.until), Ascending(s.start, instant)))
+    .paged
+
   val label = command("Label", input = labelled.schema)
     .emits(labelled)
     .decide((input, _, _, _) => Right(Accept(List(labelled(input)), ())))
 
   val model =
-    EventModel("Agreement")(Events(labelled), constraints = EmptyTuple, commands = label, readModels = Labelled)
+    EventModel("Agreement")(
+      Events(labelled),
+      constraints = EmptyTuple,
+      commands = label,
+      readModels = (Labelled, Placed)
+    )
 
   type Of = Store[Task, model.type]
 
@@ -186,6 +227,26 @@ object Agreement:
   /** Date-times no two stores compare alike: before the year 1 and after the year 9999. */
   val incomparable: List[Instant] = List("0000-12-31T23:59:59Z", "+10000-01-01T00:00:00Z").map(Instant.parse)
 
+  /** The date-times spans start and end at: some only apart below the microsecond, so a span between them is empty. */
+  val ends: List[Instant] = List(
+    "2024-01-01T09:59:59.999999999Z",
+    "2024-01-01T10:00:00Z",
+    "2024-01-01T10:00:00.000000500Z",
+    "2024-01-01T10:00:00.000001Z",
+    "2024-01-01T10:00:00.500Z"
+  ).map(Instant.parse)
+
+  /** Points on a grid around the centers, symmetric about them, at the poles and on both sides of the antimeridian. */
+  val points: List[Point] =
+    (List(-90.0, -45.0, 0.0, 0.5, 45.0, 89.5, 90.0), List(-180.0, -90.0, -0.5, 0.0, 0.5, 90.0, 180.0)).mapN(Point(_, _))
+
+  /** Circles around grid points, of no radius, of the distances between grid points, and around the whole Earth. */
+  val circles: List[Circle] =
+    (
+      List(Point(0, 0), Point(45, 90), Point(90, 0), Point(0, 180)),
+      List(-1.0, 0.0, 55597.5, 5_000_000.0, 10_007_543.4, 20_015_086.8, 30_000_000.0)
+    ).mapN(Circle(_, _))
+
   private val labelling: Gen[Any, Label] =
     for
       item <- Gen.listOfBounded(1, 2)(Gen.elements(texts*)).map(_.mkString)
@@ -195,7 +256,9 @@ object Agreement:
       flagged <- Gen.boolean
       groups <- Gen.listOfBounded(0, 2)(Gen.listOfBounded(0, 2)(Gen.elements("a", "b")))
       start <- Gen.option(Gen.elements(instants*))
-    yield Label(item, label, size, tags, flagged, groups, start)
+      place <- Gen.option(Gen.elements(points*))
+      slot <- Gen.option((Gen.elements(ends*) <*> Gen.elements(ends*)).map(Slot(_, _)))
+    yield Label(item, label, size, tags, flagged, groups, start, place, slot)
 
   /** Every bounds over `values`: unbounded, or bounded at each value, inclusive or exclusive, on either side. */
   private def bounds[A](values: List[A]): List[Bounds[A]] =
@@ -215,7 +278,7 @@ object Agreement:
   private def paged(lookup: Page => Task[Paged[Row]]): Task[List[List[Paged[Row]]]] =
     ZIO.foreach(sizesOfPages)(pages(lookup, _))
 
-  /** Every lookup of `Labelled` with every argument the generated rows can hold, and one they never do. */
+  /** Every lookup of `Labelled` and `Placed` with every argument the generated rows can hold, and one they never do. */
   private def answers(store: Of): Task[List[Either[Throwable, List[Row]]]] =
     val strings = "absent" :: texts
     val lookups: List[Task[List[Row]]] =
@@ -229,10 +292,12 @@ object Agreement:
         (sizes, strings).mapN((size, tag) => store.lookup(Labelled.taggedSized)((size, tag))) ++
         List(Nil, List("a"), List("b"), List("a", "b"), List("b", "a")).map(store.lookup(Labelled.grouped)(_)) ++
         (instants ++ incomparable).map(store.lookup(Labelled.startsAt)(_)) ++
-        bounds(instants ++ incomparable).map(store.lookup(Labelled.startWithin)(_))
+        bounds(instants ++ incomparable).map(store.lookup(Labelled.startWithin)(_)) ++
+        circles.map(store.lookup(Placed.nearby)(_)) ++
+        bounds(ends ++ incomparable.take(1)).map(store.lookup(Placed.during)(_))
     ZIO.foreach(lookups)(_.either)
 
-  /** Every paged lookup of `Labelled`, each page size's pages one after another. */
+  /** Every paged lookup of `Labelled` and `Placed`, each page size's pages one after another. */
   private def pagedAnswers(store: Of): Task[List[Either[Throwable, List[List[Paged[Row]]]]]] =
     val lookups: List[Task[List[List[Paged[Row]]]]] =
       List(
@@ -248,7 +313,15 @@ object Agreement:
           paged(store.lookup(Labelled.startAscending)((), _)),
           paged(store.lookup(Labelled.startDescending)((), _))
         ) ++
-        List(Bounds.atLeast(1), Bounds.below(2)).map(bounds => paged(store.lookup(Labelled.sizedByStart)(bounds, _)))
+        List(Bounds.atLeast(1), Bounds.below(2)).map(bounds => paged(store.lookup(Labelled.sizedByStart)(bounds, _))) ++
+        circles.filter(_.meters > 0).take(6).map(circle => paged(store.lookup(Placed.nearbySized)((1, circle), _))) ++
+        circles
+          .filter(_.meters > 0)
+          .drop(6)
+          .map(circle => paged(store.lookup(Placed.nearbyWithin)((circle, Bounds.atLeast(1)), _))) ++
+        List(Bounds.between(ends(1), ends(4)), Bounds.at(ends(2)), Bounds()).map(bounds =>
+          paged(store.lookup(Placed.duringByStart)((1, bounds), _))
+        )
     ZIO.foreach(lookups)(_.either)
 
   /** The cases that hold `left` and `right`, a fresh store each, to the same answers. */
@@ -280,13 +353,36 @@ object Agreement:
           assertTrue(answers.forall: (ascending, descending) =>
             ordered(starts(ascending.rows), _.isBefore(_)) && ordered(starts(descending.rows), _.isAfter(_)))
 
+    /** Whether both stores find exactly the points within each circle and order them by their distance from its center,
+      * as the haversine formula measures it, to a millimeter.
+      */
+    def haversine(rows: List[Label]): Task[TestResult] =
+      def distance(from: Point, to: Point): Double =
+        val (from1, to1) = (math.toRadians(from.latitude), math.toRadians(to.latitude))
+        val (latitudes, longitudes) = (to1 - from1, math.toRadians(to.longitude - from.longitude))
+        val a = math.pow(math.sin(latitudes / 2), 2) +
+          math.cos(from1) * math.cos(to1) * math.pow(math.sin(longitudes / 2), 2)
+        2 * 6371008.8 * math.asin(math.min(1, math.sqrt(a)))
+      def answer(store: Of) = ZIO.foreach(circles)(circle => store.lookup(Placed.nearby)(circle).map(circle -> _))
+      ZIO
+        .foreach(List(left, right))(seeded(rows)(answer))
+        .map: answers =>
+          assertTrue(answers.forall(_.forall: (circle, found) =>
+            val distances = found.flatMap(_.state.place).map(distance(circle.center, _))
+            // A later label of an item replaces the row of its earlier ones
+            val near =
+              rows.groupMapReduce(_.item)(_.place)((_, last) => last).values.flatten.map(distance(circle.center, _))
+            distances.zip(distances.drop(1)).forall((a, b) => a <= b + 1e-3) &&
+            near.count(_ <= circle.meters - 1e-3) <= found.size &&
+            found.size <= near.count(_ <= circle.meters + 1e-3)))
+
     suite("Lookup kinds agree")(
       test(
-        "Equal, Range and Contains, single and list, over keys and values that order differently by code unit and by code point"
+        "Equal, Range, Contains, Near and Overlaps, single and list, over keys and values that order differently by code unit and by code point"
       ):
         check(Gen.listOfBounded(0, 12)(labelling))(agree(answers))
       ,
-      test("Ascending, Descending and none, page by page with ties and nulls, cursors included"):
+      test("Ascending, Descending, Near and none, page by page with ties and nulls, cursors included"):
         check(Gen.listOfBounded(0, 12)(labelling))(agree(pagedAnswers))
       ,
       test("the pages of a paged lookup, one after another, hold the same rows whatever their size"):
@@ -294,6 +390,9 @@ object Agreement:
       ,
       test("date-times range and order chronologically to the microsecond, whatever their fraction digits"):
         check(Gen.listOfBounded(0, 12)(labelling))(chronological)
+      ,
+      test("Near finds the points within a circle, nearest first, as the haversine formula measures them"):
+        check(Gen.listOfBounded(0, 12)(labelling))(haversine)
       ,
       test("a date-time outside the years 1 to 9999 refuses the fold alike"):
         def reason(start: Instant)(acquire: Resource[Task, Of]): Task[Option[String]] =

@@ -9,19 +9,39 @@ import java.util.UUID
 
 /** The one PostGIS container every Postgres suite of a test run shares, started on first use. Testcontainers removes it
   * when the JVM exits. There is no tag for PostgreSQL 18 alone, so the PostGIS version is pinned alongside it.
+  *
+  * Its database has every extension a lookup kind needs, created once, as an operator creates them: Grimm never does.
   */
 object TestPostgres:
   private val image: DockerImageName =
     DockerImageName.parse("postgis/postgis:18-3.7").asCompatibleSubstituteFor("postgres")
+
+  /** The extensions every lookup kind together needs. */
+  val extensions: List[String] = List("btree_gin", "btree_gist", "cube")
 
   // Suites run their cases in parallel, and each case's store opens a pool of its own
   private lazy val started: PostgreSQLContainer =
     val container = new PostgreSQLContainer(image)
     container.withCommand("postgres", "-c", "fsync=off", "-c", "max_connections=500")
     container.start()
+    extensions.foreach(name => psql(container, container.getDatabaseName, s"CREATE EXTENSION IF NOT EXISTS $name"))
     container
 
   val container: Task[PostgreSQLContainer] = ZIO.attemptBlocking(started)
+
+  /** Runs `sql` through `psql` inside `container`, on `database`, and returns its unaligned, tuples-only output. */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
+  def psql(container: PostgreSQLContainer, database: String, sql: String): String =
+    val result = container.execInContainer("psql", "-U", container.getUsername, "-d", database, "-tAc", sql)
+    if result.getExitCode == 0 then result.getStdout.trim else throw new IllegalStateException(result.getStderr)
+
+  /** Settings for a database of its own on the shared container, which has no extension. */
+  def bare: Task[PostgresConfig] =
+    for
+      config <- fresh
+      container <- container
+      _ <- ZIO.attemptBlocking(psql(container, container.getDatabaseName, s"CREATE DATABASE ${config.schema}"))
+    yield config.copy(database = config.schema)
 
   /** Settings for a schema no other case uses, on the shared container. */
   val fresh: Task[PostgresConfig] = container.map: container =>

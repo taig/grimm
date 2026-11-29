@@ -116,7 +116,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
       arguments: List[io.circe.Json],
       page: Page
   ): F[Paged[Lookup.Row[K, S]]] =
-    val ordering = lookup.ordering.map(ordering => ordering -> Columns.scalar(ordering.column.schema))
+    val ordering = lookup.ordering.map(ordering => ordering -> Columns.holds(ordering))
     F.raiseWhen(page.size < 1)(Defect.Unpageable(page.size)) *>
       page.after
         .traverse(Columns.after(lookup, _))
@@ -130,9 +130,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
               .flatten
               .traverse: (row, decoded) =>
                 ordering
-                  .flatTraverse((ordering, scalar) =>
-                    Columns.value(ordering, scalar, decoded.state).map(_.flatMap(Columns.cursor(scalar, _)))
-                  )
+                  .flatTraverse((ordering, holds) => Columns.cursor(ordering, holds, decoded.state))
                   .map(Cursor(_, row.key))
                   .leftMap(Defect.UndecodableRow(lookup.readModel.id, row.key, _))
                   .liftTo[F]

@@ -1,8 +1,13 @@
 package io.taig.grimm
 
 import io.taig.otter.Json
+import io.taig.otter.component.JavaTimeComponent
+import io.taig.otter.component.JsonComponent.:*
 import io.taig.otter.component.JsonComponent.collection
+import io.taig.otter.component.JsonComponent.to
+import io.taig.otter.component.JsonComponent.field
 
+import java.time.Instant
 import scala.annotation.targetName
 import scala.compiletime.ops.int.S as Succ
 
@@ -11,11 +16,13 @@ import scala.compiletime.ops.int.S as Succ
   * a `list`, and [[Paged]] for a `paged` one. A row is its key `K` and its state.
   *
   * Rows come in the order of the ordering's value, rows without one last, and then of the rows' keys in the ordering's
-  * direction. Without an ordering, they come in the order of the rows' keys.
+  * direction: for [[Near]], in the order of their distance from its argument's center. Without an ordering, they come
+  * in the order of the rows' keys.
   *
   * A store exposes it as a function, `store.lookup(Directory.bySlug)(slug)`, whose arguments are one value per filter,
   * in the order they are declared: the value itself for one filter, a tuple of them for several, and `()` for none. An
-  * ordering takes no argument. A paged lookup takes the [[Page]] it answers with besides.
+  * ordering takes no argument, unless it is a filter as well, as [[Near]] is. A paged lookup takes the [[Page]] it
+  * answers with besides.
   */
 final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     val name: String,
@@ -24,8 +31,8 @@ final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     val ordering: Option[Lookup.Ordering[S]],
     val answer: Lookup.Answer[Q]
 ):
-  /** Every part, the filters and then the ordering. */
-  def parts: List[Lookup.Part[S]] = filters ++ ordering.toList
+  /** Every part, the filters and then the ordering, unless it is one of them, as [[Near]] is. */
+  def parts: List[Lookup.Part[S]] = filters ++ ordering.filterNot(ordering => filters.exists(_ eq ordering))
 
   /** The arguments, one per filter in the order the filters are declared, each written by `write` through its filter's
     * argument schema.
@@ -89,11 +96,19 @@ object Lookup:
   sealed trait Filter[S, A] extends Part[S]:
     def argument: Json[A]
 
-  /** A part that orders rows by the value at its path, taking no argument. */
+  /** A part that orders rows by the value at its path: taking no argument, unless it is a filter as well, as [[Near]]
+    * is, which orders by the distance from its argument.
+    */
   sealed trait Ordering[S] extends Part[S]
 
-  /** What a part writes beside every row: the value `read` finds in the state, written through `schema`, if any. */
-  final class Column[S, C] private[grimm] (val schema: Json[C], private[grimm] val read: S => Option[C])
+  /** What a part writes beside every row: the value `read` finds in the state, written through `schema`, if any. A
+    * column that reads parts of the value at its path, as [[Overlaps]] does, names their paths within it as `inner`.
+    */
+  final class Column[S, C] private[grimm] (
+      val schema: Json[C],
+      private[grimm] val read: S => Option[C],
+      val inner: List[List[String]] = Nil
+  )
 
   object Column:
     /** The column of the value at `path`, written through `schema`. */
@@ -120,6 +135,24 @@ object Lookup:
 
     /** Rows come in the descending order of their values at the path. */
     case Descending
+
+    /** A row matches if its point at the path lies within the argument's [[Circle]], and rows come in the order of
+      * their distance from its center, nearest first.
+      */
+    case Near
+
+    /** A row matches if its span of time at the path overlaps the argument's [[Bounds]]. */
+    case Overlaps
+
+  /** A span of time from `start` up to, but excluding, `end`: what an [[Overlaps]] column holds. */
+  final private[grimm] case class Span(start: Instant, end: Instant)
+
+  private[grimm] object Span:
+    /** `{"start": …, "end": …}`, each a JSON Schema `date-time`. */
+    val schema: Json.Record[Span] = (field("start", instant) :* field("end", instant)).to[Span]
+
+  /** Otter's `Instant`, written as a JSON Schema `date-time`. */
+  private[grimm] val instant = new JavaTimeComponent[Json.Primitive.Text.Schema] {}.instant
 
   /** How a lookup answers: with at most one row, with every row that matches, or with them one page at a time. */
   enum Answer[Q[_]]:
@@ -237,3 +270,69 @@ object Descending:
   @targetName("optional")
   def apply[S, A](path: Path[S, Option[A]], schema: Json[A]): Descending[S] =
     new Descending(path.names, Lookup.Column.through(path, schema))
+
+/** The nearness filter and ordering: a row matches if the point at `path` in its state lies within the argument's
+  * [[Circle]], and rows come in the order of their distance from its center, nearest first, then in the ascending order
+  * of their keys. Distances are along the surface of a sphere of the Earth's mean radius, the same in every store to
+  * the last bit. A lookup with a nearness part orders by it, so it takes no other ordering.
+  */
+final class Near[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, Point])
+    extends Lookup.Filter[S, Circle],
+      Lookup.Ordering[S]:
+  override def kind: Lookup.Kind = Lookup.Kind.Near
+  override def argument: Json[Circle] = Circle.schema
+
+object Near:
+  /** Rows whose point at `path` lies within the argument, nearest first. */
+  def apply[S](path: Path[S, Point]): Near[S] = new Near(path.names, Lookup.Column.at(path, Point.schema))
+
+  /** Rows whose point at `path`, which may be absent, is present and lies within the argument, nearest first. */
+  @targetName("optional")
+  def apply[S](path: Path[S, Option[Point]]): Near[S] = new Near(path.names, Lookup.Column.through(path, Point.schema))
+
+/** The overlap filter: a row matches if its span of time overlaps the argument's [[Bounds]]. The span is the value at
+  * `path` in its state, from the instant at `start` within it up to, but excluding, the instant at `end`. A span whose
+  * end isn't after its start is empty and overlaps nothing, and so are bounds that hold no instant. Instants compare
+  * chronologically, truncated to the microsecond, as date-times do for [[Range]], and a store refuses one before the
+  * year 1 or after 9999.
+  */
+final class Overlaps[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, Lookup.Span])
+    extends Lookup.Filter[S, Bounds[Instant]]:
+  override def kind: Lookup.Kind = Lookup.Kind.Overlaps
+  override val argument: Json[Bounds[Instant]] =
+    Bounds.schema(Lookup.instant)
+
+object Overlaps:
+  /** Rows whose value at `path`, spanning from its `start` up to its `end`, overlaps the argument's bounds:
+    * `Overlaps(s.slot)(_.start, _.end)`.
+    */
+  def apply[S, A](
+      path: Path[S, A]
+  )(start: Path[A, A] => Path[A, Instant], end: Path[A, A] => Path[A, Instant]): Overlaps[S] =
+    spanning(path.names, path.read.andThen(Some(_)), start, end)
+
+  /** Rows whose value at `path`, which may be absent, is present and overlaps the argument's bounds. */
+  @targetName("optional")
+  def apply[S, A](path: Path[S, Option[A]])(
+      start: Path[A, A] => Path[A, Instant],
+      end: Path[A, A] => Path[A, Instant]
+  ): Overlaps[S] = spanning(path.names, path.read, start, end)
+
+  /** The overlap part of the column at `names`, whose value `read` finds, spanning from the instant at `start` within
+    * it up to the one at `end`.
+    */
+  private def spanning[S, A](
+      names: List[String],
+      read: S => Option[A],
+      start: Path[A, A] => Path[A, Instant],
+      end: Path[A, A] => Path[A, Instant]
+  ): Overlaps[S] =
+    val (from, until) = (start(Path.root[A]), end(Path.root[A]))
+    new Overlaps(
+      names,
+      Lookup.Column(
+        Lookup.Span.schema,
+        read(_).map(value => Lookup.Span(from.read(value), until.read(value))),
+        List(from.names, until.names)
+      )
+    )

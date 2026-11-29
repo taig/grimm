@@ -13,6 +13,7 @@ import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
+import io.taig.grimm.store.Sphere
 import io.taig.grimm.store.StoredEvent
 
 /** The backend that keeps its events and read model versions in a [[MemoryDatabase]], as the same JSON a Postgres
@@ -85,14 +86,15 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
       .flatMap: lookup =>
         state.get.map: current =>
           val order = MemoryBackend.order(lookup.ordering)
+          val orderedBy = MemoryBackend.orderedBy(lookup, arguments)
           val rows = current.versions
             .get(id)
             .toList
             .flatMap(_.rows.values)
             .filter(MemoryBackend.matches(lookup, arguments))
-            .map(row => (lookup.ordering.flatMap(ordering => row.columns.get(ordering.column)), row.row))
+            .map(row => (lookup.ordering.flatMap(ordering => row.columns.get(ordering.column)).map(orderedBy), row.row))
             .filter((ordering, row) =>
-              after.forall(after => order.gt((ordering, row.key), (after.ordering, after.key)))
+              after.forall(after => order.gt((ordering, row.key), (after.ordering.map(orderedBy), after.key)))
             )
             .sortBy((ordering, row) => (ordering, row.key))(using order)
             .map(_._2)
@@ -145,8 +147,54 @@ object MemoryBackend:
               case Lookup.Kind.Equal    => value == argument
               case Lookup.Kind.Range    => within(value, argument)
               case Lookup.Kind.Contains => value.asArray.exists(_.contains(argument))
+              case Lookup.Kind.Near     => near(value, argument)
+              case Lookup.Kind.Overlaps => overlaps(value, argument)
               // An ordering is never among the filters
               case Lookup.Kind.Ascending | Lookup.Kind.Descending => true
+
+  /** Whether the point `value`, `[x, y, z]`, lies within `circle`, `{"center": [x, y, z], "within": …}`: its chord from
+    * the center is at most the greatest one within. The margin only ever narrows down what an index scans.
+    */
+  private def near(value: Json, circle: Json): Boolean =
+    (Sphere.Vector.read(value), center(circle), circle.hcursor.downField("within").focus.flatMap(_.asNumber))
+      .mapN((point, center, within) => Sphere.chord(point, center) <= within.toDouble)
+      .contains(true)
+
+  /** The center of `circle`, `{"center": [x, y, z], …}`. */
+  private def center(circle: Json): Option[Sphere.Vector] =
+    circle.hcursor.downField("center").focus.flatMap(Sphere.Vector.read)
+
+  /** Whether the span `value`, `{"start": …, "end": …}`, which starts before it ends, overlaps `bounds`, `{"lower":
+    * {"value": …, "inclusive": …} | null, "upper": … | null}`, all canonical date-times: the bounds hold an instant,
+    * the span ends after the lower bound and starts before the upper bound, or at it if that is inclusive.
+    */
+  private def overlaps(value: Json, bounds: Json): Boolean =
+    def bound(side: String): Option[(String, Boolean)] =
+      val bound = bounds.hcursor.downField(side)
+      (
+        bound.downField("value").focus.flatMap(_.asString),
+        bound.downField("inclusive").focus.flatMap(_.asBoolean)
+      ).tupled
+    val (lower, upper) = (bound("lower"), bound("upper"))
+    val held = (lower, upper) match
+      case (Some((lower, inclusive)), Some((upper, upperInclusive))) =>
+        lower < upper || (lower == upper && inclusive && upperInclusive)
+      case _ => true
+    (value.hcursor.get[String]("start").toOption, value.hcursor.get[String]("end").toOption)
+      .mapN: (start, end) =>
+        held && lower.forall((lower, _) => lower < end) &&
+          upper.forall((upper, inclusive) => start < upper || (inclusive && start == upper))
+      .contains(true)
+
+  /** What rows of `lookup` are ordered by, given their ordering's column `value`: the value itself, or, for a nearness
+    * ordering, the chord between the point and its argument's center.
+    */
+  private def orderedBy(lookup: Backend.Lookup, arguments: List[Json])(value: Json): Json =
+    lookup.measuredFrom
+      .flatMap(arguments.lift)
+      .flatMap(center)
+      .fold(value): center =>
+        Sphere.Vector.read(value).map(point => Json.fromDoubleOrNull(Sphere.chord(point, center))).getOrElse(Json.Null)
 
   /** Whether `value` lies within `bounds`, `{"lower": {"value": …, "inclusive": …} | null, "upper": … | null}`. */
   private def within(value: Json, bounds: Json): Boolean =

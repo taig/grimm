@@ -11,8 +11,9 @@ import io.taig.otter.codec.JsonSchemaRenderer
 import java.nio.charset.StandardCharsets
 
 /** A hash of the part of the event model a read model's rows depend on: its name, the tag types it is kept by, the
-  * event types it handles, its state schema, its initial state, and its lookups with the columns they derive. A version
-  * whose fingerprint changed holds rows the declaration no longer describes, so a store refuses to start on it.
+  * event types it handles, its state schema, its initial state, and its lookups with the columns they derive, and the
+  * paths within a value that a column reads parts of. A version whose fingerprint changed holds rows the declaration no
+  * longer describes, so a store refuses to start on it.
   *
   * The handlers are code and can't be hashed, so changing what one computes still needs a version bump by hand. The
   * versions of the event types it handles are left out on purpose: upcasting keeps the current version's shape what a
@@ -38,7 +39,10 @@ object Fingerprint:
           "filters" := lookup.filters.map(part),
           "ordering" := lookup.ordering.map(part)
         ),
-      "columns" := Columns(readModel).map(part => Json.obj("path" := part.path, "schema" := render(part.column.schema)))
+      "columns" := Columns(readModel).map: part =>
+        // The paths within the value only for a column that reads them, so every other fingerprint stays as it was
+        val inner = Option.when(part.column.inner.nonEmpty)("inner" := part.column.inner)
+        Json.fromFields(List("path" := part.path, "schema" := render(part.column.schema)) ++ inner)
     )
     hash(description.printWith(Printer.noSpacesSortKeys))
 

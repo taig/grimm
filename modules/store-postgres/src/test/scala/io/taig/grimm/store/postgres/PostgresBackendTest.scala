@@ -182,6 +182,61 @@ object PostgresBackendTest extends ZIOSpecDefault:
         )
       )
     ,
+    test("a lookup over nearness or overlap has a GiST index, its scalar equality columns joined through btree_gist"):
+      import io.taig.grimm.scenario.Agreement
+      for
+        config <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Agreement.model, config).use_
+        indexes <- PostgresBackend
+          .pool[Task](config)
+          .use(
+            _.use(
+              _.execute(
+                sql"""SELECT indexname::text, indexdef FROM pg_indexes
+                      WHERE schemaname = ${skunk.codec.all.text} AND tablename = 'placing_v1'
+                      AND (indexname LIKE '%nearby%' OR indexname LIKE '%during%')
+                      ORDER BY indexname""".query(skunk.codec.all.text *: skunk.codec.all.text)
+              )(config.schema)
+            )
+          )
+      yield assertTrue(
+        indexes.map((name, definition) => name -> definition.replaceAll(".* USING ", "")) == List(
+          "placing_v1_lookup_during_by_start" -> "btree (size, start, item COLLATE \"C\")",
+          "placing_v1_lookup_during_by_start_gist" -> "gist (size, slot)",
+          "placing_v1_lookup_during_gist" -> "gist (slot)",
+          "placing_v1_lookup_nearby_gist" -> "gist (place)",
+          "placing_v1_lookup_nearby_sized" -> "btree (size, item COLLATE \"C\")",
+          "placing_v1_lookup_nearby_sized_gist" -> "gist (size, place)",
+          "placing_v1_lookup_nearby_within" -> "btree (size, item COLLATE \"C\")",
+          "placing_v1_lookup_nearby_within_gist" -> "gist (place)"
+        )
+      )
+    ,
+    test("a store refuses a database that lacks an extension its lookups need, naming the statements that create it"):
+      import io.taig.grimm.scenario.Agreement
+      for
+        config <- TestPostgres.bare
+        refused <- Store.postgres[Task](Agreement.model, config).use_.exit
+        schema <- PostgresBackend
+          .pool[Task](config)
+          .use(
+            _.use(_.unique(sql"SELECT to_regnamespace(${skunk.codec.all.text}) IS NOT NULL".query(bool))(config.schema))
+          )
+        plain <- Store.postgres[Task](Inventory.model, config).use_.exit
+      yield assertTrue(
+        refused == Exit.fail(
+          Defect.MissingExtensions(
+            NonEmptyList.of(
+              "CREATE EXTENSION IF NOT EXISTS btree_gin;",
+              "CREATE EXTENSION IF NOT EXISTS btree_gist;",
+              "CREATE EXTENSION IF NOT EXISTS cube;"
+            )
+          )
+        ),
+        !schema,
+        plain == Exit.unit
+      )
+    ,
     test(
       "a view the application's own objects depend on is never replaced: acquire refuses, naming them, and leaves it"
     ):

@@ -2,8 +2,10 @@ package io.taig.grimm.store
 
 import cats.syntax.all.*
 import io.circe.Json
+import io.taig.grimm.Circle
 import io.taig.grimm.Cursor
 import io.taig.grimm.Lookup
+import io.taig.grimm.Point
 import io.taig.grimm.ReadModel
 import io.taig.otter.JsonCirce
 
@@ -11,32 +13,44 @@ import io.taig.otter.JsonCirce
   * paths are first used, written through the schema of the part that uses it first. A store writes them with every row
   * it folds, and never asks the database to compute them.
   *
-  * A date-time column's values, the arguments compared with it and a cursor's value in it are written as [[DateTime]]'s
-  * canonical text, so every backend compares them chronologically at the same precision.
+  * Every value a backend compares is written in the one form every backend compares alike: a date-time column's values,
+  * the arguments compared with it and a cursor's value in it as [[DateTime]]'s canonical text, a point as its unit
+  * vector from [[Sphere]], and a span as the canonical texts of its start and end.
   */
 private[store] object Columns:
   /** The part that derives each column of `readModel`. */
   def apply[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): List[Lookup.Part[S]] =
     readModel.lookups.flatMap(_.parts).distinctBy(_.path)
 
-  /** The part that derives each column of `readModel`, with the scalar its schema writes, if it writes one. */
-  def derived[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): List[(Lookup.Part[S], Option[Backend.Scalar])] =
-    Columns(readModel).map(part => part -> scalar(part.column.schema))
+  /** The part that derives each column of `readModel`, with what the column holds. */
+  def derived[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): List[(Lookup.Part[S], Backend.Holds)] =
+    Columns(readModel).map(part => part -> holds(part))
 
-  /** The columns of `readModel` as a backend keeps them, each with the scalar its schema writes, if it writes one. */
+  /** The columns of `readModel` as a backend keeps them. */
   def backend(readModel: ReadModel[?, ?, ?, ?, ?, ?]): List[Backend.Column] =
-    derived(readModel).map((part, scalar) => Backend.Column(part.path, scalar))
+    derived(readModel).map((part, holds) => Backend.Column(part.path, holds))
 
-  /** The first path of `readModel` that two of its parts read through different schemas, which would write its one
-    * column in two ways, so that one part's arguments never match.
+  /** What the column `part` derives holds: a point for a nearness part, a span for an overlap part, and otherwise the
+    * scalar its schema writes, or any JSON if it writes none.
+    */
+  def holds(part: Lookup.Part[?]): Backend.Holds = part.kind match
+    case Lookup.Kind.Near     => Backend.Holds.Point
+    case Lookup.Kind.Overlaps => Backend.Holds.Span
+    case _                    => scalar(part.column.schema).getOrElse(Backend.Holds.Document)
+
+  /** The first path of `readModel` that two of its parts derive different columns from, through different schemas, of
+    * different values or from different paths within the value, so that one part's arguments never match.
     */
   def conflict(readModel: ReadModel[?, ?, ?, ?, ?, ?]): Option[Defect.Conflicting] =
     readModel.lookups
       .flatMap(_.parts)
       .groupBy(_.path)
       .collectFirst:
-        case (path, parts) if parts.map(part => Fingerprint.render(part.column.schema)).distinct.sizeIs > 1 =>
-          Defect.Conflicting(readModel.id, path)
+        case (path, parts) if parts.map(described).distinct.sizeIs > 1 => Defect.Conflicting(readModel.id, path)
+
+  /** What tells the column `part` derives apart from another one at its path. */
+  private def described(part: Lookup.Part[?]): (Json, Backend.Holds, List[List[String]]) =
+    (Fingerprint.render(part.column.schema), holds(part), part.column.inner)
 
   /** The first part of `readModel` that compares values its schema doesn't write as one scalar: a range or an ordering
     * over text, numbers, booleans or date-times is the same in every store, over anything else it isn't.
@@ -48,15 +62,15 @@ private[store] object Columns:
         case (lookup, part) if compares(part.kind) && scalar(part.column.schema).isEmpty =>
           Defect.Unorderable(readModel.id, lookup, part.path)
 
-  /** Whether a part of the kind `kind` compares values by their order, not only by equality. */
+  /** Whether a part of the kind `kind` compares values by their scalar order, not only by equality. */
   private def compares(kind: Lookup.Kind): Boolean = kind match
-    case Lookup.Kind.Range | Lookup.Kind.Ascending | Lookup.Kind.Descending => true
-    case Lookup.Kind.Equal | Lookup.Kind.Contains                           => false
+    case Lookup.Kind.Range | Lookup.Kind.Ascending | Lookup.Kind.Descending                 => true
+    case Lookup.Kind.Equal | Lookup.Kind.Contains | Lookup.Kind.Near | Lookup.Kind.Overlaps => false
 
   /** The scalar `schema` writes, from the JSON Schema it renders: one JSON type with an order, besides `null`, and a
     * date-time if every string it writes has the format `date-time`.
     */
-  def scalar[A](schema: io.taig.otter.Json[A]): Option[Backend.Scalar] =
+  def scalar[A](schema: io.taig.otter.Json[A]): Option[Backend.Holds] =
     // Each type the schema allows, with the format it is declared with, if any
     def types(schema: Json): List[(String, Option[String])] =
       val cursor = schema.hcursor
@@ -70,42 +84,57 @@ private[store] object Columns:
         cursor.downField("anyOf").focus.flatMap(_.asArray).toList.flatten.flatMap(types)
     val written = types(Fingerprint.render(schema)).filterNot(_._1 == "null")
     written.map(_._1).distinct match
-      case List("string") if written.forall(_._2.contains("date-time")) => Some(Backend.Scalar.Instant)
-      case List("string")                                               => Some(Backend.Scalar.Text)
-      case List("integer") | List("number")                             => Some(Backend.Scalar.Number)
-      case List("integer", "number") | List("number", "integer")        => Some(Backend.Scalar.Number)
-      case List("boolean")                                              => Some(Backend.Scalar.Boolean)
+      case List("string") if written.forall(_._2.contains("date-time")) => Some(Backend.Holds.Instant)
+      case List("string")                                               => Some(Backend.Holds.Text)
+      case List("integer") | List("number")                             => Some(Backend.Holds.Number)
+      case List("integer", "number") | List("number", "integer")        => Some(Backend.Holds.Number)
+      case List("boolean")                                              => Some(Backend.Holds.Boolean)
       case _                                                            => None
 
-  /** The columns of a row whose state is `state`, by path: each value its part finds there, written as JSON, unless it
-    * finds none or it is written as `null`, which no argument matches either way. A date-time outside what every store
-    * holds fails.
+  /** The columns of a row whose state is `state`, by path: each value its part finds there, as a backend compares it,
+    * unless it finds none, it is written as `null`, or it is an empty span, which no argument matches either way. A
+    * date-time outside what every store holds fails.
     */
-  def write[S](
-      columns: List[(Lookup.Part[S], Option[Backend.Scalar])],
-      state: S
-  ): Either[String, Map[List[String], Json]] =
+  def write[S](columns: List[(Lookup.Part[S], Backend.Holds)], state: S): Either[String, Map[List[String], Json]] =
     columns
-      .flatTraverse((part, scalar) => value(part, scalar, state).map(_.map(part.path -> _).toList))
+      .flatTraverse((part, holds) => value(part, holds, state).map(_.map(part.path -> _).toList))
       .map(_.toMap)
 
-  /** The value `part`, whose column holds `scalar`, finds in `state`, written as JSON, unless it finds none or it is
-    * written as `null`. A date-time is its canonical text, and fails outside what every store holds.
+  /** The value `part`, whose column holds `holds`, finds in `state`, as a backend compares it, unless it finds none, it
+    * is written as `null`, or it is an empty span. A date-time fails outside what every store holds.
     */
-  def value[S](part: Lookup.Part[S], scalar: Option[Backend.Scalar], state: S): Either[String, Option[Json]] =
+  def value[S](part: Lookup.Part[S], holds: Backend.Holds, state: S): Either[String, Option[Json]] =
+    written(part, state).flatTraverse(column(holds, _))
+
+  /** The value `part` finds in `state`, written through its schema, unless it finds none or it is written as `null`. */
+  private def written[S](part: Lookup.Part[S], state: S): Option[Json] =
     part.column match
       case column: Lookup.Column[S, c] =>
-        column
-          .read(state)
-          .map(JsonCirce.encoder(column.schema)(_))
-          .filterNot(_.isNull)
-          .traverse(canonical(scalar, _))
+        column.read(state).map(JsonCirce.encoder(column.schema)(_)).filterNot(_.isNull)
 
-  /** `value` of a column of `scalar` as every backend compares it: a date-time as its canonical text. */
-  private def canonical(scalar: Option[Backend.Scalar], value: Json): Either[String, Json] = scalar match
-    case Some(Backend.Scalar.Instant) =>
-      value.asString.toRight(s"$value isn't a date-time").flatMap(DateTime.canonical).map(Json.fromString)
-    case _ => Right(value)
+  /** The `value` of a column that holds `holds` as a backend compares it: a point as its unit vector, and a span as its
+    * canonical start and end, or none if it is empty.
+    */
+  private def column(holds: Backend.Holds, value: Json): Either[String, Option[Json]] = holds match
+    case Backend.Holds.Point => point(value).map(point => Some(Sphere.vector(point).json))
+    case Backend.Holds.Span  =>
+      (instant(value.hcursor.downField("start").focus), instant(value.hcursor.downField("end").focus)).mapN:
+        (start, end) =>
+          Option.when(start < end)(Json.obj("start" -> Json.fromString(start), "end" -> Json.fromString(end)))
+    case _ => canonical(holds, value).map(Some(_))
+
+  /** `value` of a column of `holds` as every backend compares it: a date-time as its canonical text. */
+  private def canonical(holds: Backend.Holds, value: Json): Either[String, Json] = holds match
+    case Backend.Holds.Instant => instant(Some(value)).map(Json.fromString)
+    case _                     => Right(value)
+
+  /** The canonical text of the date-time `value`, which fails outside what every store holds. */
+  private def instant(value: Option[Json]): Either[String, String] =
+    value.flatMap(_.asString).toRight(s"${value.getOrElse(Json.Null)} isn't a date-time").flatMap(DateTime.canonical)
+
+  /** The point `value` writes through [[Point.schema]]. */
+  private def point(value: Json): Either[String, Point] =
+    JsonCirce.decoder(Point.schema).decodeJson(value).leftMap(_.getMessage)
 
   /** The `arguments` of `lookup` as JSON: one value per filter, written through its schema. */
   def arguments[A](lookup: Lookup[?, ?, ?, A, ?], arguments: A): List[Json] =
@@ -113,47 +142,80 @@ private[store] object Columns:
       (schema: io.taig.otter.Json[X], argument: X) => JsonCirce.encoder(schema)(argument)
     )
 
-  /** The `arguments` of `lookup` as JSON as a backend receives them: a date-time, or a range's bound of one, as its
-    * canonical text. A date-time outside what every store holds fails.
+  /** The `arguments` of `lookup` as JSON as a backend receives them: a date-time, or a bound of one, as its canonical
+    * text, bounds that an overlap compares with and that hold no instant as two equal, exclusive bounds, and a circle
+    * as [[Sphere.json]] writes it. A date-time outside what every store holds fails.
     */
   def comparable(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[Json]): Either[String, List[Json]] =
     lookup.filters
       .zip(arguments)
       .traverse: (filter, argument) =>
-        val written = scalar(filter.column.schema)
         filter.kind match
-          case Lookup.Kind.Range =>
-            List("lower", "upper").foldLeftM(argument): (bounds, side) =>
-              val value = bounds.hcursor.downField(side).downField("value")
-              value.focus.fold(Right(bounds))(canonical(written, _).map(value.set(_).top.getOrElse(bounds)))
-          case _ => canonical(written, argument)
+          case Lookup.Kind.Range    => bounds(holds(filter), argument)
+          case Lookup.Kind.Overlaps => bounds(Backend.Holds.Instant, argument).map(nonEmpty)
+          case Lookup.Kind.Near     =>
+            JsonCirce.decoder(Circle.schema).decodeJson(argument).bimap(_.getMessage, Sphere.json)
+          case _ => canonical(holds(filter), argument)
+
+  /** The `bounds` of values of `holds`, each value as every backend compares it. */
+  private def bounds(holds: Backend.Holds, bounds: Json): Either[String, Json] =
+    List("lower", "upper").foldLeftM(bounds): (bounds, side) =>
+      val value = bounds.hcursor.downField(side).downField("value")
+      value.focus.fold(Right(bounds))(canonical(holds, _).map(value.set(_).top.getOrElse(bounds)))
+
+  /** `bounds` of canonical date-times, unless they hold no instant: then two equal, exclusive bounds, which every
+    * backend can build a range of without failing, and which overlap nothing.
+    */
+  private def nonEmpty(bounds: Json): Json =
+    def side(name: String): Option[(String, Boolean)] =
+      val bound = bounds.hcursor.downField(name)
+      (
+        bound.downField("value").focus.flatMap(_.asString),
+        bound.downField("inclusive").focus.flatMap(_.asBoolean)
+      ).tupled
+    (side("lower"), side("upper")) match
+      case (Some((lower, inclusive)), Some((upper, upperInclusive)))
+          if lower > upper || (lower == upper && !(inclusive && upperInclusive)) =>
+        val empty = Json.obj("value" -> Json.fromString(lower), "inclusive" -> Json.False)
+        Json.obj("lower" -> empty, "upper" -> empty)
+      case _ => bounds
 
   /** Where `cursor` ends as a backend seeks past it, unless it doesn't point into `lookup`'s rows: it holds a value per
-    * kept-by tag type, and an ordering's value only if the lookup orders, of the scalar its ordering writes, and a
+    * kept-by tag type, and an ordering's value only if the lookup orders, of what its ordering's column holds, and a
     * date-time only within what every store holds.
     */
   def after(lookup: Lookup[?, ?, ?, ?, ?], cursor: Cursor): Option[Backend.After] =
-    val ordering = lookup.ordering.flatMap(ordering => scalar(ordering.column.schema))
+    val ordering = lookup.ordering.map(holds)
     val seek: Option[Option[Json]] = cursor.ordering.traverse: held =>
       (ordering, held) match
-        case (Some(Backend.Scalar.Text), Cursor.Value.Text(text))          => Some(Json.fromString(text))
-        case (Some(Backend.Scalar.Number), Cursor.Value.Number(number))    => Some(Json.fromBigDecimal(number))
-        case (Some(Backend.Scalar.Boolean), Cursor.Value.Boolean(boolean)) => Some(Json.fromBoolean(boolean))
-        case (Some(Backend.Scalar.Instant), Cursor.Value.Instant(instant)) =>
+        case (Some(Backend.Holds.Text), Cursor.Value.Text(text))          => Some(Json.fromString(text))
+        case (Some(Backend.Holds.Number), Cursor.Value.Number(number))    => Some(Json.fromBigDecimal(number))
+        case (Some(Backend.Holds.Boolean), Cursor.Value.Boolean(boolean)) => Some(Json.fromBoolean(boolean))
+        case (Some(Backend.Holds.Instant), Cursor.Value.Instant(instant)) =>
           DateTime.print(instant).toOption.map(Json.fromString)
+        case (Some(Backend.Holds.Point), Cursor.Value.Point(point))
+            if point.latitude.isFinite && point.longitude.isFinite =>
+          Some(Sphere.vector(point).json)
         case _ => None
     seek
       .filter(_ => cursor.key.sizeIs == lookup.readModel.projection.keptBy.size)
       .map(Backend.After(_, cursor.key))
 
-  /** An ordering's value of `scalar` as a cursor holds it: always a scalar, since a store refuses to order by anything
-    * else.
+  /** The value a cursor holds of `ordering`, whose column holds `holds`, at a row whose state is `state`: a scalar, or
+    * a point, whose distance a nearness ordering orders by.
     */
-  def cursor(scalar: Option[Backend.Scalar], value: Json): Option[Cursor.Value] = scalar match
-    case Some(Backend.Scalar.Instant) =>
-      value.asString.flatMap(DateTime.parse(_).toOption).map(Cursor.Value.Instant(_))
-    case _ =>
-      value.asString
-        .map(Cursor.Value.Text(_))
-        .orElse(value.asNumber.flatMap(_.toBigDecimal).map(Cursor.Value.Number(_)))
-        .orElse(value.asBoolean.map(Cursor.Value.Boolean(_)))
+  def cursor[S](ordering: Lookup.Part[S], holds: Backend.Holds, state: S): Either[String, Option[Cursor.Value]] =
+    holds match
+      case Backend.Holds.Point =>
+        written(ordering, state).traverse(point).map(_.map(Cursor.Value.Point(_)))
+      case Backend.Holds.Instant =>
+        value(ordering, holds, state).map(
+          _.flatMap(_.asString).flatMap(DateTime.parse(_).toOption).map(Cursor.Value.Instant(_))
+        )
+      case _ =>
+        value(ordering, holds, state).map: value =>
+          value.flatMap: value =>
+            value.asString
+              .map(Cursor.Value.Text(_))
+              .orElse(value.asNumber.flatMap(_.toBigDecimal).map(Cursor.Value.Number(_)))
+              .orElse(value.asBoolean.map(Cursor.Value.Boolean(_)))

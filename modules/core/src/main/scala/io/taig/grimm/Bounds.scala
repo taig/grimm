@@ -3,14 +3,17 @@ package io.taig.grimm
 import io.taig.otter.Json
 import io.taig.otter.component.JsonComponent.*
 
-/** The argument of a [[Range]] filter: the values from `lower` up to `upper`, each bound inclusive or exclusive, and
-  * unbounded on a side without one.
+/** The argument of a [[Range]] or an [[Overlaps]] filter: the values from `lower` up to `upper`, each bound inclusive
+  * or exclusive, and unbounded on a side without one.
   */
 final case class Bounds[A](lower: Option[Bound[A]] = None, upper: Option[Bound[A]] = None)
 
 object Bounds:
   /** From `lower`, inclusive, up to `upper`, exclusive. */
   def between[A](lower: A, upper: A): Bounds[A] = Bounds(Some(Bound.inclusive(lower)), Some(Bound.exclusive(upper)))
+
+  /** Exactly `value`: at a single instant, for [[Overlaps]]. */
+  def at[A](value: A): Bounds[A] = Bounds(Some(Bound.inclusive(value)), Some(Bound.inclusive(value)))
 
   /** From `value` on, inclusive. */
   def atLeast[A](value: A): Bounds[A] = Bounds(lower = Some(Bound.inclusive(value)))

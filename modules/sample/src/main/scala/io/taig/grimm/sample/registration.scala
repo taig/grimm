@@ -100,6 +100,22 @@ val agenda: Json.Dictionary[SortedMap[SessionId, TimeSlot]] = dictionary.map(Ses
 /** A user's agenda, fetched by the user. Inline, so it holds a registration as soon as the command returns. */
 val MyAgenda = readModel(Agenda, agenda, version = 1, Inline)
 
+/** A session as the public schedule shows it: the conference it belongs to and its slot. */
+final case class ScheduleEntry(conference: Option[ConferenceId], slot: Option[TimeSlot])
+
+val Schedule = projection("Schedule", by = Session)(ScheduleEntry(conference = None, slot = None))
+  .on(sessionScheduled)((_, event) => ScheduleEntry(Some(event.data.conference), Some(event.data.slot)))
+
+val scheduleEntry: Json.Record[ScheduleEntry] =
+  (field("conference", ConferenceId.schema).nullable :* field("slot", timeSlot).nullable).to[ScheduleEntry]
+
+/** Every session, found by what is happening at a conference at an instant or during a span of time: the sessions whose
+  * slot overlaps it. Inline until Grimm delivers read models asynchronously.
+  */
+val PublicSchedule = readModel(Schedule, scheduleEntry, version = 1, Inline)
+  .lookup("happeningAt")(entry => (Equal(entry.conference, ConferenceId.schema), Overlaps(entry.slot)(_.start, _.end)))
+  .list
+
 /** What deciding a registration needs: the session's seats, the user's agenda and whether the conference is open. */
 val Registration = decisionModel("Registration", (session = Session, user = User, conference = Conference))
   .reads(p => (seats = Seats.of(p.session), agenda = Agenda.of(p.user), conference = ConferenceStatus.of(p.conference)))

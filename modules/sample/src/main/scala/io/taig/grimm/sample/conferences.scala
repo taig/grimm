@@ -32,6 +32,8 @@ final case class ConferenceRenamed(conference: ConferenceId, from: Slug, to: Slu
 
 final case class ConferencePublished(conference: ConferenceId)
 
+final case class ConferenceLocated(conference: ConferenceId, venue: Point)
+
 final case class ChairAppointed(conference: ConferenceId, user: UserId)
 
 final case class ChairHandedOver(conference: ConferenceId, from: UserId, to: UserId)
@@ -57,6 +59,11 @@ val conferenceRenamed = event("ConferenceRenamed")(
 
 val conferencePublished = event("ConferencePublished")(
   field("conference", ConferenceId.schema).toRecord.to[ConferencePublished]
+).tags(e => Conference.of(e.conference))
+
+/** Where a conference takes place, which the chair may set and change at any time. */
+val conferenceLocated = event("ConferenceLocated")(
+  (field("conference", ConferenceId.schema) :* field("venue", Point.schema)).to[ConferenceLocated]
 ).tags(e => Conference.of(e.conference))
 
 val chairAppointed = event("ChairAppointed")(
@@ -99,25 +106,33 @@ val ConferenceStatus = projection("ConferenceStatus", by = Conference)(Conferenc
   .on(conferenceRenamed)((state, event) => state.copy(slug = Some(event.data.to)))
   .on(conferencePublished)((state, _) => state.copy(published = true))
 
-/** A conference as the directory lists it: the slug it goes by, its title and whether it is published. */
-final case class DirectoryEntry(slug: Option[Slug], title: String, published: Boolean)
+/** A conference as the directory lists it: the slug it goes by, its title, whether it is published and where it takes
+  * place, once it is known.
+  */
+final case class DirectoryEntry(slug: Option[Slug], title: String, published: Boolean, venue: Option[Point] = None)
 
 val Directory = projection("Directory", by = Conference)(DirectoryEntry(slug = None, title = "", published = false))
   .on(conferenceCreated)((_, event) => DirectoryEntry(Some(event.data.slug), event.data.title, published = false))
   .on(conferenceRenamed)((entry, event) => entry.copy(slug = Some(event.data.to)))
   .on(conferencePublished)((entry, _) => entry.copy(published = true))
+  .on(conferenceLocated)((entry, event) => entry.copy(venue = Some(event.data.venue)))
 
 val directoryEntry: Json.Record[DirectoryEntry] =
-  (field("slug", Slug.schema).nullable :* field("title", string) :* field("published", boolean)).to[DirectoryEntry]
+  (field("slug", Slug.schema).nullable :*
+    field("title", string) :*
+    field("published", boolean) :*
+    field("venue", Point.schema).nullable).to[DirectoryEntry]
 
-/** Every conference, found by the slug it goes by now, or listed by title, published or not, a page at a time. Inline,
-  * so a conference is found by a new slug as soon as the rename returns. The slug constraint keeps a slug to one
-  * conference, so `bySlug` is `single`.
+/** Every conference, found by the slug it goes by now, listed by title, published or not, or found near a point,
+  * nearest first, both a page at a time. Inline, so a conference is found by a new slug as soon as the rename returns.
+  * The slug constraint keeps a slug to one conference, so `bySlug` is `single`.
   */
 val ConferenceDirectory = readModel(Directory, directoryEntry, version = 1, Inline)
   .lookup("bySlug")(entry => Equal(entry.slug, Slug.schema))
   .single
   .lookup("byTitle")(entry => (Equal(entry.published, boolean), Ascending(entry.title, string)))
+  .paged
+  .lookup("near")(entry => (Equal(entry.published, boolean), Near(entry.venue)))
   .paged
 
 /** What every organizer's command needs about a conference: its status and who chairs it. */

@@ -165,11 +165,11 @@ A named read of a read model, declared with it: its parts, filters that must all
 _Avoid_: Query (that selects events), finder, search
 
 **Lookup Kind**:
-A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store. A range or an ordering compares scalars only: text code point by code point, numbers by value, booleans, and date-times chronologically to the microsecond.
+A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store. A range or an ordering compares scalars only: text code point by code point, numbers by value, booleans, and date-times chronologically to the microsecond. Nearness is a filter and an ordering at once: it finds the points within a circle, nearest first, along a sphere of the Earth's mean radius, measured alike in every store to the last bit. Overlap finds the spans of time that overlap bounds.
 _Avoid_: Operator, index type, query type
 
 **Cursor**:
-Where a page of a paged lookup ended: the ordering's value and the key of the page's last row, which the next page starts past. Opaque to the application, which hands it out as text and reads it back.
+Where a page of a paged lookup ended: the ordering's value and the key of the page's last row, which the next page starts past. For nearness, the value is the row's point, whose distance the next page starts past. Opaque to the application, which hands it out as text and reads it back.
 _Avoid_: Page token, offset, checkpoint
 
 ### Operation

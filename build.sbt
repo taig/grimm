@@ -62,7 +62,6 @@ lazy val root = module(identifier = None, jvmOnly = true)
 /** Every module that cross builds: what there is to test, twice over. */
 lazy val modules: List[CrossProject] = List(
   core,
-  geo,
   scenario,
   scenarioStore,
   scenarioZioTest,
@@ -72,7 +71,6 @@ lazy val modules: List[CrossProject] = List(
 
 /** Every module that builds for the JVM only, because it talks to Postgres or is the sample. */
 lazy val jvmModules: List[CrossProject] = List(
-  geoPostgres,
   sample,
   storePostgres
 )
@@ -128,14 +126,6 @@ lazy val storePostgres = module(identifier = Some("store-postgres"), jvmOnly = t
   )
   .dependsOn(store, scenarioStore % "test->test", storeMemory % Test)
 
-/** Points and the `Near` lookup kind, with its in-memory implementation */
-lazy val geo = module(identifier = Some("geo"))
-  .dependsOn(core)
-
-/** `Near` on PostGIS, as SQL templates only: no driver dependency */
-lazy val geoPostgres = module(identifier = Some("geo-postgres"), jvmOnly = true)
-  .dependsOn(geo)
-
 /** Scenarios as data, their typed builder and the Pure runner
   *
   * A scenario holds its payloads as circe `Json`, the same documents a backend moves, so encoding through the
@@ -172,8 +162,6 @@ lazy val sample = module(identifier = Some("sample"), jvmOnly = true)
   // Its scenarios round-trip through JSON text
   .settings(libraryDependencies += "io.circe" %% "circe-parser" % Version.Circe % Test)
   .dependsOn(
-    geo,
-    geoPostgres,
     storeMemory,
     // The Postgres scenarios run on `store-postgres`'s shared test container
     storePostgres % "compile->compile;test->test",

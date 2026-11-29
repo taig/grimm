@@ -15,7 +15,9 @@ opaque type Cursor = Cursor.At
 object Cursor:
   final private[grimm] case class At(ordering: Option[Value], key: List[String])
 
-  /** An ordering's value, which is always one scalar: a store refuses to order by anything else. */
+  /** An ordering's value: one scalar, since a store refuses to order by anything else, or the point a nearness part
+    * orders by the distance of.
+    */
   private[grimm] enum Value:
     case Text(value: String)
     case Number(value: BigDecimal)
@@ -23,6 +25,9 @@ object Cursor:
 
     /** A date-time, which a store holds to the microsecond. */
     case Instant(value: java.time.Instant)
+
+    /** A point, whose distance from a nearness lookup's center the next page starts past. */
+    case Point(point: io.taig.grimm.Point)
 
   /** The cursor at a row with the ordering's value `ordering` and the key `key`. */
   private[grimm] def apply(ordering: Option[Value], key: List[String]): Cursor = At(ordering, key)
@@ -39,6 +44,12 @@ object Cursor:
           case "bfalse"     => Some(Some(Value.Boolean(false)))
           case s"i$instant" =>
             Try(java.time.Instant.parse(instant)).toOption.map(instant => Some(Value.Instant(instant)))
+          // No row is at a point without finite coordinates, and stores would seek past one differently
+          case s"p$latitude,$longitude" =>
+            (latitude.toDoubleOption, longitude.toDoubleOption)
+              .mapN(io.taig.grimm.Point(_, _))
+              .filter(point => point.latitude.isFinite && point.longitude.isFinite)
+              .map(point => Some(Value.Point(point)))
           case _ => None
         value.map(At(_, key))
       case _ => None
@@ -53,6 +64,7 @@ object Cursor:
         case Value.Number(number) => s"n${number.bigDecimal.toString}"
         case Value.Boolean(value) => s"b$value"
         case Value.Instant(value) => s"i$value"
+        case Value.Point(point)   => s"p${point.latitude},${point.longitude}"
       (ordering :: cursor.key).map(encoded).mkString(".")
 
     /** The ordering's value at the row the cursor points at, if it has one. */

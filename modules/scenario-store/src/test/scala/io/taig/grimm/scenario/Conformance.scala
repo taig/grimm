@@ -8,16 +8,21 @@ import io.taig.grimm.Accept
 import io.taig.grimm.Ascending
 import io.taig.grimm.Bound
 import io.taig.grimm.Bounds
+import io.taig.grimm.Circle
 import io.taig.grimm.Contains
 import io.taig.grimm.Cursor
 import io.taig.grimm.Descending
 import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
+import io.taig.grimm.Events
 import io.taig.grimm.Inline
 import io.taig.grimm.Lockers
 import io.taig.grimm.Lookup
+import io.taig.grimm.Near
+import io.taig.grimm.Overlaps
 import io.taig.grimm.Page
 import io.taig.grimm.Paged
+import io.taig.grimm.Point
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
@@ -497,6 +502,85 @@ object Conformance:
             )
           )
       ,
+      test("a nearness lookup finds the points within a circle, nearest first, ties in the order of their keys"):
+        import Agreement.*
+        val berlin = Point(52.520008, 13.404954)
+        def at(item: String, place: Option[Point]) =
+          labelled(Label(item, None, 0, Nil, flagged = false, Nil, None, place))
+        def keys(rows: List[Lookup.Row[String, Labels]]) = rows.map(_.key)
+        store(database, Agreement.model).use: store =>
+          for
+            _ <- store.seed(())(
+              at("hamburg", Some(Point(53.551086, 9.993682))),
+              at("potsdam", Some(Point(52.390569, 13.064473))),
+              at("berlin", Some(berlin)),
+              at("munich", Some(Point(48.135125, 11.581981))),
+              at("nowhere", None),
+              // Ties Berlin
+              at("alexanderplatz", Some(berlin))
+            )
+            within <- store.lookup(Placed.nearby)(Circle(berlin, meters = 300_000))
+            around = Circle(berlin, meters = 600_000)
+            first <- store.lookup(Placed.nearbySized)((0, around), Page(size = 2))
+            second <- store
+              .lookup(Placed.nearbySized)((0, around), Page(size = 2, first.next.map(_.print).flatMap(Cursor.parse)))
+            third <- store.lookup(Placed.nearbySized)((0, around), Page(size = 2, second.next))
+            exactly <- store.lookup(Placed.nearby)(Circle(berlin, meters = 0))
+            none <- store.lookup(Placed.nearby)(Circle(berlin, meters = -1))
+            everywhere <- store.lookup(Placed.nearby)(Circle(Point(-52.520008, -166.595046), meters = 30_000_000))
+          yield assertTrue(
+            keys(within) == List("alexanderplatz", "berlin", "potsdam", "hamburg"),
+            keys(first.rows ++ second.rows ++ third.rows) ==
+              List("alexanderplatz", "berlin", "potsdam", "hamburg", "munich"),
+            third.next.isEmpty,
+            keys(exactly) == List("alexanderplatz", "berlin"),
+            none.isEmpty,
+            keys(everywhere).toSet == Set("alexanderplatz", "berlin", "potsdam", "hamburg", "munich"),
+            keys(everywhere).takeRight(2) == List("alexanderplatz", "berlin")
+          )
+      ,
+      test("an overlap lookup finds the spans that overlap the bounds, and an empty span or empty bounds none"):
+        import Agreement.*
+        def at(item: String, from: String, until: String) =
+          val slot = Slot(Instant.parse(s"2024-01-01T$from"), Instant.parse(s"2024-01-01T$until"))
+          labelled(Label(item, None, 0, Nil, flagged = false, Nil, None, None, Some(slot)))
+        def time(at: String) = Instant.parse(s"2024-01-01T$at")
+        def keys(rows: List[Lookup.Row[String, Labels]]) = rows.map(_.key)
+        store(database, Agreement.model).use: store =>
+          for
+            _ <- store.seed(())(
+              at("morning", "09:00:00Z", "10:00:00Z"),
+              at("late", "09:30:00Z", "11:00:00Z"),
+              at("empty", "10:00:00Z", "10:00:00Z"),
+              at("inverted", "11:00:00Z", "10:00:00Z"),
+              // Empty once truncated to the microsecond
+              at("instant", "10:00:00.000000100Z", "10:00:00.000000900Z")
+            )
+            during <- store.lookup(Placed.during)(Bounds.at(time("09:45:00Z")))
+            ending <- store.lookup(Placed.during)(Bounds.at(time("10:00:00Z")))
+            after <- store.lookup(Placed.during)(Bounds(lower = Some(Bound.exclusive(time("10:00:00Z")))))
+            before <- store.lookup(Placed.during)(Bounds.below(time("09:00:00Z")))
+            starting <- store.lookup(Placed.during)(Bounds.atMost(time("09:00:00Z")))
+            backwards <- store.lookup(Placed.during)(
+              Bounds(Some(Bound.inclusive(time("10:30:00Z"))), Some(Bound.inclusive(time("10:00:00Z"))))
+            )
+            nothing <- store.lookup(Placed.during)(Bounds.between(time("09:45:00Z"), time("09:45:00Z")))
+            always <- store.lookup(Placed.during)(Bounds())
+            paged <- store.lookup(Placed.duringByStart)((0, Bounds()), Page(size = 1))
+            incomparable <- store.lookup(Placed.during)(Bounds.at(Instant.parse("+10000-01-01T00:00:00Z"))).either
+          yield assertTrue(
+            keys(during) == List("late", "morning"),
+            keys(ending) == List("late"),
+            keys(after) == List("late"),
+            before.isEmpty,
+            keys(starting) == List("morning"),
+            backwards.isEmpty,
+            nothing.isEmpty,
+            keys(always) == List("late", "morning"),
+            keys(paged.rows) == List("late"),
+            incomparable.left.toOption.collect { case refused: Defect.Incomparable => refused.lookup } == Some("during")
+          )
+      ,
       test("a read model that ranges over or orders by a value that isn't a scalar refuses to start"):
         database.flatMap: factory =>
           Store[Task](Visitors.unorderable, factory).use_.exit.map: refused =>
@@ -520,6 +604,16 @@ object Conformance:
         database.flatMap: factory =>
           Store[Task](Visitors.Unnameable.conflicting, factory).use_.exit.map: refused =>
             assertTrue(refused == Exit.fail(Defect.Conflicting(ReadModel.Id("Visiting", 1), List("last"))))
+      ,
+      test("a read model that reads one path as a point and as a value, or as two different spans, refuses to start"):
+        database.flatMap: factory =>
+          for
+            point <- Store[Task](Kinds.pointAndValue, factory).use_.exit
+            spans <- Store[Task](Kinds.swapped, factory).use_.exit
+          yield assertTrue(
+            point == Exit.fail(Defect.Conflicting(ReadModel.Id("Labelling", 1), List("place"))),
+            spans == Exit.fail(Defect.Conflicting(ReadModel.Id("Labelling", 1), List("slot")))
+          )
       ,
       test("a changed lookup without a version bump refuses to start"):
         database.flatMap: factory =>
@@ -610,6 +704,34 @@ object Conformance:
           .use(_.get(AllMoves))
           .map(moves => assertTrue(moves == 0))
     )
+
+/** Read models whose parts read one path into two different columns, which a store refuses. */
+object Kinds:
+  import Agreement.{*, given}
+
+  /** A point read for equality and for nearness. */
+  val pointAndValue = EventModel("Agreement")(
+    Events(labelled),
+    constraints = EmptyTuple,
+    commands = label,
+    readModels = readModel(Labelling, labels, version = 1, Inline)
+      .lookup("at")(s => Equal(s.place, Point.schema))
+      .list
+      .lookup("nearby")(s => Near(s.place))
+      .list
+  )
+
+  /** A span read once forwards and once backwards. */
+  val swapped = EventModel("Agreement")(
+    Events(labelled),
+    constraints = EmptyTuple,
+    commands = label,
+    readModels = readModel(Labelling, labels, version = 1, Inline)
+      .lookup("during")(s => Overlaps(s.slot)(_.from, _.until))
+      .list
+      .lookup("backwards")(s => Overlaps(s.slot)(_.until, _.from))
+      .list
+  )
 
 /** An inline read model of the fixture library's members, with lookups over where they last brought a book back. */
 object Visitors:

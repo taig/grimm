@@ -56,10 +56,23 @@ trait Backend[F[_]]:
     *   - [[io.taig.grimm.Lookup.Kind.Range]]: the column's scalar lies within the argument's bounds, `{"lower":
     *     {"value": …, "inclusive": …} | null, "upper": … | null}`, compared by [[Backend.values]]
     *   - [[io.taig.grimm.Lookup.Kind.Contains]]: the column holds an array with an element equal to the argument
+    *   - [[io.taig.grimm.Lookup.Kind.Near]]: the column's point, `[x, y, z]`, lies within the argument, `{"center": [x,
+    *     y, z], "within": …, "margin": …}`: its [[Sphere.chord]] from the center is at most `within`. Every point
+    *     within differs from the center by at most `margin` in each coordinate, which an index may use to narrow the
+    *     rows down before it computes a chord
+    *   - [[io.taig.grimm.Lookup.Kind.Overlaps]]: the column's span, `{"start": …, "end": …}`, which starts before it
+    *     ends, overlaps the argument's bounds, `{"lower": {"value": …, "inclusive": …} | null, "upper": … | null}`: it
+    *     starts before the upper bound, or at it if that is inclusive, and ends after the lower bound. Bounds that hold
+    *     no instant are always written with two equal, exclusive values, and overlap nothing
     *
     * Rows come in the order of the ordering's column by [[Backend.values]], ascending or descending, rows without a
-    * value last, and then by their keys by [[Backend.keys]] in the same direction. Without an ordering, they come in
-    * the ascending order of their keys.
+    * value last, and then by their keys by [[Backend.keys]] in the same direction. A nearness part, which is a filter
+    * and the ordering at once, orders by the [[Sphere.chord]] between each row's point and its argument's center,
+    * nearest first, then by the keys ascending. Without an ordering, rows come in the ascending order of their keys.
+    *
+    * A row comes past `after` if it comes after a row whose ordering's value is `after`'s and whose key is `after`'s:
+    * for a nearness ordering, `after`'s value is a point, `[x, y, z]`, whose chord from the center the row's is
+    * compared with.
     */
   def lookup(
       id: ReadModel.Id,
@@ -119,23 +132,28 @@ object Backend:
   final case class Folded(row: Row, columns: Map[List[String], Json])
 
   /** A lookup as a backend answers it: its `name`, its filters, in the order their arguments come, and its ordering, if
-    * any.
+    * any, which a nearness part is among the filters as well.
     */
   final case class Lookup(name: String, filters: List[Part], ordering: Option[Part]):
-    /** The filters and then the ordering. */
-    def parts: List[Part] = filters ++ ordering.toList
+    /** The filters and then the ordering, unless it is one of them. */
+    def parts: List[Part] = filters ++ ordering.filterNot(filters.contains)
+
+    /** The index of the argument the ordering measures distances from, if it is a filter as well, as a nearness part
+      * is.
+      */
+    def measuredFrom: Option[Int] = ordering.map(filters.indexOf).filter(_ >= 0)
 
   /** A part of the lookup kind `kind` over the derived column at `column`, the path into the state it is named after.
     */
   final case class Part(kind: io.taig.grimm.Lookup.Kind, column: List[String])
 
-  /** A derived column: the path into the state it is named after, and the scalar its values are, if its schema writes
-    * one. A column of any other values is only ever compared for equality.
-    */
-  final case class Column(path: List[String], scalar: Option[Scalar])
+  /** A derived column: the path into the state it is named after, and what its values are. */
+  final case class Column(path: List[String], holds: Holds)
 
-  /** What a column's values are when its schema writes one JSON type that has an order. */
-  enum Scalar:
+  /** What a derived column's values are: a scalar, if its schema writes one JSON type that has an order, a point or a
+    * span, which a nearness or an overlap part reads, or any other JSON, which is only ever compared for equality.
+    */
+  enum Holds:
     /** Text, compared code point by code point. */
     case Text
 
@@ -150,6 +168,24 @@ object Backend:
       * so it compares chronologically as text, code point by code point, and holds no more precision than Postgres.
       */
     case Instant
+
+    /** A point on the Earth, which the store writes as its unit vector, `[x, y, z]`, so that every backend measures
+      * distances by the same arithmetic, [[Sphere.chord]], and never by trigonometry of its own.
+      */
+    case Point
+
+    /** A span of time from `start` up to, but excluding, `end`, `{"start": …, "end": …}`, each a date-time's canonical
+      * text. The store writes no value for a span that doesn't end after it starts.
+      */
+    case Span
+
+    /** Any other JSON. */
+    case Document
+
+    /** Whether these values are one scalar, which ranges and orderings compare. */
+    def scalar: scala.Boolean = this match
+      case Text | Number | Boolean | Instant => true
+      case Point | Span | Document           => false
 
   /** Where a page ended: at a row whose ordering's value is `ordering`, none if it has none or the lookup doesn't
     * order, and whose key is `key`.
