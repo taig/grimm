@@ -3,6 +3,7 @@ package io.taig.grimm.store
 import cats.data.NonEmptyList
 import cats.effect.Resource
 import cats.syntax.all.*
+import fs2.Chunk
 import fs2.Stream
 import io.circe.Json
 import io.taig.grimm.Delivery
@@ -22,8 +23,8 @@ trait Backend[F[_]]:
   /** The position of the last event appended, or [[Position.start]] while there is none. */
   def head: F[Position]
 
-  /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order. Read up to a
-    * head, it returns the same events every time.
+  /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order, as they are
+    * stored: their personal values encrypted. Read up to a head, it returns the same events every time.
     */
   def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent]
 
@@ -31,8 +32,9 @@ trait Backend[F[_]]:
     * and returns [[Backend.Conflict]]. Without a condition, it always appends. An id that is stored already, or that
     * occurs twice in `events`, is a [[Defect]] raised in `F`.
     *
-    * Under the same lock and in the same commit, it folds the appended events into every inline read model that handles
-    * one of them, by [[Backend.ReadModel.fold]], and moves its checkpoint to the last of them. A fold that fails is a
+    * Under the same lock and in the same commit, it folds the appended events, revealed by the reveal pass, into every
+    * inline read model that handles one of them, by [[Backend.ReadModel.fold]], and moves its checkpoint to the last of
+    * them. A fold that fails is a
     * [[Defect.Unfoldable]] raised in `F`, and nothing is appended. Every inline read model was [[register]]ed before.
     */
   def append(
@@ -90,7 +92,8 @@ trait Backend[F[_]]:
     */
   def register(readModel: Backend.ReadModel): F[Unit]
 
-  /** Folds every event `readModel` handles after its version's checkpoint, up to `upTo`, into its rows, and moves the
+  /** Folds every event `readModel` handles after its version's checkpoint, up to `upTo`, into its rows, each batch
+    * revealed by the reveal pass first, and moves the
     * checkpoint to `upTo`, even if nothing matched. Its version is [[register]]ed. The checkpoint never moves back, and
     * the fold-once rule holds, so a catch-up racing another one, or an append, folds no event twice.
     */
@@ -108,8 +111,27 @@ object Backend:
 
   type Conflict = Conflict.type
 
-  /** How a store builds its backend: from the read models it keeps, derived once from the event model by the store. */
-  type Factory[F[_]] = List[ReadModel] => Resource[F, Backend[F]]
+  /** The reveal pass: a batch of stored events with every personal value in its plaintext form, decrypted or shredded,
+    * fetching the keys of the whole batch at once. A backend runs it on every batch it folds, inside an append and in a
+    * catch-up, never caching a key from one batch to the next, so a key destroyed in between shreds the next batch.
+    */
+  type Reveal[F[_]] = Chunk[StoredEvent] => F[Chunk[StoredEvent]]
+
+  /** How a store builds what it is acquired over: its `keys`, which its personal values are encrypted under, and its
+    * backend, opened with the read models it keeps, derived once from the event model by the store, and the reveal pass
+    * over those keys. A store acquires its key store first, and every key read goes through that one, never through the
+    * backend's connections (ADR 0005).
+    */
+  final class Factory[F[_]](
+      val keys: Resource[F, KeyStore[F]],
+      val open: (List[ReadModel], Reveal[F]) => Resource[F, Backend[F]]
+  ):
+    /** This factory, its backends changed by `f`. */
+    def map(f: Backend[F] => Backend[F]): Factory[F] = Factory(keys, (readModels, reveal) => open(readModels, reveal).map(f))
+
+    /** The backend alone, keeping no read models, over this factory's keys. */
+    def backend(using cats.effect.Sync[F]): Resource[F, Backend[F]] =
+      keys.flatMap(keys => open(Nil, Encryption.reveal(keys)))
 
   /** A read model version as the registry stores it: its `fingerprint`, the `checkpoint` up to which every event is
     * folded into its rows, and whether it is the `current` one of its name, which at most one version is.

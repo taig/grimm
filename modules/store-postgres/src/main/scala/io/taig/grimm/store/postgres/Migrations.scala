@@ -31,6 +31,15 @@ private[postgres] object Migrations:
                    |)""".stripMargin,
       // Exactly one current version per read model, which its view shows
       schema => s"CREATE UNIQUE INDEX grimm_read_model_current ON $schema.grimm_read_model (name) WHERE current"
+    ),
+    List(
+      // A tombstone is a subject without a key, destroyed at some time
+      schema => s"""CREATE TABLE $schema.grimm_key (
+                   |  subject text PRIMARY KEY,
+                   |  key bytea,
+                   |  destroyed_at timestamptz,
+                   |  CHECK ((key IS NULL) = (destroyed_at IS NOT NULL))
+                   |)""".stripMargin
     )
   )
 

@@ -39,9 +39,18 @@ import scala.annotation.implicitNotFound
 final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     model: X,
     backend: Backend[F],
+    keys: KeyStore[F],
     settings: Store.Settings,
-    ids: Ids[F]
+    random: SecureRandom[F]
 )(using F: Sync[F]):
+  private val ids: Ids[F] = Ids(random)
+
+  /** The reveal pass over this store's keys, which every read of events goes through before it decodes them. */
+  private val reveal: Backend.Reveal[F] = Encryption.reveal(keys)
+
+  /** `events` with their personal values encrypted, as every append stores them. */
+  private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] = Encryption.seal(keys, random)(events)
+
   /** Executes `command` with `input` and the caller's `metadata`: reads the command's decision model up to the head,
     * decides, guards the event model's constraints at the same head, and appends on the condition that nothing it or
     * the guard read changed since. On a conflict it reads and decides again, with the same supplied values, up to
@@ -170,6 +179,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
         decided <- Interpreter.execute(model)(command)(input, supplied, metadata): items =>
           backend
             .read(Query.Items(items), after = Position.start, upTo = head)
+            .chunks
+            .evalMap(reveal)
+            .unchunks
             .evalMap(event => F.fromEither(Store.decode(model.events, command.metadata)(event)))
             .compile
             .toList
@@ -205,6 +217,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
       .traverse_ : batch =>
         batch
           .traverse((event, metadata) => stamp(schema, metadata, event))
+          .flatMap(seal)
           .flatMap(backend.append(_, condition = None))
 
   /** Appends `events` as the releases that wrote them stored them, as one unconditional batch: a scenario's history,
@@ -219,7 +232,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
           .find(event.eventType)
           .toRight(s"The event set has no event type ${event.eventType}")
           .flatMap(tagged(_, event))
-      .traverse(stored => NonEmptyList.fromList(stored).traverse_(backend.append(_, condition = None)))
+      .traverse(stored => NonEmptyList.fromList(stored).traverse_(seal(_).flatMap(backend.append(_, condition = None))))
 
   private def tagged[A](eventType: EventType[?, A, ?], event: Store.Stored): Either[String, NewEvent] =
     Store
@@ -235,8 +248,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
           event.recorded
         )
 
-  /** Encodes `events` through their event types, stamps each with an id, the time recorded and `metadata`, and appends
-    * them on `condition`, returning their envelopes.
+  /** Encodes `events` through their event types, stamps each with an id, the time recorded and `metadata`, encrypts
+    * their personal values and appends them on `condition`, returning their envelopes.
     */
   private def append[M](
       schema: Metadata[M],
@@ -247,8 +260,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     events
       .traverse(stamp(schema, metadata, _))
       .flatMap: stamped =>
-        backend
-          .append(stamped, condition)
+        seal(stamped)
+          .flatMap(backend.append(_, condition))
           .map(_.map: positions =>
             events.zip(stamped).zip(positions).map { case ((event, row), position) =>
               Event(row.id, row.eventType, event.data, row.tags, position, row.recorded, metadata)
@@ -434,10 +447,11 @@ object Store:
       signals: Signal => F[Unit]
   )(using F: Sync[F]): Resource[F, Store[F, X]] =
     for
-      backend <- backend(declared)
-      _ <- Resource.eval(acquire(backend, declared, signal => signals(signal).voidError))
+      keys <- backend.keys
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
-    yield new Store(model, backend, settings, Ids(random))
+      opened <- backend.open(declared, Encryption.reveal(keys))
+      _ <- Resource.eval(acquire(opened, declared, signal => signals(signal).voidError))
+    yield new Store(model, opened, keys, settings, random)
 
   /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */
   private def acquire[F[_]](backend: Backend[F], declared: List[Backend.ReadModel], signal: Signal => F[Unit])(using

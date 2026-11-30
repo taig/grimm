@@ -104,6 +104,7 @@ lazy val store = module(identifier = Some("store"), jvmOnly = true)
     libraryDependencies ++=
       "co.fs2" %% "fs2-core" % Version.Fs2 ::
         "io.circe" %% "circe-core" % Version.Circe ::
+        "io.circe" %% "circe-parser" % Version.Circe ::
         "io.taig" %% "otter-core-json-circe" % Version.Otter ::
         "org.typelevel" %% "cats-effect-std" % Version.CatsEffect ::
         "org.typelevel" %% "otel4s-core" % Version.Otel4s ::

@@ -3,6 +3,7 @@ package io.taig.grimm.store.memory
 import cats.data.NonEmptyList
 import cats.effect.Concurrent
 import cats.syntax.all.*
+import fs2.Chunk
 import fs2.Stream
 import io.circe.Json
 import io.taig.grimm.Lookup
@@ -24,9 +25,12 @@ import io.taig.grimm.store.StoredEvent
   * positions instead of comparing them fails here too. Every change to the database takes the lock, so a catch-up is
   * never lost to an append that read the database before it.
   */
-final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], database: MemoryDatabase[F])(using
-    F: Concurrent[F]
-) extends Backend[F]:
+final class MemoryBackend[F[_]] private (
+    readModels: List[Backend.ReadModel],
+    reveal: Backend.Reveal[F],
+    database: MemoryDatabase[F]
+)(using F: Concurrent[F])
+    extends Backend[F]:
   private val state = database.state
 
   override def head: F[Position] = state.get.map(_.head)
@@ -53,13 +57,16 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
               val appended =
                 events.zipWithIndex.map((event, index) => event.at(Position(current.head.value + index + 2)))
               val last = appended.last.position
-              // Every fold succeeds before anything is set, so a failing one leaves the store as it was
-              readModels
-                .filter(readModel => readModel.inline && appended.exists(readModel.handled))
-                .traverse: readModel =>
-                  val routed = current.rows(readModel.id, appended.toList.flatMap(readModel.routes))
-                  readModel.fold(routed, appended.toList).tupleLeft(readModel.id)
-                .liftTo[F]
+              val folding = readModels.filter(readModel => readModel.inline && appended.exists(readModel.handled))
+              // Only what an inline read model folds is revealed, so an append that folds nothing reads no key
+              (if folding.isEmpty then F.pure(Chunk.empty) else reveal(Chunk.from(appended.toList)))
+                .flatMap: revealed =>
+                  // Every fold succeeds before anything is set, so a failing one leaves the store as it was
+                  folding
+                    .traverse: readModel =>
+                      val routed = current.rows(readModel.id, revealed.toList.flatMap(readModel.routes))
+                      readModel.fold(routed, revealed.toList).tupleLeft(readModel.id)
+                    .liftTo[F]
                 .flatMap: folded =>
                   val stored = current.copy(
                     events = current.events ++ appended.toList,
@@ -119,12 +126,15 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
           .get(readModel.id)
           .liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered"))
           .flatMap: version =>
-            val events = current.events.filter(event => event.position > version.checkpoint && event.position <= upTo)
-            val routed = current.rows(readModel.id, events.toList.flatMap(readModel.routes))
-            readModel
-              .fold(routed, events)
-              .liftTo[F]
-              .flatMap(rows => state.set(current.version(readModel.id)(_.folded(rows, upTo))))
+            val events = current.events.filter: event =>
+              event.position > version.checkpoint && event.position <= upTo && readModel.handled(event)
+            // One batch: the events are revealed once, with the keys as they are now
+            reveal(Chunk.from(events)).flatMap: revealed =>
+              val routed = current.rows(readModel.id, revealed.toList.flatMap(readModel.routes))
+              readModel
+                .fold(routed, revealed.toList)
+                .liftTo[F]
+                .flatMap(rows => state.set(current.version(readModel.id)(_.folded(rows, upTo))))
 
   override def replace(readModel: Backend.ReadModel): F[Unit] =
     database.lock.lock.surround:
@@ -222,7 +232,7 @@ object MemoryBackend:
         case (None, None)              => 0
       if byValue != 0 then byValue else direction * Backend.keys.compare(left._2, right._2)
 
-  /** A backend over `database`, keeping the rows of `readModels`. */
-  def apply[F[_]](readModels: List[Backend.ReadModel], database: MemoryDatabase[F])(using
+  /** A backend over `database`, keeping the rows of `readModels`, which folds what `reveal` reveals. */
+  def apply[F[_]](readModels: List[Backend.ReadModel], reveal: Backend.Reveal[F], database: MemoryDatabase[F])(using
       Concurrent[F]
-  ): Backend[F] = new MemoryBackend(readModels, database)
+  ): Backend[F] = new MemoryBackend(readModels, reveal, database)

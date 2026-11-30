@@ -53,7 +53,8 @@ import scala.collection.immutable.SortedSet
 final private class PostgresBackend[F[_]](
     sessions: Resource[F, Session[F]],
     config: PostgresConfig,
-    readModels: List[Backend.ReadModel]
+    readModels: List[Backend.ReadModel],
+    reveal: Backend.Reveal[F]
 )(using F: Async[F])
     extends Backend[F]:
   import PostgresBackend.*
@@ -155,13 +156,16 @@ final private class PostgresBackend[F[_]](
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
 
   /** Folds `appended` into the rows of every inline read model that handles them, inside the append's transaction:
-    * reads the rows they route to, folds, and upserts the rows that changed. A failing fold raises its defect, which
-    * rolls the append back.
+    * reveals them, reads the rows they route to, folds, and upserts the rows that changed. A failing fold raises its
+    * defect, which rolls the append back. The reveal pass reads keys through the key store's own pool, so the lock this
+    * transaction holds never keeps it from them (ADR 0005), and an append that folds nothing reads no key.
     */
   private def fold(session: Session[F], appended: NonEmptyList[StoredEvent]): F[Unit] =
-    readModels
-      .filter(readModel => readModel.inline && appended.exists(readModel.handled))
-      .traverse_(readModel => fold(session, readModel, appended.toList, appended.last.position))
+    val folding = readModels.filter(readModel => readModel.inline && appended.exists(readModel.handled))
+    if folding.isEmpty then F.unit
+    else
+      reveal(Chunk.from(appended.toList)).flatMap: revealed =>
+        folding.traverse_(readModel => fold(session, readModel, revealed.toList, appended.last.position))
 
   /** Folds `events` into the rows of `readModel` they route to, upserts the rows that changed, and moves its checkpoint
     * to `upTo`.
@@ -216,8 +220,11 @@ final private class PostgresBackend[F[_]](
         .fold(Stream.empty)(item => read(Query.Items(NonEmptyList.one(item)), Position(checkpoint), upTo))
         .chunks
         .evalMap: batch =>
+          // Revealed batch by batch, each with the keys as they are when it is read
           batch.last.traverse_ : last =>
-            sessions.use(session => session.transaction.use(_ => fold(session, readModel, batch.toList, last.position)))
+            reveal(batch).flatMap: revealed =>
+              sessions.use: session =>
+                session.transaction.use(_ => fold(session, readModel, revealed.toList, last.position))
         .compile
         .drain
       _ <- sessions.use(advance(_, readModel, upTo))
@@ -449,7 +456,7 @@ object PostgresBackend:
     else types |+| sql" AND tags @> ${_text})".apply(Arr(item.tags.toList.map(_.show).sorted*))
 
   /** `name` as a quoted identifier. */
-  private def quote(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""
+  private[postgres] def quote(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""
 
   /** A declared name, such as a read model's or a tag type's, as a Postgres identifier. */
   private[postgres] def snake(name: String): String = Names.snake(name)
@@ -596,17 +603,22 @@ object PostgresBackend:
   private def keyed(keys: List[List[String]]): Json =
     Json.arr(keys.map(key => Json.fromFields(key.zipWithIndex.map((v, index) => s"k$index" -> Json.fromString(v))))*)
 
-  /** A backend on its own pool of `config.poolSize` connections, keeping the rows of `readModels`, once its schema is
-    * created and migrated. Refuses a database that lacks an extension the read models need, before it creates or
-    * migrates anything.
+  /** How a store opens the schema `config` names: over a [[PostgresKeyStore]] on a pool of its own, and as a backend.
     */
-  def apply[F[_]](config: PostgresConfig, readModels: List[Backend.ReadModel])(using
+  def factory[F[_]](config: PostgresConfig)(using Async[F]): Backend.Factory[F] =
+    Backend.Factory(PostgresKeyStore(config), PostgresBackend(config, _, _))
+
+  /** A backend on its own pool of `config.poolSize` connections, keeping the rows of `readModels`, which folds what
+    * `reveal` reveals, once its schema is created and migrated. Refuses a database that lacks an extension the read
+    * models need, before it creates or migrates anything.
+    */
+  def apply[F[_]](config: PostgresConfig, readModels: List[Backend.ReadModel], reveal: Backend.Reveal[F])(using
       Async[F]
   ): Resource[F, Backend[F]] =
-    pool(config)
+    pool(config, config.poolSize)
       .evalTap(_.use(missing(_, readModels)))
       .evalTap(_.use(migrate(_, config.schema)))
-      .map(new PostgresBackend(_, config, readModels))
+      .map(new PostgresBackend(_, config, readModels, reveal))
 
   /** Raises [[Defect.MissingExtensions]] with a statement per extension `readModels` need that the database lacks. */
   private def missing[F[_]](session: Session[F], readModels: List[Backend.ReadModel])(using F: Async[F]): F[Unit] =
@@ -618,8 +630,10 @@ object PostgresBackend:
           .fromList(needed.filterNot(installed.contains).map(name => s"CREATE EXTENSION IF NOT EXISTS $name;"))
           .traverse_(statements => F.raiseError(Defect.MissingExtensions(statements)))
 
-  /** A pool of up to `config.poolSize` sessions that plan every statement for its arguments. */
-  private[postgres] def pool[F[_]](config: PostgresConfig)(using Async[F]): Resource[F, Resource[F, Session[F]]] =
+  /** A pool of up to `size` sessions that plan every statement for its arguments. */
+  private[postgres] def pool[F[_]](config: PostgresConfig, size: Int)(using
+      Async[F]
+  ): Resource[F, Resource[F, Session[F]]] =
     given TracerProvider[F] = TracerProvider.noop[F]
     given MeterProvider[F] = MeterProvider.noop[F]
     given Console[F] = silent[F]
@@ -631,7 +645,7 @@ object PostgresBackend:
       .withUserAndPassword(config.user, config.password)
       .withDatabase(config.database)
       .withConnectionParameters(Session.DefaultConnectionParameters + ("plan_cache_mode" -> "force_custom_plan"))
-      .pooled(config.poolSize)
+      .pooled(size)
 
   /** A console that prints nothing, for skunk's debug output: Grimm never logs (ADR 0009). */
   private def silent[F[_]](using F: Async[F]): Console[F] = new Console[F]:

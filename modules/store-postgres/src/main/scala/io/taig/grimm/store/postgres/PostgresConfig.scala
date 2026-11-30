@@ -9,6 +9,9 @@ import scala.concurrent.duration.*
   *   the one store this schema holds, created if it doesn't exist
   * @param poolSize
   *   the most connections the store holds open at once
+  * @param keyPoolSize
+  *   the most connections the key store holds open at once, besides the store's, so an append holding the store-wide
+  *   lock can always fetch its keys
   * @param lockTimeout
   *   how long an append waits for the store-wide lock before it fails as a [[io.taig.grimm.store.Defect.LockTimeout]]
   * @param batchSize
@@ -22,6 +25,7 @@ final case class PostgresConfig(
     password: String,
     schema: String,
     poolSize: Int = PostgresConfig.Defaults.poolSize,
+    keyPoolSize: Int = PostgresConfig.Defaults.keyPoolSize,
     lockTimeout: FiniteDuration = PostgresConfig.Defaults.lockTimeout,
     batchSize: Int = PostgresConfig.Defaults.batchSize
 )
@@ -29,5 +33,6 @@ final case class PostgresConfig(
 object PostgresConfig:
   object Defaults:
     val poolSize: Int = 10
+    val keyPoolSize: Int = 2
     val lockTimeout: FiniteDuration = 5.seconds
     val batchSize: Int = 1000

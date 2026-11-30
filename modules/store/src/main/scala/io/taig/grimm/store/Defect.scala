@@ -4,6 +4,7 @@ import cats.data.NonEmptyList
 import io.taig.grimm.EventModel
 import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
+import io.taig.grimm.Tag
 
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
@@ -128,6 +129,29 @@ object Defect:
       extends Defect(
         statements.toList.mkString("The database lacks extensions the read models need. Create them with: ", " ", "")
       )
+
+  /** A key was asked for the data subject `subject`, whose key was destroyed: a personal value of an erased subject
+    * can't be written readable again (ADR 0014).
+    */
+  final case class Erased(subject: Tag) extends Defect(s"The data subject ${subject.show} is erased")
+
+  /** The key store holds neither a key nor a tombstone for the data subject `subject`, whose personal values are stored
+    * encrypted. A misconfigured key store, never read as shredded.
+    */
+  final case class MissingKey(subject: Tag)
+      extends Defect(s"The key store holds neither a key nor a tombstone of the data subject ${subject.show}")
+
+  /** An event of the type `eventType` holds a personal value of the data subject `subject`, which isn't among its
+    * tags, so erasing the subject wouldn't find the event. Nothing was appended.
+    */
+  final case class ForeignSubject(eventType: String, subject: Tag)
+      extends Defect(s"An event of $eventType holds a personal value of ${subject.show}, which it isn't tagged with")
+
+  /** The event at `position` holds a personal value that doesn't decrypt: `what`. Its ciphertext was changed, moved to
+    * another event or subject, or written by something other than Grimm.
+    */
+  final case class Undecipherable(position: Position, what: String)
+      extends Defect(s"The event at position ${position.value} holds a personal value that doesn't decrypt: $what")
 
   /** A supplied value couldn't be minted, because its schema doesn't read what the runtime mints. */
   final case class Unsuppliable(name: String, reason: String)

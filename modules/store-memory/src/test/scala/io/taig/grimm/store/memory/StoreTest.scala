@@ -71,10 +71,16 @@ object StoreTest extends ZIOSpecDefault:
   /** A backend that runs what `interleave` holds, once, right before the next append: another writer's append that
     * lands between a command's read and its own append.
     */
-  def interleaved(interleave: Ref[Task[Unit]]): Backend.Factory[Task] = readModels =>
-    Resource
-      .eval(MemoryDatabase.empty[Task])
-      .map(database => BeforeAppend(MemoryBackend(readModels, database), interleave.getAndSet(ZIO.unit).flatten))
+  def interleaved(interleave: Ref[Task[Unit]]): Backend.Factory[Task] =
+    Backend.Factory(
+      Resource.eval(MemoryKeyStore.empty[Task]),
+      (readModels, reveal) =>
+        Resource
+          .eval(MemoryDatabase.empty[Task])
+          .map(database =>
+            BeforeAppend(MemoryBackend(readModels, reveal, database), interleave.getAndSet(ZIO.unit).flatten)
+          )
+    )
 
   def seeded(store: Store[Task, library.type], capacity: Int): Task[Unit] =
     store.seed(author)(shelfBuilt(ShelfBuilt(front, capacity)))
@@ -176,10 +182,10 @@ object StoreTest extends ZIOSpecDefault:
         recorded = Instant.EPOCH
       )
       for
-        backend <- MemoryDatabase.empty[Task].map(MemoryBackend(Nil, _))
-        _ <- backend.append(NonEmptyList.of(stored), condition = None)
+        database <- MemoryDatabase.empty[Task]
+        _ <- database.factory.backend.use(_.append(NonEmptyList.of(stored), condition = None))
         _ <- ZIO.succeed(seen.clear())
-        result <- Store[Task](library, _ => Resource.pure(backend))
+        result <- Store[Task](library, database.factory)
           .use(_.execute(inspect)(borrowing(alice, "1"), author))
       yield seen.toList match
         case List(event: Event[?, ?], metadata) =>

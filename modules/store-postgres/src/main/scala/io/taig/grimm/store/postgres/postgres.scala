@@ -8,7 +8,8 @@ import io.taig.grimm.store.Store
 
 extension (store: Store.type)
   /** The store of `model` in the Postgres schema `config` names, which it creates and migrates on acquire, reporting
-    * what acquiring it does to `signals`. It opens its own pool, and releasing the store closes it.
+    * what acquiring it does to `signals`. It opens its own pools, the store's and the key store's, and releasing the
+    * store closes them.
     */
   def postgres[F[_]](using
       Async[F]
@@ -17,4 +18,4 @@ extension (store: Store.type)
       config: PostgresConfig,
       settings: Store.Settings = Store.Settings.default,
       signals: Signal => F[Unit] = Signal.ignore[F]
-  ): Resource[F, Store[F, X]] = Store(model, PostgresBackend[F](config, _), settings, signals)
+  ): Resource[F, Store[F, X]] = Store(model, PostgresBackend.factory[F](config), settings, signals)

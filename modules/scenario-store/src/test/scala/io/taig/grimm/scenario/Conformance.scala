@@ -67,12 +67,13 @@ object Conformance:
 
   def apply(database: Database): Spec[Any, Throwable] =
     suite("Conformance")(
-      interleavings(Resource.eval(database).flatMap(_(Nil))),
+      interleavings(Resource.eval(database).flatMap(_.backend)),
       scenarios(database),
       constraints(database),
       readModels(database),
       lookups(database),
-      versions(database)
+      versions(database),
+      Encrypted(database)
     )
 
   /** A store of `model` over a fresh database from `database`. */
@@ -630,7 +631,7 @@ object Conformance:
 
     /** The versions of the read model `name` stored in the database `factory` opens, and whether each is current. */
     def stored(factory: Backend.Factory[Task], name: String): Task[List[(ReadModel.Id, Boolean)]] =
-      factory(Nil).use(_.versions).map(_.filter(_.id.name == name).map(version => version.id -> version.current))
+      factory.backend.use(_.versions).map(_.filter(_.id.name == name).map(version => version.id -> version.current))
 
     def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
 
