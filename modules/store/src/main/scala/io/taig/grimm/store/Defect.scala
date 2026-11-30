@@ -141,8 +141,8 @@ object Defect:
   final case class MissingKey(subject: Tag)
       extends Defect(s"The key store holds neither a key nor a tombstone of the data subject ${subject.show}")
 
-  /** An event of the type `eventType` holds a personal value of the data subject `subject`, which isn't among its
-    * tags, so erasing the subject wouldn't find the event. Nothing was appended.
+  /** An event of the type `eventType` holds a personal value of the data subject `subject`, which isn't among its tags,
+    * so erasing the subject wouldn't find the event. Nothing was appended.
     */
   final case class ForeignSubject(eventType: String, subject: Tag)
       extends Defect(s"An event of $eventType holds a personal value of ${subject.show}, which it isn't tagged with")

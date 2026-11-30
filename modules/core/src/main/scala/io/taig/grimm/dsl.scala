@@ -17,8 +17,8 @@ inline def tagType[N <: String & Singleton, V](name: N, schema: Json.Primitive.T
   colonless[N]
   TagType(name, schema, description = None)
 
-/** A data subject: a valued tag type whose values each have a key of their own, which [[personal]] values of theirs
-  * are encrypted under. Its name has no colon.
+/** A data subject: a valued tag type whose values each have a key of their own, which [[personal]] values of theirs are
+  * encrypted under. Its name has no colon.
   */
 inline def subject[N <: String & Singleton, V](name: N, schema: Json.Primitive.Text[V]): Subject[N, V] =
   colonless[N]

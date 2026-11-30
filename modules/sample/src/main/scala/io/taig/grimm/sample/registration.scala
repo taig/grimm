@@ -33,9 +33,26 @@ given Metadata[Author] = metadata(field("user", UserId.schema).nullable.toRecord
 
 val Conference = tagType("Conference", ConferenceId.schema)
 val Session = tagType("Session", SessionId.schema)
-val User = tagType("User", UserId.schema)
 
-final case class SessionScheduled(session: SessionId, conference: ConferenceId, slot: TimeSlot, capacity: Int)
+/** A user, who signs in: a data subject. */
+val User = subject("User", UserId.schema)
+
+/** A speaker, who has no account: a data subject too. */
+val Speaker = subject("Speaker", SpeakerId.schema)
+
+/** What a speaker tells the conference about themself, all of it personal. */
+final case class SpeakerDetails(name: String, bio: String)
+
+/** Who speaks at a session: the speaker, and their details, nested in the session. */
+final case class SessionSpeaker(speaker: SpeakerId, details: Personal[SpeakerId, SpeakerDetails])
+
+final case class SessionScheduled(
+    session: SessionId,
+    conference: ConferenceId,
+    slot: TimeSlot,
+    capacity: Int,
+    speaker: Option[SessionSpeaker] = None
+)
 
 /** A session as version 1 scheduled it: a slot of a start and its length in minutes. */
 final case class SessionScheduledV1(
@@ -64,13 +81,19 @@ val sessionScheduledV1: Json.Reader[SessionScheduledV1] =
     field("minutes", int) :*
     field("capacity", int)).to[SessionScheduledV1]
 
+val speakerDetails: Json.Record[SpeakerDetails] = (field("name", string) :* field("bio", string)).to[SpeakerDetails]
+
+val sessionSpeaker: Json.Record[SessionSpeaker] =
+  (field("speaker", SpeakerId.schema) :* field("details", personal(Speaker, speakerDetails))).to[SessionSpeaker]
+
 val sessionScheduled = event("SessionScheduled", version = 2)(
   (field("session", SessionId.schema) :*
     field("conference", ConferenceId.schema) :*
     field("slot", timeSlot) :*
-    field("capacity", int)).to[SessionScheduled]
-).tags(e => (Session.of(e.session), Conference.of(e.conference)))
-  // Old events stay as they were written; they are only read differently
+    field("capacity", int) :*
+    field("speaker", sessionSpeaker).nullable).to[SessionScheduled]
+).tags(e => (Session.of(e.session), Conference.of(e.conference), Speaker.optional(e.speaker.present.speaker)))
+  // Old events stay as they were written; they are only read differently. Version 1 knew no speakers
   .upcastFrom(1, sessionScheduledV1): v1 =>
     SessionScheduled(v1.session, v1.conference, TimeSlot(v1.start, v1.start.plusSeconds(v1.minutes * 60L)), v1.capacity)
 
@@ -81,6 +104,41 @@ val registered = event("Registered")(
     field("conference", ConferenceId.schema) :*
     field("slot", timeSlot)).to[Registered]
 ).tags(e => (User.of(e.user), Session.of(e.session), Conference.of(e.conference)))
+
+/** A speaker as the chair invites them to a session: who, and the details they gave. */
+final case class InvitedSpeaker(speaker: SpeakerId, name: String, bio: String)
+
+final case class ScheduleSession(
+    conference: ConferenceId,
+    slot: TimeSlot,
+    capacity: Int,
+    speaker: Option[InvitedSpeaker]
+)
+
+val invitedSpeaker: Json.Record[InvitedSpeaker] =
+  (field("speaker", SpeakerId.schema) :* field("name", string) :* field("bio", string)).to[InvitedSpeaker]
+
+/** The chair schedules a session of their conference, with its speaker, if it has one, whose details are personal.
+  * Replies with the new session's id.
+  */
+val scheduleSession = command(
+  "ScheduleSession",
+  input = (field("conference", ConferenceId.schema) :*
+    field("slot", timeSlot) :*
+    field("capacity", int) :*
+    field("speaker", invitedSpeaker).nullable).to[ScheduleSession],
+  reply = SessionId.schema
+)
+  .reads(Organizing)(i => (conference = i.conference))
+  .emits(sessionScheduled)
+  .rejects(ConferenceNotFound, NotChair)
+  .supplies((session = fresh(SessionId.schema)))
+  .decide: (input, state, supplied, author) =>
+    chairing(state, author).map: _ =>
+      val speaker = input.speaker.map: invited =>
+        SessionSpeaker(invited.speaker, Personal.Revealed(invited.speaker, SpeakerDetails(invited.name, invited.bio)))
+      val scheduled = SessionScheduled(supplied.session, input.conference, input.slot, input.capacity, speaker)
+      Accept(List(sessionScheduled(scheduled)), supplied.session)
 
 /** A session's seats: where and when it takes place, how many seats it has and how many are taken. */
 final case class SeatsState(conference: Option[ConferenceId], slot: Option[TimeSlot], capacity: Int, taken: Int)

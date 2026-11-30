@@ -94,10 +94,11 @@ lazy val core = module(identifier = Some("core"))
   // Every event carries the instant it was recorded, and `now` is supplied as one, so `java.time` has to link on JS
   .jsSettings(libraryDependencies += "io.github.cquiroz" %% "scala-java-time" % Version.ScalaJavaTime)
 
-/** The ports a backend implements and the typed store that runs on them
+/** The ports a backend and a key store implement, and the typed store that runs on them
   *
-  * circe's `Json` is what crosses a backend, encoded through the declarations' otter schemas. Executing a command mints
-  * random identifiers, which needs `cats-effect-std` beyond the kernel.
+  * circe's `Json` is what crosses a backend, encoded through the declarations' otter schemas, and a personal value is
+  * parsed again once it is decrypted. Executing a command mints random identifiers and nonces, which needs
+  * `cats-effect-std` beyond the kernel. Personal values are encrypted with the JDK's AES-GCM.
   */
 lazy val store = module(identifier = Some("store"), jvmOnly = true)
   .settings(

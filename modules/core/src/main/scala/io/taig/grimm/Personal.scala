@@ -51,7 +51,10 @@ object Personal:
   /** The schema of a value of `subject` written through `schema`. The subject is written as its tag, which reads back
     * without a key, and the value only if it is revealed.
     */
-  private[grimm] def schema[N <: String, Id, A](subject: Subject[N, Id], schema: Json[A]): Json.Record.Of[Json.Node, Personal[Id, A]] =
+  private[grimm] def schema[N <: String, Id, A](
+      subject: Subject[N, Id],
+      schema: Json[A]
+  ): Json.Record.Of[Json.Node, Personal[Id, A]] =
     val tag: Json.Primitive.Text[Id] = codec(
       s"${subject.name}Subject",
       shown =>
@@ -66,7 +69,10 @@ object Personal:
         case (subject, Some(value)) => Revealed(subject, value)
         case (subject, None)        => Shredded(subject)
       override def from(personal: Personal[Id, A]): (Id, Option[A]) = (personal.subject, personal.revealed)
-    field(Field, field("subject", tag) :* field("value", schema).optional(io.taig.otter.Field.Presence.Omitted)).toRecord
+    field(
+      Field,
+      field("subject", tag) :* field("value", schema).optional(io.taig.otter.Field.Presence.Omitted)
+    ).toRecord
       .to[Personal[Id, A]]
       .attr(JsonSchemaKeys.keywords, CirceJson.obj(Keyword -> CirceJson.fromString(subject.name)))
 

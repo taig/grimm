@@ -34,6 +34,13 @@ object UserId:
   def apply(value: UUID): UserId = value
   val schema: Json.Primitive.Text[UserId] = uuid
 
+/** A speaker, who has no account: a data subject of their own. */
+opaque type SpeakerId = UUID
+
+object SpeakerId:
+  def apply(value: UUID): SpeakerId = value
+  val schema: Json.Primitive.Text[SpeakerId] = uuid
+
 opaque type RegistrationId = UUID
 
 object RegistrationId:

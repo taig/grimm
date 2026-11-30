@@ -18,9 +18,9 @@ import skunk.implicits.*
 
 import java.util.Base64
 
-/** The key store that keeps each subject's key in `grimm_key` of the store's schema, a tombstone being a subject without
-  * a key, destroyed at some time. It runs on a small pool of its own, and only plain statements, none of which ever
-  * waits on the store-wide advisory lock: an append that holds the lock, on a connection of the store's pool, can
+/** The key store that keeps each subject's key in `grimm_key` of the store's schema, a tombstone being a subject
+  * without a key, destroyed at some time. It runs on a small pool of its own, and only plain statements, none of which
+  * ever waits on the store-wide advisory lock: an append that holds the lock, on a connection of the store's pool, can
   * always fetch its keys, even with every other connection queued behind it (ADR 0005).
   *
   * Keys are drawn by Grimm and inserted, never computed by the database, which would need an extension.
@@ -37,38 +37,42 @@ final private class PostgresKeyStore[F[_]] private (
     * the key of a create-or-get that raced the first and won.
     */
   override def createOrGet(subjects: Set[Tag]): F[Map[Tag, Key]] =
-    NonEmptyList.fromList(subjects.toList).fold(F.pure(Map.empty[Tag, Key])): subjects =>
-      for
-        fresh <- subjects.traverse(subject => Key.generate(random).tupleLeft(subject))
-        rows = Json.fromValues(fresh.toList.map: (subject, key) =>
-          Json.obj(
-            "subject" -> Json.fromString(subject.show),
-            "key" -> Json.fromString(Base64.getEncoder.encodeToString(key.toArray))
-          ))
-        found <- sessions.use: session =>
-          session.execute(
-            sql"""INSERT INTO #$table (subject, key)
+    NonEmptyList
+      .fromList(subjects.toList)
+      .fold(F.pure(Map.empty[Tag, Key])): subjects =>
+        for
+          fresh <- subjects.traverse(subject => Key.generate(random).tupleLeft(subject))
+          rows = Json.fromValues(fresh.toList.map: (subject, key) =>
+            Json.obj(
+              "subject" -> Json.fromString(subject.show),
+              "key" -> Json.fromString(Base64.getEncoder.encodeToString(key.toArray))
+            ))
+          found <- sessions.use: session =>
+            session.execute(
+              sql"""INSERT INTO #$table (subject, key)
                   SELECT k.subject, decode(k.key, 'base64') FROM jsonb_to_recordset($jsonb) AS k(subject text, key text)
                   ON CONFLICT (subject) DO NOTHING""".command
-          )(rows) *> select(session, subjects)
-        keys <- found.toList.traverse:
-          case (subject, Some(key)) => F.pure(subject -> key)
-          case (subject, None)      => F.raiseError(Defect.Erased(subject))
-      yield keys.toMap
+            )(rows) *> select(session, subjects)
+          keys <- found.toList.traverse:
+            case (subject, Some(key)) => F.pure(subject -> key)
+            case (subject, None)      => F.raiseError(Defect.Erased(subject))
+        yield keys.toMap
 
   override def get(subjects: Set[Tag]): F[Map[Tag, KeyStore.Entry]] =
-    NonEmptyList.fromList(subjects.toList).fold(F.pure(Map.empty[Tag, KeyStore.Entry])): subjects =>
-      sessions
-        .use(select(_, subjects))
-        .flatMap: found =>
-          subjects.toList
-            .traverse: subject =>
-              found
-                .get(subject)
-                .map(_.fold(KeyStore.Entry.Tombstone)(KeyStore.Entry.Present(_)))
-                .liftTo[F](Defect.MissingKey(subject))
-                .tupleLeft(subject)
-            .map(_.toMap)
+    NonEmptyList
+      .fromList(subjects.toList)
+      .fold(F.pure(Map.empty[Tag, KeyStore.Entry])): subjects =>
+        sessions
+          .use(select(_, subjects))
+          .flatMap: found =>
+            subjects.toList
+              .traverse: subject =>
+                found
+                  .get(subject)
+                  .map(_.fold(KeyStore.Entry.Tombstone)(KeyStore.Entry.Present(_)))
+                  .liftTo[F](Defect.MissingKey(subject))
+                  .tupleLeft(subject)
+              .map(_.toMap)
 
   override def destroy(subject: Tag): F[Unit] =
     sessions

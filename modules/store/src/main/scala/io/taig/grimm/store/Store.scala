@@ -404,11 +404,11 @@ object Store:
     /** Three retries, so a command makes up to four attempts. */
     val default: Settings = Settings(retries = 3)
 
-  /** The store of `model` over the backend `backend` builds for the model's read models, ready to serve. Refuses an
-    * event model that [[EventModel#validate]] finds violations in, a read model with two parts that would write one
-    * column in two ways, as a [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as
-    * a [[Defect.Unorderable]], or one whose columns can't be named apart, as a [[Defect.Unnameable]], all before it
-    * acquires the backend. Then:
+  /** The store of `model` over the key store and the backend `backend` builds, the backend opened for the model's read
+    * models with the reveal pass over those keys, ready to serve. Refuses an event model that [[EventModel#validate]]
+    * finds violations in, a read model with two parts that would write one column in two ways, as a
+    * [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as a [[Defect.Unorderable]],
+    * or one whose columns can't be named apart, as a [[Defect.Unnameable]], all before it acquires the backend. Then:
     *
     *   1. refuses to start if a declared read model's stored version has another fingerprint, as a
     *      [[Defect.Unversioned]]

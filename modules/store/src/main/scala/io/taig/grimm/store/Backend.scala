@@ -34,8 +34,8 @@ trait Backend[F[_]]:
     *
     * Under the same lock and in the same commit, it folds the appended events, revealed by the reveal pass, into every
     * inline read model that handles one of them, by [[Backend.ReadModel.fold]], and moves its checkpoint to the last of
-    * them. A fold that fails is a
-    * [[Defect.Unfoldable]] raised in `F`, and nothing is appended. Every inline read model was [[register]]ed before.
+    * them. A fold that fails is a [[Defect.Unfoldable]] raised in `F`, and nothing is appended. Every inline read model
+    * was [[register]]ed before.
     */
   def append(
       events: NonEmptyList[NewEvent],
@@ -93,9 +93,9 @@ trait Backend[F[_]]:
   def register(readModel: Backend.ReadModel): F[Unit]
 
   /** Folds every event `readModel` handles after its version's checkpoint, up to `upTo`, into its rows, each batch
-    * revealed by the reveal pass first, and moves the
-    * checkpoint to `upTo`, even if nothing matched. Its version is [[register]]ed. The checkpoint never moves back, and
-    * the fold-once rule holds, so a catch-up racing another one, or an append, folds no event twice.
+    * revealed by the reveal pass first, and moves the checkpoint to `upTo`, even if nothing matched. Its version is
+    * [[register]]ed. The checkpoint never moves back, and the fold-once rule holds, so a catch-up racing another one,
+    * or an append, folds no event twice.
     */
   def catchUp(readModel: Backend.ReadModel, upTo: Position): F[Unit]
 
@@ -127,7 +127,8 @@ object Backend:
       val open: (List[ReadModel], Reveal[F]) => Resource[F, Backend[F]]
   ):
     /** This factory, its backends changed by `f`. */
-    def map(f: Backend[F] => Backend[F]): Factory[F] = Factory(keys, (readModels, reveal) => open(readModels, reveal).map(f))
+    def map(f: Backend[F] => Backend[F]): Factory[F] =
+      Factory(keys, (readModels, reveal) => open(readModels, reveal).map(f))
 
     /** The backend alone, keeping no read models, over this factory's keys. */
     def backend(using cats.effect.Sync[F]): Resource[F, Backend[F]] =

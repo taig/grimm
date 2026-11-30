@@ -47,7 +47,7 @@ object RaceTest extends ZIOSpecDefault:
       other <- Ref.make(Option.empty[UserId])
       factory <- interleaved(interleave)
       result <- Store[Task](conferenceModel, factory, settings).use: store =>
-        val signingIn = store.execute(signIn)(SignIn(UserScenarios.adaAtGoogle), UserScenarios.nobody)
+        val signingIn = store.execute(signIn)(UserScenarios.adaSignsIn, UserScenarios.nobody)
         for
           _ <- interleave.set(signingIn.flatMap(result => other.set(result.toOption.map(_.reply))))
           result <- signingIn

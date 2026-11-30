@@ -39,8 +39,7 @@ object KeyStores:
           created.values.forall(_.bytes.length == 32),
           bytes(again(ada)) == bytes(created(ada)),
           bytes(created(ada)) != bytes(created(grace))
-        )
-      ,
+        ),
       on("a batch gets the key of each subject"): keys =>
         for
           created <- keys.createOrGet(Set(ada, grace, linus))
@@ -50,8 +49,7 @@ object KeyStores:
           got.toList.forall:
             case (subject, KeyStore.Entry.Present(key)) => bytes(key) == bytes(created(subject))
             case (_, KeyStore.Entry.Tombstone)          => false
-        )
-      ,
+        ),
       on("destroying a key leaves a tombstone, and the others' keys"): keys =>
         for
           created <- keys.createOrGet(Set(ada, grace))
@@ -62,15 +60,13 @@ object KeyStores:
           got(grace) match
             case KeyStore.Entry.Present(key) => bytes(key) == bytes(created(grace))
             case KeyStore.Entry.Tombstone    => false
-        )
-      ,
+        ),
       on("destroying a subject without a key leaves a tombstone, and destroying it again changes nothing"): keys =>
         for
           _ <- keys.destroy(ada)
           _ <- keys.destroy(ada)
           got <- keys.get(Set(ada))
-        yield assertTrue(got == Map(ada -> KeyStore.Entry.Tombstone))
-      ,
+        yield assertTrue(got == Map(ada -> KeyStore.Entry.Tombstone)),
       on("create-or-get refuses a tombstoned subject, so no key is created for it again"): keys =>
         for
           _ <- keys.createOrGet(Set(ada))
@@ -83,8 +79,7 @@ object KeyStores:
           refused.causeOption.flatMap(_.failureOption) == Some(Defect.Erased(ada)),
           never.causeOption.flatMap(_.failureOption) == Some(Defect.Erased(grace)),
           got == Map(ada -> KeyStore.Entry.Tombstone, grace -> KeyStore.Entry.Tombstone)
-        )
-      ,
+        ),
       on("a subject with neither a key nor a tombstone is an error, never shredded"): keys =>
         for
           _ <- keys.createOrGet(Set(ada))
@@ -93,8 +88,7 @@ object KeyStores:
         yield assertTrue(
           missing.causeOption.flatMap(_.failureOption) == Some(Defect.MissingKey(grace)),
           empty.isEmpty
-        )
-      ,
+        ),
       on("two first create-or-gets of one subject at once agree on its key"): keys =>
         ZIO
           .collectAllPar(List.fill(8)(keys.createOrGet(Set(ada))))

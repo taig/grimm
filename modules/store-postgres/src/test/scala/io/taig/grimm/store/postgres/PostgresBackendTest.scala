@@ -309,18 +309,30 @@ object PostgresBackendTest extends ZIOSpecDefault:
       for
         config <- TestPostgres.fresh
         heads <- ZIO.foreachPar(List.range(0, 8)): n =>
-          PostgresBackend.factory[Task](config).backend.use: backend =>
-            backend.append(NonEmptyList.of(event(n.toLong, "A")), condition = None) *> backend.head
-        events <- PostgresBackend.factory[Task](config).backend.use: backend =>
-          backend.head.flatMap(backend.read(Query.All, Position.start, _).compile.toList)
+          PostgresBackend
+            .factory[Task](config)
+            .backend
+            .use: backend =>
+              backend.append(NonEmptyList.of(event(n.toLong, "A")), condition = None) *> backend.head
+        events <- PostgresBackend
+          .factory[Task](config)
+          .backend
+          .use: backend =>
+            backend.head.flatMap(backend.read(Query.All, Position.start, _).compile.toList)
       yield assertTrue(heads.size == 8, events.map(_.id.getLeastSignificantBits).sorted == List.range(0L, 8L))
     ,
     test("a store started again on its schema keeps its events"):
       for
         config <- TestPostgres.fresh
-        _ <- PostgresBackend.factory[Task](config).backend.use(_.append(NonEmptyList.of(event(1, "A")), condition = None))
-        events <- PostgresBackend.factory[Task](config).backend.use: backend =>
-          backend.head.flatMap(backend.read(Query.All, Position.start, _).compile.toList)
+        _ <- PostgresBackend
+          .factory[Task](config)
+          .backend
+          .use(_.append(NonEmptyList.of(event(1, "A")), condition = None))
+        events <- PostgresBackend
+          .factory[Task](config)
+          .backend
+          .use: backend =>
+            backend.head.flatMap(backend.read(Query.All, Position.start, _).compile.toList)
       yield assertTrue(events.map(_.id.getLeastSignificantBits) == List(1L))
     ,
     test("a store refuses a schema that a newer release migrated, and leaves its version as it is"):

@@ -39,8 +39,8 @@ import zio.test.test
 import java.time.Instant
 import java.util.UUID
 
-/** Personal values as every store keeps them: encrypted at rest, revealed on every batch before it is folded or
-  * decided on, and shredded once their subject's key is destroyed (ADR 0014).
+/** Personal values as every store keeps them: encrypted at rest, revealed on every batch before it is folded or decided
+  * on, and shredded once their subject's key is destroyed (ADR 0014).
   */
 object Encrypted:
   import Members.*
@@ -73,8 +73,7 @@ object Encrypted:
           name.flatMap(_.asObject).map(_.keys.toSet) == List(Set("format", "subject", "nonce", "ciphertext")),
           name.flatMap(_.hcursor.downField("subject").focus) == List(Json.fromString("Member:ada")),
           name.flatMap(_.hcursor.downField("format").focus) == List(Json.fromInt(1))
-        )
-      ,
+        ),
       on("a decision reads personal values revealed, and shredded once their subject's key is destroyed"): factory =>
         store(factory).use: store =>
           for
@@ -87,8 +86,7 @@ object Encrypted:
             before.map(_.reply) == Right(Some(Revealed(ada, "Ada Lovelace"))),
             after.map(_.reply) == Right(Some(Shredded(ada))),
             other.map(_.reply) == Right(Some(Revealed(grace, "Grace Hopper")))
-          )
-      ,
+          ),
       on("an inline read model folds revealed values, fetching the keys of an append's batch at once"): factory =>
         for
           gets <- Ref.make(List.empty[Set[Tag]])
@@ -100,19 +98,19 @@ object Encrypted:
         yield assertTrue(
           names == List(Some(Revealed(ada, "Ada")), Some(Revealed(grace, "Grace")), Some(Revealed(linus, "Linus"))),
           fetched == List(Set(ada, grace, linus).map(member => Tag("Member", member.value)))
-        )
-      ,
+        ),
       on("a read model built after a key is destroyed folds the subject's values shredded"): factory =>
         for
           _ <- store(factory).use(_.seed(author)(introduce(ada, "Ada"), introduce(grace, "Grace")))
           _ <- destroy(factory, ada)
           names <- Store[Task](rebuilt, factory).use(store => ZIO.foreach(List(ada, grace))(store.get(Renamed, _)))
-        yield assertTrue(names == List(Some(Shredded(ada)), Some(Revealed(grace, "Grace"))))
-      ,
+        yield assertTrue(names == List(Some(Shredded(ada)), Some(Revealed(grace, "Grace")))),
       on("an upcaster sees a personal value revealed, or shredded once the key is destroyed"): factory =>
         val v1 = Json.obj(
           "member" -> Json.fromString("ada"),
-          "name" -> Json.obj("$personal" -> Json.obj("subject" -> Json.fromString("Member:ada"), "value" -> Json.fromString("Lovelace")))
+          "name" -> Json.obj(
+            "$personal" -> Json.obj("subject" -> Json.fromString("Member:ada"), "value" -> Json.fromString("Lovelace"))
+          )
         )
         val old = Store.Stored("Renamed", 1, v1, Json.obj("member" -> Json.Null), UUID(0, 1), Instant.EPOCH)
         store(factory).use: store =>
@@ -133,7 +131,9 @@ object Encrypted:
           refused <- store(factory).use(_.seed(author)(foreign)).exit
           events <- stored(factory)
         yield assertTrue(
-          refused.causeOption.flatMap(_.failureOption) == Some(Defect.ForeignSubject("Introduced", Tag("Member", "grace"))),
+          refused.causeOption.flatMap(_.failureOption) == Some(
+            Defect.ForeignSubject("Introduced", Tag("Member", "grace"))
+          ),
           events.isEmpty
         )
       ,
@@ -147,8 +147,7 @@ object Encrypted:
           yield assertTrue(
             refused.causeOption.flatMap(_.failureOption) == Some(Defect.Erased(Tag("Member", "ada"))),
             read.map(_.reply) == Right(Some(Shredded(ada)))
-          )
-      ,
+          ),
       on("a personal value of a subject with neither key nor tombstone is an error, never shredded"): factory =>
         val envelope = Json.obj(
           "$personal" -> Json.obj(
@@ -189,7 +188,7 @@ object Members:
   import Fixture.{Author, Introduced, MemberId, Profile, given}
   import io.taig.otter.component.JsonComponent.*
 
-  export Fixture.{Member, introduced}
+  export Fixture.{introduced, Member}
 
   val author: Author = Author(member = None)
   val ada: MemberId = MemberId("ada")
@@ -205,8 +204,8 @@ object Members:
   val renamed = event("Renamed", version = 2)(
     (field("member", Fixture.memberId) :* field("name", personal(Member, string))).to[Rename]
   ).tags(e => Member.of(e.member))
-    .upcastFrom(1, (field("member", Fixture.memberId) :* field("name", personal(Member, string))).to[Rename]):
-      v1 => v1.copy(name = v1.name.map(surname => s"Ms. $surname"))
+    .upcastFrom(1, (field("member", Fixture.memberId) :* field("name", personal(Member, string))).to[Rename]): v1 =>
+      v1.copy(name = v1.name.map(surname => s"Ms. $surname"))
 
   val events = Events(introduced, renamed)
 

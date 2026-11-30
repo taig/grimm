@@ -42,9 +42,9 @@ private[grimm] object Encryption:
   private val NonceSize: Int = 12
   private val TagBits: Int = 128
 
-  /** `events` with every personal value encrypted under its subject's key, created for the subjects that have none
-    * yet. A personal value whose subject isn't among its event's tags is a [[Defect.ForeignSubject]], and one of an
-    * erased subject a [[Defect.Erased]], both raised in `F`. A shredded value is kept shredded, and needs no key.
+  /** `events` with every personal value encrypted under its subject's key, created for the subjects that have none yet.
+    * A personal value whose subject isn't among its event's tags is a [[Defect.ForeignSubject]], and one of an erased
+    * subject a [[Defect.Erased]], both raised in `F`. A shredded value is kept shredded, and needs no key.
     */
   def seal[F[_]](keys: KeyStore[F], random: SecureRandom[F])(events: NonEmptyList[NewEvent])(using
       F: Sync[F]
@@ -55,13 +55,15 @@ private[grimm] object Encryption:
       found <- if subjects.isEmpty then F.pure(Map.empty[Tag, Key]) else keys.createOrGet(subjects)
       encrypted <- events.traverse: event =>
         rewrite(event.data): node =>
-          plaintext(node).liftTo[F](malformed).flatMap:
-            case (subject, None)        => F.pure(envelope(subject, nonce = None, ciphertext = None))
-            case (subject, Some(value)) =>
-              for
-                nonce <- random.nextBytes(NonceSize)
-                ciphertext <- F.delay(encrypt(found(subject), nonce, associated(event.id, subject), value))
-              yield envelope(subject, Some(nonce), Some(ciphertext))
+          plaintext(node)
+            .liftTo[F](malformed)
+            .flatMap:
+              case (subject, None)        => F.pure(envelope(subject, nonce = None, ciphertext = None))
+              case (subject, Some(value)) =>
+                for
+                  nonce <- random.nextBytes(NonceSize)
+                  ciphertext <- F.delay(encrypt(found(subject), nonce, associated(event.id, subject), value))
+                yield envelope(subject, Some(nonce), Some(ciphertext))
         .map(data => event.copy(data = data))
     yield encrypted
 
@@ -113,7 +115,9 @@ private[grimm] object Encryption:
   private def owned[F[_]](event: NewEvent, node: JsonObject)(using F: Sync[F]): F[(Tag, Option[Json])] =
     plaintext(node)
       .liftTo[F](malformed)
-      .flatTap((subject, _) => F.raiseUnless(event.tags.contains(subject))(Defect.ForeignSubject(event.eventType, subject)))
+      .flatTap((subject, _) =>
+        F.raiseUnless(event.tags.contains(subject))(Defect.ForeignSubject(event.eventType, subject))
+      )
 
   /** `node` as a store keeps it, if it is an envelope of the format Grimm writes. */
   private def envelope(node: JsonObject): Option[Stored] =
@@ -122,7 +126,7 @@ private[grimm] object Encryption:
       _ <- node("format").flatMap(_.asNumber).flatMap(_.toInt).filter(_ == Format)
       subject <- node("subject").flatMap(_.asString).map(Tag.parse)
       encrypted <- (node("nonce").flatMap(_.asString), node("ciphertext").flatMap(_.asString)) match
-        case (None, None)                     => Some(None)
+        case (None, None)                    => Some(None)
         case (Some(nonce), Some(ciphertext)) =>
           Either.catchNonFatal((decoder.decode(nonce), decoder.decode(ciphertext))).toOption.map(Some(_))
         case _ => None

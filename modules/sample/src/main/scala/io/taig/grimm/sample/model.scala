@@ -31,6 +31,7 @@ val conferenceModel = EventModel("Conference")(
     renameConference,
     handOverChair,
     issueVoucher,
+    scheduleSession,
     registerForSession
   ),
   readModels = (MyAgenda, ConferenceDirectory, PublicSchedule)
