@@ -17,6 +17,20 @@ inline def tagType[N <: String & Singleton, V](name: N, schema: Json.Primitive.T
   colonless[N]
   TagType(name, schema, description = None)
 
+/** A data subject: a valued tag type whose values each have a key of their own, which [[personal]] values of theirs are
+  * encrypted under. Its name has no colon.
+  */
+inline def subject[N <: String & Singleton, V](name: N, schema: Json.Primitive.Text[V]): Subject[N, V] =
+  colonless[N]
+  Subject(name, schema, description = None)
+
+/** A personal value of `subject` written through `schema`, anywhere in an event's data: stored encrypted under the
+  * subject's key, and read back [[Personal.Revealed]], or [[Personal.Shredded]] once the key is destroyed. The event
+  * type carries `subject` as a tag, which [[EventModel#validate]] checks.
+  */
+def personal[N <: String, Id, A](subject: Subject[N, Id], schema: Json[A]): Json.Record.Of[Json.Node, Personal[Id, A]] =
+  Personal.schema(subject, schema)
+
 /** A bare tag type, whose one tag is carried by the events it concerns. Its name has no colon. */
 inline def tagType[N <: String & Singleton](name: N): BareTagType[N] =
   colonless[N]

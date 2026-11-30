@@ -6,10 +6,13 @@ import io.taig.grimm.scenario.Scenario
 object SampleScenarios:
   val commands: List[Scenario.Command] =
     RegistrationScenarios.commands ++ UserScenarios.commands ++ AdministratorScenarios.commands ++
-      ConferenceScenarios.commands ++ VoucherScenarios.commands ++ ScheduleScenarios.commands
+      ConferenceScenarios.commands ++ VoucherScenarios.commands ++ ScheduleScenarios.commands ++
+      SessionScenarios.commands
+
+  val decodes: List[Scenario.Decode] = RegistrationScenarios.decodes ++ SessionScenarios.decodes
 
   /** What the Pure runner can run: everything but the reads. */
-  val pure: List[Scenario.Command | Scenario.Decode] = commands ++ RegistrationScenarios.decodes
+  val pure: List[Scenario.Command | Scenario.Decode] = commands ++ decodes
 
   /** What only the Store runner can run. */
   val reads: List[Scenario.Read] = AgendaScenarios.reads ++ DirectoryScenarios.reads ++ ScheduleScenarios.reads

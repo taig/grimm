@@ -25,8 +25,10 @@ object Tag:
     case -1    => Tag(shown, None)
     case colon => Tag(shown.take(colon), Some(shown.drop(colon + 1)))
 
-/** A valued tag type: a permanent literal name `N`, and the text schema its values of type `V` are printed with. */
-final class TagType[N <: String, V] @publicInBinary private[grimm] (
+/** A valued tag type: a permanent literal name `N`, and the text schema its values of type `V` are printed with. A
+  * [[Subject]] is one whose values are data subjects.
+  */
+sealed class TagType[N <: String, V] @publicInBinary private[grimm] (
     val name: N,
     val schema: Json.Primitive.Text[V],
     val description: Option[String]
@@ -63,6 +65,16 @@ object TagType:
 
   /** A parameter of the tag type `tagType` that takes a set of values. */
   final class Each[N <: String, V] private[grimm] (val tagType: TagType[N, V])
+
+/** A valued tag type whose values are data subjects, each with a key of its own: a person whose personal values the
+  * domain records, wrapped in [[personal]] so they are stored encrypted under that key and erased with it.
+  */
+final class Subject[N <: String, V] @publicInBinary private[grimm] (
+    name: N,
+    schema: Json.Primitive.Text[V],
+    description: Option[String]
+) extends TagType[N, V](name, schema, description):
+  override def description(text: String): Subject[N, V] = Subject(name, schema, Some(text))
 
 /** A bare tag type: a permanent literal name `N` and no values. Its one tag is carried by the events it concerns. */
 final class BareTagType[N <: String] @publicInBinary private[grimm] (val name: N, val description: Option[String]):

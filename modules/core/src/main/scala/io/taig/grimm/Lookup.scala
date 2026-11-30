@@ -4,8 +4,8 @@ import io.taig.otter.Json
 import io.taig.otter.component.JavaTimeComponent
 import io.taig.otter.component.JsonComponent.:*
 import io.taig.otter.component.JsonComponent.collection
-import io.taig.otter.component.JsonComponent.to
 import io.taig.otter.component.JsonComponent.field
+import io.taig.otter.component.JsonComponent.to
 
 import java.time.Instant
 import scala.annotation.targetName

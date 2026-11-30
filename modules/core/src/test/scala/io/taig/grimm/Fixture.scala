@@ -22,7 +22,8 @@ object Fixture:
 
   given Metadata[Author] = metadata(field("member", memberId).nullable.toRecord.to[Author])
 
-  val Member = tagType("Member", memberId)
+  /** A data subject: what a member tells the library about themself is personal. */
+  val Member = subject("Member", memberId)
   val Shelf = tagType("Shelf", shelfId)
 
   final case class ShelfBuilt(shelf: ShelfId, capacity: Int)
@@ -101,7 +102,22 @@ object Fixture:
     .upcastFrom(1, (field("book", bookId) :* field("shelf", shelfId)).to[ReturnedV1]): (v1, recorded) =>
       Returned(v1.book, v1.shelf, recorded.metadata.member)
 
-  val events = Events(shelfBuilt, borrowed, joined, bookMoved, donated, returned)
+  /** What a member tells the library about themself, all of it personal: their name, and a phone number if they gave
+    * one.
+    */
+  final case class Profile(name: Personal[MemberId, String], phone: Option[Personal[MemberId, String]])
+
+  final case class Introduced(member: MemberId, profile: Profile)
+
+  val profile: Json.Record[Profile] =
+    (field("name", personal(Member, string)) :* field("phone", personal(Member, string)).nullable).to[Profile]
+
+  val introduction: Json.Record[Introduced] = (field("member", memberId) :* field("profile", profile)).to[Introduced]
+
+  /** Holds personal values nested in its data. */
+  val introduced = event("Introduced")(introduction).tags(e => Member.of(e.member))
+
+  val events = Events(shelfBuilt, borrowed, joined, bookMoved, donated, returned, introduced)
 
   final case class ShelfState(capacity: Int, taken: Int)
 

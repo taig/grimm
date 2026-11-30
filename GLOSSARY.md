@@ -64,9 +64,17 @@ _Avoid_: Forgetting, deletion, purge, redaction, masking
 An event whose type is declared to erase the data subjects among its tags.
 _Avoid_: Forgotten event, deletion event, tombstone
 
+**Revealed**:
+What a personal value reads back as while its data subject's key exists: the value, naming its subject.
+_Avoid_: Unmasked, unlocked
+
 **Shredded**:
 What a personal value reads back as after its data subject's erasure. It still names the subject.
 _Avoid_: Masked, redacted, deleted, null
+
+**Reveal Pass**:
+The step every read of events goes through before anything folds or decides on them: it turns each personal value of a batch back into revealed or shredded, with the keys as they are when the batch is read.
+_Avoid_: Decryption step, key cache
 
 **Key Store**:
 Where the key of each data subject is kept, and where a tombstone remains once that key is destroyed.

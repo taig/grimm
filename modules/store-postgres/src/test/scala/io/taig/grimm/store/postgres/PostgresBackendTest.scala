@@ -31,25 +31,25 @@ object PostgresBackendTest extends ZIOSpecDefault:
   /** Runs `f` while another transaction holds the store-wide lock of `config`'s schema. */
   def holdingTheLock[A](config: PostgresConfig)(f: Task[A]): Task[A] =
     PostgresBackend
-      .pool[Task](config)
+      .pool[Task](config, config.poolSize)
       .use(_.use: session =>
         session.transaction
           .use(_ => session.unique(PostgresBackend.lock)((PostgresBackend.Lock.Append, config.schema)) *> f))
 
   /** `backend`, counting its appends in `appends`. */
-  def counting(backend: Backend.Factory[Task], appends: Ref[Int]): Backend.Factory[Task] = readModels =>
-    backend(readModels).map(BeforeAppend(_, appends.update(_ + 1)))
+  def counting(backend: Backend.Factory[Task], appends: Ref[Int]): Backend.Factory[Task] =
+    backend.map(BeforeAppend(_, appends.update(_ + 1)))
 
   val timeout: FiniteDuration = FiniteDuration(200, MILLISECONDS)
 
   /** Runs `statement` on `config`'s database, as the application's own SQL would. */
   def execute(config: PostgresConfig)(statement: String): Task[Unit] =
-    PostgresBackend.pool[Task](config).use(_.use(_.execute(sql"#$statement".command))).unit
+    PostgresBackend.pool[Task](config, config.poolSize).use(_.use(_.execute(sql"#$statement".command))).unit
 
   /** The state of the row at `shelf` that the view of mentions shows, if any. */
   def viewed(config: PostgresConfig, shelf: String): Task[Option[Json]] =
     PostgresBackend
-      .pool[Task](config)
+      .pool[Task](config, config.poolSize)
       .use(
         _.use(
           _.option(
@@ -61,7 +61,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
   /** Whether `config`'s schema has a table or view named `name`. */
   def exists(config: PostgresConfig, name: String): Task[Boolean] =
     PostgresBackend
-      .pool[Task](config)
+      .pool[Task](config, config.poolSize)
       .use(
         _.use(
           _.unique(sql"SELECT to_regclass(${skunk.codec.all.text}) IS NOT NULL".query(bool))(s"${config.schema}.$name")
@@ -69,11 +69,22 @@ object PostgresBackendTest extends ZIOSpecDefault:
       )
 
   override def spec: Spec[TestEnvironment, Any] = suite("PostgresBackendTest")(
+    test("the key store creates, gets and destroys keys while another transaction holds the store-wide lock"):
+      val ada = io.taig.grimm.Tag("Member", "ada")
+      for
+        config <- TestPostgres.fresh
+        _ <- PostgresBackend.factory[Task](config).backend.use_
+        exit <- holdingTheLock(config):
+          PostgresKeyStore[Task](config)
+            .use(keys => keys.createOrGet(Set(ada)) *> keys.get(Set(ada)) *> keys.destroy(ada))
+            .timeout(Duration.fromSeconds(10))
+      yield assertTrue(exit == Some(()))
+    ,
     test("an append that waits longer than its lock timeout is a defect, and the command isn't retried"):
       for
         config <- TestPostgres.fresh.map(_.copy(lockTimeout = timeout))
         appends <- Ref.make(0)
-        exit <- Store[Task](library, counting(PostgresBackend[Task](config, _), appends)).use: store =>
+        exit <- Store[Task](library, counting(PostgresBackend.factory[Task](config), appends)).use: store =>
           store.seed(librarian)(shelfBuilt(ShelfBuilt(front, capacity = 1))) *>
             holdingTheLock(config)(store.execute(borrow)(Borrow(alice, BookId("1"), front), librarian).exit)
         count <- appends.get
@@ -94,9 +105,9 @@ object PostgresBackendTest extends ZIOSpecDefault:
           .use: store =>
             for
               fetched <- store.get(Inventory.ShelfMentions, front).exit
-              before <- PostgresBackend[Task](config, Nil).use(_.head)
+              before <- PostgresBackend.factory[Task](config).backend.use(_.head)
               appended <- store.seed(Inventory.author)(shelfBuilt(ShelfBuilt(front, 5))).exit
-              after <- PostgresBackend[Task](config, Nil).use(_.head)
+              after <- PostgresBackend.factory[Task](config).backend.use(_.head)
             yield (fetched, appended, before, after)
       yield assertTrue(
         fetched match
@@ -136,7 +147,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
           .postgres[Task](Visitors.model, config)
           .use(_.seed(Visitors.author)(Visitors.visit(Visitors.ada, front), Visitors.lend(Visitors.bob)))
         shelves <- PostgresBackend
-          .pool[Task](config)
+          .pool[Task](config, config.poolSize)
           .use(
             _.use(
               _.execute(
@@ -158,7 +169,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         config <- TestPostgres.fresh
         _ <- Store.postgres[Task](Visitors.model, config).use_
         indexes <- PostgresBackend
-          .pool[Task](config)
+          .pool[Task](config, config.poolSize)
           .use(
             _.use(
               _.execute(
@@ -188,7 +199,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         config <- TestPostgres.fresh
         _ <- Store.postgres[Task](Agreement.model, config).use_
         indexes <- PostgresBackend
-          .pool[Task](config)
+          .pool[Task](config, config.poolSize)
           .use(
             _.use(
               _.execute(
@@ -218,7 +229,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         config <- TestPostgres.bare
         refused <- Store.postgres[Task](Agreement.model, config).use_.exit
         schema <- PostgresBackend
-          .pool[Task](config)
+          .pool[Task](config, config.poolSize)
           .use(
             _.use(_.unique(sql"SELECT to_regnamespace(${skunk.codec.all.text}) IS NOT NULL".query(bool))(config.schema))
           )
@@ -251,7 +262,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         refused <- Store.postgres[Task](Inventory.Versions.bumped, config).use_.exit
         report <- exists(config, "shelf_report")
         shown <- viewed(config, "front")
-        versions <- PostgresBackend[Task](config, Nil).use(_.versions)
+        versions <- PostgresBackend.factory[Task](config).backend.use(_.versions)
         mentions <- Store.postgres[Task](Inventory.model, config).use(_.get(Inventory.ShelfMentions, front))
       yield assertTrue(
         refused == Exit.fail(
@@ -278,7 +289,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         _ <- execute(reading)(s"CREATE VIEW ${reading.schema}.raw AS SELECT state FROM ${reading.schema}.mentions_v1")
         byTable <- Store.postgres[Task](Inventory.Versions.bumped, reading).use_.exit
         shown <- viewed(reading, "front")
-        versions <- PostgresBackend[Task](reading, Nil).use(_.versions)
+        versions <- PostgresBackend.factory[Task](reading).backend.use(_.versions)
       yield assertTrue(
         byFunction == Exit.fail(
           Defect.InUse(
@@ -298,31 +309,43 @@ object PostgresBackendTest extends ZIOSpecDefault:
       for
         config <- TestPostgres.fresh
         heads <- ZIO.foreachPar(List.range(0, 8)): n =>
-          PostgresBackend[Task](config, Nil).use: backend =>
-            backend.append(NonEmptyList.of(event(n.toLong, "A")), condition = None) *> backend.head
-        events <- PostgresBackend[Task](config, Nil).use: backend =>
-          backend.head.flatMap(backend.read(Query.All, Position.start, _).compile.toList)
+          PostgresBackend
+            .factory[Task](config)
+            .backend
+            .use: backend =>
+              backend.append(NonEmptyList.of(event(n.toLong, "A")), condition = None) *> backend.head
+        events <- PostgresBackend
+          .factory[Task](config)
+          .backend
+          .use: backend =>
+            backend.head.flatMap(backend.read(Query.All, Position.start, _).compile.toList)
       yield assertTrue(heads.size == 8, events.map(_.id.getLeastSignificantBits).sorted == List.range(0L, 8L))
     ,
     test("a store started again on its schema keeps its events"):
       for
         config <- TestPostgres.fresh
-        _ <- PostgresBackend[Task](config, Nil).use(_.append(NonEmptyList.of(event(1, "A")), condition = None))
-        events <- PostgresBackend[Task](config, Nil).use: backend =>
-          backend.head.flatMap(backend.read(Query.All, Position.start, _).compile.toList)
+        _ <- PostgresBackend
+          .factory[Task](config)
+          .backend
+          .use(_.append(NonEmptyList.of(event(1, "A")), condition = None))
+        events <- PostgresBackend
+          .factory[Task](config)
+          .backend
+          .use: backend =>
+            backend.head.flatMap(backend.read(Query.All, Position.start, _).compile.toList)
       yield assertTrue(events.map(_.id.getLeastSignificantBits) == List(1L))
     ,
     test("a store refuses a schema that a newer release migrated, and leaves its version as it is"):
       val newer = Migrations.version + 1
       for
         config <- TestPostgres.fresh
-        _ <- PostgresBackend[Task](config, Nil).use_
+        _ <- PostgresBackend.factory[Task](config).backend.use_
         // What a release with one more migration would have recorded
         _ <- PostgresBackend
-          .pool[Task](config)
+          .pool[Task](config, config.poolSize)
           .use(_.use(_.execute(sql"UPDATE #${config.schema}.grimm_meta SET version = $int4".command)(newer)))
-        first <- PostgresBackend[Task](config, Nil).use_.exit
-        second <- PostgresBackend[Task](config, Nil).use_.exit
+        first <- PostgresBackend.factory[Task](config).backend.use_.exit
+        second <- PostgresBackend.factory[Task](config).backend.use_.exit
       yield assertTrue(
         first == Exit.fail(Defect.UnknownSchemaVersion(newer, Migrations.version)),
         second == first

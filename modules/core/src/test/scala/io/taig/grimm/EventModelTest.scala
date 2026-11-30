@@ -6,6 +6,10 @@ import io.taig.otter.component.JsonComponent
 import zio.test.*
 
 object EventModelTest extends ZIOSpecDefault:
+  final case class Signed(shelf: ShelfId, by: Personal[MemberId, String])
+  final case class Placed(shelf: ShelfId)
+  final case class Vouched(member: MemberId, note: Personal[MemberId, Personal[MemberId, String]])
+
   val library = EventModel("Library")(events, commands = (borrow, move, peek))
 
   override def spec: Spec[TestEnvironment, Any] = suite("EventModelTest")(
@@ -73,6 +77,50 @@ object EventModelTest extends ZIOSpecDefault:
         event("Placed", version = 2)(location).upcastFrom(1, location)(v1 => v1)
       val model = EventModel("Library")(events ++ Events((foreign, plain)), commands = borrow)
       assertTrue(model.validate == List(Violation.ForeignMetadata("eventType:Shelved")))
+    ,
+    test("an event type carries the subject of every personal value it holds as a tag, in every version"):
+      import JsonComponent.*
+      // Holds the member's name, but is tagged only by the shelf
+      val untagged = event("Signed")((field("shelf", shelfId) :* field("by", personal(Member, string))).to[Signed])
+        .tags(e => Shelf.of(e.shelf))
+      // Held the member's name in its first version only
+      val older = event("Placed", version = 2)(field("shelf", shelfId).toRecord.to[Placed])
+        .tags(e => Shelf.of(e.shelf))
+        .upcastFrom(1, introduction)(v1 => Placed(ShelfId(v1.member.value)))
+      val model = EventModel("Library")(events ++ Events((untagged, older)), commands = borrow)
+      assertTrue(
+        library.validate.isEmpty,
+        model.validate == List(
+          Violation.UncarriedSubject("eventType:Signed", "Member"),
+          Violation.UncarriedSubject("eventType:Placed", "Member")
+        )
+      )
+    ,
+    test("metadata holds no personal value, and no field anywhere is named $personal"):
+      import JsonComponent.*
+      val reserved = event("Reserved")(field("$personal", string).toRecord)
+      val personalMetadata =
+        given Metadata[Personal[MemberId, String]] = metadata(personal(Member, string))
+        val noop = command("Noop", input = borrowInput).decide((_, _, _, _) => Right(Accept(Nil, ())))
+        EventModel("Library")(Events(joined), commands = noop)
+      val reservedMetadata =
+        given Metadata[String] = metadata(field("$personal", string).toRecord)
+        val noop = command("Noop", input = borrowInput).decide((_, _, _, _) => Right(Accept(Nil, ())))
+        EventModel("Library")(Events(joined), commands = noop)
+      assertTrue(
+        EventModel("Library")(events ++ Events(reserved), commands = borrow).validate ==
+          List(Violation.ReservedField("eventType:Reserved")),
+        personalMetadata.validate == List(Violation.PersonalMetadata("metadata")),
+        reservedMetadata.validate == List(Violation.ReservedField("metadata"))
+      )
+    ,
+    test("a personal value holds no other personal value, which its own subject's erasure would leave readable"):
+      import JsonComponent.*
+      val nested = event("Vouched")(
+        (field("member", memberId) :* field("note", personal(Member, personal(Member, string)))).to[Vouched]
+      ).tags(e => Member.of(e.member))
+      val model = EventModel("Library")(events ++ Events(nested), commands = borrow)
+      assertTrue(model.validate == List(Violation.NestedPersonal("eventType:Vouched", "Member")))
     ,
     test("a projection only consumes event types of the event set"):
       // Reads `Stock`, which consumes `BookMoved`, without emitting it

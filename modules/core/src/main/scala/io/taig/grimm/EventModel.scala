@@ -60,7 +60,27 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
     val foreign = events.types
       .filter(_.upcasts.exists(_.metadata.exists(_ ne events.metadata)))
       .map(eventType => EventModel.Violation.ForeignMetadata(s"eventType:${eventType.name}"))
-    names ++ consumed ++ foreign ++ constraints.flatMap(claiming) ++ unregistered ++ commands.flatMap(ambiguous)
+    names ++ consumed ++ foreign ++ events.types.flatMap(personal) ++ metadata ++ constraints.flatMap(claiming) ++
+      unregistered ++ commands.flatMap(ambiguous)
+
+  /** What breaks the rules of personal values in `eventType`'s data, in any of its versions: one whose subject it
+    * doesn't carry as a tag, one inside another, or a field named [[Personal.Field]].
+    */
+  private def personal(eventType: EventType[?, ?, ?]): List[EventModel.Violation] =
+    val element = s"eventType:${eventType.name}"
+    val survey = eventType.upcasts
+      .map(upcast => Personal.Survey.reader(upcast.reader))
+      .foldLeft(Personal.Survey.writer(eventType.schema))(_ ++ _)
+    val carried = eventType.selectors.map(_.tagType: String).toSet
+    survey.subjects.toList.sorted.filterNot(carried.contains).map(EventModel.Violation.UncarriedSubject(element, _)) ++
+      survey.nested.toList.sorted.map(EventModel.Violation.NestedPersonal(element, _)) ++
+      Option.when(survey.reserved)(EventModel.Violation.ReservedField(element))
+
+  /** What breaks the rules of personal values in the metadata: it holds none, nor a field named [[Personal.Field]]. */
+  private def metadata: List[EventModel.Violation] =
+    val survey = Personal.Survey.writer(events.metadata.schema)
+    Option.when(survey.subjects.nonEmpty)(EventModel.Violation.PersonalMetadata("metadata")).toList ++
+      Option.when(survey.reserved)(EventModel.Violation.ReservedField("metadata"))
 
   /** What breaks the rules of a constraint's claims and releases: an event type outside the event set, a path that
     * isn't a tag selector its event type declares for that tag type, or a bare tag type it doesn't declare at all.
@@ -189,6 +209,22 @@ object EventModel:
     /** A decision model reads the holders of the constraint `element`, which the event model doesn't register. */
     case UnregisteredConstraint(element: String)
 
+    /** The event type `element` holds a personal value of `subject`, which it doesn't carry as a tag, so erasing one of
+      * its values wouldn't find the event.
+      */
+    case UncarriedSubject(element: String, subject: String)
+
+    /** `element` holds a personal value of `subject` inside another personal value, which would stay readable inside it
+      * while only the outer one's subject is erased.
+      */
+    case NestedPersonal(element: String, subject: String)
+
+    /** The metadata holds a personal value, which no erasure reaches: only an event's data is encrypted. */
+    case PersonalMetadata(element: String)
+
+    /** `element` has a field named `$personal`, which only a personal value is written under. */
+    case ReservedField(element: String)
+
     /** The violation as a reader would want it explained. */
     def message: String = this match
       case DuplicateName(element)               => s"Two different declarations are named $element"
@@ -199,6 +235,13 @@ object EventModel:
         s"$element selects $tagType at ${path.mkString(".")} of $eventType, which $eventType doesn't declare as a tag"
       case UnregisteredConstraint(element) =>
         s"A decision model reads the holders of $element, which the event model doesn't register, so nothing guards it"
+      case UncarriedSubject(element, subject) =>
+        s"$element holds a personal value of $subject, which it doesn't carry as a tag"
+      case NestedPersonal(element, subject) =>
+        s"$element holds a personal value of $subject inside another personal value"
+      case PersonalMetadata(element) => s"The $element holds a personal value, which only an event's data may hold"
+      case ReservedField(element)    =>
+        s"$element has a field named ${Personal.Field}, which only a personal value is written under"
 
   /** Fails to compile unless every command of `Cs` only emits event types named in `Names`. Checked one command at a
     * time: a union over all of them doesn't reduce once a command that emits nothing contributes `Nothing`.

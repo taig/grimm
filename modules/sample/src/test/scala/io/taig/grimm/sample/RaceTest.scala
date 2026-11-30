@@ -1,6 +1,5 @@
 package io.taig.grimm.sample
 
-import cats.effect.Resource
 import io.taig.grimm.Held
 import io.taig.grimm.scenario.BeforeAppend
 import io.taig.grimm.store.Backend
@@ -18,16 +17,15 @@ object RaceTest extends ZIOSpecDefault:
   import RegistrationScenarios.*
 
   /** An in-memory backend that runs what `interleave` holds, once, right before the next append. */
-  def interleaved(interleave: Ref[Task[Unit]]): Backend.Factory[Task] = readModels =>
-    Resource
-      .eval(MemoryDatabase.empty[Task])
-      .map(database => BeforeAppend(MemoryBackend(readModels, database), interleave.getAndSet(ZIO.unit).flatten))
+  def interleaved(interleave: Ref[Task[Unit]]): Task[Backend.Factory[Task]] =
+    MemoryDatabase.empty[Task].map(_.factory.map(BeforeAppend(_, interleave.getAndSet(ZIO.unit).flatten)))
 
   /** Ada registers for the keynote's only seat, while grace takes it between ada's read and her append. */
   def race(settings: Store.Settings) =
     for
       interleave <- Ref.make[Task[Unit]](ZIO.unit)
-      result <- Store[Task](conferenceModel, interleaved(interleave), settings).use: store =>
+      factory <- interleaved(interleave)
+      result <- Store[Task](conferenceModel, factory, settings).use: store =>
         for
           _ <- store.seed(byAda)(
             conferencePublished(ConferencePublished(devconf)),
@@ -47,8 +45,9 @@ object RaceTest extends ZIOSpecDefault:
     for
       interleave <- Ref.make[Task[Unit]](ZIO.unit)
       other <- Ref.make(Option.empty[UserId])
-      result <- Store[Task](conferenceModel, interleaved(interleave), settings).use: store =>
-        val signingIn = store.execute(signIn)(SignIn(UserScenarios.adaAtGoogle), UserScenarios.nobody)
+      factory <- interleaved(interleave)
+      result <- Store[Task](conferenceModel, factory, settings).use: store =>
+        val signingIn = store.execute(signIn)(UserScenarios.adaSignsIn, UserScenarios.nobody)
         for
           _ <- interleave.set(signingIn.flatMap(result => other.set(result.toOption.map(_.reply))))
           result <- signingIn
@@ -64,7 +63,8 @@ object RaceTest extends ZIOSpecDefault:
     for
       interleave <- Ref.make[Task[Unit]](ZIO.unit)
       other <- Ref.make(Option.empty[VoucherId])
-      result <- Store[Task](conferenceModel, interleaved(interleave), settings).use: store =>
+      factory <- interleaved(interleave)
+      result <- Store[Task](conferenceModel, factory, settings).use: store =>
         val issuing = store.execute(issueVoucher)(IssueVoucher(devconf, VoucherScenarios.summer), byAda)
         for
           _ <- store.seed(byAda)(
@@ -83,7 +83,8 @@ object RaceTest extends ZIOSpecDefault:
   def revocations(settings: Store.Settings) =
     for
       interleave <- Ref.make[Task[Unit]](ZIO.unit)
-      result <- Store[Task](conferenceModel, interleaved(interleave), settings).use: store =>
+      factory <- interleaved(interleave)
+      result <- Store[Task](conferenceModel, factory, settings).use: store =>
         for
           _ <- store.seed(byAda)(
             administratorGranted(AdministratorGranted(ada)),

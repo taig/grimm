@@ -41,6 +41,15 @@ private[postgres] object Migrations:
                    |  holder uuid NOT NULL,
                    |  expires timestamptz NOT NULL
                    |)""".stripMargin
+    ),
+    List(
+      // A tombstone is a subject without a key, destroyed at some time
+      schema => s"""CREATE TABLE $schema.grimm_key (
+                   |  subject text PRIMARY KEY,
+                   |  key bytea,
+                   |  destroyed_at timestamptz,
+                   |  CHECK ((key IS NULL) = (destroyed_at IS NOT NULL))
+                   |)""".stripMargin
     )
   )
 

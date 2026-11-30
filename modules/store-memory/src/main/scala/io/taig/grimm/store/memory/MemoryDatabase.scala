@@ -1,9 +1,9 @@
 package io.taig.grimm.store.memory
 
 import cats.effect.Async
-import cats.effect.Concurrent
 import cats.effect.Ref
 import cats.effect.Resource
+import cats.effect.Temporal
 import cats.effect.std.Mutex
 import cats.syntax.all.*
 import io.taig.grimm.EventModel
@@ -19,12 +19,13 @@ import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
 /** What in-memory stores keep, outliving every store acquired over it, as a Postgres schema outlives the nodes that
-  * serve it: the events, every read model version with its rows, and the store-wide lock. Acquiring a store over it
-  * again is a deploy: what changed is built before the store serves.
+  * serve it: the events, every read model version with its rows, the store-wide lock, and the key store. Acquiring a
+  * store over it again is a deploy: what changed is built before the store serves.
   */
 final class MemoryDatabase[F[_]] private (
     private[memory] val state: Ref[F, MemoryDatabase.State],
-    private[memory] val lock: Mutex[F]
+    private[memory] val lock: Mutex[F],
+    val keys: MemoryKeyStore[F]
 ):
   /** The store of `model` over this database, reporting what acquiring it does to `signals`. */
   def store(using
@@ -34,13 +35,17 @@ final class MemoryDatabase[F[_]] private (
       settings: Store.Settings = Store.Settings.default,
       signals: Signal => F[Unit] = Signal.ignore[F]
   ): Resource[F, Store[F, X]] =
-    Store(model, readModels => Resource.pure(MemoryBackend(readModels, this)), settings, signals)
+    Store(model, factory, settings, signals)
+
+  /** How a store opens this database: over its key store, and as a backend over its events and rows. */
+  def factory(using Temporal[F]): Backend.Factory[F] =
+    Backend.Factory(Resource.pure(keys), (readModels, reveal) => Resource.pure(MemoryBackend(readModels, reveal, this)))
 
 object MemoryDatabase:
-  /** A database without events or read models. */
-  def empty[F[_]](using Concurrent[F]): F[MemoryDatabase[F]] =
-    (Ref.of[F, State](State(Vector.empty, Set.empty, Map.empty, runnerLock = None)), Mutex[F])
-      .mapN(new MemoryDatabase(_, _))
+  /** A database without events, read models or keys. */
+  def empty[F[_]](using Async[F]): F[MemoryDatabase[F]] =
+    (Ref.of[F, State](State(Vector.empty, Set.empty, Map.empty, runnerLock = None)), Mutex[F], MemoryKeyStore.empty[F])
+      .mapN(new MemoryDatabase(_, _, _))
 
   /** A read model version: its fingerprint, its checkpoint, whether it is current, its rows by key, and why its runner
     * failed, if it hasn't advanced since.

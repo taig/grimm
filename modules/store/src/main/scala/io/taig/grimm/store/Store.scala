@@ -1,8 +1,8 @@
 package io.taig.grimm.store
 
 import cats.data.NonEmptyList
-import cats.effect.Resource
 import cats.effect.Async
+import cats.effect.Resource
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import io.taig.grimm.Command
@@ -41,9 +41,18 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     model: X,
     backend: Backend[F],
     readModels: List[Backend.ReadModel],
+    keys: KeyStore[F],
     settings: Store.Settings,
-    ids: Ids[F]
+    random: SecureRandom[F]
 )(using F: Async[F]):
+  private val ids: Ids[F] = Ids(random)
+
+  /** The reveal pass over this store's keys, which every read of events goes through before it decodes them. */
+  private val reveal: Backend.Reveal[F] = Encryption.reveal(keys)
+
+  /** `events` with their personal values encrypted, as every append stores them. */
+  private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] = Encryption.seal(keys, random)(events)
+
   /** Executes `command` with `input` and the caller's `metadata`: reads the command's decision model up to the head,
     * decides, guards the event model's constraints at the same head, and appends on the condition that nothing it or
     * the guard read changed since. On a conflict it reads and decides again, with the same supplied values, up to
@@ -215,6 +224,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
         decided <- Interpreter.execute(model)(command)(input, supplied, metadata): items =>
           backend
             .read(Query.Items(items), after = Position.start, upTo = head)
+            .chunks
+            .evalMap(reveal)
+            .unchunks
             .evalMap(event => F.fromEither(Store.decode(model.events, command.metadata)(event)))
             .compile
             .toList
@@ -250,6 +262,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
       .traverse_ : batch =>
         batch
           .traverse((event, metadata) => stamp(schema, metadata, event))
+          .flatMap(seal)
           .flatMap(backend.append(_, condition = None))
 
   /** Appends `events` as the releases that wrote them stored them, as one unconditional batch: a scenario's history,
@@ -264,7 +277,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
           .find(event.eventType)
           .toRight(s"The event set has no event type ${event.eventType}")
           .flatMap(tagged(_, event))
-      .traverse(stored => NonEmptyList.fromList(stored).traverse_(backend.append(_, condition = None)))
+      .traverse(stored => NonEmptyList.fromList(stored).traverse_(seal(_).flatMap(backend.append(_, condition = None))))
 
   private def tagged[A](eventType: EventType[?, A, ?], event: Store.Stored): Either[String, NewEvent] =
     Store
@@ -280,8 +293,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
           event.recorded
         )
 
-  /** Encodes `events` through their event types, stamps each with an id, the time recorded and `metadata`, and appends
-    * them on `condition`, returning their envelopes.
+  /** Encodes `events` through their event types, stamps each with an id, the time recorded and `metadata`, encrypts
+    * their personal values and appends them on `condition`, returning their envelopes.
     */
   private def append[M](
       schema: Metadata[M],
@@ -292,8 +305,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     events
       .traverse(stamp(schema, metadata, _))
       .flatMap: stamped =>
-        backend
-          .append(stamped, condition)
+        seal(stamped)
+          .flatMap(backend.append(_, condition))
           .map(_.map: positions =>
             events.zip(stamped).zip(positions).map { case ((event, row), position) =>
               Event(row.id, row.eventType, event.data, row.tags, position, row.recorded, metadata)
@@ -469,11 +482,11 @@ object Store:
       def after(failures: Int): FiniteDuration =
         Iterator.iterate(initial.min(limit))(wait => (wait * 2).min(limit)).drop((failures - 1).max(0).min(64)).next()
 
-  /** The store of `model` over the backend `backend` builds for the model's read models, ready to serve. Refuses an
-    * event model that [[EventModel#validate]] finds violations in, a read model with two parts that would write one
-    * column in two ways, as a [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as
-    * a [[Defect.Unorderable]], or one whose columns can't be named apart, as a [[Defect.Unnameable]], all before it
-    * acquires the backend. Then:
+  /** The store of `model` over the key store and the backend `backend` builds, the backend opened for the model's read
+    * models with the reveal pass over those keys, ready to serve. Refuses an event model that [[EventModel#validate]]
+    * finds violations in, a read model with two parts that would write one column in two ways, as a
+    * [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as a [[Defect.Unorderable]],
+    * or one whose columns can't be named apart, as a [[Defect.Unnameable]], all before it acquires the backend. Then:
     *
     *   1. refuses to start if a declared read model's stored version has another fingerprint, as a
     *      [[Defect.Unversioned]]
@@ -512,10 +525,11 @@ object Store:
       signals: Signal => F[Unit]
   )(using F: Async[F]): Resource[F, Store[F, X]] =
     for
-      backend <- backend(declared)
-      _ <- Resource.eval(acquire(backend, declared, settings, signal => signals(signal).voidError))
+      keys <- backend.keys
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
-    yield new Store(model, backend, declared, settings, Ids(random))
+      opened <- backend.open(declared, Encryption.reveal(keys))
+      _ <- Resource.eval(acquire(opened, declared, settings, signal => signals(signal).voidError))
+    yield new Store(model, opened, declared, keys, settings, random)
 
   /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */
   private def acquire[F[_]](

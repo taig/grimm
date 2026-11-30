@@ -62,16 +62,18 @@ lazy val root = module(identifier = None, jvmOnly = true)
 /** Every module that cross builds: what there is to test, twice over. */
 lazy val modules: List[CrossProject] = List(
   core,
-  scenario,
+  scenario
+)
+
+/** Every module that builds for the JVM only: the effectful ones (ADR 0012), which encrypt through the JDK, and the
+  * sample.
+  */
+lazy val jvmModules: List[CrossProject] = List(
+  sample,
   scenarioStore,
   scenarioZioTest,
   store,
-  storeMemory
-)
-
-/** Every module that builds for the JVM only, because it talks to Postgres or is the sample. */
-lazy val jvmModules: List[CrossProject] = List(
-  sample,
+  storeMemory,
   storePostgres
 )
 
@@ -92,16 +94,18 @@ lazy val core = module(identifier = Some("core"))
   // Every event carries the instant it was recorded, and `now` is supplied as one, so `java.time` has to link on JS
   .jsSettings(libraryDependencies += "io.github.cquiroz" %% "scala-java-time" % Version.ScalaJavaTime)
 
-/** The ports a backend implements and the typed store that runs on them
+/** The ports a backend and a key store implement, and the typed store that runs on them
   *
-  * circe's `Json` is what crosses a backend, encoded through the declarations' otter schemas. Executing a command mints
-  * random identifiers, which needs `cats-effect-std` beyond the kernel.
+  * circe's `Json` is what crosses a backend, encoded through the declarations' otter schemas, and a personal value is
+  * parsed again once it is decrypted. Executing a command mints random identifiers and nonces, which needs
+  * `cats-effect-std` beyond the kernel. Personal values are encrypted with the JDK's AES-GCM.
   */
-lazy val store = module(identifier = Some("store"))
+lazy val store = module(identifier = Some("store"), jvmOnly = true)
   .settings(
     libraryDependencies ++=
       "co.fs2" %% "fs2-core" % Version.Fs2 ::
         "io.circe" %% "circe-core" % Version.Circe ::
+        "io.circe" %% "circe-parser" % Version.Circe ::
         "io.taig" %% "otter-core-json-circe" % Version.Otter ::
         "org.typelevel" %% "cats-effect-std" % Version.CatsEffect ::
         "org.typelevel" %% "otel4s-core" % Version.Otel4s ::
@@ -110,7 +114,7 @@ lazy val store = module(identifier = Some("store"))
   .dependsOn(core)
 
 /** The in-memory backend, held to the conformance suite in `scenario-store`'s test sources */
-lazy val storeMemory = module(identifier = Some("store-memory"))
+lazy val storeMemory = module(identifier = Some("store-memory"), jvmOnly = true)
   .dependsOn(store, scenarioStore % "test->test")
 
 /** The Postgres backend on skunk, held to the conformance suite in `scenario-store`'s test sources, and to the same
@@ -147,13 +151,13 @@ lazy val scenario = module(identifier = Some("scenario"))
   * Its test sources hold the conformance suite every backend is held to. It lives here rather than in `store`'s,
   * because its scenarios run through the Store runner, and `store` test -> `scenario-store` -> `store` is a cycle.
   */
-lazy val scenarioStore = module(identifier = Some("scenario-store"))
+lazy val scenarioStore = module(identifier = Some("scenario-store"), jvmOnly = true)
   // The conformance suite runs on `zio-test` over `Task`, and scenarios over the fixture event model in `core`
   .settings(libraryDependencies += "dev.zio" %% "zio-interop-cats" % Version.ZioInteropCats % Test)
   .dependsOn(scenario % "compile->compile;test->test", store)
 
 /** Runs scenarios on either runner as zio-test assertions, the Store runner on `Task` through `zio-interop-cats` */
-lazy val scenarioZioTest = module(identifier = Some("scenario-zio-test"))
+lazy val scenarioZioTest = module(identifier = Some("scenario-zio-test"), jvmOnly = true)
   .settings(
     libraryDependencies ++=
       "dev.zio" %% "zio-interop-cats" % Version.ZioInteropCats ::

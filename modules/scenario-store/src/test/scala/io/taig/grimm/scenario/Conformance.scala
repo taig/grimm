@@ -75,14 +75,15 @@ object Conformance:
 
   def apply(database: Database): Spec[Any, Throwable] =
     suite("Conformance")(
-      interleavings(Resource.eval(database).flatMap(_(Nil))),
+      interleavings(Resource.eval(database).flatMap(_.backend)),
       scenarios(database),
       constraints(database),
       readModels(database),
       lookups(database),
       versions(database),
       catchUps(database),
-      runners(database)
+      runners(database),
+      Encrypted(database)
     )
 
   /** A store of `model` over a fresh database from `database`. */
@@ -641,7 +642,7 @@ object Conformance:
 
     /** The versions of the read model `name` stored in the database `factory` opens, and whether each is current. */
     def stored(factory: Backend.Factory[Task], name: String): Task[List[(ReadModel.Id, Boolean)]] =
-      factory(Nil).use(_.versions).map(_.filter(_.id.name == name).map(version => version.id -> version.current))
+      factory.backend.use(_.versions).map(_.filter(_.id.name == name).map(version => version.id -> version.current))
 
     def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
 
@@ -723,7 +724,7 @@ object Conformance:
       f: (Store[Task, X], Backend[Task]) => Task[TestResult]
   ): Task[TestResult] =
     database.flatMap: factory =>
-      (Store[Task](model, factory), factory(Store.readModels(model))).tupled.use(f.tupled)
+      (Store[Task](model, factory), factory.backend(Store.readModels(model))).tupled.use(f.tupled)
 
   def catchUps(database: Database): Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
@@ -811,7 +812,7 @@ object Conformance:
         yield assertTrue(refused == Exit.fail(Defect.BeyondHead(beyond, head)), checkpoint.contains(Position.start)),
       test("a failure recorded for a version is visible from every node, and its next advance clears it"):
         database.flatMap: factory =>
-          val node = factory(Store.readModels(Deliveries.model))
+          val node = factory.backend(Store.readModels(Deliveries.model))
           (Store[Task](Deliveries.model, factory), node, node).tupled.use: (store, failing, other) =>
             def failure = other.versions.map(_.find(_.id == Mentions.id).flatMap(_.failure))
             for
@@ -856,7 +857,7 @@ object Conformance:
         val (ada, bob) = (UUID(1, 1), UUID(1, 2))
         Resource
           .eval(database)
-          .flatMap(_(Nil))
+          .flatMap(_.backend)
           .use: backend =>
             for
               first <- backend.takeRunnerLock(ada, 1.minute)
@@ -941,7 +942,7 @@ object Conformance:
         val fragility = Fragility()
         import fragility.*
         database.flatMap: factory =>
-          (Store[Task](fragility.model, factory, quick), factory(Store.readModels(fragility.model))).tupled.use:
+          (Store[Task](fragility.model, factory, quick), factory.backend(Store.readModels(fragility.model))).tupled.use:
             (store, other) =>
               def failure = other.versions.map(_.find(_.id == Fragile.id).flatMap(_.failure))
               store.runners.surround:
@@ -1288,6 +1289,8 @@ final class Fragility:
 
   val failing: AtomicBoolean = AtomicBoolean(false)
 
+  // A handler that fails is what this read model is for
+  @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
   val Breaking = projection("Fragile", global)(0).on(bookMoved): (moves, _) =>
     if failing.get then throw new IllegalStateException("Failing on purpose") else moves + 1
 

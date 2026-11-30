@@ -3,6 +3,7 @@ package io.taig.grimm.store.memory
 import cats.data.NonEmptyList
 import cats.effect.Temporal
 import cats.syntax.all.*
+import fs2.Chunk
 import fs2.Stream
 import io.circe.Json
 import io.taig.grimm.Lookup
@@ -27,9 +28,12 @@ import scala.concurrent.duration.FiniteDuration
   * positions instead of comparing them fails here too. Every change to the database takes the lock, so a catch-up is
   * never lost to an append that read the database before it.
   */
-final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], database: MemoryDatabase[F])(using
-    F: Temporal[F]
-) extends Backend[F]:
+final class MemoryBackend[F[_]] private (
+    readModels: List[Backend.ReadModel],
+    reveal: Backend.Reveal[F],
+    database: MemoryDatabase[F]
+)(using F: Temporal[F])
+    extends Backend[F]:
   private val state = database.state
 
   override def head: F[Position] = state.get.map(_.head)
@@ -56,13 +60,16 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
               val appended =
                 events.zipWithIndex.map((event, index) => event.at(Position(current.head.value + index + 2)))
               val last = appended.last.position
-              // Every fold succeeds before anything is set, so a failing one leaves the store as it was
-              readModels
-                .filter(readModel => readModel.inline && appended.exists(readModel.handled))
-                .traverse: readModel =>
-                  val routed = current.rows(readModel.id, appended.toList.flatMap(readModel.routes))
-                  readModel.fold(routed, appended.toList).tupleLeft(readModel.id)
-                .liftTo[F]
+              val folding = readModels.filter(readModel => readModel.inline && appended.exists(readModel.handled))
+              // Only what an inline read model folds is revealed, so an append that folds nothing reads no key
+              (if folding.isEmpty then F.pure(Chunk.empty) else reveal(Chunk.from(appended.toList)))
+                .flatMap: revealed =>
+                  // Every fold succeeds before anything is set, so a failing one leaves the store as it was
+                  folding
+                    .traverse: readModel =>
+                      val routed = current.rows(readModel.id, revealed.toList.flatMap(readModel.routes))
+                      readModel.fold(routed, revealed.toList).tupleLeft(readModel.id)
+                    .liftTo[F]
                 .flatMap: folded =>
                   val stored = current.copy(
                     events = current.events ++ appended.toList,
@@ -138,13 +145,15 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
                   .filter(event => event.position > from && event.position <= upTo && readModel.handled(event))
                   .take(maxBatch)
                 val reached = Backend.reached(events, maxBatch, upTo)
-                val routed = current.rows(readModel.id, events.toList.flatMap(readModel.routes))
-                readModel
-                  .fold(routed, events)
-                  .liftTo[F]
-                  .flatMap: rows =>
-                    state.set(current.version(readModel.id)(_.folded(rows, reached).copy(failure = None)))
-                  .as(Some(reached))
+                // One batch, revealed with the keys as they are now
+                reveal(Chunk.from(events)).flatMap: revealed =>
+                  val routed = current.rows(readModel.id, revealed.toList.flatMap(readModel.routes))
+                  readModel
+                    .fold(routed, revealed.toList)
+                    .liftTo[F]
+                    .flatMap: rows =>
+                      state.set(current.version(readModel.id)(_.folded(rows, reached).copy(failure = None)))
+                    .as(Some(reached))
 
   override def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit] =
     database.lock.lock.surround(state.update(_.version(id)(_.copy(failure = Some(failure)))))
@@ -154,17 +163,17 @@ final class MemoryBackend[F[_]] private (readModels: List[Backend.ReadModel], da
     */
   override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): F[Unit] =
     val within = keys.toList.toSet
+    // Only the events that fold into the rows rebuilt are revealed
+    def revealed(events: Vector[StoredEvent]) =
+      reveal(Chunk.from(events.filter(readModel.routes(_).exists(within.contains)))).map(_.toList)
     state.get.flatMap: snapshot =>
-      readModel
-        .fold(Nil, snapshot.events, within)
-        .liftTo[F]
+      revealed(snapshot.events)
+        .flatMap(readModel.fold(Nil, _, within).liftTo[F])
         .flatMap: built =>
           database.lock.lock.surround:
             state.get.flatMap: current =>
-              val tail = current.events.filter(_.position > snapshot.head)
-              readModel
-                .fold(built.map(_.row), tail, within)
-                .liftTo[F]
+              revealed(current.events.filter(_.position > snapshot.head))
+                .flatMap(readModel.fold(built.map(_.row), _, within).liftTo[F])
                 .flatMap: folded =>
                   val rows = (built ++ folded).map(row => row.row.key -> row)
                   state.set(current.version(readModel.id)(version => version.copy(rows = version.rows ++ rows)))
@@ -274,7 +283,7 @@ object MemoryBackend:
         case (None, None)              => 0
       if byValue != 0 then byValue else direction * Backend.keys.compare(left._2, right._2)
 
-  /** A backend over `database`, keeping the rows of `readModels`. */
-  def apply[F[_]](readModels: List[Backend.ReadModel], database: MemoryDatabase[F])(using
+  /** A backend over `database`, keeping the rows of `readModels`, which folds what `reveal` reveals. */
+  def apply[F[_]](readModels: List[Backend.ReadModel], reveal: Backend.Reveal[F], database: MemoryDatabase[F])(using
       Temporal[F]
-  ): Backend[F] = new MemoryBackend(readModels, database)
+  ): Backend[F] = new MemoryBackend(readModels, reveal, database)

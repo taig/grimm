@@ -129,6 +129,37 @@ object DeclarationTest extends ZIOSpecDefault:
         oneOfEach.nonEmpty
       )
     ,
+    test("a tag selector can't reach into a personal value, which a tag would hold in clear"):
+      val beside = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Introduced")(introduction).tags(e => Member.of(e.member))
+      """)
+      val into = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Introduced")(introduction).tags(e => Member.of(e.profile.name.subject))
+      """)
+      val whole = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Introduced")(introduction).tags(e => Member.of(e.profile.name))
+      """)
+      val through = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        event("Introduced")(introduction).tags(e => Member.optional(e.profile.phone.present.subject))
+      """)
+      assertTrue(beside.isEmpty, into.nonEmpty, whole.nonEmpty, through.nonEmpty)
+    ,
+    test("a subject is a valued tag type, and its name has no colon either"):
+      val valued = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        val Reader = subject("Reader", memberId)
+        event("Introduced")(introduction).tags(e => Reader.of(e.member))
+      """)
+      val colon = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        subject("Re:ader", memberId)
+      """)
+      assertTrue(valued.isEmpty, messages(colon) == "A tag type's name can't contain a colon: Re:ader")
+    ,
     test("a tag type's name has no colon, which separates it from the value in a stored tag"):
       val plain = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
