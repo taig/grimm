@@ -72,6 +72,9 @@ def readModel[N <: String, S, E <: String, M, Ver <: Int & Singleton, D <: Deliv
 /** Inline delivery: a read model kept up to date in the same commit as the append that writes its events. */
 val Inline: Delivery.Inline.type = Delivery.Inline
 
+/** Asynchronous delivery: a read model kept up to date after the append, by the runners, from its checkpoint. */
+val Async: Delivery.Async.type = Delivery.Async
+
 /** A decision model with its parameters, a named tuple of valued tag types, each taking one value, at most one or a set
   * of them: `(session = Session, voucher = Voucher.optional, donors = User.each)`.
   */

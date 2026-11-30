@@ -30,11 +30,13 @@ import skunk.*
 import skunk.circe.codec.all.*
 import skunk.codec.all.*
 import skunk.data.Arr
+import skunk.data.Completion
 import skunk.implicits.*
 
 import java.nio.charset.Charset
 import java.util.UUID
 import scala.collection.immutable.SortedSet
+import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events in one Postgres schema, in `grimm_event`, each read model version in a
   * `<name>_v<n>` table, the current one behind a `<name>` view, and the registry of those versions in
@@ -63,24 +65,22 @@ final private class PostgresBackend[F[_]](
   /** The registry of read model versions. */
   private val registry: String = s"${quote(config.schema)}.grimm_read_model"
 
+  /** The lease of the node that runs the store's runners. */
+  private val runnerLock: String = s"${quote(config.schema)}.grimm_runner_lock"
+
   override def head: F[Position] =
     sessions.use(_.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))).map(Position(_))
 
   override def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent] =
-    def batch(cursor: Position): F[List[StoredEvent]] =
-      val statement = sql"SELECT position, id, type, version, tags, data, metadata, recorded FROM #$table WHERE "
-        .apply(Void) |+| selects(query) |+|
-        sql" AND position > $int8 AND position <= $int8 ORDER BY position LIMIT $int4"
-          .apply((cursor.value, upTo.value, config.batchSize))
-      sessions.use(_.execute(statement.fragment.query(row))(statement.argument))
-
     Stream.unfoldChunkEval(Option(after)):
       case None         => F.pure(None)
       case Some(cursor) =>
-        batch(cursor).map: events =>
-          // A short batch is the last one; a full one may be followed by more
-          val next = if events.size < config.batchSize then None else events.lastOption.map(_.position)
-          Some(Chunk.from(events) -> next)
+        sessions
+          .use(events(_, query, cursor, upTo, Some(config.batchSize)))
+          .map: events =>
+            // A short batch is the last one; a full one may be followed by more
+            val next = if events.size < config.batchSize then None else events.lastOption.map(_.position)
+            Some(Chunk.from(events) -> next)
 
   override def append(
       events: NonEmptyList[NewEvent],
@@ -161,12 +161,11 @@ final private class PostgresBackend[F[_]](
   private def fold(session: Session[F], appended: NonEmptyList[StoredEvent]): F[Unit] =
     readModels
       .filter(readModel => readModel.inline && appended.exists(readModel.handled))
-      .traverse_(readModel => fold(session, readModel, appended.toList, appended.last.position))
+      .traverse_ : readModel =>
+        fold(session, readModel, appended.toList) *> advance(session, readModel, appended.last.position)
 
-  /** Folds `events` into the rows of `readModel` they route to, upserts the rows that changed, and moves its checkpoint
-    * to `upTo`.
-    */
-  private def fold(session: Session[F], readModel: Backend.ReadModel, events: List[StoredEvent], upTo: Position) =
+  /** Folds `events` into the rows of `readModel` they route to, and upserts the rows that changed. */
+  private def fold(session: Session[F], readModel: Backend.ReadModel, events: List[StoredEvent]): F[Unit] =
     NonEmptyList
       .fromList(events.flatMap(readModel.routes).distinct)
       .traverse_ : keys =>
@@ -175,7 +174,22 @@ final private class PostgresBackend[F[_]](
           changed <- F.fromEither(readModel.fold(rows, events))
           _ <- NonEmptyList.fromList(changed).traverse_(upsert(session, readModel, _))
         yield ()
-      .productR(advance(session, readModel, upTo))
+
+  /** The events `query` selects after `after` and up to `upTo`, in position order, at most `limit` of them: one
+    * statement on `session`.
+    */
+  private def events(
+      session: Session[F],
+      query: Query,
+      after: Position,
+      upTo: Position,
+      limit: Option[Int]
+  ): F[List[StoredEvent]] =
+    val statement = sql"SELECT position, id, type, version, tags, data, metadata, recorded FROM #$table WHERE "
+      .apply(Void) |+| selects(query) |+|
+      sql" AND position > $int8 AND position <= $int8 ORDER BY position".apply((after.value, upTo.value)) |+|
+      limit.foldMap(limit => sql" LIMIT $int4".apply(limit))
+    session.execute(statement.fragment.query(row))(statement.argument)
 
   /** Moves the checkpoint of `readModel`'s version to `upTo`, unless it is past it already. */
   private def advance(session: Session[F], readModel: Backend.ReadModel, upTo: Position): F[Unit] =
@@ -187,7 +201,10 @@ final private class PostgresBackend[F[_]](
 
   override def versions: F[List[Backend.Version]] =
     sessions.use(
-      _.execute(sql"SELECT name, version, fingerprint, position, current FROM #$registry".query(version))
+      _.execute(
+        sql"SELECT name, version, fingerprint, position, current, failed_position, failure FROM #$registry"
+          .query(version)
+      )
     )
 
   override def register(readModel: Backend.ReadModel): F[Unit] =
@@ -202,26 +219,95 @@ final private class PostgresBackend[F[_]](
           )((readModel.id, readModel.fingerprint.value))
         yield ()
 
-  /** Reads the events after the checkpoint in batches, each on a connection of its own, and folds each batch in a
-    * transaction of its own that moves the checkpoint to its last event. Nothing holds the store-wide lock: the
-    * fold-once rule keeps an append racing it from folding an event twice.
-    */
-  override def catchUp(readModel: Backend.ReadModel, upTo: Position): F[Unit] =
-    val handled = NonEmptySet.fromSet(SortedSet.from(readModel.handles)).map(types => QueryItem(types, Set.empty))
-    for
-      checkpoint <- sessions.use(
-        _.unique(sql"SELECT position FROM #$registry WHERE (name, version) = ($id)".query(int8))(readModel.id)
+  override def checkpoint(id: ReadModel.Id): F[Option[Position]] =
+    sessions
+      .use(
+        _.option(sql"SELECT position FROM #$registry WHERE (name, version) = (${PostgresBackend.id})".query(int8))(id)
       )
-      _ <- handled
-        .fold(Stream.empty)(item => read(Query.Items(NonEmptyList.one(item)), Position(checkpoint), upTo))
-        .chunks
-        .evalMap: batch =>
-          batch.last.traverse_ : last =>
-            sessions.use(session => session.transaction.use(_ => fold(session, readModel, batch.toList, last.position)))
-        .compile
-        .drain
-      _ <- sessions.use(advance(_, readModel, upTo))
-    yield ()
+      .map(_.map(Position(_)))
+
+  /** One transaction: reads at most `maxBatch` of the events `readModel` handles, moves the checkpoint from `from`,
+    * which takes the version's row in the registry, so catch-ups of one version take turns, then folds the events into
+    * the rows they route to. Nothing holds the store-wide lock: the fold-once rule keeps an append or a rebuild racing
+    * it from folding an event twice.
+    */
+  override def catchUp(
+      readModel: Backend.ReadModel,
+      from: Position,
+      upTo: Position,
+      maxBatch: Int
+  ): F[Option[Position]] =
+    val handled = handles(readModel).map(types => Query.Items(NonEmptyList.one(QueryItem(types, Set.empty))))
+    sessions.use: session =>
+      session.transaction.use: _ =>
+        for
+          head <- session.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))
+          _ <- Backend.refusal(upTo, maxBatch, Position(head)).fold(F.unit)(F.raiseError)
+          events <- handled.fold(F.pure(List.empty[StoredEvent]))(this.events(session, _, from, upTo, Some(maxBatch)))
+          reached = Backend.reached(events, maxBatch, upTo)
+          moved <- session.execute(
+            sql"""UPDATE #$registry SET position = $int8, failed_position = NULL, failure = NULL
+                  WHERE (name, version) = ($id) AND position = $int8""".command
+          )((reached.value, readModel.id, from.value))
+          caughtUp = moved == Completion.Update(1)
+          _ <- fold(session, readModel, events).whenA(caughtUp)
+        yield Option.when(caughtUp)(reached)
+
+  override def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit] =
+    sessions
+      .use(
+        _.execute(
+          sql"""UPDATE #$registry SET failed_position = $int8, failure = $text
+                WHERE (name, version) = (${PostgresBackend.id})""".command
+        )((failure.position.value, failure.exception, id))
+      )
+      .void
+
+  /** Reads and folds the rows up to the head outside any transaction, then, in one that holds the store-wide lock,
+    * folds the events appended since into them and overwrites them: each holds every event up to the head, so no
+    * catch-up's write may keep it.
+    */
+  override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): F[Unit] =
+    val within = keys.toList.toSet
+    handles(readModel).traverse_ : types =>
+      val query = Query.Items(
+        keys.map(key => QueryItem(types, readModel.keys.zip(key).map((tagType, value) => Tag(tagType, value)).toSet))
+      )
+      for
+        head <- this.head
+        built <- read(query, Position.start, head).compile.toList.map(readModel.fold(Nil, _, within)).rethrow
+        _ <- sessions
+          .use: session =>
+            session.transaction.use: _ =>
+              for
+                _ <- session.unique(configure)(s"${config.lockTimeout.toMillis}ms")
+                _ <- session.unique(lock)((Lock.Append, config.schema))
+                tail <- events(session, query, head, Position(Long.MaxValue), limit = None)
+                folded <- F.fromEither(readModel.fold(built.map(_.row), tail, within))
+                rows = (built ++ folded).map(row => row.row.key -> row).toMap.values.toList
+                _ <- NonEmptyList.fromList(rows).traverse_(upsert(session, readModel, _, overwrite = true))
+              yield ()
+          .adaptError { case SqlState.LockNotAvailable(_) => Defect.LockTimeout(config.lockTimeout) }
+      yield ()
+
+  /** One statement, judging the lease by the database's clock: inserts the lock, or takes it over if it is `node`'s or
+    * expired.
+    */
+  override def takeRunnerLock(node: UUID, lease: FiniteDuration): F[Boolean] =
+    sessions
+      .use(
+        _.option(
+          sql"""INSERT INTO #$runnerLock AS l (holder, expires)
+                VALUES ($uuid, now() + $int8 * interval '1 microsecond')
+                ON CONFLICT (singleton) DO UPDATE SET holder = excluded.holder, expires = excluded.expires
+                WHERE l.holder = excluded.holder OR l.expires < now()
+                RETURNING true""".query(bool)
+        )((node, lease.toMicros))
+      )
+      .map(_.isDefined)
+
+  override def releaseRunnerLock(node: UUID): F[Unit] =
+    sessions.use(_.execute(sql"DELETE FROM #$runnerLock WHERE holder = $uuid".command)(node)).void
 
   /** Under the DDL lock and in one transaction: unless `readModel`'s version is current already, creates its lookups'
     * indexes, now that its rows are built, and replaces the view, then drops every other version of its name and makes
@@ -285,8 +371,15 @@ final private class PostgresBackend[F[_]](
               )""".apply(keyed(keys.toList))
     session.execute(statement.fragment.query(rowOf))(statement.argument)
 
-  /** Writes `rows` of `readModel`, each only over a row whose position is below its own: the fold-once rule. */
-  private def upsert(session: Session[F], readModel: Backend.ReadModel, rows: NonEmptyList[Backend.Folded]): F[Unit] =
+  /** Writes `rows` of `readModel`, each only over a row whose position is below its own, the fold-once rule, unless
+    * they `overwrite` what is there, as a rebuild's do.
+    */
+  private def upsert(
+      session: Session[F],
+      readModel: Backend.ReadModel,
+      rows: NonEmptyList[Backend.Folded],
+      overwrite: Boolean = false
+  ): F[Unit] =
     val columns = readModel.keys.map(column => quote(snake(column)))
     val derived = readModel.columns.map(derived => quote(column(derived.path)))
     val selected = columns.indices.map(index => s"r.k$index") ++
@@ -310,7 +403,7 @@ final private class PostgresBackend[F[_]](
           SELECT #${(selected :+ "r.state" :+ "r.position").mkString(", ")}
           FROM jsonb_to_recordset($jsonb) AS r(#${types.mkString(", ")})
           ON CONFLICT #$target DO UPDATE SET #${updated.mkString(", ")}
-          WHERE t.position < excluded.position""".apply(json)
+          #${if overwrite then "" else "WHERE t.position < excluded.position"}""".apply(json)
     session.execute(statement.fragment.command)(statement.argument).void
 
   private def table(readModel: Backend.ReadModel): String = PostgresBackend.table(config.schema, readModel)
@@ -403,8 +496,15 @@ object PostgresBackend:
 
   /** A row of the registry. */
   private val version: Decoder[Backend.Version] =
-    (text *: int4 *: text *: int8 *: bool).map: (name, version, fingerprint, position, current) =>
-      Backend.Version(ReadModel.Id(name, version), Fingerprint.stored(fingerprint), Position(position), current)
+    (text *: int4 *: text *: int8 *: bool *: int8.opt *: text.opt).map:
+      (name, version, fingerprint, position, current, failedAt, failure) =>
+        Backend.Version(
+          ReadModel.Id(name, version),
+          Fingerprint.stored(fingerprint),
+          Position(position),
+          current,
+          (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
+        )
 
   /** What depends on the table or view the argument names, or on its row type, other than the view itself: views by
     * their names, anything else, such as a function returning its rows, as Postgres describes it. Nothing if there is
@@ -447,6 +547,10 @@ object PostgresBackend:
     // Every event carries the empty set of tags, so there is nothing to ask the index
     if item.tags.isEmpty then types |+| sql")".apply(Void)
     else types |+| sql" AND tags @> ${_text})".apply(Arr(item.tags.toList.map(_.show).sorted*))
+
+  /** The event types `readModel` handles, if it handles any. */
+  private def handles(readModel: Backend.ReadModel): Option[NonEmptySet[String]] =
+    NonEmptySet.fromSet(SortedSet.from(readModel.handles))
 
   /** `name` as a quoted identifier. */
   private def quote(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""

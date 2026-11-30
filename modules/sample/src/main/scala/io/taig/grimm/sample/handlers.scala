@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import io.taig.grimm.Rejected
 import io.taig.grimm.store.Conflict
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.Timeout
 
 import scala.collection.immutable.SortedMap
 
@@ -36,3 +37,42 @@ def handleRegistration[F[_]: Monad](store: Store[F, conferenceModel.type])(
         store.get(MyAgenda, user).map(RegistrationResponse.Created(accepted.reply, _))
       case Left(Conflict(_))           => RegistrationResponse.Busy.pure[F].widen
       case Left(rejected: Rejected[?]) => RegistrationResponse.Refused(rejected.rejection.name).pure[F].widen
+
+/** What scheduling a session answers. */
+enum SchedulingResponse:
+  /** The new session, and the conference's schedule that already holds it: its sessions in the order of their slots. */
+  case Scheduled(session: SessionId, schedule: List[SessionId])
+
+  /** The session is scheduled, but the public schedule didn't show it in time. Asking for the schedule later will. */
+  case Pending(session: SessionId)
+
+  /** The domain refused to schedule the session, for the reason a rejection names. */
+  case Refused(reason: String)
+
+  /** Other commands kept changing the conference being decided on. Trying again may succeed. */
+  case Busy
+
+/** Schedules a session of `conference` for its chair `user`, and answers with the conference's schedule. The public
+  * schedule is an async read model, so the handler awaits the position the command wrote before it looks the schedule
+  * up, which then holds the new session.
+  */
+def handleScheduling[F[_]: Monad](store: Store[F, conferenceModel.type])(
+    user: UserId,
+    conference: ConferenceId,
+    slot: TimeSlot,
+    capacity: Int
+): F[SchedulingResponse] =
+  store
+    .execute(scheduleSession)(ScheduleSession(conference, slot, capacity), Author(user = Some(user)))
+    .flatMap:
+      case Right(accepted) =>
+        store
+          .await(PublicSchedule, accepted.position)
+          .flatMap:
+            case Right(()) =>
+              store
+                .lookup(PublicSchedule.byConference)(conference)
+                .map(rows => SchedulingResponse.Scheduled(accepted.reply, rows.map(_.key)))
+            case Left(Timeout(_)) => SchedulingResponse.Pending(accepted.reply).pure[F].widen
+      case Left(Conflict(_))           => SchedulingResponse.Busy.pure[F].widen
+      case Left(rejected: Rejected[?]) => SchedulingResponse.Refused(rejected.rejection.name).pure[F].widen

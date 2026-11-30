@@ -9,6 +9,9 @@ import io.taig.grimm.store.Backend
 import io.taig.grimm.store.NewEvent
 import zio.Task
 
+import java.util.UUID
+import scala.concurrent.duration.FiniteDuration
+
 /** `backend`, running `before` right before each of its appends: another writer's append that lands between a command's
   * read and its own, or a count of the appends.
   */
@@ -27,5 +30,12 @@ final class BeforeAppend(backend: Backend[Task], before: Task[Unit]) extends Bac
   ) = backend.lookup(id, lookup, arguments, after, limit)
   override def versions = backend.versions
   override def register(readModel: Backend.ReadModel) = backend.register(readModel)
-  override def catchUp(readModel: Backend.ReadModel, upTo: Position) = backend.catchUp(readModel, upTo)
+  override def checkpoint(id: ReadModel.Id) = backend.checkpoint(id)
+  override def catchUp(readModel: Backend.ReadModel, from: Position, upTo: Position, maxBatch: Int) =
+    backend.catchUp(readModel, from, upTo, maxBatch)
+  override def fail(id: ReadModel.Id, failure: Backend.Failure) = backend.fail(id, failure)
+  override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]) =
+    backend.rebuild(readModel, keys)
+  override def takeRunnerLock(node: UUID, lease: FiniteDuration) = backend.takeRunnerLock(node, lease)
+  override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
   override def replace(readModel: Backend.ReadModel) = backend.replace(readModel)

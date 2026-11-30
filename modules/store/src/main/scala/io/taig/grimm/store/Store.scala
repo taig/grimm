@@ -2,7 +2,7 @@ package io.taig.grimm.store
 
 import cats.data.NonEmptyList
 import cats.effect.Resource
-import cats.effect.Sync
+import cats.effect.Async
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import io.taig.grimm.Command
@@ -31,6 +31,7 @@ import java.time.Instant
 import java.util.UUID
 import scala.NamedTuple.AnyNamedTuple
 import scala.annotation.implicitNotFound
+import scala.concurrent.duration.*
 
 /** The typed store of the event model `X` over a [[Backend]]: everything the application does with its events and read
   * models goes through the model's declarations, which encode, decode and derive the tags. There is no raw append or
@@ -39,9 +40,10 @@ import scala.annotation.implicitNotFound
 final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     model: X,
     backend: Backend[F],
+    readModels: List[Backend.ReadModel],
     settings: Store.Settings,
     ids: Ids[F]
-)(using F: Sync[F]):
+)(using F: Async[F]):
   /** Executes `command` with `input` and the caller's `metadata`: reads the command's decision model up to the head,
     * decides, guards the event model's constraints at the same head, and appends on the condition that nothing it or
     * the guard read changed since. On a conflict it reads and decides again, with the same supplied values, up to
@@ -159,6 +161,49 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
         case None        => F.pure(readModel.projection.initial)
         case Some(state) =>
           F.fromEither(Store.row(readModel, state).leftMap(Defect.UndecodableRow(readModel.id, key, _)))
+
+  /** Waits until `readModel`'s runner caught it up past `position`, such as an [[Accepted]] command's, so that what it
+    * answers next holds every event up to there. Gives up as a [[Timeout]] after [[Store.Settings.timeout]]. It looks
+    * at the read model's checkpoint every [[Store.Settings.poll]], so it ends even on a position whose event the read
+    * model doesn't handle, and on any node, whichever runs the runners.
+    *
+    * Compiles only for an async read model of this store's event model: an inline one holds every command that returned
+    * already.
+    */
+  def await[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple](
+      readModel: ReadModel[N, S, K, D, M, L],
+      position: Position
+  )(using Store.Reads[X, ReadModel[N, S, K, D, M, L]], Store.Awaits[D]): F[Either[Timeout, Unit]] =
+    def passed: F[Unit] =
+      backend
+        .checkpoint(readModel.id)
+        .flatMap(checkpoint => if checkpoint.exists(_ >= position) then F.unit else F.sleep(settings.poll) *> passed)
+    F.race(F.sleep(settings.timeout), passed).map(_.leftMap(_ => Timeout(settings.timeout)))
+
+  /** Runs the store's runners while the resource is in use: one loop per async read model, which catches it up from its
+    * checkpoint whenever events came after it, looking every [[Store.Settings.poll]]. They run on one node at a time,
+    * the one that holds the store's runner lock. Every other node that runs them stands by, and takes the lock once its
+    * holder releases it, which it does when its resource is released, or lets its lease expire.
+    *
+    * A runner that fails, such as on a fold that throws, records the failure where every node sees it and tries again
+    * after its backoff, for good, never skipping the event it fails at. The other runners go on.
+    */
+  def runners: Resource[F, Unit] =
+    Resource
+      .eval(ids.next)
+      .flatMap: node =>
+        Resource
+          .make(F.start(Runners.run(backend, asynchronous, settings, node))): fiber =>
+            fiber.cancel *> backend.releaseRunnerLock(node).voidError
+          .void
+
+  /** The read models delivered asynchronously, which the runners catch up. */
+  private val asynchronous: List[Backend.ReadModel] = readModels.filterNot(_.inline)
+
+  /** Catches every async read model up to the head, as a test does before it observes what they answer. */
+  private[grimm] def settle: F[Unit] =
+    backend.head.flatMap: head =>
+      asynchronous.traverse_(Runners.catchUp(backend, _, head, settings.batch))
 
   /** Executes `command` with the `supplied` values pinned, as a scenario does. */
   private[grimm] def run[I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
@@ -331,7 +376,7 @@ object Store:
     * projection's kept-by tag types, or to the one row of a global projection, and steps a row by decoding the event
     * and the row, folding, and encoding the state again.
     */
-  private def readModels[M](model: EventModel[?, ?, ?, ?, ?, M]): List[Backend.ReadModel] =
+  private[grimm] def readModels[M](model: EventModel[?, ?, ?, ?, ?, M]): List[Backend.ReadModel] =
     model.readModels.map(backend(model.events, model.events.metadata, _))
 
   private def backend[N <: String, S, K, D <: Delivery, M](
@@ -353,17 +398,18 @@ object Store:
       event => projection.keys(event.tags),
       (row, stored, key) =>
         for
-          event <- decode(events, metadata)(stored).leftMap(_.getMessage)
-          typed <- projection.key(key)
+          event <- decode(events, metadata)(stored).leftMap(defect => Backend.Unstepped(defect.getMessage))
+          typed <- projection.key(key).leftMap(Backend.Unstepped(_))
           state <- row.fold(Right(projection.initial))(
-            Store.row(readModel, _).leftMap(f => s"The row doesn't decode: $f")
+            Store.row(readModel, _).leftMap(f => Backend.Unstepped(s"The row doesn't decode: $f"))
           )
-          folded <- Either.catchNonFatal(projection.fold(state, event, typed)).leftMap(e => s"The handler failed: $e")
+          folded <- Either
+            .catchNonFatal(projection.fold(state, event, typed))
+            .leftMap(e => Backend.Unstepped(s"The handler failed: $e", Some(e)))
           written <- Either
             .catchNonFatal(Columns.write(columns, folded))
-            .leftMap(_.toString)
-            .flatten
-            .leftMap(reason => s"A column failed: $reason")
+            .leftMap(e => Backend.Unstepped(s"A column failed: $e", Some(e)))
+            .flatMap(_.leftMap(reason => Backend.Unstepped(s"A column failed: $reason")))
         yield (JsonCirce.encoder(readModel.schema)(folded), written)
     )
 
@@ -384,12 +430,44 @@ object Store:
   private def row[S](readModel: ReadModel[?, S, ?, ?, ?, ?], state: io.circe.Json): Either[String, S] =
     JsonCirce.decoder(readModel.schema).decodeJson(state).leftMap(_.getMessage)
 
-  /** Operational settings, which are kept out of the event model. */
-  final case class Settings(retries: Int)
+  /** Operational settings, which are kept out of the event model, so tuning never changes a fingerprint.
+    *
+    * @param retries
+    *   how often a command that conflicted reads and decides again: three, so it makes up to four attempts
+    * @param batch
+    *   how many events one step of a catch-up folds at most, in one commit with its checkpoint
+    * @param poll
+    *   how long a runner that caught up to the head, a runner waiting for the runner lock, or a wait, waits before it
+    *   looks at the store again
+    * @param lease
+    *   how long the runner lock is held without being renewed, which its holder does three times as often
+    * @param backoff
+    *   how long a failing runner waits before it tries again
+    * @param timeout
+    *   how long [[Store.await]] waits before it gives up as a [[Timeout]]
+    */
+  final case class Settings(
+      retries: Int = 3,
+      batch: Int = 1000,
+      poll: FiniteDuration = 250.milliseconds,
+      lease: FiniteDuration = 30.seconds,
+      backoff: Settings.Backoff = Settings.Backoff(),
+      timeout: FiniteDuration = 10.seconds
+  )
 
   object Settings:
-    /** Three retries, so a command makes up to four attempts. */
-    val default: Settings = Settings(retries = 3)
+    /** Every setting at its default: three retries, batches of a thousand events, polling four times a second, a lease
+      * of half a minute, a backoff from a second up to a minute, and waits of ten seconds.
+      */
+    val default: Settings = Settings()
+
+    /** A failing runner waits `initial` before its first retry, and twice as long before each next one, but never
+      * longer than `limit`. It retries for good: it never skips the event it fails at.
+      */
+    final case class Backoff(initial: FiniteDuration = 1.second, limit: FiniteDuration = 1.minute):
+      /** How long to wait after the `failures`th failure in a row, counting from 1. */
+      def after(failures: Int): FiniteDuration =
+        Iterator.iterate(initial.min(limit))(wait => (wait * 2).min(limit)).drop((failures - 1).max(0).min(64)).next()
 
   /** The store of `model` over the backend `backend` builds for the model's read models, ready to serve. Refuses an
     * event model that [[EventModel#validate]] finds violations in, a read model with two parts that would write one
@@ -408,7 +486,7 @@ object Store:
     * `signals` receives what acquiring reports; anything it raises is ignored.
     */
   def apply[F[_]](using
-      F: Sync[F]
+      F: Async[F]
   )[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
       backend: Backend.Factory[F],
@@ -432,16 +510,21 @@ object Store:
       declared: List[Backend.ReadModel],
       settings: Settings,
       signals: Signal => F[Unit]
-  )(using F: Sync[F]): Resource[F, Store[F, X]] =
+  )(using F: Async[F]): Resource[F, Store[F, X]] =
     for
       backend <- backend(declared)
-      _ <- Resource.eval(acquire(backend, declared, signal => signals(signal).voidError))
+      _ <- Resource.eval(acquire(backend, declared, settings, signal => signals(signal).voidError))
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
-    yield new Store(model, backend, settings, Ids(random))
+    yield new Store(model, backend, declared, settings, Ids(random))
 
   /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */
-  private def acquire[F[_]](backend: Backend[F], declared: List[Backend.ReadModel], signal: Signal => F[Unit])(using
-      F: Sync[F]
+  private def acquire[F[_]](
+      backend: Backend[F],
+      declared: List[Backend.ReadModel],
+      settings: Settings,
+      signal: Signal => F[Unit]
+  )(using
+      F: Async[F]
   ): F[Unit] =
     for
       stored <- backend.versions.map(_.map(version => version.id -> version).toMap)
@@ -452,13 +535,23 @@ object Store:
         .traverse_(id => signal(Signal.Startup.Undeclared(id)))
       head <- backend.head
       _ <- declared.traverse_ : readModel =>
-        backend.register(readModel).unlessA(stored.contains(readModel.id)) *> backend.catchUp(readModel, head)
+        backend.register(readModel).unlessA(stored.contains(readModel.id)) *>
+          Runners.catchUp(backend, readModel, head, settings.batch)
       // Only once every version is built, so a failing build replaces nothing. A failing replacement leaves the read
       // models replaced before it current: each one's replacement is atomic, acquire as a whole isn't
       _ <- declared.traverse_ : readModel =>
         val current = stored.get(readModel.id).exists(_.current)
         backend.replace(readModel) *> signal(Signal.Startup.Built(readModel.id)).unlessA(current)
     yield ()
+
+  /** Proof that a read model delivered by `D` is caught up after the append, so a caller can await it. */
+  @implicitNotFound(
+    "${D} is in the same commit as the append, so it holds every write already: only async can be awaited"
+  )
+  sealed trait Awaits[D]
+
+  object Awaits:
+    given Awaits[Delivery.Async.type] = new Awaits[Delivery.Async.type] {}
 
   /** Proof that a lookup answered by `Q` answers with every row it matches at once, as `of` gathers them. */
   @implicitNotFound("A lookup answered by ${Q} is paged: it takes the page it answers with")

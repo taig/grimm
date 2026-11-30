@@ -109,12 +109,36 @@ val Schedule = projection("Schedule", by = Session)(ScheduleEntry(conference = N
 val scheduleEntry: Json.Record[ScheduleEntry] =
   (field("conference", ConferenceId.schema).nullable :* field("slot", timeSlot).nullable).to[ScheduleEntry]
 
-/** Every session, found by what is happening at a conference at an instant or during a span of time: the sessions whose
-  * slot overlaps it. Inline until Grimm delivers read models asynchronously.
+/** Every session, found by its conference, in the order of their slots, or by what is happening at a conference at an
+  * instant or during a span of time: the sessions whose slot overlaps it. Async: scheduling a session doesn't wait for
+  * the schedule, and a caller that wants to read the session it scheduled awaits it.
   */
-val PublicSchedule = readModel(Schedule, scheduleEntry, version = 1, Inline)
+val PublicSchedule = readModel(Schedule, scheduleEntry, version = 1, Async)
+  .lookup("byConference")(entry =>
+    (Equal(entry.conference, ConferenceId.schema), Ascending(entry.slot.present.start, instant))
+  )
+  .list
   .lookup("happeningAt")(entry => (Equal(entry.conference, ConferenceId.schema), Overlaps(entry.slot)(_.start, _.end)))
   .list
+
+/** A session of `conference` to schedule, in `slot`, with `capacity` seats. */
+final case class ScheduleSession(conference: ConferenceId, slot: TimeSlot, capacity: Int)
+
+/** The chair schedules a session of their conference, in a slot, with a number of seats. Replies with its id. */
+val scheduleSession = command(
+  "ScheduleSession",
+  input = (field("conference", ConferenceId.schema) :* field("slot", timeSlot) :* field("capacity", int))
+    .to[ScheduleSession],
+  reply = SessionId.schema
+)
+  .reads(Organizing)(i => (conference = i.conference))
+  .emits(sessionScheduled)
+  .rejects(ConferenceNotFound, NotChair)
+  .supplies((session = fresh(SessionId.schema)))
+  .decide: (input, state, supplied, author) =>
+    chairing(state, author).map: _ =>
+      val scheduled = SessionScheduled(supplied.session, input.conference, input.slot, input.capacity)
+      Accept(List(sessionScheduled(scheduled)), supplied.session)
 
 /** What deciding a registration needs: the session's seats, the user's agenda and whether the conference is open. */
 val Registration = decisionModel("Registration", (session = Session, user = User, conference = Conference))

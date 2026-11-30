@@ -6,7 +6,7 @@ import io.taig.grimm.scenario.Scenario
 object SampleScenarios:
   val commands: List[Scenario.Command] =
     RegistrationScenarios.commands ++ UserScenarios.commands ++ AdministratorScenarios.commands ++
-      ConferenceScenarios.commands ++ VoucherScenarios.commands
+      ConferenceScenarios.commands ++ VoucherScenarios.commands ++ ScheduleScenarios.commands
 
   /** What the Pure runner can run: everything but the reads. */
   val pure: List[Scenario.Command | Scenario.Decode] = commands ++ RegistrationScenarios.decodes

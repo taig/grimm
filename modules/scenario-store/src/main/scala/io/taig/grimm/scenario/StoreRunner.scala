@@ -17,7 +17,9 @@ import io.taig.grimm.store.Store
 import scala.NamedTuple.AnyNamedTuple
 
 /** The Store runner: runs a scenario through a whole store, each on a fresh one that `acquire` yields, so the codecs,
-  * the backend's reads and appends and everything a store does on the way are part of what it checks.
+  * the backend's reads and appends and everything a store does on the way are part of what it checks. Between the
+  * history and what a scenario observes, it catches every async read model up to the head, as the runners would, so a
+  * scenario reads the same whatever the delivery.
   *
   * Like the Pure runner, it fails every run of an event model that [[EventModel#validate]] finds violations in, and it
   * observes the outcome as data, never asserting. Only a failure of the store itself is raised in `F`.
@@ -39,15 +41,15 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](model: X, acqui
         case scenario: Scenario.Read =>
           Resolve.read(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), read(_, scenario))
 
-  /** Seeds the history, then fetches the row the scenario names, or runs its lookup, which an inline read model answers
-    * by then. A paged lookup is read page by page, a row at a time, so every cursor is followed. Its rows are compared
-    * in order if the lookup orders them, and as a set if it doesn't.
+  /** Seeds the history and settles every async read model to the head, then fetches the row the scenario names, or runs
+    * its lookup. A paged lookup is read page by page, a row at a time, so every cursor is followed. Its rows are
+    * compared in order if the lookup orders them, and as a set if it doesn't.
     */
   private def read[S](readModel: ReadModel[?, S, ?, ?, ?, ?], scenario: Scenario.Read): F[Result] =
     /** Runs `answer` after the history and compares it with the expected outcome, both as `normal` leaves them. */
     def observe[O <: Outcome.Read](answer: Store[F, X] => F[O], normal: Outcome.Read => Outcome.Read): F[Result] =
       acquire
-        .use(store => store.seed(history(scenario.history)).flatMap(_.traverse(_ => answer(store))))
+        .use(store => store.seed(history(scenario.history)).flatMap(_.traverse(_ => store.settle *> answer(store))))
         .map:
           case Left(reason)  => Result.Invalid(reason)
           case Right(actual) => compare(normal(scenario.expected), Right(normal(actual)))
@@ -105,7 +107,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](model: X, acqui
           .use: store =>
             store
               .seed(history(scenario.history))
-              .flatMap(_.traverse(_ => store.run(command)(input, supplied, metadata)))
+              .flatMap(_.traverse(_ => store.settle *> store.run(command)(input, supplied, metadata)))
           .flatMap:
             case Left(reason)                    => F.pure(Result.Invalid(reason))
             case Right(Left(Conflict(attempts))) =>

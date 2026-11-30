@@ -137,12 +137,16 @@ How a read model is kept up to date: **inline**, in the same commit as the appen
 _Avoid_: Lifecycle, mode, consistency level
 
 **Checkpoint**:
-The sequence position up to which a read model, or any other consumer of the event store, has processed it.
+The sequence position up to which a read model, or any other consumer of the event store, has processed it. A catch-up moves it only from where it expects it, so of two catch-ups from the same checkpoint, one advances and the other writes nothing.
 _Avoid_: Offset, cursor (where a page ended), bookmark, subscription position
 
 **Runner**:
-A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock.
+A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock. A failing runner records why, backs off and tries again for good, never skipping the event it fails at.
 _Avoid_: Worker, processor, subscription, consumer group
+
+**Runner Lock**:
+A lease, one per store, that lets the node holding it run every runner. Its holder renews it, and its expiry is judged by the store's own clock; a node that stands by takes it once it is released or expired.
+_Avoid_: Leader election, mutex, runner lease
 
 **Rebuild**:
 Computing a read model version, or some of its rows, again from the event store.
