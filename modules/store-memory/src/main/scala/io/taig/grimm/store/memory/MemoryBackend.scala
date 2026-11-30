@@ -1,7 +1,7 @@
 package io.taig.grimm.store.memory
 
 import cats.data.NonEmptyList
-import cats.effect.Concurrent
+import cats.effect.Temporal
 import cats.syntax.all.*
 import fs2.Chunk
 import fs2.Stream
@@ -17,6 +17,9 @@ import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.Sphere
 import io.taig.grimm.store.StoredEvent
 
+import java.util.UUID
+import scala.concurrent.duration.FiniteDuration
+
 /** The backend that keeps its events and read model versions in a [[MemoryDatabase]], as the same JSON a Postgres
   * backend stores, under the same guarantees: one store-wide lock per append, positions in commit order, conditions
   * checked under the lock, unique ids, and inline read models folded in the same commit as the append, or not at all.
@@ -29,7 +32,7 @@ final class MemoryBackend[F[_]] private (
     readModels: List[Backend.ReadModel],
     reveal: Backend.Reveal[F],
     database: MemoryDatabase[F]
-)(using F: Concurrent[F])
+)(using F: Temporal[F])
     extends Backend[F]:
   private val state = database.state
 
@@ -109,32 +112,80 @@ final class MemoryBackend[F[_]] private (
 
   override def versions: F[List[Backend.Version]] =
     state.get.map(_.versions.toList.map: (id, version) =>
-      Backend.Version(id, version.fingerprint, version.checkpoint, version.current))
+      Backend.Version(id, version.fingerprint, version.checkpoint, version.current, version.failure))
 
   override def register(readModel: Backend.ReadModel): F[Unit] =
     database.lock.lock.surround:
       state.update: current =>
         if current.versions.contains(readModel.id) then current
         else
-          val version = MemoryDatabase.Version(readModel.fingerprint, Position.start, current = false, Map.empty)
+          val version =
+            MemoryDatabase.Version(readModel.fingerprint, Position.start, current = false, Map.empty, failure = None)
           current.copy(versions = current.versions.updated(readModel.id, version))
 
-  override def catchUp(readModel: Backend.ReadModel, upTo: Position): F[Unit] =
+  override def checkpoint(id: ReadModel.Id): F[Option[Position]] = state.get.map(_.versions.get(id).map(_.checkpoint))
+
+  override def catchUp(
+      readModel: Backend.ReadModel,
+      from: Position,
+      upTo: Position,
+      maxBatch: Int
+  ): F[Option[Position]] =
     database.lock.lock.surround:
       state.get.flatMap: current =>
         current.versions
           .get(readModel.id)
           .liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered"))
           .flatMap: version =>
-            val events = current.events.filter: event =>
-              event.position > version.checkpoint && event.position <= upTo && readModel.handled(event)
-            // One batch: the events are revealed once, with the keys as they are now
-            reveal(Chunk.from(events)).flatMap: revealed =>
-              val routed = current.rows(readModel.id, revealed.toList.flatMap(readModel.routes))
-              readModel
-                .fold(routed, revealed.toList)
-                .liftTo[F]
-                .flatMap(rows => state.set(current.version(readModel.id)(_.folded(rows, upTo))))
+            Backend.refusal(upTo, maxBatch, current.head) match
+              case Some(refusal)                      => F.raiseError(refusal)
+              case None if version.checkpoint != from => F.pure(None)
+              case None                               =>
+                val events = current.events
+                  .filter(event => event.position > from && event.position <= upTo && readModel.handled(event))
+                  .take(maxBatch)
+                val reached = Backend.reached(events, maxBatch, upTo)
+                // One batch, revealed with the keys as they are now
+                reveal(Chunk.from(events)).flatMap: revealed =>
+                  val routed = current.rows(readModel.id, revealed.toList.flatMap(readModel.routes))
+                  readModel
+                    .fold(routed, revealed.toList)
+                    .liftTo[F]
+                    .flatMap: rows =>
+                      state.set(current.version(readModel.id)(_.folded(rows, reached).copy(failure = None)))
+                    .as(Some(reached))
+
+  override def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit] =
+    database.lock.lock.surround(state.update(_.version(id)(_.copy(failure = Some(failure)))))
+
+  /** Folds the rows from a snapshot of the database, without the lock, then takes it to fold the events appended since
+    * and write the rows.
+    */
+  override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): F[Unit] =
+    val within = keys.toList.toSet
+    // Only the events that fold into the rows rebuilt are revealed
+    def revealed(events: Vector[StoredEvent]) =
+      reveal(Chunk.from(events.filter(readModel.routes(_).exists(within.contains)))).map(_.toList)
+    state.get.flatMap: snapshot =>
+      revealed(snapshot.events)
+        .flatMap(readModel.fold(Nil, _, within).liftTo[F])
+        .flatMap: built =>
+          database.lock.lock.surround:
+            state.get.flatMap: current =>
+              revealed(current.events.filter(_.position > snapshot.head))
+                .flatMap(readModel.fold(built.map(_.row), _, within).liftTo[F])
+                .flatMap: folded =>
+                  val rows = (built ++ folded).map(row => row.row.key -> row)
+                  state.set(current.version(readModel.id)(version => version.copy(rows = version.rows ++ rows)))
+
+  override def takeRunnerLock(node: UUID, lease: FiniteDuration): F[Boolean] =
+    F.realTime.flatMap: now =>
+      state.modify: current =>
+        val free = current.runnerLock.forall((holder, expires) => holder == node || expires < now)
+        if free then (current.copy(runnerLock = Some(node -> (now + lease))), true) else (current, false)
+
+  override def releaseRunnerLock(node: UUID): F[Unit] =
+    state.update(current => current.copy(runnerLock = current.runnerLock.filterNot((holder, _) => holder == node)))
 
   override def replace(readModel: Backend.ReadModel): F[Unit] =
     database.lock.lock.surround:
@@ -234,5 +285,5 @@ object MemoryBackend:
 
   /** A backend over `database`, keeping the rows of `readModels`, which folds what `reveal` reveals. */
   def apply[F[_]](readModels: List[Backend.ReadModel], reveal: Backend.Reveal[F], database: MemoryDatabase[F])(using
-      Concurrent[F]
+      Temporal[F]
   ): Backend[F] = new MemoryBackend(readModels, reveal, database)

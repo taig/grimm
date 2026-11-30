@@ -152,3 +152,8 @@ sealed trait Delivery
 object Delivery:
   /** In the same commit as the append that writes its events, so a command followed by a fetch reads its own write. */
   case object Inline extends Delivery
+
+  /** After the append, by a runner that catches it up from its checkpoint, so an append never waits for its folds. A
+    * caller reads its own write by awaiting the position it wrote.
+    */
+  case object Async extends Delivery

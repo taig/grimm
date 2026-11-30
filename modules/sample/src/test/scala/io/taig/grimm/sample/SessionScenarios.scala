@@ -10,7 +10,7 @@ import java.util.UUID
 
 /** Examples of scheduling sessions, whose speakers' details are personal, nested inside the session. */
 object SessionScenarios:
-  import ConferenceScenarios.{byGrace, created}
+  import ConferenceScenarios.created
   import RegistrationScenarios.{ada, byAda, devconf, keynote, morning}
 
   val linus: SpeakerId = SpeakerId(UUID.fromString("00000000-0000-0000-0000-0000000005e1"))
@@ -50,15 +50,7 @@ object SessionScenarios:
           )
         ),
         keynote
-      ),
-    scenario(scheduleSession, "A session without a speaker holds no personal value")
-      .givenEvents(organized*)
-      .when(withLinus.copy(speaker = None), byAda, (session = keynote))
-      .thenAccepted(List(sessionScheduled(SessionScheduled(keynote, devconf, morning, 100))), keynote),
-    scenario(scheduleSession, "Only the chair schedules a session")
-      .givenEvents(organized*)
-      .when(withLinus, byGrace, (session = keynote))
-      .thenRejected(NotChair)
+      )
   )
 
   val decodes: List[Scenario.Decode] = List(

@@ -45,10 +45,19 @@ object Defect:
       extends Defect(s"The event at position ${position.value} doesn't decode: $reason")
 
   /** Folding the event at `position` into a row of the read model `readModel` failed: its handler failed, the row's
-    * state doesn't decode, or the event doesn't. The append that wrote the event rolled back.
+    * state doesn't decode, or the event doesn't. The append that wrote the event rolled back. `cause` is what the
+    * handler or a column threw, if anything did, which a runner records as the failure's class.
     */
-  final case class Unfoldable(readModel: ReadModel.Id, position: Position, reason: String)
-      extends Defect(s"The read model ${readModel.show} can't fold the event at position ${position.value}: $reason")
+  final case class Unfoldable(readModel: ReadModel.Id, position: Position, reason: String)(
+      val cause: Option[Throwable] = None
+  ) extends Defect(s"The read model ${readModel.show} can't fold the event at position ${position.value}: $reason"):
+    cause.foreach(initCause)
+
+  /** A catch-up was asked to fold up to `upTo`, past the head `head`: it would move its checkpoint past events appended
+    * later, which it would then never fold.
+    */
+  final case class BeyondHead(upTo: Position, head: Position)
+      extends Defect(s"A catch-up can't go up to position ${upTo.value}, past the head at ${head.value}")
 
   /** The declarations of `readModels` changed what their stored versions' fingerprints cover, without a version bump:
     * their rows were folded for a declaration that no longer exists. Acquiring the store refused to start.

@@ -3,9 +3,11 @@ package io.taig.grimm.scenario
 import cats.data.NonEmptyList
 import cats.data.NonEmptySet
 import cats.effect.Resource
+import cats.syntax.all.*
 import io.circe.Json
 import io.taig.grimm.Accept
 import io.taig.grimm.Ascending
+import io.taig.grimm.Async
 import io.taig.grimm.Bound
 import io.taig.grimm.Bounds
 import io.taig.grimm.Circle
@@ -39,14 +41,17 @@ import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
+import io.taig.grimm.store.Runners
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.Timeout
 import zio.Exit
 import zio.Ref
 import zio.Task
 import zio.ZIO
 import zio.interop.catz.*
 import zio.test.Spec
+import zio.test.TestAspect
 import zio.test.TestResult
 import zio.test.assertTrue
 import zio.test.suite
@@ -54,6 +59,9 @@ import zio.test.test
 
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.duration.*
 
 /** The contract every backend keeps, as fixed interleavings of its operations, plus the fixture library's scenarios,
   * inline read models and read model versions run on a store over it. A backend passes when every test here passes on a
@@ -73,15 +81,18 @@ object Conformance:
       readModels(database),
       lookups(database),
       versions(database),
+      catchUps(database),
+      runners(database),
       Encrypted(database)
     )
 
   /** A store of `model` over a fresh database from `database`. */
   def store[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](
       database: Database,
-      model: X
+      model: X,
+      settings: Store.Settings = Store.Settings.default
   ): Resource[Task, Store[Task, X]] =
-    Resource.eval(database).flatMap(Store[Task](model, _))
+    Resource.eval(database).flatMap(Store[Task](model, _, settings))
 
   /** An event of `eventType` with `tags` and the id `n`, so ids are unique unless a test repeats one on purpose. */
   def event(n: Long, eventType: String, tags: Tag*): NewEvent =
@@ -273,7 +284,7 @@ object Conformance:
       on("a command's events are in the rows of every inline read model when execute returns"): store =>
         for
           _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)), shelfBuilt(ShelfBuilt(back, 4)))
-          moved <- store.execute(limitedMove)(Move(BookId("1"), front, back), author)
+          moved <- store.execute(Inventory.limitedMove)(Move(BookId("1"), front, back), author)
           atFront <- store.get(ShelfMentions, front)
           atBack <- store.get(ShelfMentions, back)
           moves <- store.get(AllMoves)
@@ -287,9 +298,9 @@ object Conformance:
       on("a decision reads a global projection, folded from every event it handles"): store =>
         val moving = Move(BookId("1"), front, back)
         for
-          first <- store.execute(limitedMove)(moving, author)
-          second <- store.execute(limitedMove)(moving.copy(from = back, to = front), author)
-          third <- store.execute(limitedMove)(moving, author)
+          first <- store.execute(Inventory.limitedMove)(moving, author)
+          second <- store.execute(Inventory.limitedMove)(moving.copy(from = back, to = front), author)
+          third <- store.execute(Inventory.limitedMove)(moving, author)
           moves <- store.get(AllMoves)
         yield assertTrue(first.isRight, second.isRight, third == Left(TooManyMoves), moves == 2)
       ,
@@ -304,8 +315,8 @@ object Conformance:
           atBack <- store.get(ShelfMentions, back)
           density <- store.get(ShelfDensity, front)
           // The decision folds the event store itself: two more moves are allowed only if the first one is gone
-          first <- store.execute(limitedMove)(moving, author)
-          second <- store.execute(limitedMove)(moving, author)
+          first <- store.execute(Inventory.limitedMove)(moving, author)
+          second <- store.execute(Inventory.limitedMove)(moving, author)
           after <- store.get(ShelfMentions, back)
         yield assertTrue(
           failed match
@@ -706,6 +717,324 @@ object Conformance:
           .map(moves => assertTrue(moves == 0))
     )
 
+  /** A store of `model` over a fresh database, and a backend of its read models over the same database, as another
+    * node's: the store writes events as the application does, and the backend is what the test drives.
+    */
+  def deployed[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](database: Database, model: X)(
+      f: (Store[Task, X], Backend[Task]) => Task[TestResult]
+  ): Task[TestResult] =
+    database.flatMap: factory =>
+      (Store[Task](model, factory), factory.backend(Store.readModels(model))).tupled.use(f.tupled)
+
+  def catchUps(database: Database): Spec[Any, Throwable] =
+    import io.taig.grimm.Fixture.*
+    import Deliveries.*
+
+    def on(name: String)(f: (Store[Task, Deliveries.model.type], Backend[Task]) => Task[TestResult]) =
+      test(name)(deployed(database, Deliveries.model)(f))
+
+    /** The position of every event stored, in order. */
+    def positions(backend: Backend[Task]): Task[List[Position]] =
+      backend.head.flatMap(head => backend.read(Query.All, Position.start, head).map(_.position).compile.toList)
+
+    suite("Async read models")(
+      on("an append leaves an async read model as it was, and a catch-up folds it and moves its checkpoint along"):
+        (store, backend) =>
+          for
+            _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)), bookMoved(BookMoved(BookId("1"), front, back)))
+            head <- backend.head
+            before <- backend.get(Mentions.id, List("front"))
+            caughtUp <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
+            atFront <- backend.get(Mentions.id, List("front"))
+            atBack <- backend.get(Mentions.id, List("back"))
+            checkpoint <- backend.checkpoint(Mentions.id)
+          yield assertTrue(
+            before.isEmpty,
+            caughtUp.contains(head),
+            atFront.contains(Json.fromInt(2)),
+            atBack.contains(Json.fromInt(1)),
+            checkpoint.contains(head)
+          )
+      ,
+      on("a catch-up folds at most its batch of events, and moves its checkpoint to the last of them"):
+        (store, backend) =>
+          for
+            _ <- store.seed(author)(
+              shelfBuilt(ShelfBuilt(front, 4)),
+              shelfBuilt(ShelfBuilt(back, 4)),
+              bookMoved(BookMoved(BookId("1"), front, back))
+            )
+            stored <- positions(backend)
+            head <- backend.head
+            first <- backend.catchUp(mentions, Position.start, head, maxBatch = 2)
+            halfway <- backend.get(Mentions.id, List("front"))
+            second <- first.traverse(backend.catchUp(mentions, _, head, maxBatch = 2))
+            atFront <- backend.get(Mentions.id, List("front"))
+            atBack <- backend.get(Mentions.id, List("back"))
+          yield assertTrue(
+            first == stored.lift(1),
+            halfway.contains(Json.fromInt(1)),
+            second.flatten.contains(head),
+            atFront.contains(Json.fromInt(2)),
+            atBack.contains(Json.fromInt(2))
+          )
+      ,
+      on("a catch-up moves its checkpoint to where it was asked to, even if it handles nothing up to there"):
+        (store, backend) =>
+          for
+            _ <- store.seed(author)(joined(Joined(MemberId("ada"))))
+            head <- backend.head
+            caughtUp <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
+            checkpoint <- backend.checkpoint(Mentions.id)
+          yield assertTrue(head.value > Position.start.value, caughtUp.contains(head), checkpoint.contains(head))
+      ,
+      on("a catch-up from a checkpoint that moved since folds nothing and leaves the checkpoint where it is"):
+        (store, backend) =>
+          for
+            _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+            first <- backend.head
+            _ <- backend.catchUp(mentions, Position.start, first, maxBatch = 10)
+            _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+            head <- backend.head
+            // A node that read the checkpoint before the first catch-up, and only now gets to fold
+            stale <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
+            atFront <- backend.get(Mentions.id, List("front"))
+            checkpoint <- backend.checkpoint(Mentions.id)
+          yield assertTrue(stale.isEmpty, atFront.contains(Json.fromInt(1)), checkpoint.contains(first))
+      ,
+      on("a catch-up past the head is a defect, and moves nothing"): (store, backend) =>
+        for
+          _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+          head <- backend.head
+          beyond = Position(head.value + 1000)
+          refused <- backend.catchUp(mentions, Position.start, beyond, maxBatch = 10).exit
+          checkpoint <- backend.checkpoint(Mentions.id)
+        yield assertTrue(refused == Exit.fail(Defect.BeyondHead(beyond, head)), checkpoint.contains(Position.start)),
+      test("a failure recorded for a version is visible from every node, and its next advance clears it"):
+        database.flatMap: factory =>
+          val node = factory.backend(Store.readModels(Deliveries.model))
+          (Store[Task](Deliveries.model, factory), node, node).tupled.use: (store, failing, other) =>
+            def failure = other.versions.map(_.find(_.id == Mentions.id).flatMap(_.failure))
+            for
+              _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+              head <- failing.head
+              _ <- failing.fail(Mentions.id, Backend.Failure(head, "java.lang.ArithmeticException"))
+              recorded <- failure
+              _ <- failing.catchUp(mentions, Position.start, head, maxBatch = 10)
+              cleared <- failure
+            yield assertTrue(
+              recorded == Some(Backend.Failure(head, "java.lang.ArithmeticException")),
+              cleared.isEmpty
+            )
+      ,
+      test("a rebuild folds its rows again from the start, and a lagging catch-up folds none of their events twice"):
+        val weights = Weights()
+        deployed(database, weights.model): (store, backend) =>
+          for
+            _ <- store.seed(author)(
+              shelfBuilt(ShelfBuilt(front, 4)),
+              shelfBuilt(ShelfBuilt(back, 4)),
+              bookMoved(BookMoved(BookId("1"), front, back))
+            )
+            head <- backend.head
+            // Lags behind after the first event, which it folded at the old weight
+            lagging <- backend.catchUp(weights.backend, Position.start, head, maxBatch = 1)
+            _ <- ZIO.succeed(weights.weight.set(10))
+            _ <- backend.rebuild(weights.backend, NonEmptyList.one(List("front")))
+            rebuilt <- backend.get(weights.Weighted.id, List("front"))
+            _ <- lagging.traverse(backend.catchUp(weights.backend, _, head, maxBatch = 10))
+            atFront <- backend.get(weights.Weighted.id, List("front"))
+            atBack <- backend.get(weights.Weighted.id, List("back"))
+            checkpoint <- backend.checkpoint(weights.Weighted.id)
+          yield assertTrue(
+            rebuilt.contains(Json.fromInt(20)),
+            atFront.contains(Json.fromInt(20)),
+            atBack.contains(Json.fromInt(20)),
+            checkpoint.contains(head)
+          )
+      ,
+      test("one node at a time holds the runner lock, and another takes it once its holder releases it or it expires") {
+        val (ada, bob) = (UUID(1, 1), UUID(1, 2))
+        Resource
+          .eval(database)
+          .flatMap(_.backend)
+          .use: backend =>
+            for
+              first <- backend.takeRunnerLock(ada, 1.minute)
+              standby <- backend.takeRunnerLock(bob, 1.minute)
+              renewed <- backend.takeRunnerLock(ada, 1.minute)
+              _ <- backend.releaseRunnerLock(ada)
+              released <- backend.takeRunnerLock(bob, 50.milliseconds)
+              held <- backend.takeRunnerLock(ada, 1.minute)
+              _ <- ZIO.sleep(zio.Duration.fromMillis(200))
+              expired <- backend.takeRunnerLock(ada, 1.minute)
+              lost <- backend.takeRunnerLock(bob, 1.minute)
+            yield assertTrue(first, !standby, renewed, released, !held, expired, !lost)
+      } @@ TestAspect.withLiveClock,
+      test("a follower reads every event its query selects, those appended before it started and after, in order"):
+        deployed(database, Deliveries.model): (store, backend) =>
+          val moved = query(item("BookMoved")())
+          for
+            _ <- store.seed(author)(bookMoved(BookMoved(BookId("1"), front, back)), shelfBuilt(ShelfBuilt(front, 4)))
+            following <- Runners.follow(backend, moved, Position.start, 10.milliseconds).take(3).compile.toList.fork
+            _ <- store.seed(author)(bookMoved(BookMoved(BookId("2"), front, back)))
+            _ <- store.seed(author)(shelfBuilt(ShelfBuilt(back, 4)), bookMoved(BookMoved(BookId("3"), back, front)))
+            followed <- following.join
+          yield assertTrue(
+            followed.map(_.data.hcursor.get[String]("book").toOption) == List("1", "2", "3").map(Some(_))
+          )
+      @@ TestAspect.withLiveClock
+    )
+
+  extension [E, A](result: Task[Either[E, A]])
+    /** The accepted outcome of a command, or a failure naming what it was instead. */
+    def accepted: Task[A] = result.flatMap(result => ZIO.fromEither(result.left.map(e => IllegalStateException(s"$e"))))
+
+  /** Settings that poll, renew and back off within milliseconds, so the runners' tests take no longer. */
+  val quick: Store.Settings = Store.Settings(
+    poll = 10.milliseconds,
+    lease = 150.milliseconds,
+    backoff = Store.Settings.Backoff(initial = 10.milliseconds, limit = 50.milliseconds),
+    timeout = 2.seconds
+  )
+
+  def runners(database: Database): Spec[Any, Throwable] =
+    import io.taig.grimm.Fixture.*
+    import Deliveries.*
+
+    val move = Move(BookId("1"), front, back)
+
+    suite("Runners")(
+      test("the runners catch every async read model up, and a wait ends once it passed a position"):
+        Conformance
+          .store(database, Deliveries.model, quick)
+          .use: store =>
+            store.runners.surround:
+              for
+                _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+                moved <- store.execute(Inventory.limitedMove)(move, author).accepted
+                mentioned <- store.await(Mentions, moved.position)
+                atFront <- store.get(Mentions, front)
+                moves <- store.await(AllMoves, moved.position) *> store.get(AllMoves)
+              yield assertTrue(mentioned == Right(()), atFront == 2, moves == 1)
+      ,
+      test("a wait on a position the read model handles nothing at ends"):
+        Conformance
+          .store(database, Deliveries.model, quick)
+          .use: store =>
+            store.runners.surround:
+              for
+                moved <- store.execute(Inventory.limitedMove)(move, author).accepted
+                built <- store.await(Capacities, moved.position)
+              yield assertTrue(built == Right(()))
+      ,
+      test("a wait that no runner ends gives up as a timeout"):
+        Conformance
+          .store(database, Deliveries.model, quick.copy(timeout = 50.milliseconds))
+          .use: store =>
+            for
+              moved <- store.execute(Inventory.limitedMove)(move, author).accepted
+              waited <- store.await(Mentions, moved.position)
+              atFront <- store.get(Mentions, front)
+            yield assertTrue(waited == Left(Timeout(50.milliseconds)), atFront == 0)
+      ,
+      test("a failing fold stops its runner alone, which keeps its checkpoint, and resumes once the fold succeeds"):
+        val fragility = Fragility()
+        import fragility.*
+        database.flatMap: factory =>
+          (Store[Task](fragility.model, factory, quick), factory.backend(Store.readModels(fragility.model))).tupled.use:
+            (store, other) =>
+              def failure = other.versions.map(_.find(_.id == Fragile.id).flatMap(_.failure))
+              store.runners.surround:
+                for
+                  _ <- ZIO.succeed(failing.set(true))
+                  moved <- store.execute(Inventory.limitedMove)(move, author).accepted
+                  mentioned <- store.await(Mentions, moved.position)
+                  stopped <- store.await(Fragile, moved.position).timeout(zio.Duration.fromMillis(300))
+                  recorded <- failure
+                  checkpoint <- other.checkpoint(Fragile.id)
+                  _ <- ZIO.succeed(failing.set(false))
+                  resumed <- store.await(Fragile, moved.position)
+                  cleared <- failure
+                  moves <- store.get(Fragile)
+                yield assertTrue(
+                  mentioned == Right(()),
+                  stopped.isEmpty,
+                  recorded.map(_.exception) == Some(classOf[IllegalStateException].getName),
+                  recorded.map(_.position) == Some(moved.position),
+                  checkpoint.exists(_.value < moved.position.value),
+                  resumed == Right(()),
+                  cleared.isEmpty,
+                  moves == 1
+                )
+      ,
+      test("the runner lock passes to a standby node when its holder stops"):
+        database.flatMap: factory =>
+          val node = Store[Task](Deliveries.model, factory, quick)
+          (node, node).tupled.use: (holder, standby) =>
+            for
+              (_, stop) <- holder.runners.allocated
+              _ <- ZIO.sleep(zio.Duration.fromMillis(50))
+              position <- standby.runners.surround:
+                for
+                  first <- holder.execute(Inventory.limitedMove)(move, author).accepted
+                  before <- standby.await(AllMoves, first.position)
+                  _ <- stop
+                  second <- holder.execute(Inventory.limitedMove)(move.copy(from = back, to = front), author).accepted
+                  after <- standby.await(AllMoves, second.position)
+                yield (before, after)
+              moves <- standby.get(AllMoves)
+            yield assertTrue(position == (Right(()), Right(())), moves == 2)
+    ) @@ TestAspect.withLiveClock
+
+/** Async read models over the fixture library: how many events concern each shelf, and how many moves there were. */
+object Deliveries:
+  import io.taig.grimm.Fixture.{*, given}
+  import io.taig.otter.component.JsonComponent.*
+
+  val author: Author = Author(member = None)
+  val front: ShelfId = ShelfId("front")
+  val back: ShelfId = ShelfId("back")
+
+  val Mentions = readModel(Inventory.Mentions, int, version = 1, Async)
+  val AllMoves = readModel(Inventory.Moves, int, version = 1, Async)
+
+  /** The capacity each shelf was built with, which no move changes. */
+  val Capacity = projection("Capacity", by = Shelf)(0).on(shelfBuilt)((_, event) => event.data.capacity)
+
+  val Capacities = readModel(Capacity, int, version = 1, Async)
+
+  val model = EventModel("Deliveries")(
+    events,
+    constraints = EmptyTuple,
+    commands = Inventory.limitedMove,
+    readModels = (Mentions, AllMoves, Capacities)
+  )
+
+  /** Mentions as a backend keeps it. */
+  val mentions: Backend.ReadModel = Store.readModels(model).find(_.id == Mentions.id).get
+
+/** An async read model that weighs every event concerning a shelf by a weight the test changes, as an erasure changes
+  * what a fold reads, so a rebuild tells apart rows folded before the change from rows folded after it. Each test makes
+  * its own, so tests running at once never see each other's weight.
+  */
+final class Weights:
+  import io.taig.grimm.Fixture.{*, given}
+  import io.taig.otter.component.JsonComponent.*
+
+  val weight: AtomicInteger = AtomicInteger(1)
+
+  val Weighing = projection("Weighted", by = Shelf)(0)
+    .on(shelfBuilt)((total, _) => total + weight.get)
+    .on(bookMoved)((total, _) => total + weight.get)
+
+  val Weighted = readModel(Weighing, int, version = 1, Async)
+
+  val model =
+    EventModel("Weights")(events, constraints = EmptyTuple, commands = Inventory.limitedMove, readModels = Weighted)
+
+  val backend: Backend.ReadModel = Store.readModels(model).head
+
 /** Read models whose parts read one path into two different columns, which a store refuses. */
 object Kinds:
   import Agreement.{*, given}
@@ -950,3 +1279,26 @@ object Inventory:
         commands = limitedMove,
         readModels = (AllMoves, ShelfDensity)
       )
+
+/** Mentions beside an async read model of the moves whose fold fails while the test says so. Each test makes its own,
+  * so tests running at once never see each other's failures.
+  */
+final class Fragility:
+  import io.taig.grimm.Fixture.{*, given}
+  import io.taig.otter.component.JsonComponent.*
+
+  val failing: AtomicBoolean = AtomicBoolean(false)
+
+  // A handler that fails is what this read model is for
+  @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
+  val Breaking = projection("Fragile", global)(0).on(bookMoved): (moves, _) =>
+    if failing.get then throw new IllegalStateException("Failing on purpose") else moves + 1
+
+  val Fragile = readModel(Breaking, int, version = 1, Async)
+
+  val model = EventModel("Fragility")(
+    events,
+    constraints = EmptyTuple,
+    commands = Inventory.limitedMove,
+    readModels = (Deliveries.Mentions, Fragile)
+  )

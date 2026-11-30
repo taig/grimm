@@ -33,6 +33,16 @@ private[postgres] object Migrations:
       schema => s"CREATE UNIQUE INDEX grimm_read_model_current ON $schema.grimm_read_model (name) WHERE current"
     ),
     List(
+      // Why a version's runner failed last, if it hasn't advanced since: where, and the exception's class
+      schema => s"ALTER TABLE $schema.grimm_read_model ADD COLUMN failed_position bigint, ADD COLUMN failure text",
+      // The lease of the one node that runs the store's runners, until it expires by the database's clock
+      schema => s"""CREATE TABLE $schema.grimm_runner_lock (
+                   |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+                   |  holder uuid NOT NULL,
+                   |  expires timestamptz NOT NULL
+                   |)""".stripMargin
+    ),
+    List(
       // A tombstone is a subject without a key, destroyed at some time
       schema => s"""CREATE TABLE $schema.grimm_key (
                    |  subject text PRIMARY KEY,

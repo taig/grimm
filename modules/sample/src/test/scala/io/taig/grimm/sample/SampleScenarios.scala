@@ -6,7 +6,8 @@ import io.taig.grimm.scenario.Scenario
 object SampleScenarios:
   val commands: List[Scenario.Command] =
     RegistrationScenarios.commands ++ UserScenarios.commands ++ AdministratorScenarios.commands ++
-      ConferenceScenarios.commands ++ VoucherScenarios.commands ++ SessionScenarios.commands
+      ConferenceScenarios.commands ++ VoucherScenarios.commands ++ ScheduleScenarios.commands ++
+      SessionScenarios.commands
 
   val decodes: List[Scenario.Decode] = RegistrationScenarios.decodes ++ SessionScenarios.decodes
 

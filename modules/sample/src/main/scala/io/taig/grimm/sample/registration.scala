@@ -108,11 +108,12 @@ val registered = event("Registered")(
 /** A speaker as the chair invites them to a session: who, and the details they gave. */
 final case class InvitedSpeaker(speaker: SpeakerId, name: String, bio: String)
 
+/** A session of `conference` to schedule, in `slot`, with `capacity` seats, and its speaker, if it has one. */
 final case class ScheduleSession(
     conference: ConferenceId,
     slot: TimeSlot,
     capacity: Int,
-    speaker: Option[InvitedSpeaker]
+    speaker: Option[InvitedSpeaker] = None
 )
 
 val invitedSpeaker: Json.Record[InvitedSpeaker] =
@@ -167,10 +168,15 @@ val Schedule = projection("Schedule", by = Session)(ScheduleEntry(conference = N
 val scheduleEntry: Json.Record[ScheduleEntry] =
   (field("conference", ConferenceId.schema).nullable :* field("slot", timeSlot).nullable).to[ScheduleEntry]
 
-/** Every session, found by what is happening at a conference at an instant or during a span of time: the sessions whose
-  * slot overlaps it. Inline until Grimm delivers read models asynchronously.
+/** Every session, found by its conference, in the order of their slots, or by what is happening at a conference at an
+  * instant or during a span of time: the sessions whose slot overlaps it. Async: scheduling a session doesn't wait for
+  * the schedule, and a caller that wants to read the session it scheduled awaits it.
   */
-val PublicSchedule = readModel(Schedule, scheduleEntry, version = 1, Inline)
+val PublicSchedule = readModel(Schedule, scheduleEntry, version = 1, Async)
+  .lookup("byConference")(entry =>
+    (Equal(entry.conference, ConferenceId.schema), Ascending(entry.slot.present.start, instant))
+  )
+  .list
   .lookup("happeningAt")(entry => (Equal(entry.conference, ConferenceId.schema), Overlaps(entry.slot)(_.start, _.end)))
   .list
 

@@ -9,9 +9,32 @@ import java.util.UUID
 
 /** Examples of finding what is happening at a conference, at an instant or during a span of time. */
 object ScheduleScenarios:
-  import RegistrationScenarios.{byAda, devconf, keynote, lateMorning, morning, otherconf, workshop}
+  import RegistrationScenarios.{ada, byAda, devconf, keynote, lateMorning, morning, otherconf, workshop}
+
+  val byGrace: Author = Author(user = Some(RegistrationScenarios.grace))
 
   val panel: SessionId = SessionId(UUID.fromString("00000000-0000-0000-0000-00000000005c"))
+
+  /** Opens DevConf, before every other session, though its id sorts after theirs. */
+  val opening: SessionId = SessionId(UUID.fromString("00000000-0000-0000-0000-00000000005d"))
+
+  val early: TimeSlot = TimeSlot(Instant.parse("2026-05-04T08:00:00Z"), Instant.parse("2026-05-04T08:30:00Z"))
+
+  val organizing: List[io.taig.grimm.Emitted[String]] = List(
+    conferenceCreated(ConferenceScenarios.created),
+    chairAppointed(ChairAppointed(devconf, ada))
+  )
+
+  val commands: List[Scenario.Command] = List(
+    scenario(scheduleSession, "The chair schedules a session of their conference")
+      .givenEvents(organizing*)
+      .when(ScheduleSession(devconf, early, capacity = 100), byAda, (session = opening))
+      .thenAccepted(List(sessionScheduled(SessionScheduled(opening, devconf, early, capacity = 100))), opening),
+    scenario(scheduleSession, "Only the chair schedules a session")
+      .givenEvents(organizing*)
+      .when(ScheduleSession(devconf, early, capacity = 100), byGrace, (session = opening))
+      .thenRejected(NotChair)
+  )
 
   /** The keynote and the workshop at DevConf, and a panel at the same time at another conference. */
   val scheduled: List[io.taig.grimm.Emitted[String]] = List(
@@ -21,6 +44,16 @@ object ScheduleScenarios:
   )
 
   val reads: List[Scenario.Read] = List(
+    scenario(PublicSchedule, "A conference's schedule lists its sessions by the start of their slots")
+      .givenEvents(byAda)((scheduled :+ sessionScheduled(SessionScheduled(opening, devconf, early, capacity = 100)))*)
+      .thenFound(PublicSchedule.byConference)(
+        devconf,
+        List(
+          ScheduleEntry(Some(devconf), Some(early)),
+          ScheduleEntry(Some(devconf), Some(morning)),
+          ScheduleEntry(Some(devconf), Some(lateMorning))
+        )
+      ),
     scenario(PublicSchedule, "What is happening at an instant are the sessions of the conference whose slot holds it")
       .givenEvents(byAda)(scheduled*)
       .thenFound(PublicSchedule.happeningAt)(

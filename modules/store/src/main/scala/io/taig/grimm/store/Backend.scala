@@ -12,10 +12,13 @@ import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 
+import java.util.UUID
 import scala.annotation.tailrec
+import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements: events as JSON, in one total order, the rows of the read models it is built
-  * with, and the registry of every read model version stored.
+  * with, the registry of every read model version stored with its checkpoint and its runner's failure, and the runner
+  * lock.
   *
   * Every append takes one store-wide lock, so positions are commit order: once [[head]] returns `p`, no event at or
   * below `p` ever appears.
@@ -93,12 +96,42 @@ trait Backend[F[_]]:
     */
   def register(readModel: Backend.ReadModel): F[Unit]
 
-  /** Folds every event `readModel` handles after its version's checkpoint, up to `upTo`, into its rows, each batch
-    * revealed by the reveal pass first, and moves the checkpoint to `upTo`, even if nothing matched. Its version is
-    * [[register]]ed. The checkpoint never moves back, and the fold-once rule holds, so a catch-up racing another one,
-    * or an append, folds no event twice.
+  /** The checkpoint of the read model version `id`, if it is [[register]]ed. */
+  def checkpoint(id: ReadModel.Id): F[Option[Position]]
+
+  /** Folds the events `readModel` handles after its version's checkpoint `from`, up to `upTo`, but at most `maxBatch`
+    * of them, into its rows, and moves the checkpoint in the same step: to the last event it folded if it folded
+    * `maxBatch`, else to `upTo`, even if nothing matched. Returns the new checkpoint, or nothing if the checkpoint
+    * wasn't `from`: then another catch-up moved it, and this one writes nothing. Its version is [[register]]ed, `upTo`
+    * is at most the head, and `maxBatch` is at least one, or the catch-up fails as [[Backend.unbatched]] does.
+    *
+    * Each batch is revealed by the reveal pass before it is folded. The fold-once rule holds, so a catch-up racing an
+    * append or a [[rebuild]] folds no event twice. Advancing the checkpoint clears a failure recorded by [[fail]].
     */
-  def catchUp(readModel: Backend.ReadModel, upTo: Position): F[Unit]
+  def catchUp(readModel: Backend.ReadModel, from: Position, upTo: Position, maxBatch: Int): F[Option[Position]]
+
+  /** Records why the runner of the read model version `id` failed, so that every node sees it in [[versions]] until the
+    * version's checkpoint next advances. Its version is [[register]]ed.
+    */
+  def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit]
+
+  /** Folds the rows of `readModel` at `keys` again, from the projection's initial state, from every event they route
+    * to, and replaces them, leaving the checkpoint as it is. It folds outside the store-wide lock up to a head `h`,
+    * then takes the lock only to fold the events after `h` into those rows and write them, so appends wait for the tail
+    * alone. Every batch is revealed by the reveal pass before it is folded. Its version is [[register]]ed.
+    *
+    * The rows it writes reflect every event up to the head, so a catch-up that lags behind it skips their events by the
+    * fold-once rule and folds none of them twice.
+    */
+  def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): F[Unit]
+
+  /** Takes the runner lock for `node`, or renews it if `node` holds it already, for `lease` from now by the store's own
+    * clock. True if `node` holds it now: if nobody held it, its lease expired, or `node` held it already.
+    */
+  def takeRunnerLock(node: UUID, lease: FiniteDuration): F[Boolean]
+
+  /** Releases the runner lock if `node` holds it, so another node can take it right away. */
+  def releaseRunnerLock(node: UUID): F[Unit]
 
   /** Makes `readModel`'s version the current one of its name, so the read model's view shows it, and drops every other
     * stored version of that name, all in one step. Its version is [[register]]ed. What the application's own objects
@@ -131,19 +164,47 @@ object Backend:
     def map(f: Backend[F] => Backend[F]): Factory[F] =
       Factory(keys, (readModels, reveal) => open(readModels, reveal).map(f))
 
-    /** The backend alone, keeping no read models, over this factory's keys. */
-    def backend(using Sync[F]): Resource[F, Backend[F]] =
-      keys.flatMap(keys => open(Nil, Encryption.reveal(keys)))
+    /** The backend alone, keeping `readModels`, revealing with this factory's keys, as another node opens it. */
+    def backend(readModels: List[ReadModel])(using Sync[F]): Resource[F, Backend[F]] =
+      keys.flatMap(keys => open(readModels, Encryption.reveal(keys)))
+
+    /** The backend alone, keeping no read models. */
+    def backend(using Sync[F]): Resource[F, Backend[F]] = backend(Nil)
+
+  /** Why stepping a row with an event failed, as `reason` says, and what was thrown, if anything was. */
+  final case class Unstepped(reason: String, cause: Option[Throwable] = None)
+
+  /** Why a catch-up from `from` up to `upTo` with batches of `maxBatch` can't run, with the store's head at `head`, if
+    * it can't: a batch of fewer than one event, which would move the checkpoint past events it never folded, or an
+    * `upTo` past the head, which would move it past events appended later.
+    */
+  private[grimm] def refusal(upTo: Position, maxBatch: Int, head: Position): Option[Throwable] =
+    if maxBatch < 1 then
+      Some(IllegalArgumentException(s"A catch-up folds a batch of at least one event, not $maxBatch"))
+    else Option.when(upTo > head)(Defect.BeyondHead(upTo, head))
+
+  /** Where a catch-up up to `upTo` that folded `events`, a batch of at most `maxBatch`, moves its checkpoint: to the
+    * last of them if the batch is full, since more events may follow, else to `upTo`.
+    */
+  private[grimm] def reached(events: Seq[StoredEvent], maxBatch: Int, upTo: Position): Position =
+    events.lastOption.filter(_ => events.sizeIs == maxBatch).fold(upTo)(_.position)
 
   /** A read model version as the registry stores it: its `fingerprint`, the `checkpoint` up to which every event is
-    * folded into its rows, and whether it is the `current` one of its name, which at most one version is.
+    * folded into its rows, whether it is the `current` one of its name, which at most one version is, and why its
+    * runner failed, if it hasn't advanced since.
     */
   final case class Version(
       id: io.taig.grimm.ReadModel.Id,
       fingerprint: Fingerprint,
       checkpoint: Position,
-      current: Boolean
+      current: Boolean,
+      failure: Option[Failure]
   )
+
+  /** Why a runner failed, as the registry records it: the `position` of the event it failed at, or its checkpoint if no
+    * event is to blame, and the class of the `exception`, never its message, which may hold personal data.
+    */
+  final case class Failure(position: Position, exception: String)
 
   /** A row of a read model: its `key`, one printed value per kept-by tag type, its state as JSON, and the position of
     * the last event folded into it.
@@ -259,7 +320,7 @@ object Backend:
       val columns: List[Column],
       val lookups: List[Lookup],
       route: StoredEvent => List[List[String]],
-      step: (Option[Json], StoredEvent, List[String]) => Either[String, (Json, Map[List[String], Json])]
+      step: (Option[Json], StoredEvent, List[String]) => Either[Backend.Unstepped, (Json, Map[List[String], Json])]
   ):
     /** The keys of the rows `event` folds into: none unless the read model handles its event type. */
     def routes(event: StoredEvent): List[List[String]] = if handled(event) then route(event) else Nil
@@ -267,26 +328,32 @@ object Backend:
     /** Whether this read model handles `event`'s type. */
     def handled(event: StoredEvent): Boolean = handles.contains(event.eventType)
 
-    /** Folds `events`, in order, into the rows they route to, starting from `rows`, and returns every row that changed,
-      * with its columns. A row missing from `rows` starts at the projection's initial state.
+    /** Folds `events`, in order, into the rows they route to `within`, starting from `rows`, and returns every row that
+      * changed, with its columns. A row missing from `rows` starts at the projection's initial state.
       *
       * The fold-once rule holds: an event is only folded into a row whose position is below the event's. A failing
       * handler or a row that doesn't decode fails the whole fold, naming the read model's version and the event's
       * position.
       */
-    def fold(rows: List[Row], events: Iterable[StoredEvent]): Either[Defect.Unfoldable, List[Folded]] =
+    def fold(
+        rows: List[Row],
+        events: Iterable[StoredEvent],
+        within: List[String] => Boolean = _ => true
+    ): Either[Defect.Unfoldable, List[Folded]] =
       val start = (rows.map(row => row.key -> Folded(row, Map.empty)).toMap, List.empty[List[String]])
       events.toList
         .foldLeftM(start): (folded, event) =>
-          routes(event).foldLeftM(folded):
-            case ((current, changed), key) =>
-              val row = current.get(key).map(_.row)
-              if row.exists(_.position >= event.position) then Right((current, changed))
-              else
-                step(row.map(_.state), event, key)
-                  .leftMap(Defect.Unfoldable(id, event.position, _))
-                  .map: (state, columns) =>
-                    (current.updated(key, Folded(Row(key, state, event.position), columns)), key :: changed)
+          routes(event)
+            .filter(within)
+            .foldLeftM(folded):
+              case ((current, changed), key) =>
+                val row = current.get(key).map(_.row)
+                if row.exists(_.position >= event.position) then Right((current, changed))
+                else
+                  step(row.map(_.state), event, key)
+                    .leftMap(failed => Defect.Unfoldable(id, event.position, failed.reason)(failed.cause))
+                    .map: (state, columns) =>
+                      (current.updated(key, Folded(Row(key, state, event.position), columns)), key :: changed)
         .map((current, changed) => changed.distinct.reverse.flatMap(current.get))
 
     /** The lookup named `name`, if this read model declares one. */

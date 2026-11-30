@@ -15,6 +15,8 @@ import io.taig.grimm.command
 import io.taig.grimm.fresh
 import io.taig.grimm.projection
 import io.taig.grimm.scenario.BeforeAppend
+import io.taig.grimm.scenario.Deliveries
+import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.store.Accepted
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
@@ -220,4 +222,20 @@ object StoreTest extends ZIOSpecDefault:
         "(store: Store[Task, other.type]) => store.execute(move)(Move(BookId(\"1\"), front, front), author)"
       )
       assertTrue(refused.exists(_.message.contains("isn't a command of the event model")), allowed.isEmpty)
+    ,
+    test("await compiles only for an async read model of the store's event model"):
+      val inline = typeCheckErrors(
+        "(store: Store[Task, Inventory.model.type]) => store.await(Inventory.ShelfMentions, Position.start)"
+      )
+      val foreign = typeCheckErrors(
+        "(store: Store[Task, Inventory.model.type]) => store.await(Deliveries.Mentions, Position.start)"
+      )
+      val allowed = typeCheckErrors(
+        "(store: Store[Task, Deliveries.model.type]) => store.await(Deliveries.Mentions, Position.start)"
+      )
+      assertTrue(
+        inline.exists(_.message.contains("only async can be awaited")),
+        foreign.exists(_.message.contains("isn't a read model of the event model")),
+        allowed.isEmpty
+      )
   )
