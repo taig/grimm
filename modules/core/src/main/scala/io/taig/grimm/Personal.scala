@@ -45,6 +45,22 @@ object Personal:
     */
   val Field: String = "$personal"
 
+  /** `json` with every personal value of a subject that `erased` holds in its shredded plaintext form, its value
+    * dropped: what reading it gives once the subject's key is destroyed. Other values, and the shredded ones, stay as
+    * they are.
+    */
+  private[grimm] def shred(json: CirceJson, erased: Tag => Boolean): CirceJson = json.arrayOrObject(
+    json,
+    values => CirceJson.fromValues(values.map(shred(_, erased))),
+    node =>
+      node(Field).flatMap(_.asObject) match
+        case Some(personal) =>
+          val subject = personal("subject").flatMap(_.asString).map(Tag.parse)
+          if subject.exists(erased) then CirceJson.obj(Field -> CirceJson.fromJsonObject(personal.remove("value")))
+          else json
+        case None => CirceJson.fromJsonObject(node.mapValues(shred(_, erased)))
+  )
+
   /** The keyword a personal value's JSON Schema is marked with, naming its subject's tag type. */
   private[grimm] val Keyword: String = "x-grimm-subject"
 

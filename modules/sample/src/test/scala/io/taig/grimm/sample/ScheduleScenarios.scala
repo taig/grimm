@@ -1,6 +1,8 @@
 package io.taig.grimm.sample
 
 import io.taig.grimm.Bounds
+import io.taig.grimm.Personal.Revealed
+import io.taig.grimm.Personal.Shredded
 import io.taig.grimm.scenario.Scenario
 import io.taig.grimm.scenario.scenario
 
@@ -25,6 +27,15 @@ object ScheduleScenarios:
     chairAppointed(ChairAppointed(devconf, ada))
   )
 
+  /** The keynote at DevConf, with Linus speaking. */
+  val withLinus: SessionScheduled = SessionScheduled(
+    keynote,
+    devconf,
+    morning,
+    capacity = 100,
+    Some(SessionSpeaker(SessionScenarios.linus, Revealed(SessionScenarios.linus, SessionScenarios.details)))
+  )
+
   val commands: List[Scenario.Command] = List(
     scenario(scheduleSession, "The chair schedules a session of their conference")
       .givenEvents(organizing*)
@@ -33,7 +44,11 @@ object ScheduleScenarios:
     scenario(scheduleSession, "Only the chair schedules a session")
       .givenEvents(organizing*)
       .when(ScheduleSession(devconf, early, capacity = 100), byGrace, (session = opening))
-      .thenRejected(NotChair)
+      .thenRejected(NotChair),
+    scenario(eraseSpeaker, "A speaker is erased at their request")
+      .givenEvents(sessionScheduled(withLinus))
+      .when(SpeakerErased(SessionScenarios.linus), byAda)
+      .thenAccepted(List(speakerErased(SpeakerErased(SessionScenarios.linus))))
   )
 
   /** The keynote and the workshop at DevConf, and a panel at the same time at another conference. */
@@ -59,6 +74,18 @@ object ScheduleScenarios:
       .thenFound(PublicSchedule.happeningAt)(
         (devconf, Bounds.at(Instant.parse("2026-05-04T09:45:00Z"))),
         List(ScheduleEntry(Some(devconf), Some(morning)), ScheduleEntry(Some(devconf), Some(lateMorning)))
+      ),
+    scenario(PublicSchedule, "The schedule names the speaker of each session that has one")
+      .givenEvents(byAda)(sessionScheduled(withLinus))
+      .thenFound(PublicSchedule.byConference)(
+        devconf,
+        List(ScheduleEntry(Some(devconf), Some(morning), Some(Revealed(SessionScenarios.linus, "Linus"))))
+      ),
+    scenario(PublicSchedule, "Erasing a speaker shreds their name on the schedule, and their session stays")
+      .givenEvents(byAda)(sessionScheduled(withLinus), speakerErased(SpeakerErased(SessionScenarios.linus)))
+      .thenFound(PublicSchedule.byConference)(
+        devconf,
+        List(ScheduleEntry(Some(devconf), Some(morning), Some(Shredded(SessionScenarios.linus))))
       ),
     scenario(PublicSchedule, "A session is no longer happening at the instant its slot ends")
       .givenEvents(byAda)(scheduled*)

@@ -15,8 +15,9 @@ import scala.concurrent.duration.FiniteDuration
 /** `backend`, running `before` right before each of its appends: another writer's append that lands between a command's
   * read and its own, or a count of the appends.
   */
-final class BeforeAppend(backend: Backend[Task], before: Task[Unit]) extends Backend[Task]:
+open class BeforeAppend(backend: Backend[Task], before: Task[Unit]) extends Backend[Task]:
   override def head: Task[Position] = backend.head
+  override def committedHead: Task[Position] = backend.committedHead
   override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
   override def append(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
     before *> backend.append(events, condition)
@@ -36,6 +37,10 @@ final class BeforeAppend(backend: Backend[Task], before: Task[Unit]) extends Bac
   override def fail(id: ReadModel.Id, failure: Backend.Failure) = backend.fail(id, failure)
   override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]) =
     backend.rebuild(readModel, keys)
+  override def erasure = backend.erasure
+  override def registerErasure(types: Set[String]) = backend.registerErasure(types)
+  override def advanceErasure(from: Position, to: Position) = backend.advanceErasure(from, to)
+  override def failErasure(failure: Backend.Failure) = backend.failErasure(failure)
   override def takeRunnerLock(node: UUID, lease: FiniteDuration) = backend.takeRunnerLock(node, lease)
   override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
   override def replace(readModel: Backend.ReadModel) = backend.replace(readModel)

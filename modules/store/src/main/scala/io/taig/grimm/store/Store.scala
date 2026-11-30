@@ -50,6 +50,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
   /** The reveal pass over this store's keys, which every read of events goes through before it decodes them. */
   private val reveal: Backend.Reveal[F] = Encryption.reveal(keys)
 
+  /** The erasure runner over this store's keys and the read models it keeps. */
+  private val erasure: ErasureRunner[F] = ErasureRunner(backend, keys, ErasureRunner.erasing(model), readModels)
+
   /** `events` with their personal values encrypted, as every append stores them. */
   private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] = Encryption.seal(keys, random)(events)
 
@@ -189,10 +192,23 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
         .flatMap(checkpoint => if checkpoint.exists(_ >= position) then F.unit else F.sleep(settings.poll) *> passed)
     F.race(F.sleep(settings.timeout), passed).map(_.leftMap(_ => Timeout(settings.timeout)))
 
+  /** Waits until the erasure runner passed `position`, such as an [[Accepted]] erasure command's, so that every subject
+    * an erasure event up to there names is erased: its key is destroyed, and every read model row that held its values
+    * holds them shredded. Gives up as a [[Timeout]] after [[Store.Settings.timeout]]. It looks at the runner's
+    * checkpoint every [[Store.Settings.poll]], so it ends on any position, and on any node, whichever runs the runners.
+    */
+  def awaitErasure(position: Position): F[Either[Timeout, Unit]] =
+    def passed: F[Unit] =
+      erasure.checkpoint.flatMap(checkpoint =>
+        if checkpoint >= position then F.unit else F.sleep(settings.poll) *> passed
+      )
+    F.race(F.sleep(settings.timeout), passed).map(_.leftMap(_ => Timeout(settings.timeout)))
+
   /** Runs the store's runners while the resource is in use: one loop per async read model, which catches it up from its
-    * checkpoint whenever events came after it, looking every [[Store.Settings.poll]]. They run on one node at a time,
-    * the one that holds the store's runner lock. Every other node that runs them stands by, and takes the lock once its
-    * holder releases it, which it does when its resource is released, or lets its lease expire.
+    * checkpoint whenever events came after it, and the erasure runner, which erases the subjects that erasure events
+    * name, each looking every [[Store.Settings.poll]]. They run on one node at a time, the one that holds the store's
+    * runner lock. Every other node that runs them stands by, and takes the lock once its holder releases it, which it
+    * does when its resource is released, or lets its lease expire.
     *
     * A runner that fails, such as on a fold that throws, records the failure where every node sees it and tries again
     * after its backoff, for good, never skipping the event it fails at. The other runners go on.
@@ -202,16 +218,18 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
       .eval(ids.next)
       .flatMap: node =>
         Resource
-          .make(F.start(Runners.run(backend, asynchronous, settings, node))): fiber =>
+          .make(F.start(Runners.run(backend, asynchronous, erasure, settings, node))): fiber =>
             fiber.cancel *> backend.releaseRunnerLock(node).voidError
           .void
 
   /** The read models delivered asynchronously, which the runners catch up. */
   private val asynchronous: List[Backend.ReadModel] = readModels.filterNot(_.inline)
 
-  /** Catches every async read model up to the head, as a test does before it observes what they answer. */
+  /** Runs the erasure runner, then catches every async read model up to the head, as a test does before it observes
+    * what the store answers.
+    */
   private[grimm] def settle: F[Unit] =
-    backend.head.flatMap: head =>
+    erasure.settle *> backend.head.flatMap: head =>
       asynchronous.traverse_(Runners.catchUp(backend, _, head, settings.batch))
 
   /** Executes `command` with the `supplied` values pinned, as a scenario does. */
@@ -494,6 +512,7 @@ object Store:
     *      keeps it
     *   1. builds each declared version that isn't stored from the start, and catches the stored ones up to the head
     *   1. makes each declared version current and drops the version it replaces
+    *   1. registers the erasure runner for the event model's erasure event types, from the start if they changed
     *
     * One code version writes to a store at a time (ADR 0010): nodes of the old code are stopped before this runs.
     * `signals` receives what acquiring reports; anything it raises is ignored.
@@ -529,6 +548,7 @@ object Store:
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
       opened <- backend.open(declared, Encryption.reveal(keys))
       _ <- Resource.eval(acquire(opened, declared, settings, signal => signals(signal).voidError))
+      _ <- Resource.eval(opened.registerErasure(ErasureRunner.erasing(model).keySet))
     yield new Store(model, opened, declared, keys, settings, random)
 
   /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */

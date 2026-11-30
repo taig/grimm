@@ -105,6 +105,18 @@ val registered = event("Registered")(
     field("slot", timeSlot)).to[Registered]
 ).tags(e => (User.of(e.user), Session.of(e.session), Conference.of(e.conference)))
 
+final case class SpeakerErased(speaker: SpeakerId)
+
+/** Erases the speaker: their details read shredded from then on, while the sessions they spoke at stay. */
+val speakerErased = event("SpeakerErased")(field("speaker", SpeakerId.schema).toRecord.to[SpeakerErased])
+  .tags(e => Speaker.of(e.speaker))
+  .erases(Speaker)
+
+/** Erases the speaker, at their request. */
+val eraseSpeaker = command("EraseSpeaker", input = field("speaker", SpeakerId.schema).toRecord.to[SpeakerErased])
+  .emits(speakerErased)
+  .decide((input, _, _, _) => Right(Accept(List(speakerErased(input)), ())))
+
 /** A speaker as the chair invites them to a session: who, and the details they gave. */
 final case class InvitedSpeaker(speaker: SpeakerId, name: String, bio: String)
 
@@ -153,20 +165,24 @@ val Seats = projection("Seats", by = Session)(SeatsState(conference = None, slot
 val Agenda = projection("Agenda", by = User)(SortedMap.empty[SessionId, TimeSlot])
   .on(registered)((agenda, event) => agenda.updated(event.data.session, event.data.slot))
 
-/** A user's agenda as a read model stores it: each session's slot under the session's id. */
-val agenda: Json.Dictionary[SortedMap[SessionId, TimeSlot]] = dictionary.map(SessionId.schema, timeSlot)
-
-/** A user's agenda, fetched by the user. Inline, so it holds a registration as soon as the command returns. */
-val MyAgenda = readModel(Agenda, agenda, version = 1, Inline)
-
-/** A session as the public schedule shows it: the conference it belongs to and its slot. */
-final case class ScheduleEntry(conference: Option[ConferenceId], slot: Option[TimeSlot])
+/** A session as the public schedule shows it: the conference it belongs to, its slot and its speaker's name, if it has
+  * a speaker. Erasing the speaker shreds the name, and the session stays.
+  */
+final case class ScheduleEntry(
+    conference: Option[ConferenceId],
+    slot: Option[TimeSlot],
+    speaker: Option[Personal[SpeakerId, String]] = None
+)
 
 val Schedule = projection("Schedule", by = Session)(ScheduleEntry(conference = None, slot = None))
-  .on(sessionScheduled)((_, event) => ScheduleEntry(Some(event.data.conference), Some(event.data.slot)))
+  .on(sessionScheduled): (_, event) =>
+    val speaker = event.data.speaker.map(_.details.map(_.name))
+    ScheduleEntry(Some(event.data.conference), Some(event.data.slot), speaker)
 
 val scheduleEntry: Json.Record[ScheduleEntry] =
-  (field("conference", ConferenceId.schema).nullable :* field("slot", timeSlot).nullable).to[ScheduleEntry]
+  (field("conference", ConferenceId.schema).nullable :*
+    field("slot", timeSlot).nullable :*
+    field("speaker", personal(Speaker, string)).nullable).to[ScheduleEntry]
 
 /** Every session, found by its conference, in the order of their slots, or by what is happening at a conference at an
   * instant or during a span of time: the sessions whose slot overlaps it. Async: scheduling a session doesn't wait for

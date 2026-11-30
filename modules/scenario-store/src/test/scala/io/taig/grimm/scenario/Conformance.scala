@@ -83,7 +83,8 @@ object Conformance:
       versions(database),
       catchUps(database),
       runners(database),
-      Encrypted(database)
+      Encrypted(database),
+      Erased(database)
     )
 
   /** A store of `model` over a fresh database from `database`. */
@@ -257,10 +258,13 @@ object Conformance:
   def scenarios(database: Database): Spec[Any, Throwable] =
     import LibraryScenarios.library
     val runner = StoreRunner(library, store(database, library))
+    val greetings = StoreRunner(Greetings.model, store(database, Greetings.model))
     suite("The fixture library on a store")(
-      LibraryScenarios.commands.map(scenario =>
+      (LibraryScenarios.commands.map(scenario =>
         test(scenario.title)(runner.run(scenario).map(result => assertTrue(result == Result.Passed)))
-      )*
+      ) ++ Greetings.commands.map(scenario =>
+        test(scenario.title)(greetings.run(scenario).map(result => assertTrue(result == Result.Passed)))
+      ))*
     )
 
   def constraints(database: Database): Spec[Any, Throwable] =

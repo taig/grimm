@@ -44,7 +44,11 @@ final class MemoryDatabase[F[_]] private (
 object MemoryDatabase:
   /** A database without events, read models or keys. */
   def empty[F[_]](using Async[F]): F[MemoryDatabase[F]] =
-    (Ref.of[F, State](State(Vector.empty, Set.empty, Map.empty, runnerLock = None)), Mutex[F], MemoryKeyStore.empty[F])
+    (
+      Ref.of[F, State](State(Vector.empty, Set.empty, Map.empty, erasure = None, runnerLock = None)),
+      Mutex[F],
+      MemoryKeyStore.empty[F]
+    )
       .mapN(new MemoryDatabase(_, _, _))
 
   /** A read model version: its fingerprint, its checkpoint, whether it is current, its rows by key, and why its runner
@@ -64,14 +68,15 @@ object MemoryDatabase:
         rows = rows.foldLeft(this.rows)((table, folded) => table.updated(folded.row.key, folded))
       )
 
-  /** Everything the database holds: the events in position order, their ids, the read model versions, and the node
-    * holding the runner lock with the time its lease expires, by the clock of `F`, as the database's own clock judges
-    * it in Postgres.
+  /** Everything the database holds: the events in position order, their ids, the read model versions, the erasure
+    * runner's registration, and the node holding the runner lock with the time its lease expires, by the clock of `F`,
+    * as the database's own clock judges it in Postgres.
     */
   final private[memory] case class State(
       events: Vector[StoredEvent],
       ids: Set[UUID],
       versions: Map[ReadModel.Id, Version],
+      erasure: Option[Backend.Erasure],
       runnerLock: Option[(UUID, FiniteDuration)]
   ):
     /** The position of the last event, or the start while there is none. */

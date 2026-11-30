@@ -1,5 +1,7 @@
 package io.taig.grimm
 
+import scala.annotation.targetName
+
 /** A field path from an `R` down to an `A`, written as plain field selection: `e => e.location.shelf`.
   *
   * Selecting a field is the only thing a path can do. Its members are exactly the fields of `A`, each again a path, so
@@ -27,6 +29,18 @@ object Path:
       * `present` is still selected as one.
       */
     def present: Path.Through[R, A] = Through(path)
+
+  extension [R, Id, A](path: Path[R, Personal[Id, A]])
+    /** The value of the personal value at `path` if it is revealed, and absent once it is shredded, so a lookup never
+      * finds a shredded value by what it was. Not a member selection, so a field named `revealed` is still selected as
+      * one.
+      */
+    def revealed: Path[R, Option[A]] = Path(path.names, root => path.read(root).revealed)
+
+  extension [R, Id, A](path: Path[R, Option[Personal[Id, A]]])
+    /** The value of the personal value at `path` if there is one and it is revealed, and absent otherwise. */
+    @targetName("revealedThrough")
+    def revealed: Path[R, Option[A]] = Path(path.names, root => path.read(root).flatMap(_.revealed))
 
   /** A path to an `Option[A]`, whose members are the fields of `A`, each optional: absent wherever the `Option` is. A
     * field that is optional itself is optional twice, so that a path never reads less than its type says.

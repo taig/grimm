@@ -10,20 +10,25 @@ import io.taig.grimm.Query
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
-/** What runs a store's runners: the runner lock that decides which node runs them, and a loop per async read model that
-  * catches it up, step by step, each step one commit of at most a batch of events and the checkpoint they move. All of
-  * it polls: nothing tells a runner that an event was appended.
+/** What runs a store's runners: the runner lock that decides which node runs them, a loop per async read model that
+  * catches it up, step by step, each step one commit of at most a batch of events and the checkpoint they move, and a
+  * loop that runs the erasure runner. All of it polls: nothing tells a runner that an event was appended.
   */
 private[grimm] object Runners:
-  /** Runs `readModels`' loops for as long as `node` holds the runner lock, renewing it three times per lease, and
-    * stands by while another node holds it, trying to take it as often. Never ends: cancelling it stops the loops.
+  /** Runs `readModels`' loops and `erasure`'s for as long as `node` holds the runner lock, renewing it three times per
+    * lease, and stands by while another node holds it, trying to take it as often. Never ends: cancelling it stops the
+    * loops.
     *
     * Losing the lock, because a renewal found another holder or failed, stops the loops and goes back to standing by.
     * The checkpoints keep a node that lost the lock without noticing yet from folding anything twice.
     */
-  def run[F[_]](backend: Backend[F], readModels: List[Backend.ReadModel], settings: Store.Settings, node: UUID)(using
-      F: Temporal[F]
-  ): F[Nothing] =
+  def run[F[_]](
+      backend: Backend[F],
+      readModels: List[Backend.ReadModel],
+      erasure: ErasureRunner[F],
+      settings: Store.Settings,
+      node: UUID
+  )(using F: Temporal[F]): F[Nothing] =
     val renewal = settings.lease / 3
     val take = backend.takeRunnerLock(node, settings.lease).handleError(_ => false)
 
@@ -31,8 +36,8 @@ private[grimm] object Runners:
 
     val running: F[Unit] =
       Stream
-        .emits(readModels)
-        .map(readModel => Stream.eval(loop(backend, readModel, settings)))
+        .emits(loop(erasure.step, erasure.fail, settings) :: readModels.map(loop(backend, _, settings)))
+        .map(Stream.eval)
         .parJoinUnbounded
         .compile
         .drain *> F.never[Unit]
@@ -42,17 +47,21 @@ private[grimm] object Runners:
 
     standby
 
-  /** Catches `readModel` up whenever events came after its checkpoint, and waits [[Store.Settings.poll]] once it is at
-    * the head. A failing step records its failure and waits for its backoff before it tries again.
-    */
+  /** Catches `readModel` up whenever events came after its checkpoint, as [[loop]] does. */
   private def loop[F[_]](backend: Backend[F], readModel: Backend.ReadModel, settings: Store.Settings)(using
+      F: Temporal[F]
+  ): F[Nothing] = loop(step(backend, readModel, settings.batch), fail(backend, readModel, _), settings)
+
+  /** Runs `step` again and again, and waits [[Store.Settings.poll]] whenever it found nothing to do. A failing step
+    * records its failure with `fail` and waits for its backoff before it tries again.
+    */
+  private def loop[F[_]](step: F[Boolean], fail: Throwable => F[Unit], settings: Store.Settings)(using
       F: Temporal[F]
   ): F[Nothing] =
     def from(failures: Int): F[Nothing] =
-      step(backend, readModel, settings.batch).attempt.flatMap:
+      step.attempt.flatMap:
         case Right(idle) => F.sleep(settings.poll).whenA(idle) *> from(failures = 0)
-        case Left(error) =>
-          fail(backend, readModel, error) *> F.sleep(settings.backoff.after(failures + 1)) *> from(failures + 1)
+        case Left(error) => fail(error) *> F.sleep(settings.backoff.after(failures + 1)) *> from(failures + 1)
     from(failures = 0)
 
   /** One step of catching `readModel` up to the head: true if it is there, so there is nothing to do for now. */
