@@ -19,40 +19,61 @@ private[grimm] object Runners:
     * stands by while another node holds it, trying to take it as often. Never ends: cancelling it stops the loops.
     *
     * Losing the lock, because a renewal found another holder or failed, stops the loops and goes back to standing by.
-    * The checkpoints keep a node that lost the lock without noticing yet from folding anything twice.
+    * The checkpoints keep a node that lost the lock without noticing yet from folding anything twice. Taking and
+    * losing the lock are reported to `signal`, as are the loops' failures.
     */
-  def run[F[_]](backend: Backend[F], readModels: List[Backend.ReadModel], settings: Store.Settings, node: UUID)(using
-      F: Temporal[F]
-  ): F[Nothing] =
+  def run[F[_]](
+      backend: Backend[F],
+      readModels: List[Backend.ReadModel],
+      settings: Store.Settings,
+      node: UUID,
+      signal: Signal => F[Unit]
+  )(using F: Temporal[F]): F[Nothing] =
     val renewal = settings.lease / 3
     val take = backend.takeRunnerLock(node, settings.lease).handleError(_ => false)
 
-    def held: F[Unit] = F.sleep(renewal) *> take.flatMap(renewed => if renewed then held else F.unit)
+    def held: F[Unit] =
+      F.sleep(renewal) *> take.flatMap(renewed => if renewed then held else signal(Signal.Runner.LockLost(node)))
 
     val running: F[Unit] =
       Stream
         .emits(readModels)
-        .map(readModel => Stream.eval(loop(backend, readModel, settings)))
+        .map(readModel => Stream.eval(loop(backend, readModel, settings, signal)))
         .parJoinUnbounded
         .compile
         .drain *> F.never[Unit]
 
     def standby: F[Nothing] =
-      take.flatMap(taken => if taken then F.race(running, held).void else F.sleep(renewal)).flatMap(_ => standby)
+      take
+        .flatMap: taken =>
+          if taken then signal(Signal.Runner.LockTaken(node)) *> F.race(running, held).void else F.sleep(renewal)
+        .flatMap(_ => standby)
 
     standby
 
   /** Catches `readModel` up whenever events came after its checkpoint, and waits [[Store.Settings.poll]] once it is at
-    * the head. A failing step records its failure and waits for its backoff before it tries again.
+    * the head. A failing step records its failure, reports that it backs off, and waits for its backoff before it
+    * tries again. The first step that succeeds after one failed reports that the runner resumed.
     */
-  private def loop[F[_]](backend: Backend[F], readModel: Backend.ReadModel, settings: Store.Settings)(using
-      F: Temporal[F]
-  ): F[Nothing] =
+  private def loop[F[_]](
+      backend: Backend[F],
+      readModel: Backend.ReadModel,
+      settings: Store.Settings,
+      signal: Signal => F[Unit]
+  )(using F: Temporal[F]): F[Nothing] =
     def from(failures: Int): F[Nothing] =
       step(backend, readModel, settings.batch).attempt.flatMap:
-        case Right(idle) => F.sleep(settings.poll).whenA(idle) *> from(failures = 0)
+        case Right(idle) =>
+          signal(Signal.Runner.Resumed(readModel.id)).whenA(failures > 0) *>
+            F.sleep(settings.poll).whenA(idle) *> from(failures = 0)
         case Left(error) =>
-          fail(backend, readModel, error) *> F.sleep(settings.backoff.after(failures + 1)) *> from(failures + 1)
+          val retryIn = settings.backoff.after(failures + 1)
+          failure(backend, readModel, error)
+            .flatMap: failure =>
+              backend.fail(readModel.id, failure).voidError *>
+                signal(Signal.Runner.BackingOff(readModel.id, failure.position, failure.exception, retryIn))
+            // A failure that can't be told is left for the next one
+            .voidError *> F.sleep(retryIn) *> from(failures + 1)
     from(failures = 0)
 
   /** One step of catching `readModel` up to the head: true if it is there, so there is nothing to do for now. */
@@ -66,33 +87,36 @@ private[grimm] object Runners:
       reached <- if checkpoint >= head then F.pure(Some(head)) else backend.catchUp(readModel, checkpoint, head, batch)
     yield reached.contains(head)
 
-  /** Records `error` for `readModel` through [[Backend.fail]]: a fold that failed at the event it names, with the class
-    * of what its handler or a column threw, if anything did, and anything else at the checkpoint. A failure to record
-    * it is left for the next one.
+  /** `error` of `readModel`'s runner as [[Backend.fail]] records it: a fold that failed at the event it names, with the
+    * class of what its handler or a column threw, if anything did, and anything else at the checkpoint.
     */
-  private def fail[F[_]](backend: Backend[F], readModel: Backend.ReadModel, error: Throwable)(using
+  private def failure[F[_]](backend: Backend[F], readModel: Backend.ReadModel, error: Throwable)(using
       F: MonadThrow[F]
-  ): F[Unit] =
-    val failure = error match
+  ): F[Backend.Failure] =
+    error match
       case unfoldable @ Defect.Unfoldable(_, position, _) =>
         F.pure(Backend.Failure(position, unfoldable.cause.getOrElse(unfoldable).getClass.getName))
       case _ => checkpointOf(backend, readModel).map(Backend.Failure(_, error.getClass.getName))
-    failure.flatMap(backend.fail(readModel.id, _)).voidError
 
-  /** Catches `readModel` up to `upTo` in steps of at most `batch` events, from its checkpoint. A step that finds the
-    * checkpoint moved by another catch-up goes on from where that one left it.
+  /** Catches `readModel` up to `upTo` in steps of at most `batch` events, from its checkpoint, handing `progress` where
+    * each step moved the checkpoint to. A step that finds the checkpoint moved by another catch-up goes on from where
+    * that one left it.
     */
-  def catchUp[F[_]](backend: Backend[F], readModel: Backend.ReadModel, upTo: Position, batch: Int)(using
-      F: MonadThrow[F]
-  ): F[Unit] =
+  def catchUp[F[_]](
+      backend: Backend[F],
+      readModel: Backend.ReadModel,
+      upTo: Position,
+      batch: Int,
+      progress: Position => F[Unit]
+  )(using F: MonadThrow[F]): F[Unit] =
     def from(checkpoint: Position): F[Unit] =
       if checkpoint >= upTo then F.unit
       else
         backend
           .catchUp(readModel, checkpoint, upTo, batch)
           .flatMap:
-            case Some(reached) => from(reached)
-            case None          => catchUp(backend, readModel, upTo, batch)
+            case Some(reached) => progress(reached) *> from(reached)
+            case None          => catchUp(backend, readModel, upTo, batch, progress)
 
     checkpointOf(backend, readModel).flatMap(from)
 

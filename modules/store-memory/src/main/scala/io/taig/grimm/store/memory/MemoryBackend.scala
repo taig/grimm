@@ -187,6 +187,10 @@ final class MemoryBackend[F[_]] private (
   override def releaseRunnerLock(node: UUID): F[Unit] =
     state.update(current => current.copy(runnerLock = current.runnerLock.filterNot((holder, _) => holder == node)))
 
+  override def runnerLockHolder: F[Option[UUID]] =
+    (F.realTime, state.get).mapN: (now, current) =>
+      current.runnerLock.collect { case (holder, expires) if expires >= now => holder }
+
   override def replace(readModel: Backend.ReadModel): F[Unit] =
     database.lock.lock.surround:
       state.update: current =>

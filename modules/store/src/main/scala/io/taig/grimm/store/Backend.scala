@@ -133,6 +133,9 @@ trait Backend[F[_]]:
   /** Releases the runner lock if `node` holds it, so another node can take it right away. */
   def releaseRunnerLock(node: UUID): F[Unit]
 
+  /** The node that holds the runner lock, unless nobody does or its lease expired by the store's own clock. */
+  def runnerLockHolder: F[Option[UUID]]
+
   /** Makes `readModel`'s version the current one of its name, so the read model's view shows it, and drops every other
     * stored version of that name, all in one step. Its version is [[register]]ed. What the application's own objects
     * depend on is never replaced or dropped, but refused as a [[Defect.InUse]], leaving everything as it was.

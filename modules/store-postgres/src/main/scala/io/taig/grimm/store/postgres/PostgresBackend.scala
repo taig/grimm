@@ -321,6 +321,10 @@ final private class PostgresBackend[F[_]](
   override def releaseRunnerLock(node: UUID): F[Unit] =
     sessions.use(_.execute(sql"DELETE FROM #$runnerLock WHERE holder = $uuid".command)(node)).void
 
+  /** Judges the lease by the database's clock, as taking the lock does. */
+  override def runnerLockHolder: F[Option[UUID]] =
+    sessions.use(_.option(sql"SELECT holder FROM #$runnerLock WHERE expires >= now()".query(uuid)))
+
   /** Under the DDL lock and in one transaction: unless `readModel`'s version is current already, creates its lookups'
     * indexes, now that its rows are built, and replaces the view, then drops every other version of its name and makes
     * this one current. Refuses, rolling all of it back, if the application's objects depend on the view or on a table

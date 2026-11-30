@@ -38,4 +38,5 @@ final class BeforeAppend(backend: Backend[Task], before: Task[Unit]) extends Bac
     backend.rebuild(readModel, keys)
   override def takeRunnerLock(node: UUID, lease: FiniteDuration) = backend.takeRunnerLock(node, lease)
   override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
+  override def runnerLockHolder = backend.runnerLockHolder
   override def replace(readModel: Backend.ReadModel) = backend.replace(readModel)

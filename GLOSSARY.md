@@ -190,6 +190,10 @@ _Avoid_: Page token, offset, checkpoint
 A typed report of something that happened while the store started, served or ran, such as a runner stopping or an automation dropping an event. It belongs to operation, not to the event model.
 _Avoid_: Log event, notification, hook, alert
 
+**Status**:
+What a store's runners are doing, as every node reads it from the store: the head, the node that holds the runner lock, and each runner's checkpoint, how long the oldest event after it has waited, and whether it runs or backs off.
+_Avoid_: Health, metrics, lag report
+
 ### The whole
 
 **Event Model**:
