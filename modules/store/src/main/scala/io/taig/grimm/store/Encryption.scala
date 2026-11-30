@@ -55,15 +55,15 @@ private[grimm] object Encryption:
       found <- if subjects.isEmpty then F.pure(Map.empty[Tag, Key]) else keys.createOrGet(subjects)
       encrypted <- events.traverse: event =>
         rewrite(event.data): node =>
-          plaintext(node)
+          parseWritten(node)
             .liftTo[F](malformed)
             .flatMap:
-              case (subject, None)        => F.pure(envelope(subject, nonce = None, ciphertext = None))
+              case (subject, None)        => F.pure(stored(Kept.Shredded(subject)))
               case (subject, Some(value)) =>
                 for
                   nonce <- random.nextBytes(NonceSize)
                   ciphertext <- F.delay(encrypt(found(subject), nonce, associated(event.id, subject), value))
-                yield envelope(subject, Some(nonce), Some(ciphertext))
+                yield stored(Kept.Sealed(subject, nonce, ciphertext))
         .map(data => event.copy(data = data))
     yield encrypted
 
@@ -75,71 +75,83 @@ private[grimm] object Encryption:
   def reveal[F[_]](keys: KeyStore[F])(events: Chunk[StoredEvent])(using F: Sync[F]): F[Chunk[StoredEvent]] =
     def unknown(event: StoredEvent) = Defect.Undecipherable(event.position, "an envelope isn't one Grimm writes")
     events
-      .traverse(event => nodes(event.data).traverse(envelope(_).toRight(unknown(event))))
+      .traverse(event => nodes(event.data).traverse(parseStored(_).toRight(unknown(event))))
       .liftTo[F]
-      .map(_.toList.flatten.collect { case Stored(subject, Some(_)) => subject }.toSet)
+      .map(_.toList.flatten.collect { case Kept.Sealed(subject, _, _) => subject }.toSet)
       .flatMap(subjects => if subjects.isEmpty then F.pure(Map.empty[Tag, KeyStore.Entry]) else keys.get(subjects))
       .flatMap: found =>
         events.traverse: event =>
           rewrite(event.data): node =>
-            envelope(node)
+            parseStored(node)
               .liftTo[F](unknown(event))
               .flatMap:
-                case Stored(subject, None)                      => F.pure(plaintext(subject, None))
-                case Stored(subject, Some((nonce, ciphertext))) =>
+                case Kept.Shredded(subject)                  => F.pure(written(subject, None))
+                case Kept.Sealed(subject, nonce, ciphertext) =>
                   found.get(subject) match
                     case Some(KeyStore.Entry.Present(key)) =>
                       F.delay(decrypt(key, nonce, associated(event.id, subject), ciphertext))
                         .adaptError(_ => Defect.Undecipherable(event.position, s"the value of ${subject.show}"))
-                        .map(value => plaintext(subject, Some(value)))
-                    case Some(KeyStore.Entry.Tombstone) => F.pure(plaintext(subject, None))
+                        .map(value => written(subject, Some(value)))
+                    case Some(KeyStore.Entry.Tombstone) => F.pure(written(subject, None))
                     case None                           => F.raiseError(Defect.MissingKey(subject))
           .map(data => event.copy(data = data))
 
-  /** A personal value as a store keeps it: its subject, and its nonce and ciphertext unless it is shredded. */
-  final private case class Stored(subject: Tag, encrypted: Option[(Array[Byte], Array[Byte])])
+  /** A personal value as a store keeps it. */
+  private enum Kept:
+    /** Encrypted under `subject`'s key with `nonce`. */
+    case Sealed(subject: Tag, nonce: Array[Byte], ciphertext: Array[Byte])
+
+    /** Shredded: only the subject. */
+    case Shredded(subject: Tag)
 
   private val malformed: Throwable = IllegalStateException("A personal value isn't in the form its schema writes")
 
-  /** `node`'s subject and its value, unless it is shredded, if it is in the plaintext form. */
-  private def plaintext(node: JsonObject): Option[(Tag, Option[Json])] =
+  /** `node`'s subject and its value, unless it is shredded, if it is in the form its schema writes. */
+  private def parseWritten(node: JsonObject): Option[(Tag, Option[Json])] =
     node("subject").flatMap(_.asString).map(subject => Tag.parse(subject) -> node("value"))
 
-  /** The plaintext form of a value of `subject`, without its value if it is shredded. */
-  private def plaintext(subject: Tag, value: Option[Json]): Json =
+  /** A value of `subject` in the form its schema writes, without its value if it is shredded. */
+  private def written(subject: Tag, value: Option[Json]): Json =
     Json.obj(
       Personal.Field -> Json.fromFields(("subject" -> Json.fromString(subject.show)) :: value.map("value" -> _).toList)
     )
 
   /** `node`'s subject and value, checked to be one of `event`'s tags. */
   private def owned[F[_]](event: NewEvent, node: JsonObject)(using F: Sync[F]): F[(Tag, Option[Json])] =
-    plaintext(node)
+    parseWritten(node)
       .liftTo[F](malformed)
       .flatTap((subject, _) =>
         F.raiseUnless(event.tags.contains(subject))(Defect.ForeignSubject(event.eventType, subject))
       )
 
   /** `node` as a store keeps it, if it is an envelope of the format Grimm writes. */
-  private def envelope(node: JsonObject): Option[Stored] =
+  private def parseStored(node: JsonObject): Option[Kept] =
     val decoder = Base64.getDecoder
     for
       _ <- node("format").flatMap(_.asNumber).flatMap(_.toInt).filter(_ == Format)
       subject <- node("subject").flatMap(_.asString).map(Tag.parse)
-      encrypted <- (node("nonce").flatMap(_.asString), node("ciphertext").flatMap(_.asString)) match
-        case (None, None)                    => Some(None)
+      kept <- (node("nonce").flatMap(_.asString), node("ciphertext").flatMap(_.asString)) match
+        case (None, None)                    => Some(Kept.Shredded(subject))
         case (Some(nonce), Some(ciphertext)) =>
-          Either.catchNonFatal((decoder.decode(nonce), decoder.decode(ciphertext))).toOption.map(Some(_))
+          Either
+            .catchNonFatal(Kept.Sealed(subject, decoder.decode(nonce), decoder.decode(ciphertext)))
+            .toOption
         case _ => None
-    yield Stored(subject, encrypted)
+    yield kept
 
-  /** The envelope a store keeps of a value of `subject`, without nonce and ciphertext if it is shredded. */
-  private def envelope(subject: Tag, nonce: Option[Array[Byte]], ciphertext: Option[Array[Byte]]): Json =
+  /** The envelope a store keeps of `kept`. */
+  private def stored(kept: Kept): Json =
     val encoder = Base64.getEncoder
+    val (subject, encrypted) = kept match
+      case Kept.Sealed(subject, nonce, ciphertext) =>
+        subject -> List(
+          "nonce" -> Json.fromString(encoder.encodeToString(nonce)),
+          "ciphertext" -> Json.fromString(encoder.encodeToString(ciphertext))
+        )
+      case Kept.Shredded(subject) => subject -> Nil
     Json.obj(
       Personal.Field -> Json.fromFields(
-        List("format" -> Json.fromInt(Format), "subject" -> Json.fromString(subject.show)) ++
-          nonce.map(nonce => "nonce" -> Json.fromString(encoder.encodeToString(nonce))) ++
-          ciphertext.map(ciphertext => "ciphertext" -> Json.fromString(encoder.encodeToString(ciphertext)))
+        List("format" -> Json.fromInt(Format), "subject" -> Json.fromString(subject.show)) ++ encrypted
       )
     )
 

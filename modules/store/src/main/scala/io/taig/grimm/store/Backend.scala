@@ -2,6 +2,7 @@ package io.taig.grimm.store
 
 import cats.data.NonEmptyList
 import cats.effect.Resource
+import cats.effect.Sync
 import cats.syntax.all.*
 import fs2.Chunk
 import fs2.Stream
@@ -131,7 +132,7 @@ object Backend:
       Factory(keys, (readModels, reveal) => open(readModels, reveal).map(f))
 
     /** The backend alone, keeping no read models, over this factory's keys. */
-    def backend(using cats.effect.Sync[F]): Resource[F, Backend[F]] =
+    def backend(using Sync[F]): Resource[F, Backend[F]] =
       keys.flatMap(keys => open(Nil, Encryption.reveal(keys)))
 
   /** A read model version as the registry stores it: its `fingerprint`, the `checkpoint` up to which every event is

@@ -66,7 +66,7 @@ _Avoid_: Forgotten event, deletion event, tombstone
 
 **Revealed**:
 What a personal value reads back as while its data subject's key exists: the value, naming its subject.
-_Avoid_: Decrypted, plaintext, in clear
+_Avoid_: Unmasked, unlocked
 
 **Shredded**:
 What a personal value reads back as after its data subject's erasure. It still names the subject.
