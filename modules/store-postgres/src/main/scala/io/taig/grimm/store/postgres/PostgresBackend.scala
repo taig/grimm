@@ -207,10 +207,7 @@ final private class PostgresBackend[F[_]](
       upTo: Position,
       limit: Option[Int]
   ): F[List[StoredEvent]] =
-    val statement = sql"SELECT position, id, type, version, tags, data, metadata, recorded FROM #$table WHERE "
-      .apply(Void) |+| selects(query) |+|
-      sql" AND position > $int8 AND position <= $int8 ORDER BY position".apply((after.value, upTo.value)) |+|
-      limit.foldMap(limit => sql" LIMIT $int4".apply(limit))
+    val statement = reading(table, query, after, upTo, limit)
     session.execute(statement.fragment.query(row))(statement.argument)
 
   /** Moves the checkpoint of `readModel`'s version to `upTo`, unless it is past it already. */
@@ -445,7 +442,7 @@ final private class PostgresBackend[F[_]](
     * it drops.
     */
   override def replace(readModel: Backend.ReadModel): F[Unit] =
-    val view = s"${quote(config.schema)}.${quote(snake(readModel.id.name))}"
+    val view = s"${quote(config.schema)}.${quote(Names.view(readModel))}"
     sessions.use: session =>
       session.transaction.use: _ =>
         for
@@ -457,15 +454,14 @@ final private class PostgresBackend[F[_]](
             sql"SELECT version FROM #$registry WHERE name = $text AND version <> $int4".query(int4)
           )((readModel.id.name, readModel.id.version))
           _ <- F.unlessA(current):
-            val columns = (readModel.keys.map(column => quote(snake(column))) ++ List("state", "position") ++
-              readModel.columns.map(derived => quote(column(derived.path)))).mkString(", ")
+            val columns = Names.columns(readModel).map(quote).mkString(", ")
             indexes(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command)) *>
               unused(session, view) *>
               session.execute(sql"DROP VIEW IF EXISTS #$view".command) *>
               session.execute(sql"CREATE VIEW #$view AS SELECT #$columns FROM #${table(readModel)}".command)
           // Once the view no longer reads them, so it isn't among what depends on them
           _ <- others.traverse_ : other =>
-            val replaced = PostgresBackend.table(config.schema, readModel.id.name, other)
+            val replaced = s"${quote(config.schema)}.${quote(Names.table(readModel.id.name, other))}"
             unused(session, replaced) *>
               session.execute(sql"DROP TABLE #$replaced".command) *>
               session.execute(sql"DELETE FROM #$registry WHERE (name, version) = ($id)".command)(
@@ -592,8 +588,7 @@ final private class PostgresBackend[F[_]](
       )*
     )
     val guard = condition.fold(AppliedFragment.empty): condition =>
-      sql" WHERE NOT EXISTS (SELECT FROM #$table WHERE position > $int8 AND ".apply(condition.after.value) |+|
-        selects(condition.query) |+|
+      sql" WHERE NOT EXISTS (".apply(Void) |+| conflicting(table, condition) |+|
         sql") OR EXISTS (SELECT FROM #$table WHERE id = ANY(${_uuid}))".apply(Arr(events.toList.map(_.id)*))
     sql"""INSERT INTO #$table (id, type, version, tags, data, metadata, recorded)
           SELECT e.id, e.type, e.version, e.tags, e.data, e.metadata, e.recorded
@@ -685,6 +680,27 @@ object PostgresBackend:
           recorded.toInstant
         )
 
+  /** The statement that reads the events `query` selects from the quoted `table` after `after` and up to `upTo`, in
+    * position order, at most `limit` of them.
+    */
+  private[postgres] def reading(
+      table: String,
+      query: Query,
+      after: Position,
+      upTo: Position,
+      limit: Option[Int]
+  ): AppliedFragment =
+    sql"SELECT position, id, type, version, tags, data, metadata, recorded FROM #$table WHERE ".apply(Void) |+|
+      selects(query) |+|
+      sql" AND position > $int8 AND position <= $int8 ORDER BY position".apply((after.value, upTo.value)) |+|
+      limit.foldMap(limit => sql" LIMIT $int4".apply(limit))
+
+  /** The statement that selects the events of the quoted `table` that fail `condition`: those its query selects after
+    * its position. An append inserts nothing if it selects any.
+    */
+  private[postgres] def conflicting(table: String, condition: AppendCondition): AppliedFragment =
+    sql"SELECT FROM #$table WHERE position > $int8 AND ".apply(condition.after.value) |+| selects(condition.query)
+
   /** The events `query` selects: one `(type = ANY … AND tags @> …)` group per item. */
   private def selects(query: Query): AppliedFragment = query match
     case Query.All          => sql"TRUE".apply(Void)
@@ -709,11 +725,7 @@ object PostgresBackend:
 
   /** The quoted table of `readModel`'s version in the schema `schema`: `<name>_v<n>`. */
   private[postgres] def table(schema: String, readModel: Backend.ReadModel): String =
-    table(schema, readModel.id.name, readModel.id.version)
-
-  /** The quoted table of the version `version` of the read model `name` in the schema `schema`. */
-  private def table(schema: String, name: String, version: Int): String =
-    s"${quote(schema)}.${quote(s"${snake(name)}_v$version")}"
+    s"${quote(schema)}.${quote(Names.table(readModel))}"
 
   /** The column derived from the path `path` into a read model's state. */
   private[postgres] def column(path: List[String]): String = Names.column(path)
@@ -876,22 +888,28 @@ object PostgresBackend:
           .fromList(needed.filterNot(installed.contains).map(name => s"CREATE EXTENSION IF NOT EXISTS $name;"))
           .traverse_(statements => F.raiseError(Defect.MissingExtensions(statements)))
 
-  /** A pool of up to `size` sessions that plan every statement for its arguments. */
+  /** A pool of up to `size` sessions that plan every statement for its arguments. Refuses, as a
+    * [[Defect.UnnameableSchema]], a schema whose name is empty or longer than Postgres keeps whole: it would truncate
+    * it, so two such names would share a schema, but not the advisory locks taken on their whole names.
+    */
   private[postgres] def pool[F[_]](config: PostgresConfig, size: Int)(using
-      Async[F]
+      F: Async[F]
   ): Resource[F, Resource[F, Session[F]]] =
     given TracerProvider[F] = TracerProvider.noop[F]
     given MeterProvider[F] = MeterProvider.noop[F]
     given Console[F] = silent[F]
     given Network[F] = Network.forAsync[F]
-    Session
-      .Builder[F]
-      .withHost(config.host)
-      .withPort(config.port)
-      .withUserAndPassword(config.user, config.password)
-      .withDatabase(config.database)
-      .withConnectionParameters(Session.DefaultConnectionParameters + ("plan_cache_mode" -> "force_custom_plan"))
-      .pooled(size)
+    if config.schema.isEmpty || Names.long(config.schema) then
+      Resource.raiseError(Defect.UnnameableSchema(config.schema): Throwable)
+    else
+      Session
+        .Builder[F]
+        .withHost(config.host)
+        .withPort(config.port)
+        .withUserAndPassword(config.user, config.password)
+        .withDatabase(config.database)
+        .withConnectionParameters(Session.DefaultConnectionParameters + ("plan_cache_mode" -> "force_custom_plan"))
+        .pooled(size)
 
   /** A console that prints nothing, for skunk's debug output: Grimm never logs (ADR 0009). */
   private def silent[F[_]](using F: Async[F]): Console[F] = new Console[F]:
@@ -929,18 +947,23 @@ object PostgresBackend:
       yield ()
 
   /** The statements that create the table of `readModel` in the schema `schema` if it doesn't exist, with a text key
-    * column per kept-by tag type and a column per path its lookups use, of what it holds. A global projection's single
-    * row is kept unique by an index on a constant.
+    * column per kept-by tag type and a column per path its lookups use, of what it holds. Its primary key is named as
+    * [[Names.primaryKey]] names it, so no name Postgres picks itself can take one a read model needs. A global
+    * projection's single row is kept unique by an index on a constant.
     */
   private def tables(schema: String, readModel: Backend.ReadModel): List[String] =
     val table = PostgresBackend.table(schema, readModel)
     val columns = readModel.keys.map(column => quote(snake(column)))
     val derived = readModel.columns.map(derived => quote(column(derived.path)) + " " + columnType(derived.holds))
+    val key = Names
+      .primaryKey(readModel)
+      .map(name => s"CONSTRAINT ${quote(name)} ${columns.mkString("PRIMARY KEY (", ", ", ")")}")
     val definition = (columns.map(_ + " text NOT NULL") ++ List("state jsonb NOT NULL", "position bigint NOT NULL") ++
-      derived ++ Option.when(columns.nonEmpty)(columns.mkString("PRIMARY KEY (", ", ", ")"))).mkString(", ")
-    val unique = Option.when(columns.isEmpty):
-      val index = quote(s"${snake(readModel.id.name)}_v${readModel.id.version}_global")
-      s"CREATE UNIQUE INDEX IF NOT EXISTS $index ON $table ((true))"
+      derived ++ key).mkString(", ")
+    val unique = Names
+      .global(readModel)
+      .map: index =>
+        s"CREATE UNIQUE INDEX IF NOT EXISTS ${quote(index)} ON $table ((true))"
     List(s"CREATE TABLE IF NOT EXISTS $table ($definition)") ++ unique.toList
 
   /** The statements that create the indexes of each lookup of `readModel` in the schema `schema` if they don't exist,

@@ -656,16 +656,50 @@ object Conformance:
             assertTrue(refused == Exit.fail(Defect.Unorderable(ReadModel.Id("Visiting", 1), "byPlace", List("last"))))
       ,
       test("a read model whose columns can't be named apart, not in 63 bytes, or not at all, refuses to start"):
+        import Defect.Unnameable.Reason
         database.flatMap: factory =>
           for
             shared <- Store[Task](Visitors.Unnameable.shared, factory).use_.exit
             long <- Store[Task](Visitors.Unnameable.long, factory).use_.exit
             root <- Store[Task](Visitors.Unnameable.root, factory).use_.exit
           yield assertTrue(
-            shared == Exit.fail(Defect.Unnameable(ReadModel.Id("Places", 1), "shelf")),
-            root == Exit.fail(Defect.Unnameable(ReadModel.Id("Loans", 1), "")),
+            shared == Exit.fail(
+              Defect.Unnameable(ReadModel.Id("Places", 1), "shelf", Reason.Taken(ReadModel.Id("Places", 1)))
+            ),
+            root == Exit.fail(Defect.Unnameable(ReadModel.Id("Loans", 1), "", Reason.Empty)),
             long == Exit.fail(
-              Defect.Unnameable(ReadModel.Id("Visiting", 1), "visiting_v1_lookup_" + "by_loans" * 6)
+              Defect.Unnameable(ReadModel.Id("Visiting", 1), "visiting_v1_lookup_" + "by_loans" * 6, Reason.TooLong)
+            )
+          )
+      ,
+      test(
+        "read models whose tables, views or indexes share a name, take Grimm's prefix or exceed 63 bytes refuse to start"
+      ):
+        import Defect.Unnameable.Reason
+        database.flatMap: factory =>
+          for
+            colliding <- Store[Task](Visitors.Unnameable.colliding, factory).use_.exit
+            snaked <- Store[Task](Visitors.Unnameable.snaked, factory).use_.exit
+            reserved <- Store[Task](Visitors.Unnameable.reserved, factory).use_.exit
+            tall <- Store[Task](Visitors.Unnameable.tall, factory).use_.exit
+          yield assertTrue(
+            colliding == Exit.fail(
+              Defect.Unnameable(ReadModel.Id("VisitingV1", 1), "visiting_v1", Reason.Taken(ReadModel.Id("Visiting", 1)))
+            ),
+            snaked == Exit.fail(
+              Defect.Unnameable(
+                ReadModel.Id("Visiting", 1),
+                "visiting_v1_lookup_by_shelf",
+                Reason.Taken(ReadModel.Id("Visiting", 1))
+              )
+            ),
+            reserved == Exit.fail(Defect.Unnameable(ReadModel.Id("GrimmEvent", 1), "grimm_event", Reason.Reserved)),
+            tall == Exit.fail(
+              Defect.Unnameable(
+                ReadModel.Id("Visiting" * 7, 1),
+                List.fill(7)("visiting").mkString("_") + "_v1",
+                Reason.TooLong
+              )
             )
           )
       ,
@@ -1408,7 +1442,8 @@ object Visitors:
     )
 
   /** Read models a store refuses: a filtered path named like the key, a lookup with a long name, a lookup of the whole
-    * state, and two filters that read one path through different schemas.
+    * state, a view named like another read model's table, two lookups named alike in snake case, a view named like
+    * Grimm's own tables, a table with a long name, and two filters that read one path through different schemas.
     */
   object Unnameable:
     val Places = projection("Places", by = Shelf)(Location(ShelfId("")))
@@ -1436,6 +1471,55 @@ object Visitors:
       constraints = EmptyTuple,
       commands = giveBack,
       readModels = readModel(Loans, int, version = 1, Inline).lookup("having")(s => Equal(s, int)).list
+    )
+
+    /** Loans, under a name whose view is the table of the visitors' first version. */
+    val VisitingV1 = projection("VisitingV1", by = Member)(0).on(borrowed)((loans, _) => loans + 1)
+
+    /** The visitors beside a read model whose view is their first version's table. */
+    val colliding = EventModel("Visitors")(
+      events,
+      constraints = EmptyTuple,
+      commands = giveBack,
+      readModels = (readModel(Visiting, visits, version = 1, Inline), readModel(VisitingV1, int, version = 1, Inline))
+    )
+
+    /** The visitors with two lookups whose names differ, but not once they are snake case, so their indexes would share
+      * a name.
+      */
+    val snaked = EventModel("Visitors")(
+      events,
+      constraints = EmptyTuple,
+      commands = giveBack,
+      readModels = readModel(Visiting, visits, version = 1, Inline)
+        .lookup("byShelf")(s => Equal(s.last.present.shelf, shelfId))
+        .list
+        .lookup("by_shelf")(s => Equal(s.loans, int))
+        .list
+    )
+
+    /** Loans, under a name whose view is Grimm's own table of events. */
+    val GrimmEvent = projection("GrimmEvent", by = Member)(0).on(borrowed)((loans, _) => loans + 1)
+
+    /** A read model whose view takes Grimm's prefix. */
+    val reserved = EventModel("Visitors")(
+      events,
+      constraints = EmptyTuple,
+      commands = giveBack,
+      readModels = readModel(GrimmEvent, int, version = 1, Inline)
+    )
+
+    /** Loans, under a name whose view fits in 63 bytes, but not the table of its first version. */
+    val Tall = projection("VisitingVisitingVisitingVisitingVisitingVisitingVisiting", by = Member)(0).on(borrowed)(
+      (loans, _) => loans + 1
+    )
+
+    /** A read model whose first version's table has a name over 63 bytes. */
+    val tall = EventModel("Visitors")(
+      events,
+      constraints = EmptyTuple,
+      commands = giveBack,
+      readModels = readModel(Tall, int, version = 1, Inline)
     )
 
     /** A location written under another key than `location` writes it. */
