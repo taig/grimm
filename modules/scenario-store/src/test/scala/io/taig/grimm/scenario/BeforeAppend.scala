@@ -35,12 +35,15 @@ open class BeforeAppend(backend: Backend[Task], before: Task[Unit]) extends Back
   override def catchUp(readModel: Backend.ReadModel, from: Position, upTo: Position, maxBatch: Int) =
     backend.catchUp(readModel, from, upTo, maxBatch)
   override def fail(id: ReadModel.Id, failure: Backend.Failure) = backend.fail(id, failure)
+  override def recover(id: ReadModel.Id) = backend.recover(id)
   override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]) =
     backend.rebuild(readModel, keys)
   override def erasure = backend.erasure
   override def registerErasure(types: Set[String]) = backend.registerErasure(types)
   override def advanceErasure(from: Position, to: Position) = backend.advanceErasure(from, to)
+  override def recoverErasure = backend.recoverErasure
   override def failErasure(failure: Backend.Failure) = backend.failErasure(failure)
   override def takeRunnerLock(node: UUID, lease: FiniteDuration) = backend.takeRunnerLock(node, lease)
   override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
+  override def runnerLockHolder = backend.runnerLockHolder
   override def replace(readModel: Backend.ReadModel) = backend.replace(readModel)

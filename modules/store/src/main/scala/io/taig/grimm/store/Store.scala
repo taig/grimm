@@ -43,6 +43,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     readModels: List[Backend.ReadModel],
     keys: KeyStore[F],
     settings: Store.Settings,
+    signal: Signal => F[Unit],
     random: SecureRandom[F]
 )(using F: Async[F]):
   private val ids: Ids[F] = Ids(random)
@@ -58,8 +59,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
 
   /** Executes `command` with `input` and the caller's `metadata`: reads the command's decision model up to the head,
     * decides, guards the event model's constraints at the same head, and appends on the condition that nothing it or
-    * the guard read changed since. On a conflict it reads and decides again, with the same supplied values, up to
-    * [[Store.Settings.retries]] times.
+    * the guard read changed since. On a conflict it reports a [[Signal.Command.Retried]], then reads and decides again,
+    * with the same supplied values, up to [[Store.Settings.retries]] times.
     *
     * Compiles only for a command of this store's event model. Rejections, the rejections of the constraints that guard
     * the command and conflicts are values; only infrastructure failures and [[Defect]]s are raised in `F`.
@@ -214,15 +215,67 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     *
     * A runner that fails, such as on a fold that throws, records the failure where every node sees it and tries again
     * after its backoff, for good, never skipping the event it fails at. The other runners go on.
+    *
+    * Reports taking and losing the runner lock, a runner backing off and resuming to the store's signal handler, as
+    * [[Signal.Runner]]s.
     */
   def runners: Resource[F, Unit] =
     Resource
       .eval(ids.next)
       .flatMap: node =>
         Resource
-          .make(F.start(Runners.run(backend, asynchronous, erasure, settings, node))): fiber =>
+          .make(F.start(Runners.run(backend, asynchronous, erasure, settings, node, signal))): fiber =>
             fiber.cancel *> backend.releaseRunnerLock(node).voidError
           .void
+
+  /** What the store's runners are doing, read from the backend, so every node answers alike, whichever runs them: the
+    * head, the node that holds the runner lock, the runner of each async read model, in the order the event model
+    * declares them, and the erasure runner last. A runner's oldest pending event is the first one after its checkpoint,
+    * and how long it has waited is measured from the time it was recorded by this node's clock.
+    */
+  def status: F[Status] =
+    for
+      // The versions and the erasure runner before the head, so that no checkpoint is past it
+      versions <- backend.versions.map(_.map(version => version.id -> version).toMap)
+      registered <- backend.erasure
+      head <- backend.head
+      runnerLock <- backend.runnerLockHolder
+      asked <- now
+      runners <- asynchronous.traverse: readModel =>
+        versions
+          .get(readModel.id)
+          .liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered"))
+          .flatMap(version =>
+            runner(RunnerId.ReadModel(readModel.id), version.checkpoint, version.failure, head, asked)
+          )
+      erasure <- registered
+        .liftTo[F](IllegalStateException("The erasure runner isn't registered"))
+        .flatMap(erasure => runner(RunnerId.Erasure, erasure.checkpoint, erasure.failure, head, asked))
+    yield Status(head, runnerLock, runners :+ erasure)
+
+  /** The status of the runner `id` at `checkpoint`, which failed as `failure` says, if it did, with the store at `head`
+    * and its oldest pending event's wait measured up to `asked`.
+    */
+  private def runner(
+      id: RunnerId,
+      checkpoint: Position,
+      failure: Option[Backend.Failure],
+      head: Position,
+      asked: Instant
+  ): F[Status.Runner] =
+    oldestPending(checkpoint, head).map: recorded =>
+      Status.Runner(
+        id,
+        checkpoint,
+        // Qualified, as `scala.concurrent.duration.Duration` is imported
+        recorded.map(recorded => java.time.Duration.between(recorded, asked).toNanos.max(0).nanoseconds),
+        failure.fold(Status.State.Running)(failure => Status.State.BackingOff(failure.position, failure.exception))
+      )
+
+  /** The time the first event after `checkpoint` and up to `head` was recorded, if there is one. */
+  private def oldestPending(checkpoint: Position, head: Position): F[Option[Instant]] =
+    if checkpoint >= head then F.pure(None)
+    else backend.read(Query.All, checkpoint, head).head.map(_.recorded).compile.last
 
   /** The read models delivered asynchronously, which the runners catch up. */
   private val asynchronous: List[Backend.ReadModel] = readModels.filterNot(_.inline)
@@ -232,7 +285,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     */
   private[grimm] def settle: F[Unit] =
     erasure.settle *> backend.head.flatMap: head =>
-      asynchronous.traverse_(Runners.catchUp(backend, _, head, settings.batch))
+      asynchronous.traverse_(Runners.catchUp(backend, _, head, settings.batch, _ => F.unit))
 
   /** Executes `command` with the `supplied` values pinned, as a scenario does. */
   private[grimm] def run[I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
@@ -261,7 +314,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
                   case Right(envelopes) =>
                     F.pure(Right(Accepted(accept.reply, envelopes.toList, envelopes.last.position)))
                   case Left(Backend.Conflict) =>
-                    if number <= settings.retries then attempt(number + 1) else F.pure(Left(Conflict(number)))
+                    if number <= settings.retries then
+                      signal(Signal.Command.Retried(command.name, number)) *> attempt(number + 1)
+                    else F.pure(Left(Conflict(number)))
       yield result
 
     attempt(number = 1)
@@ -512,12 +567,15 @@ object Store:
     *      [[Defect.Unversioned]]
     *   1. reports every stored version of a read model that isn't declared, as a [[Signal.Startup.Undeclared]], and
     *      keeps it
-    *   1. builds each declared version that isn't stored from the start, and catches the stored ones up to the head
-    *   1. makes each declared version current and drops the version it replaces
+    *   1. builds each declared version that isn't stored from the start, and catches the stored ones up to the head,
+    *      reporting each batch of a version that isn't current yet as a [[Signal.Startup.BuildProgress]]
+    *   1. makes each declared version current and drops the version it replaces, reporting each one that wasn't current
+    *      as a [[Signal.Startup.Built]]
     *   1. registers the erasure runner for the event model's erasure event types, from the start if they changed
     *
     * One code version writes to a store at a time (ADR 0010): nodes of the old code are stopped before this runs.
-    * `signals` receives what acquiring reports; anything it raises is ignored.
+    * `signals` receives everything the store reports: what acquiring reports, and later a command's retried conflicts
+    * and what its runners report (ADR 0025). It is called inline, and anything it raises is ignored.
     */
   def apply[F[_]](using
       F: Async[F]
@@ -545,13 +603,15 @@ object Store:
       settings: Settings,
       signals: Signal => F[Unit]
   )(using F: Async[F]): Resource[F, Store[F, X]] =
+    // Anything the handler raises, even before it returns an effect, is ignored
+    val signal: Signal => F[Unit] = signal => F.defer(signals(signal)).voidError
     for
       keys <- backend.keys
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
       opened <- backend.open(declared, Encryption.reveal(keys))
-      _ <- Resource.eval(acquire(opened, declared, settings, signal => signals(signal).voidError))
+      _ <- Resource.eval(acquire(opened, declared, settings, signal))
       _ <- Resource.eval(opened.registerErasure(model.erasing.keySet))
-    yield new Store(model, opened, declared, keys, settings, random)
+    yield new Store(model, opened, declared, keys, settings, signal, random)
 
   /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */
   private def acquire[F[_]](
@@ -570,14 +630,16 @@ object Store:
         .filterNot(id => declared.exists(_.id.name == id.name))
         .traverse_(id => signal(Signal.Startup.Undeclared(id)))
       head <- backend.head
+      current = (readModel: Backend.ReadModel) => stored.get(readModel.id).exists(_.current)
       _ <- declared.traverse_ : readModel =>
+        val progress = (reached: Position) =>
+          signal(Signal.Startup.BuildProgress(readModel.id, reached, head)).unlessA(current(readModel))
         backend.register(readModel).unlessA(stored.contains(readModel.id)) *>
-          Runners.catchUp(backend, readModel, head, settings.batch)
+          Runners.catchUp(backend, readModel, head, settings.batch, progress)
       // Only once every version is built, so a failing build replaces nothing. A failing replacement leaves the read
       // models replaced before it current: each one's replacement is atomic, acquire as a whole isn't
       _ <- declared.traverse_ : readModel =>
-        val current = stored.get(readModel.id).exists(_.current)
-        backend.replace(readModel) *> signal(Signal.Startup.Built(readModel.id)).unlessA(current)
+        backend.replace(readModel) *> signal(Signal.Startup.Built(readModel.id)).unlessA(current(readModel))
     yield ()
 
   /** Proof that a read model delivered by `D` is caught up after the append, so a caller can await it. */

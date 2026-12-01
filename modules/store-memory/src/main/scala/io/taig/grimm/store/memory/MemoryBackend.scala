@@ -160,6 +160,9 @@ final class MemoryBackend[F[_]] private (
   override def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit] =
     database.lock.lock.surround(state.update(_.version(id)(_.copy(failure = Some(failure)))))
 
+  override def recover(id: ReadModel.Id): F[Unit] =
+    database.lock.lock.surround(state.update(_.version(id)(_.copy(failure = None))))
+
   /** Folds the rows from a snapshot of the database, without the lock, then takes it to fold the events appended since
     * and write the rows.
     */
@@ -196,6 +199,11 @@ final class MemoryBackend[F[_]] private (
             (current.copy(erasure = Some(erasure.copy(checkpoint = to, failure = None))), true)
           case _ => (current, false)
 
+  override def recoverErasure: F[Unit] =
+    database.lock.lock.surround(
+      state.update(current => current.copy(erasure = current.erasure.map(_.copy(failure = None))))
+    )
+
   override def failErasure(failure: Backend.Failure): F[Unit] =
     database.lock.lock.surround(
       state.update(current => current.copy(erasure = current.erasure.map(_.copy(failure = Some(failure)))))
@@ -209,6 +217,10 @@ final class MemoryBackend[F[_]] private (
 
   override def releaseRunnerLock(node: UUID): F[Unit] =
     state.update(current => current.copy(runnerLock = current.runnerLock.filterNot((holder, _) => holder == node)))
+
+  override def runnerLockHolder: F[Option[UUID]] =
+    (F.realTime, state.get).mapN: (now, current) =>
+      current.runnerLock.collect { case (holder, expires) if expires >= now => holder }
 
   override def replace(readModel: Backend.ReadModel): F[Unit] =
     database.lock.lock.surround:

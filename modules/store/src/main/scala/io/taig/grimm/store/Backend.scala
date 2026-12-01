@@ -121,6 +121,11 @@ trait Backend[F[_]]:
     */
   def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit]
 
+  /** Clears the failure recorded for the read model version `id` by [[fail]], if any, leaving its checkpoint where it
+    * is: its runner took a step again. Its version is [[register]]ed.
+    */
+  def recover(id: ReadModel.Id): F[Unit]
+
   /** Folds the rows of `readModel` at `keys` again, from the projection's initial state, from every event they route
     * to, and replaces them, leaving the checkpoint as it is. It folds outside the store-wide lock up to a head `h`,
     * then takes the lock only to fold the events after `h` into those rows and write them, so appends wait for the tail
@@ -145,6 +150,11 @@ trait Backend[F[_]]:
     */
   def advanceErasure(from: Position, to: Position): F[Boolean]
 
+  /** Clears the failure recorded by [[failErasure]], if any, leaving the erasure runner's checkpoint where it is: it
+    * took a step again. It is registered.
+    */
+  def recoverErasure: F[Unit]
+
   /** Records why the erasure runner failed, so that every node sees it in [[erasure]] until its checkpoint next
     * advances. It is registered.
     */
@@ -157,6 +167,9 @@ trait Backend[F[_]]:
 
   /** Releases the runner lock if `node` holds it, so another node can take it right away. */
   def releaseRunnerLock(node: UUID): F[Unit]
+
+  /** The node that holds the runner lock, unless nobody does or its lease expired by the store's own clock. */
+  def runnerLockHolder: F[Option[UUID]]
 
   /** Makes `readModel`'s version the current one of its name, so the read model's view shows it, and drops every other
     * stored version of that name, all in one step. Its version is [[register]]ed. What the application's own objects

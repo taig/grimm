@@ -282,6 +282,16 @@ final private class PostgresBackend[F[_]](
       )
       .void
 
+  override def recover(id: ReadModel.Id): F[Unit] =
+    sessions
+      .use(
+        _.execute(
+          sql"""UPDATE #$registry SET failed_position = NULL, failure = NULL
+                WHERE (name, version) = (${PostgresBackend.id})""".command
+        )(id)
+      )
+      .void
+
   /** Reads, reveals and folds the rows up to the head outside any transaction, then, in one that holds the store-wide
     * lock, reveals and folds the events appended since into them and overwrites them: each holds every event up to the
     * head, so no catch-up's write may keep it.
@@ -342,6 +352,9 @@ final private class PostgresBackend[F[_]](
       )
       .map(_ == Completion.Update(1))
 
+  override def recoverErasure: F[Unit] =
+    sessions.use(_.execute(sql"UPDATE #$erasures SET failed_position = NULL, failure = NULL".command)).void
+
   override def failErasure(failure: Backend.Failure): F[Unit] =
     sessions
       .use(
@@ -369,6 +382,10 @@ final private class PostgresBackend[F[_]](
 
   override def releaseRunnerLock(node: UUID): F[Unit] =
     sessions.use(_.execute(sql"DELETE FROM #$runnerLock WHERE holder = $uuid".command)(node)).void
+
+  /** Judges the lease by the database's clock, as taking the lock does. */
+  override def runnerLockHolder: F[Option[UUID]] =
+    sessions.use(_.option(sql"SELECT holder FROM #$runnerLock WHERE expires >= now()".query(uuid)))
 
   /** Under the DDL lock and in one transaction: unless `readModel`'s version is current already, creates its lookups'
     * indexes, now that its rows are built, and replaces the view, then drops every other version of its name and makes

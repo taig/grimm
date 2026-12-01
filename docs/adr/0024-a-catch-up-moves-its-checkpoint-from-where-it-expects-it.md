@@ -1,6 +1,6 @@
 # A catch-up moves its checkpoint from where it expects it
 
-Implements the async delivery and runners of ADR 0010 (#68). Amends the v0 spec (#54), which has `catchUp(id, upTo, maxBatch)` beside a separate checkpoint compare-and-set. Amended by ADR 0025, which gives the erasure runner a registry row of its own.
+Implements the async delivery and runners of ADR 0010 (#68). Amends the v0 spec (#54), which has `catchUp(id, upTo, maxBatch)` beside a separate checkpoint compare-and-set. Amended by ADR 0026, which gives the erasure runner a registry row of its own.
 
 A backend's `catchUp(readModel, from, upTo, maxBatch)` folds at most `maxBatch` of the events the read model handles after `from` and up to `upTo`, and moves the checkpoint in the same commit: to the last event it folded if the batch was full, else to `upTo`, even if nothing matched. It does so only if the checkpoint is still `from`, and otherwise writes nothing and returns nothing. We chose one operation that holds the compare-and-set over a catch-up that reads its own checkpoint and a separate compare-and-set, because a node that lost the runner lock without noticing yet is exactly a caller holding a stale `from`. As one operation, rows and checkpoint can never be written apart, and a stale holder's interference is a fixed interleaving every backend is tested on, not a race inside one backend's implementation.
 

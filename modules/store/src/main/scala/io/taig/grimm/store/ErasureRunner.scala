@@ -62,14 +62,13 @@ final private[grimm] class ErasureRunner[F[_]](
   /** Steps until the runner is at the head, as a test does before it observes what the store answers. */
   def settle: F[Unit] = step.flatMap(idle => if idle then F.unit else settle)
 
-  /** Records `error` through [[Backend.failErasure]]: at the erasure event a step failed at, or at the checkpoint if no
-    * event is to blame. A failure to record it is left for the next one.
+  /** Where a step failed with `error`: at the erasure event it was erasing, or at the checkpoint if no event is to
+    * blame.
     */
-  def fail(error: Throwable): F[Unit] =
-    val failure = error match
-      case ErasureRunner.Failed(position, cause) => F.pure(Backend.Failure(position, cause.getClass.getName))
-      case _                                     => checkpoint.map(Backend.Failure(_, error.getClass.getName))
-    failure.flatMap(backend.failErasure).voidError
+  def failedAt(error: Throwable): F[Position] =
+    error match
+      case ErasureRunner.Failed(position, _) => F.pure(position)
+      case _                                 => checkpoint
 
   /** The first erasure event after `from`, up to `upTo`. */
   private def next(from: Position, upTo: Position): F[Option[StoredEvent]] =
