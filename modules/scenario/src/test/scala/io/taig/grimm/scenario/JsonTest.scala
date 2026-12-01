@@ -143,6 +143,25 @@ object JsonTest extends ZIOSpecDefault:
         skipped.element == "automation:NoticeLoans"
       )
     ,
+    test(
+      "the reaction scenarios of automations that call a port survive a JSON round trip, their port tables included"
+    ):
+      val rings = NoticingScenarios.rings
+      val decoder = Scenario.decoder(io.taig.grimm.Noticing.bells)
+      assertTrue(rings.map(scenario => decoder.decodeJson(encode(scenario))) == rings.map(Right(_)))
+    ,
+    test("a port table is written as requests and responses, and the request made as part of the outcome"):
+      val issued = NoticingScenarios.rings(2)
+      val json = encode(issued)
+      assertTrue(
+        json.hcursor.downField("when").get[List[Json]]("portTable") ==
+          Right(List(Json.obj("request" -> Json.fromString("1"), "response" -> Json.obj()))),
+        json.hcursor.downField("then").get[String]("outcome") == Right("issued"),
+        json.hcursor.downField("then").get[String]("request") == Right("1"),
+        encode(NoticingScenarios.rings.head).hcursor.downField("then").focus ==
+          Some(Json.obj("outcome" -> Json.fromString("called"), "request" -> Json.fromString("1")))
+      )
+    ,
     test("a rejection whose data is JSON null survives the round trip"):
       val nothing = Scenario.Command(
         "Borrow",

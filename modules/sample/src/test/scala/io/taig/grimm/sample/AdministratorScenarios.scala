@@ -9,6 +9,10 @@ object AdministratorScenarios:
   import RegistrationScenarios.{ada, byAda, grace}
 
   val commands: List[Scenario.Command] = List(
+    scenario(grantAdministrator, "A user is made an administrator, which claims the one global group")
+      .givenEvents(administratorGranted(AdministratorGranted(ada)))
+      .when(AdministratorGranted(grace), byAda)
+      .thenAccepted(List(administratorGranted(AdministratorGranted(grace)))),
     scenario(revokeAdministrator, "The last administrator can't be revoked")
       .givenEvents(administratorGranted(AdministratorGranted(ada)))
       .when(AdministratorRevoked(ada), byAda)

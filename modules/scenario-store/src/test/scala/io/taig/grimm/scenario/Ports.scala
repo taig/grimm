@@ -47,16 +47,6 @@ object Ports:
   /** The bell beside an automation that issues a command, whose events a settle handles in turn. */
   val noticing = EventModel("Noticing")(events, EmptyTuple, Noticing.noticing, EmptyTuple, (ringLoans, noticeLoans))
 
-  /** Rings the bell for a book lent to a member not noticed of it yet, then notices them of it. */
-  val ringUnnoticed = io.taig.grimm
-    .automation("RingUnnoticed")
-    .triggeredBy(io.taig.grimm.Fixture.borrowed)
-    .reads(e => (notices = Notices.of(e.member)))
-    .calls(Bell)((event, state) => Option.unless(state.notices.contains(event.data.book))(event.data.book))
-    .issues(Noticing.noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
-    .drops(AlreadyNoticed, io.taig.grimm.Conflict)
-    .metadata(_ => automaton)
-
   val unnoticed = EventModel("Noticing")(events, EmptyTuple, Noticing.noticing, EmptyTuple, ringUnnoticed)
 
   val runner: RunnerId = RunnerId.Automation("RingLoans")

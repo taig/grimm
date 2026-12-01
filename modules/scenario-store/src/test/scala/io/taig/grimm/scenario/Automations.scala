@@ -57,6 +57,7 @@ object Automations:
 
   def apply(database: Database): Spec[Any, Throwable] =
     val runner = StoreRunner(model, store(database, model))
+    val ringer = StoreRunner(bells, store(database, bells))
 
     def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
 
@@ -64,6 +65,11 @@ object Automations:
       suite("The fixture's reactions on a store")(
         NoticingScenarios.reactions.map(scenario =>
           test(scenario.title)(runner.run(scenario).map(result => assertTrue(result == Result.Passed)))
+        )*
+      ),
+      suite("The bell's reactions on a store, its port answered from the port table")(
+        NoticingScenarios.rings.map(scenario =>
+          test(scenario.title)(ringer.run(scenario).map(result => assertTrue(result == Result.Passed)))
         )*
       ),
       on("an automation ignores the events appended before it was first registered"): factory =>

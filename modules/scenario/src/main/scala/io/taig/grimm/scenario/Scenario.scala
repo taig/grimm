@@ -73,8 +73,9 @@ object Scenario:
         field("given", collection.list(Given.schema)) :*
         field("then", Outcome.Read.schema)).to[Scenario.Read]
 
-  /** A scenario of the automation named `automation`: the events before the one that triggers it, that event and the
-    * values the command it issues is supplied, and what one step of the automation leads to.
+  /** A scenario of the automation named `automation`: the events before the one that triggers it, that event, the
+    * values the command it issues is supplied and the port table that answers the port it calls, and what one step of
+    * the automation leads to, with the request it made of its port.
     */
   final case class Reaction(
       automation: String,
@@ -132,14 +133,25 @@ object When:
   val schema: otter.Json.Record[When] =
     (field("input", payload) :* field("metadata", payload) :* field("supplied", dictionary.map(payload))).to[When]
 
-/** What triggers an automation in a scenario: the `event`, appended after the scenario's history, and every value the
-  * command it issues is supplied, pinned by name.
+/** What triggers an automation in a scenario: the `event`, appended after the scenario's history, every value the
+  * command it issues is supplied, pinned by name, and the port table: what answers the port it calls, each request it
+  * may make with the response to answer it with.
   */
-final case class Trigger(event: Given, supplied: SortedMap[String, Json])
+final case class Trigger(event: Given, supplied: SortedMap[String, Json], portTable: List[Answer])
 
 object Trigger:
   val schema: otter.Json.Record[Trigger] =
-    (field("event", Given.schema) :* field("supplied", dictionary.map(payload))).to[Trigger]
+    (field("event", Given.schema) :*
+      field("supplied", dictionary.map(payload)) :*
+      field("portTable", collection.list(Answer.schema))).to[Trigger]
+
+/** A row of a reaction scenario's port table: the port answers `request` with `response`. A request the automation
+  * makes is looked up by comparing it with each row's as JSON.
+  */
+final case class Answer(request: Json, response: Json)
+
+object Answer:
+  val schema: otter.Json.Record[Answer] = (field("request", payload) :* field("response", payload)).to[Answer]
 
 /** The outcome of a scenario, expected or observed: what a command was decided as, what stored data decoded to, what a
   * read model's row or lookup holds, or what a step of an automation led to. Event ids, times recorded and positions
@@ -159,22 +171,37 @@ object Outcome:
 
   final case class Accepted(events: List[Outcome.Event], reply: Json) extends Decided
 
-  /** Rejected with `rejection`, carrying `data` if its declaration has a schema. An automation that issued the command
-    * and doesn't drop the rejection stops at the event that triggered it.
-    */
-  final case class Rejected(rejection: String, data: Option[Json]) extends Decided, Reacted
+  /** Rejected with `rejection`, carrying `data` if its declaration has a schema. */
+  final case class Rejected(rejection: String, data: Option[Json]) extends Decided
 
-  /** What one step of an automation led to, for the event that triggered it. */
+  /** What one step of an automation led to, for the event that triggered it. Each outcome after a call to its port
+    * holds the `request` it made, as JSON: none if it calls no port or skipped the event before the call.
+    */
   sealed trait Reacted extends Outcome
 
   /** The automation issued its command, which was accepted with `events`, possibly none. */
-  final case class Issued(events: List[Outcome.Event]) extends Reacted
+  final case class Issued(request: Option[Json], events: List[Outcome.Event]) extends Reacted
 
   /** The automation issued its command, which was rejected with `rejection`, which the automation drops. */
-  final case class Dropped(rejection: String, data: Option[Json]) extends Reacted
+  final case class Dropped(request: Option[Json], rejection: String, data: Option[Json]) extends Reacted
 
-  /** The automation built no input from the event and its state, so it issued nothing. */
-  case object Skipped extends Reacted
+  /** The automation issued its command, which was rejected with `rejection`, which the automation doesn't drop, so it
+    * stops at the event.
+    */
+  final case class Undropped(request: Option[Json], rejection: String, data: Option[Json]) extends Reacted
+
+  /** The automation called its port with `request`, and issues no command. */
+  final case class Called(request: Json) extends Reacted
+
+  /** The automation called its port with `request`, which the port table doesn't answer, so it stops at the event, as
+    * it does when a port's handler raises an error.
+    */
+  final case class Unanswered(request: Json) extends Reacted
+
+  /** The automation built no request for its port, or no input for its command, from the event and its state, so it
+    * called and issued nothing more.
+    */
+  final case class Skipped(request: Option[Json]) extends Reacted
 
   /** The event doesn't trigger the automation. */
   case object Idle extends Reacted
@@ -243,30 +270,46 @@ object Outcome:
     val schema: otter.Json.Union[Outcome.Read] =
       (branch.merged("fetched", Fetched.schema, tag) :+ branch.merged("found", Found.schema, tag)).to[Outcome.Read]
 
+  /** The request a step made of its port, omitted if it made none. */
+  private val requested = field("request", payload).optional(otter.Field.Presence.Omitted)
+
   private val issued: otter.Json.Record[Outcome.Issued] =
-    field("events", collection.list(Event.schema)).toRecord.to[Outcome.Issued]
+    (requested :* field("events", collection.list(Event.schema))).to[Outcome.Issued]
 
   /** A rejection without data has no `data` key, as [[rejected]]. */
   private val dropped: otter.Json.Record[Outcome.Dropped] =
-    (field("rejection", string) :* field("data", payload).optional(otter.Field.Presence.Omitted)).to[Outcome.Dropped]
+    (requested :* field("rejection", string) :* field("data", payload).optional(otter.Field.Presence.Omitted))
+      .to[Outcome.Dropped]
 
-  private given Convert[Unit, Outcome.Skipped.type]:
-    override def to(unit: Unit): Outcome.Skipped.type = Outcome.Skipped
-    override def from(skipped: Outcome.Skipped.type): Unit = ()
+  private val undropped: otter.Json.Record[Outcome.Undropped] =
+    (requested :* field("rejection", string) :* field("data", payload).optional(otter.Field.Presence.Omitted))
+      .to[Outcome.Undropped]
+
+  private val called: otter.Json.Record[Outcome.Called] =
+    field("request", payload).toRecord.to[Outcome.Called]
+
+  private val unanswered: otter.Json.Record[Outcome.Unanswered] =
+    field("request", payload).toRecord.to[Outcome.Unanswered]
+
+  private val skipped: otter.Json.Record[Outcome.Skipped] = requested.toRecord.to[Outcome.Skipped]
 
   private given Convert[Unit, Outcome.Idle.type]:
     override def to(unit: Unit): Outcome.Idle.type = Outcome.Idle
     override def from(idle: Outcome.Idle.type): Unit = ()
 
   object Reacted:
-    /** Flat and tagged: `{"outcome": "rejected", …}`, `{"outcome": "issued", "events": […]}`, `{"outcome": "dropped",
-      * "rejection": …}`, `{"outcome": "skipped"}` or `{"outcome": "idle"}`. In the order the outcomes are declared.
+    /** Flat and tagged, with the request the step made of its port first, if it made one: `{"outcome": "issued",
+      * "request": …, "events": […]}`, `{"outcome": "dropped", "rejection": …}`, `{"outcome": "undropped", …}`,
+      * `{"outcome": "called", "request": …}`, `{"outcome": "unanswered", "request": …}`, `{"outcome": "skipped"}` or
+      * `{"outcome": "idle"}`. In the order the outcomes are declared.
       */
     val schema: otter.Json.Union[Outcome.Reacted] =
-      (branch.merged("rejected", rejected, tag) :+
-        branch.merged("issued", issued, tag) :+
+      (branch.merged("issued", issued, tag) :+
         branch.merged("dropped", dropped, tag) :+
-        branch.merged("skipped", RNil.to[Outcome.Skipped.type], tag) :+
+        branch.merged("undropped", undropped, tag) :+
+        branch.merged("called", called, tag) :+
+        branch.merged("unanswered", unanswered, tag) :+
+        branch.merged("skipped", skipped, tag) :+
         branch.merged("idle", RNil.to[Outcome.Idle.type], tag)).to[Outcome.Reacted]
 
   object Decided:

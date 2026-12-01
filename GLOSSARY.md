@@ -211,3 +211,7 @@ _Avoid_: Domain declaration, schema, blueprint
 **Scenario**:
 One example of the domain's behaviour, written as data and tied to exactly one command, automation, read model or event type: given these events (or stored data), when this happens, then this is the outcome.
 _Avoid_: Test case, specification, fixture
+
+**Port Table**:
+What answers the port an automation calls in a reaction scenario: each request it may make, with the response to answer it with, matched as JSON. A request it doesn't answer stops the automation, as a port that fails to answer does.
+_Avoid_: Stub, mock, fake

@@ -42,8 +42,9 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
           Resolve.reaction(model, scenario).fold(Result.Invalid(_), reaction(_, scenario))
 
   /** One step of `automation` for the scenario's trigger, appended after its history: nothing if the trigger lacks a
-    * bare tag the automation is narrowed by, else the input it builds from its model's state at the head, the trigger
-    * included, and the decision on the command it issues with it, guarded like any other.
+    * bare tag the automation is narrowed by. Else it builds the port's request from its model's state at the head, the
+    * trigger included, which the scenario's port table answers, then the command's input from the response, and decides
+    * the command it issues with it, guarded like any other.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def reaction[A, S, I, E <: String, Sup <: AnyNamedTuple, Meta](
@@ -52,24 +53,43 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
   ): Result =
     val schema = automation.metadata
     val observed = for
-      // Resolving the scenario refused an automation that calls a port, so this one issues a command
-      issue <- automation.issue.toRight(s"${automation.name} issues no command")
       events <- shredded(schema, scenario.history, scenario.when.event :: Nil)
-      supplied <- Decode.supplied(issue.command, scenario.when.supplied)
+      supplied <- automation.command.traverse(Decode.supplied(_, scenario.when.supplied))
+      table <- automation.call.traverse(call => PortTable(call.port, scenario.when.portTable))
     yield
       // Resolving the scenario held the trigger to an event type the automation is triggered by, whose data is `A`
       val trigger = events.last.asInstanceOf[Event[A, Meta]]
       if !automation.trigger.matches(trigger.eventType, trigger.tags) then Outcome.Idle
       else
         val state = Interpreter.state(automation)(trigger, events)
-        issue.input(trigger, state, ()) match
-          case None        => Outcome.Skipped
-          case Some(input) =>
-            val metadata = issue.metadata(trigger)
-            Interpreter.decide(model)(issue.command)(input, supplied, metadata, events) match
-              case Right(accept) => Outcome.Issued(accept.events.map(Encode.event(_, Encode(schema.schema, metadata))))
-              case Left(rejection) =>
-                if automation.dropping(rejection) then Encode.dropped(rejection) else Encode.rejection(rejection)
+        // The request the automation made, and the response that answered it, `()` if it calls no port
+        val answered: Either[Outcome.Reacted, (Option[io.circe.Json], Any)] =
+          (automation.call, table) match
+            case (Some(call), Some(table)) =>
+              call.request(trigger, state) match
+                case None          => Left(Outcome.Skipped(request = None))
+                case Some(request) =>
+                  val (asked, response) = table(request)
+                  response.map(Some(asked) -> _).toRight(Outcome.Unanswered(asked))
+            case _ => Right(None -> ())
+        answered.fold(
+          identity,
+          (request, response) =>
+            (automation.issue, supplied) match
+              case (Some(issue), Some(supplied)) =>
+                issue.input(trigger, state, response) match
+                  case None        => Outcome.Skipped(request)
+                  case Some(input) =>
+                    val metadata = issue.metadata(trigger)
+                    Interpreter.decide(model)(issue.command)(input, supplied, metadata, events) match
+                      case Right(accept) =>
+                        Outcome.Issued(request, accept.events.map(Encode.event(_, Encode(schema.schema, metadata))))
+                      case Left(rejection) =>
+                        if automation.dropping(rejection) then Encode.dropped(request, rejection)
+                        else Encode.undropped(request, rejection)
+              // An automation issues a command, calls a port, or both, so this one called its port
+              case _ => request.fold(Outcome.Skipped(request = None))(Outcome.Called(_))
+        )
 
     observed.fold(Result.Invalid(_), compare(scenario.expected, _))
 

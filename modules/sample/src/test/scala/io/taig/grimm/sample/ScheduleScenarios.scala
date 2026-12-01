@@ -36,6 +36,10 @@ object ScheduleScenarios:
     Some(SessionSpeaker(SessionScenarios.linus, Revealed(SessionScenarios.linus, SessionScenarios.details)))
   )
 
+  /** Linus as the schedule shows him, with his name as `name`. */
+  def speaking(name: io.taig.grimm.Personal[SpeakerId, String]): ScheduledSpeaker =
+    ScheduledSpeaker(SessionScenarios.linus, name)
+
   val commands: List[Scenario.Command] = List(
     scenario(scheduleSession, "The chair schedules a session of their conference")
       .givenEvents(organizing*)
@@ -79,13 +83,28 @@ object ScheduleScenarios:
       .givenEvents(byAda)(sessionScheduled(withLinus))
       .thenFound(PublicSchedule.byConference)(
         devconf,
-        List(ScheduleEntry(Some(devconf), Some(morning), Some(Revealed(SessionScenarios.linus, "Linus"))))
+        List(ScheduleEntry(Some(devconf), Some(morning), Some(speaking(Revealed(SessionScenarios.linus, "Linus")))))
       ),
     scenario(PublicSchedule, "Erasing a speaker shreds their name on the schedule, and their session stays")
       .givenEvents(byAda)(sessionScheduled(withLinus), speakerErased(SpeakerErased(SessionScenarios.linus)))
       .thenFound(PublicSchedule.byConference)(
         devconf,
-        List(ScheduleEntry(Some(devconf), Some(morning), Some(Shredded(SessionScenarios.linus))))
+        List(ScheduleEntry(Some(devconf), Some(morning), Some(speaking(Shredded(SessionScenarios.linus)))))
+      ),
+    scenario(PublicSchedule, "A speaker's sessions are found by the speaker, at any conference")
+      .givenEvents(byAda)((sessionScheduled(withLinus) :: scheduled.tail)*)
+      .thenFound(PublicSchedule.bySpeaker)(
+        SessionScenarios.linus,
+        List(ScheduleEntry(Some(devconf), Some(morning), Some(speaking(Revealed(SessionScenarios.linus, "Linus")))))
+      ),
+    scenario(PublicSchedule, "A cancelled session stays on the schedule, marked cancelled")
+      .givenEvents(byAda)(
+        sessionScheduled(SessionScheduled(keynote, devconf, morning, capacity = 100)),
+        sessionCancelled(CancellationScenarios.cancelled)
+      )
+      .thenFound(PublicSchedule.byConference)(
+        devconf,
+        List(ScheduleEntry(Some(devconf), Some(morning), cancelled = true))
       ),
     scenario(PublicSchedule, "A session is no longer happening at the instant its slot ends")
       .givenEvents(byAda)(scheduled*)

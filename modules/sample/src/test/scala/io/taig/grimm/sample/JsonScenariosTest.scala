@@ -16,7 +16,8 @@ object JsonScenariosTest extends ZIOSpecDefault:
     test("the sample's scenarios survive a JSON round trip"):
       assertTrue(decoded == SampleScenarios.all.map(Right(_)))
     ,
-    Scenarios.pure(conferenceModel)(decoded.collect { case Right(scenario: (Scenario.Command | Scenario.Decode)) =>
-      scenario
+    Scenarios.pure(conferenceModel)(decoded.collect {
+      case Right(scenario: (Scenario.Command | Scenario.Decode | Scenario.Reaction)) =>
+        scenario
     }*)
   )

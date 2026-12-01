@@ -40,3 +40,7 @@ val issueVoucher = command(
   .decide: (input, state, supplied, author) =>
     chairing(state, author).map: _ =>
       Accept(List(voucherIssued(VoucherIssued(supplied.voucher, input.conference, input.code))), supplied.voucher)
+
+/** The conference a voucher was issued for, once it is issued. */
+val VoucherTerms = projection("VoucherTerms", by = Voucher)(Option.empty[ConferenceId])
+  .on(voucherIssued)((_, event) => Some(event.data.conference))

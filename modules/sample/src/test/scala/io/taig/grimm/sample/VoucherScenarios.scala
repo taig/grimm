@@ -8,7 +8,7 @@ import java.util.UUID
 /** Examples of issuing vouchers. */
 object VoucherScenarios:
   import ConferenceScenarios.{byGrace, created}
-  import RegistrationScenarios.{ada, byAda, devconf, otherconf}
+  import RegistrationScenarios.{ada, byAda, devconf, keynote, morning, otherconf, registration}
 
   val summer: RedemptionCode = RedemptionCode("SUMMER")
   val earlier: VoucherId = VoucherId(UUID.fromString("00000000-0000-0000-0000-0000000000b0"))
@@ -36,4 +36,30 @@ object VoucherScenarios:
       .givenEvents(chaired*)
       .when(IssueVoucher(devconf, summer), byGrace, (voucher = voucher))
       .thenRejected(NotChair)
+  )
+
+  /** DevConf published, with the keynote. */
+  val open: List[io.taig.grimm.Emitted[String]] = List(
+    conferencePublished(ConferencePublished(devconf)),
+    sessionScheduled(SessionScheduled(keynote, devconf, morning, capacity = 10))
+  )
+
+  val redemptions: List[Scenario.Command] = List(
+    scenario(registerForSession, "A registration redeems a voucher of the conference")
+      .givenEvents(open*)
+      .givenEvents(voucherIssued(VoucherIssued(voucher, devconf, summer)))
+      .when(RegisterForSession(ada, keynote, devconf, Some(voucher)), byAda, (registration = registration))
+      .thenAccepted(
+        List(registered(Registered(registration, ada, keynote, devconf, morning, Some(voucher)))),
+        registration
+      ),
+    scenario(registerForSession, "A voucher of another conference is invalid")
+      .givenEvents(open*)
+      .givenEvents(voucherIssued(VoucherIssued(voucher, otherconf, summer)))
+      .when(RegisterForSession(ada, keynote, devconf, Some(voucher)), byAda, (registration = registration))
+      .thenRejected(VoucherInvalid),
+    scenario(registerForSession, "A voucher that was never issued is invalid")
+      .givenEvents(open*)
+      .when(RegisterForSession(ada, keynote, devconf, Some(voucher)), byAda, (registration = registration))
+      .thenRejected(VoucherInvalid)
   )

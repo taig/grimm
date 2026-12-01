@@ -14,7 +14,8 @@ import scala.collection.immutable.SortedMap
 //   - Conference: the event everything else belongs to, named by a unique slug and organized by one chair. Nobody can
 //     register before it is published.
 //   - Session: a talk at a conference, in a time slot, with a capacity of seats.
-//   - Registration: a user's seat in a session. A user can't hold two registrations whose slots overlap.
+//   - Registration: a user's seat in a session, possibly redeeming a voucher of the conference. A user can't hold two
+//     registrations whose slots overlap. Cancelling the session ends every registration in it.
 
 object json extends JsonComponent, JavaTimeComponent[Json.Primitive.Text.Schema]
 
@@ -33,6 +34,7 @@ given Metadata[Author] = metadata(field("user", UserId.schema).nullable.toRecord
 
 val Conference = tagType("Conference", ConferenceId.schema)
 val Session = tagType("Session", SessionId.schema)
+val Registration = tagType("Registration", RegistrationId.schema)
 
 /** A user, who signs in: a data subject. */
 val User = subject("User", UserId.schema)
@@ -64,15 +66,31 @@ final case class SessionScheduledV1(
 )
 
 /** A registration copies the session's slot, which never changes once scheduled, so a user's agenda can be checked for
-  * overlaps without reading every session they registered for.
+  * overlaps without reading every session they registered for. It names the voucher it redeemed, if any.
   */
 final case class Registered(
     registration: RegistrationId,
     user: UserId,
     session: SessionId,
     conference: ConferenceId,
+    slot: TimeSlot,
+    voucher: Option[VoucherId] = None
+)
+
+/** A registration as version 1 recorded it, before vouchers. */
+final case class RegisteredV1(
+    registration: RegistrationId,
+    user: UserId,
+    session: SessionId,
+    conference: ConferenceId,
     slot: TimeSlot
 )
+
+/** The session is cancelled, at the instant `cancelled`: nobody can register for it any more. */
+final case class SessionCancelled(session: SessionId, conference: ConferenceId, cancelled: Instant)
+
+/** The registration ended, and the user's seat in the session is free again. */
+final case class RegistrationEnded(registration: RegistrationId, user: UserId, session: SessionId)
 
 val sessionScheduledV1: Json.Reader[SessionScheduledV1] =
   (field("session", SessionId.schema) :*
@@ -97,13 +115,42 @@ val sessionScheduled = event("SessionScheduled", version = 2)(
   .upcastFrom(1, sessionScheduledV1): v1 =>
     SessionScheduled(v1.session, v1.conference, TimeSlot(v1.start, v1.start.plusSeconds(v1.minutes * 60L)), v1.capacity)
 
-val registered = event("Registered")(
+val registeredV1: Json.Reader[RegisteredV1] =
   (field("registration", RegistrationId.schema) :*
     field("user", UserId.schema) :*
     field("session", SessionId.schema) :*
     field("conference", ConferenceId.schema) :*
-    field("slot", timeSlot)).to[Registered]
-).tags(e => (User.of(e.user), Session.of(e.session), Conference.of(e.conference)))
+    field("slot", timeSlot)).to[RegisteredV1]
+
+val registered = event("Registered", version = 2)(
+  (field("registration", RegistrationId.schema) :*
+    field("user", UserId.schema) :*
+    field("session", SessionId.schema) :*
+    field("conference", ConferenceId.schema) :*
+    field("slot", timeSlot) :*
+    field("voucher", VoucherId.schema).nullable).to[Registered]
+).tags(e =>
+  (
+    Registration.of(e.registration),
+    User.of(e.user),
+    Session.of(e.session),
+    Conference.of(e.conference),
+    Voucher.optional(e.voucher)
+  )
+)
+  // Version 1 knew no vouchers, and was stored with the tags it had then: no registration and no voucher
+  .upcastFrom(1, registeredV1): v1 =>
+    Registered(v1.registration, v1.user, v1.session, v1.conference, v1.slot)
+
+val sessionCancelled = event("SessionCancelled")(
+  (field("session", SessionId.schema) :* field("conference", ConferenceId.schema) :* field("cancelled", instant))
+    .to[SessionCancelled]
+).tags(e => (Session.of(e.session), Conference.of(e.conference)))
+
+val registrationEnded = event("RegistrationEnded")(
+  (field("registration", RegistrationId.schema) :* field("user", UserId.schema) :* field("session", SessionId.schema))
+    .to[RegistrationEnded]
+).tags(e => (Registration.of(e.registration), User.of(e.user), Session.of(e.session)))
 
 final case class SpeakerErased(speaker: SpeakerId)
 
@@ -153,52 +200,94 @@ val scheduleSession = command(
       val scheduled = SessionScheduled(supplied.session, input.conference, input.slot, input.capacity, speaker)
       Accept(List(sessionScheduled(scheduled)), supplied.session)
 
-/** A session's seats: where and when it takes place, how many seats it has and how many are taken. */
-final case class SeatsState(conference: Option[ConferenceId], slot: Option[TimeSlot], capacity: Int, taken: Int)
+/** A seat taken in a session: the registration that took it, and the user it is for. */
+final case class Seat(registration: RegistrationId, user: UserId)
 
-val Seats = projection("Seats", by = Session)(SeatsState(conference = None, slot = None, capacity = 0, taken = 0))
+/** A session's seats: where and when it takes place, how many seats it has, whether it is cancelled, and the seats
+  * taken, in the order the registrations were made.
+  */
+final case class SeatsState(
+    conference: Option[ConferenceId],
+    slot: Option[TimeSlot],
+    capacity: Int,
+    cancelled: Boolean,
+    taken: List[Seat]
+):
+  /** Whether the session is one of `conference`'s, and not cancelled. */
+  def open(conference: ConferenceId): Boolean = this.conference.contains(conference) && !cancelled
+
+val Seats = projection("Seats", by = Session)(
+  SeatsState(conference = None, slot = None, capacity = 0, cancelled = false, taken = Nil)
+)
   .on(sessionScheduled): (state, event) =>
     state.copy(conference = Some(event.data.conference), slot = Some(event.data.slot), capacity = event.data.capacity)
-  .on(registered)((state, _) => state.copy(taken = state.taken + 1))
+  .on(registered)((state, event) => state.copy(taken = state.taken :+ Seat(event.data.registration, event.data.user)))
+  .on(sessionCancelled)((state, _) => state.copy(cancelled = true))
+  .on(registrationEnded): (state, event) =>
+    state.copy(taken = state.taken.filterNot(_.registration == event.data.registration))
 
 /** The slots of the sessions a user registered for. */
 val Agenda = projection("Agenda", by = User)(SortedMap.empty[SessionId, TimeSlot])
   .on(registered)((agenda, event) => agenda.updated(event.data.session, event.data.slot))
+  .on(registrationEnded)((agenda, event) => agenda - event.data.session)
 
-/** A session as the public schedule shows it: the conference it belongs to, its slot and its speaker's name, if it has
-  * a speaker. Erasing the speaker shreds the name, and the session stays.
+/** Who speaks at a session as the public schedule shows it: the speaker, and their name. */
+final case class ScheduledSpeaker(speaker: SpeakerId, name: Personal[SpeakerId, String])
+
+/** A session as the public schedule shows it: the conference it belongs to, its slot, its speaker, if it has one, and
+  * whether it is cancelled. Erasing the speaker shreds the name, and the session stays.
   */
 final case class ScheduleEntry(
     conference: Option[ConferenceId],
     slot: Option[TimeSlot],
-    speaker: Option[Personal[SpeakerId, String]] = None
+    speaker: Option[ScheduledSpeaker] = None,
+    cancelled: Boolean = false
 )
 
 val Schedule = projection("Schedule", by = Session)(ScheduleEntry(conference = None, slot = None))
   .on(sessionScheduled): (_, event) =>
-    val speaker = event.data.speaker.map(_.details.map(_.name))
+    val speaker = event.data.speaker.map(speaker => ScheduledSpeaker(speaker.speaker, speaker.details.map(_.name)))
     ScheduleEntry(Some(event.data.conference), Some(event.data.slot), speaker)
+  .on(sessionCancelled)((entry, _) => entry.copy(cancelled = true))
+
+val scheduledSpeaker: Json.Record[ScheduledSpeaker] =
+  (field("speaker", SpeakerId.schema) :* field("name", personal(Speaker, string))).to[ScheduledSpeaker]
 
 val scheduleEntry: Json.Record[ScheduleEntry] =
   (field("conference", ConferenceId.schema).nullable :*
     field("slot", timeSlot).nullable :*
-    field("speaker", personal(Speaker, string)).nullable).to[ScheduleEntry]
+    field("speaker", scheduledSpeaker).nullable :*
+    field("cancelled", boolean)).to[ScheduleEntry]
 
-/** Every session, found by its conference, in the order of their slots, or by what is happening at a conference at an
-  * instant or during a span of time: the sessions whose slot overlaps it. Async: scheduling a session doesn't wait for
-  * the schedule, and a caller that wants to read the session it scheduled awaits it.
+/** Every session, found by its conference, in the order of their slots, by its speaker, or by what is happening at a
+  * conference at an instant or during a span of time: the sessions whose slot overlaps it. Cancelled sessions stay,
+  * marked cancelled. Version 2 added the speaker's id, the lookup by speaker and cancellations. Async: scheduling a
+  * session doesn't wait for the schedule, and a caller that wants to read the session it scheduled awaits it.
   */
-val PublicSchedule = readModel(Schedule, scheduleEntry, version = 1, Async)
+val PublicSchedule = readModel(Schedule, scheduleEntry, version = 2, Async)
   .lookup("byConference")(entry =>
     (Equal(entry.conference, ConferenceId.schema), Ascending(entry.slot.present.start, instant))
   )
   .list
+  .lookup("bySpeaker")(entry => Equal(entry.speaker.present.speaker, SpeakerId.schema))
+  .list
   .lookup("happeningAt")(entry => (Equal(entry.conference, ConferenceId.schema), Overlaps(entry.slot)(_.start, _.end)))
   .list
 
-/** What deciding a registration needs: the session's seats, the user's agenda and whether the conference is open. */
-val Registration = decisionModel("Registration", (session = Session, user = User, conference = Conference))
-  .reads(p => (seats = Seats.of(p.session), agenda = Agenda.of(p.user), conference = ConferenceStatus.of(p.conference)))
+/** What deciding a registration needs: the session's seats, the user's agenda, whether the conference is open, and the
+  * terms of the voucher the user redeems, only if they redeem one.
+  */
+val Registering = decisionModel(
+  "Registering",
+  (session = Session, user = User, conference = Conference, voucher = Voucher.optional)
+).reads(p =>
+  (
+    seats = Seats.of(p.session),
+    agenda = Agenda.of(p.user),
+    conference = ConferenceStatus.of(p.conference),
+    voucher = VoucherTerms.of(p.voucher)
+  )
+)
 
 val SessionNotFound = rejection("SessionNotFound")
 val ConferenceNotPublished = rejection("ConferenceNotPublished")
@@ -207,32 +296,69 @@ val SessionFull = rejection("SessionFull")
 /** The user already holds a seat in `session`, whose slot overlaps. */
 val ScheduleOverlap = rejection("ScheduleOverlap", SessionId.schema)
 
-final case class RegisterForSession(user: UserId, session: SessionId, conference: ConferenceId)
+/** The voucher redeemed wasn't issued for the conference. */
+val VoucherInvalid = rejection("VoucherInvalid")
 
-/** Takes a seat in a session of a published conference, if one is free and the user is free at that time. Replies with
-  * the new registration's id.
+final case class RegisterForSession(
+    user: UserId,
+    session: SessionId,
+    conference: ConferenceId,
+    voucher: Option[VoucherId] = None
+)
+
+/** Takes a seat in a session of a published conference, if one is free and the user is free at that time, redeeming the
+  * voucher of the conference they name, if any. Replies with the new registration's id.
   */
 val registerForSession = command(
   "RegisterForSession",
-  input =
-    (field("user", UserId.schema) :* field("session", SessionId.schema) :* field("conference", ConferenceId.schema))
-      .to[RegisterForSession],
+  input = (field("user", UserId.schema) :*
+    field("session", SessionId.schema) :*
+    field("conference", ConferenceId.schema) :*
+    field("voucher", VoucherId.schema).nullable).to[RegisterForSession],
   reply = RegistrationId.schema
 )
-  .reads(Registration)(i => (session = i.session, user = i.user, conference = i.conference))
+  .reads(Registering)(i => (session = i.session, user = i.user, conference = i.conference, voucher = i.voucher))
   .emits(registered)
-  .rejects(SessionNotFound, ConferenceNotPublished, SessionFull, ScheduleOverlap)
+  .rejects(SessionNotFound, ConferenceNotPublished, SessionFull, ScheduleOverlap, VoucherInvalid)
   .supplies((registration = fresh(RegistrationId.schema)))
   .decide: (input, state, supplied, _) =>
     for
       // The input carries the conference, so the decision checks that the session belongs to it
-      slot <- state.seats.slot.filter(_ => state.seats.conference.contains(input.conference)).toRight(SessionNotFound)
+      slot <- state.seats.slot.filter(_ => state.seats.open(input.conference)).toRight(SessionNotFound)
       _ <- Either.cond(state.conference.published, (), ConferenceNotPublished)
-      _ <- Either.cond(state.seats.taken < state.seats.capacity, (), SessionFull)
+      _ <- Either.cond(state.seats.taken.size < state.seats.capacity, (), SessionFull)
       _ <- state.agenda
         .collectFirst { case (other, booked) if booked.overlaps(slot) => ScheduleOverlap(other) }
         .toLeft(())
-    yield Accept(
-      List(registered(Registered(supplied.registration, input.user, input.session, input.conference, slot))),
-      supplied.registration
-    )
+      _ <- Either.cond(state.voucher.forall(_.contains(input.conference)), (), VoucherInvalid)
+    yield
+      val registration =
+        Registered(supplied.registration, input.user, input.session, input.conference, slot, input.voucher)
+      Accept(List(registered(registration)), supplied.registration)
+
+/** What planning a session of a conference needs: the organizer's view of the conference, and the session's seats. */
+val SessionPlanning = decisionModel("SessionPlanning", (conference = Conference, session = Session))
+  .reads(p => (organizing = Organizing((conference = p.conference)), seats = Seats.of(p.session)))
+
+/** The chair cancels `session` of `conference`. */
+final case class CancelSession(conference: ConferenceId, session: SessionId)
+
+/** The chair cancels a session of their conference, which ends every registration in it in the same append. The
+  * cancellation records when it happened, at the instant the store supplies.
+  */
+val cancelSession = command(
+  "CancelSession",
+  input = (field("conference", ConferenceId.schema) :* field("session", SessionId.schema)).to[CancelSession]
+)
+  .reads(SessionPlanning)(i => (conference = i.conference, session = i.session))
+  .emits(sessionCancelled, registrationEnded)
+  .rejects(ConferenceNotFound, NotChair, SessionNotFound)
+  .supplies((now = now))
+  .decide: (input, state, supplied, author) =>
+    for
+      _ <- chairing(state.organizing, author)
+      _ <- Either.cond(state.seats.open(input.conference), (), SessionNotFound)
+    yield
+      val ended = state.seats.taken.map: seat =>
+        registrationEnded(RegistrationEnded(seat.registration, seat.user, input.session))
+      Accept(sessionCancelled(SessionCancelled(input.session, input.conference, supplied.now)) :: ended, ())
