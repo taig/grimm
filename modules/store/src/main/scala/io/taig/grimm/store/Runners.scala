@@ -84,6 +84,16 @@ private[grimm] object Runners:
   private def erasing[F[_]](backend: Backend[F], erasure: ErasureRunner[F]): Looped[F] =
     Looped(RunnerId.Erasure, erasure.step, erasure.failedAt, backend.failErasure, backend.recoverErasure)
 
+  /** Records `failure` for the runner `id` in the registry, keeping its checkpoint: lost if the checkpoint moved
+    * meanwhile, as a stale failure never sticks to a checkpoint that moved on.
+    */
+  def fail[F[_]](backend: Backend[F], id: RunnerId, failure: Backend.Failure)(using F: MonadThrow[F]): F[Unit] =
+    backend.registry.flatMap(Registry.fail(_, id, failure).traverse_(_.on(backend)))
+
+  /** Clears the failure recorded for the runner `id` in the registry, if any, keeping its checkpoint. */
+  def recover[F[_]](backend: Backend[F], id: RunnerId)(using F: MonadThrow[F]): F[Unit] =
+    backend.registry.flatMap(Registry.recover(_, id).traverse_(_.on(backend)))
+
   /** Runs `runner`'s steps whenever events came after its checkpoint, and waits [[Store.Settings.poll]] once it is at
     * the head. A failing step records its failure, reports that it backs off, and waits for its backoff before it tries
     * again. The first step that succeeds after one failed clears the failure, even if it had nothing to do, and reports

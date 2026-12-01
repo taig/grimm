@@ -64,12 +64,15 @@ private[postgres] object Migrations:
                    |)""".stripMargin
     ),
     List(
-      // Every automation registered, with its checkpoint and why its runner failed last, if it hasn't advanced since
-      schema => s"""CREATE TABLE $schema.automation (
-                   |  name text PRIMARY KEY,
+      // The registry: every runner registered, by its kind and its identity within it, with its checkpoint and why it
+      // failed last, if it hasn't advanced since (ADR 0031)
+      schema => s"""CREATE TABLE $schema.checkpoint (
+                   |  kind text NOT NULL,
+                   |  identity text NOT NULL,
                    |  position bigint NOT NULL,
                    |  failed_position bigint,
-                   |  failure text
+                   |  failure text,
+                   |  PRIMARY KEY (kind, identity)
                    |)""".stripMargin
     )
   )

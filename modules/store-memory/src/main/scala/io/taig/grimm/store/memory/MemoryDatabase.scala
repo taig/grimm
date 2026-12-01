@@ -11,6 +11,7 @@ import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Fingerprint
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.StoredEvent
@@ -46,7 +47,7 @@ object MemoryDatabase:
   def empty[F[_]](using Async[F]): F[MemoryDatabase[F]] =
     (
       Ref.of[F, State](
-        State(Vector.empty, Set.empty, Map.empty, erasure = None, automations = Map.empty, runnerLock = None)
+        State(Vector.empty, Set.empty, Map.empty, erasure = None, registry = Map.empty, runnerLock = None)
       ),
       Mutex[F],
       MemoryKeyStore.empty[F]
@@ -71,15 +72,15 @@ object MemoryDatabase:
       )
 
   /** Everything the database holds: the events in position order, their ids, the read model versions, the erasure
-    * runner's registration, the automations registered, by name, and the node holding the runner lock with the time its
-    * lease expires, by the clock of the node that took it.
+    * runner's registration, the registry of the runners' checkpoints, and the node holding the runner lock with the
+    * time its lease expires, by the clock of the node that took it.
     */
   final private[memory] case class State(
       events: Vector[StoredEvent],
       ids: Set[UUID],
       versions: Map[ReadModel.Id, Version],
       erasure: Option[Backend.Erasure],
-      automations: Map[String, Backend.Registration],
+      registry: Map[RunnerId, Backend.Registration],
       runnerLock: Option[(UUID, Instant)]
   ):
     /** The position of the last event, or the start while there is none. */

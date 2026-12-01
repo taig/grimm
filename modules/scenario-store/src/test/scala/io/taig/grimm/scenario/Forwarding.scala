@@ -7,6 +7,7 @@ import io.taig.grimm.ReadModel
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.NewEvent
+import io.taig.grimm.store.RunnerId
 import zio.Task
 
 import java.time.Instant
@@ -42,13 +43,9 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def advanceErasure(from: Position, to: Position) = backend.advanceErasure(from, to)
   override def recoverErasure = backend.recoverErasure
   override def failErasure(failure: Backend.Failure) = backend.failErasure(failure)
-  override def automations = backend.automations
-  override def registerAutomation(name: String) = backend.registerAutomation(name)
-  override def unregisterAutomation(name: String) = backend.unregisterAutomation(name)
-  override def advanceAutomation(name: String, from: Position, to: Position) =
-    backend.advanceAutomation(name, from, to)
-  override def failAutomation(name: String, failure: Backend.Failure) = backend.failAutomation(name, failure)
-  override def recoverAutomation(name: String) = backend.recoverAutomation(name)
+  override def registry = backend.registry
+  override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
+    backend.swap(id, from, next)
   override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration) = backend.takeRunnerLock(node, at, lease)
   override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
   override def runnerLockHolder(at: Instant) = backend.runnerLockHolder(at)

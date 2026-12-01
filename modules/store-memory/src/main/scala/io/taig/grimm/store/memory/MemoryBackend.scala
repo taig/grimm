@@ -14,6 +14,7 @@ import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Sphere
 import io.taig.grimm.store.StoredEvent
 
@@ -210,35 +211,16 @@ final class MemoryBackend[F[_]] private (
       state.update(current => current.copy(erasure = current.erasure.map(_.copy(failure = Some(failure)))))
     )
 
-  override def automations: F[List[Backend.Registration]] = state.get.map(_.automations.values.toList)
+  override def registry: F[Map[RunnerId, Backend.Registration]] = state.get.map(_.registry)
 
-  override def registerAutomation(name: String): F[Unit] =
-    database.lock.lock.surround:
-      state.update: current =>
-        val registration = Backend.Registration(name, current.head, failure = None)
-        current.copy(automations = current.automations.updatedWith(name)(_.orElse(Some(registration))))
-
-  override def unregisterAutomation(name: String): F[Unit] =
-    database.lock.lock.surround(state.update(current => current.copy(automations = current.automations - name)))
-
-  override def advanceAutomation(name: String, from: Position, to: Position): F[Boolean] =
-    database.lock.lock.surround:
-      state.modify: current =>
-        current.automations.get(name).filter(_.checkpoint == from) match
-          case None               => (current, false)
-          case Some(registration) =>
-            val moved = registration.copy(checkpoint = to, failure = None)
-            (current.copy(automations = current.automations.updated(name, moved)), true)
-
-  override def failAutomation(name: String, failure: Backend.Failure): F[Unit] =
-    database.lock.lock.surround:
-      state.update: current =>
-        current.copy(automations = current.automations.updatedWith(name)(_.map(_.copy(failure = Some(failure)))))
-
-  override def recoverAutomation(name: String): F[Unit] =
-    database.lock.lock.surround:
-      state.update: current =>
-        current.copy(automations = current.automations.updatedWith(name)(_.map(_.copy(failure = None))))
+  override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
+    Backend.unswappable(id, from, next) match
+      case Some(refused) => F.raiseError(refused)
+      case None          =>
+        database.lock.lock.surround:
+          state.modify: current =>
+            if current.registry.get(id).map(_.checkpoint) != from then (current, false)
+            else (current.copy(registry = current.registry.updatedWith(id)(_ => next)), true)
 
   override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
     state.modify: current =>

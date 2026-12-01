@@ -1,0 +1,48 @@
+package io.taig.grimm.store
+
+import io.taig.grimm.Position
+
+/** Which swaps a store makes on its registry (ADR 0031): where a runner starts, which registrations are undeclared, and
+  * how a runner advances, fails and recovers. It decides from a registry read, and makes no swap itself, so no backend
+  * decides any of it.
+  */
+private[store] object Registry:
+  /** A swap on the registration of the runner `id` from the checkpoint `from` to `next`, as [[Backend.swap]] makes it.
+    */
+  final case class Swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]):
+    /** Makes this swap on `backend`: true if it wrote. */
+    def on[F[_]](backend: Backend[F]): F[Boolean] = backend.swap(id, from, next)
+
+  /** The deletes of every automation's registration in `registry` that isn't among `declared`, so one declared again
+    * later starts at the head.
+    */
+  def undeclared(registry: Map[RunnerId, Backend.Registration], declared: List[String]): List[Swap] =
+    registry.toList.collect:
+      case (id @ RunnerId.Automation(name), registration) if !declared.contains(name) =>
+        Swap(id, Some(registration.checkpoint), next = None)
+
+  /** The inserts at `head` of every automation among `declared` that `registry` lacks, so it reacts to what happens
+    * from now on. One that is registered keeps its checkpoint, whatever changed in its declaration.
+    */
+  def missing(registry: Map[RunnerId, Backend.Registration], declared: List[String], head: Position): List[Swap] =
+    declared
+      .map(RunnerId.Automation(_))
+      .filterNot(registry.contains)
+      .map(Swap(_, from = None, Some(Backend.Registration(head, failure = None))))
+
+  /** Moves the checkpoint of the runner `id` from `from` to `to`, which clears its failure. */
+  def advance(id: RunnerId, from: Position, to: Position): Swap =
+    Swap(id, Some(from), Some(Backend.Registration(to, failure = None)))
+
+  /** Records `failure` for the runner `id`, keeping its checkpoint where `registry` has it, if it is registered. */
+  def fail(registry: Map[RunnerId, Backend.Registration], id: RunnerId, failure: Backend.Failure): Option[Swap] =
+    registry
+      .get(id)
+      .map(registration => Swap(id, Some(registration.checkpoint), Some(registration.copy(failure = Some(failure)))))
+
+  /** Clears the failure recorded for the runner `id`, keeping its checkpoint where `registry` has it, if it failed. */
+  def recover(registry: Map[RunnerId, Backend.Registration], id: RunnerId): Option[Swap] =
+    registry
+      .get(id)
+      .filter(_.failure.isDefined)
+      .map(registration => Swap(id, Some(registration.checkpoint), Some(registration.copy(failure = None))))

@@ -303,7 +303,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       // The registries before the head, so that no checkpoint is past it
       versions <- backend.versions.map(_.map(version => version.id -> version).toMap)
       registered <- backend.erasure
-      registrations <- backend.automations.map(_.map(registration => registration.name -> registration).toMap)
+      registry <- backend.registry
       head <- backend.head
       asked <- now
       runnerLock <- backend.runnerLockHolder(asked)
@@ -315,8 +315,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
             runner(RunnerId.ReadModel(readModel.id), version.checkpoint, version.failure, head, asked)
           )
       automations <- model.automations.traverse: automation =>
-        registrations
-          .get(automation.name)
+        registry
+          .get(RunnerId.Automation(automation.name))
           .liftTo[F](IllegalStateException(s"The automation ${automation.name} isn't registered"))
           .flatMap: registration =>
             runner(RunnerId.Automation(automation.name), registration.checkpoint, registration.failure, head, asked)
@@ -378,8 +378,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         case Unanswered(_, _, position)       => F.pure(position)
         case _                                => checkpointOf(automation.name)
       },
-      backend.failAutomation(automation.name, _),
-      backend.recoverAutomation(automation.name)
+      Runners.fail(backend, RunnerId.Automation(automation.name), _),
+      Runners.recover(backend, RunnerId.Automation(automation.name))
     )
 
   /** Takes one step of `automation`, which calls no port, as [[step(automation:*,ports:Ps)*]] does. */
@@ -448,16 +448,17 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       handlers: Store.Handlers[F],
       pinned: Option[Sup]
   ): F[Either[(Position, Rejected[String] | Conflict), Step[M]]] =
+    val id = RunnerId.Automation(automation.name)
     for
       head <- backend.head
       checkpoint <- checkpointOf(automation.name)
       next <- triggering(automation, checkpoint, head).take(1).compile.last
       result <- next match
         case None =>
-          backend.advanceAutomation(automation.name, checkpoint, head).whenA(checkpoint < head).as(Right(Step.Idle))
+          Registry.advance(id, checkpoint, head).on(backend).whenA(checkpoint < head).as(Right(Step.Idle))
         case Some(stored) =>
           handle(automation, stored, handlers, pinned).flatTap: handled =>
-            backend.advanceAutomation(automation.name, checkpoint, stored.position).whenA(handled.isRight)
+            Registry.advance(id, checkpoint, stored.position).on(backend).whenA(handled.isRight)
     yield result
 
   /** Handles every event after `automation`'s checkpoint that triggers it, up to the head, up to `concurrency` of them
@@ -478,7 +479,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   ): F[Boolean] =
     val name = automation.name
     def advance(from: Option[Position], to: Position): F[Option[Position]] =
-      from.flatTraverse(from => backend.advanceAutomation(name, from, to).map(Option.when(_)(to)))
+      from.flatTraverse(from =>
+        Registry.advance(RunnerId.Automation(name), from, to).on(backend).map(Option.when(_)(to))
+      )
     for
       head <- backend.head
       checkpoint <- checkpointOf(name)
@@ -575,14 +578,17 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       case defect: Defect => defect
       case error          => Defect.Unreactable(automation.name, position)(error)
 
-  /** Registers `automation` again at the head, as a scenario does once its history is appended. */
+  /** Puts `automation` back at the head, with one swap from its checkpoint, as a scenario does once its history is
+    * appended.
+    */
   private[grimm] def reregister(automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?]): F[Unit] =
-    backend.unregisterAutomation(automation.name) *> backend.registerAutomation(automation.name)
+    (checkpointOf(automation.name), backend.head).flatMapN: (checkpoint, head) =>
+      Registry.advance(RunnerId.Automation(automation.name), checkpoint, head).on(backend).void
 
   /** The checkpoint of the automation named `name`, which acquiring the store registered. */
   private def checkpointOf(name: String): F[Position] =
-    backend.automations
-      .map(_.find(_.name == name).map(_.checkpoint))
+    backend.registry
+      .map(_.get(RunnerId.Automation(name)).map(_.checkpoint))
       .flatMap(_.liftTo[F](IllegalStateException(s"The automation $name isn't registered")))
 
   /** Reads the events that any of `items` selects up to `head`, decoded with the metadata `schema`. */
@@ -959,13 +965,23 @@ object Store:
       _ <- Resource.eval(register(opened, model.automations.map(_.name)))
     yield new Store(model, opened, declared, keys, settings, signal, random)
 
-  /** Registers every automation named in `declared` that isn't registered at the head, and deletes the registrations of
-    * the automations that aren't declared, so one added again later starts at the head.
+  /** Deletes the registrations of the automations that aren't among `declared`, so one added again later starts at the
+    * head, then reads the head and registers every one among them that isn't registered there, as [[Registry]] decides.
+    * A lost insert means another node registered it. A lost delete reads the registry again and tries again while the
+    * registration exists.
     */
   private def register[F[_]](backend: Backend[F], declared: List[String])(using F: Async[F]): F[Unit] =
-    backend.automations.flatMap: registered =>
-      registered.map(_.name).filterNot(declared.contains).traverse_(backend.unregisterAutomation) *>
-        declared.traverse_(backend.registerAutomation)
+    def deleting: F[Unit] =
+      backend.registry
+        .map(Registry.undeclared(_, declared))
+        .flatMap(_.traverse(_.on(backend)))
+        .flatMap(deleted => deleting.unlessA(deleted.forall(identity)))
+    for
+      _ <- deleting
+      head <- backend.head
+      registry <- backend.registry
+      _ <- Registry.missing(registry, declared, head).traverse_(_.on(backend))
+    yield ()
 
   /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */
   private def acquire[F[_]](

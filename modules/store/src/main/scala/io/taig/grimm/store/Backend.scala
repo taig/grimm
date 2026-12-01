@@ -18,9 +18,8 @@ import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements: events as JSON, in one total order, the rows of the read models it is built
-  * with, the registry of every read model version stored with its checkpoint and its runner's failure, the erasure
-  * runner's registration, the registry of every automation with its checkpoint and its runner's failure, and the runner
-  * lock.
+  * with, every read model version stored with its checkpoint and its runner's failure, the erasure runner's
+  * registration, the registry of the runners' checkpoints (ADR 0031), and the runner lock.
   *
   * Every append takes one store-wide lock, so positions are commit order: once [[head]] returns `p`, no event at or
   * below `p` ever appears.
@@ -162,33 +161,20 @@ trait Backend[F[_]]:
     */
   def failErasure(failure: Backend.Failure): F[Unit]
 
-  /** Every automation registered, by name, with its checkpoint and why its runner failed, in no particular order. */
-  def automations: F[List[Backend.Registration]]
-
-  /** Registers the automation `name` with its checkpoint at the head, unless it is registered already: then it keeps
-    * its checkpoint, whatever changed in its declaration.
+  /** Every registration in the registry, by the runner it registers: its checkpoint and why its runner failed, if it
+    * hasn't advanced since.
     */
-  def registerAutomation(name: String): F[Unit]
+  def registry: F[Map[RunnerId, Backend.Registration]]
 
-  /** Deletes the registration of the automation `name`, if there is one, so registering it again starts at the head.
+  /** Writes `next` as the registration of the runner `id`, or deletes it if `next` is none, only if its checkpoint is
+    * `from`, or, if `from` is none, only if `id` has no registration: true if it wrote. Otherwise another writer moved
+    * the checkpoint, registered the runner or deleted it, and this writes nothing. It compares the checkpoint alone,
+    * never the failure, so of two swaps from the same checkpoint, the last one wins.
+    *
+    * A read model version's checkpoint moves only together with its rows: a swap on its id that would insert or delete
+    * its registration, or move its checkpoint, is refused as [[Backend.unswappable]] says.
     */
-  def unregisterAutomation(name: String): F[Unit]
-
-  /** Moves the checkpoint of the automation `name` from `from` to `to`, and clears its failure, if its checkpoint is
-    * `from`: true if it moved. Otherwise another node moved it, or the automation isn't registered, and this writes
-    * nothing.
-    */
-  def advanceAutomation(name: String, from: Position, to: Position): F[Boolean]
-
-  /** Records why the runner of the automation `name` failed, so that every node sees it in [[automations]] until its
-    * checkpoint next advances. The automation is registered.
-    */
-  def failAutomation(name: String, failure: Backend.Failure): F[Unit]
-
-  /** Clears the failure recorded for the automation `name`, leaving its checkpoint where it is: its runner took a step
-    * again, which may have moved nothing. The automation is registered.
-    */
-  def recoverAutomation(name: String): F[Unit]
+  def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean]
 
   /** Takes the runner lock for `node` at `at`, or renews it if `node` holds it already, until `lease` after `at`. True
     * if `node` holds it now: if nobody held it, its lease expired before `at`, or `node` held it already. `at` is the
@@ -277,10 +263,19 @@ object Backend:
     */
   final case class Erasure(types: Set[String], checkpoint: Position, failure: Option[Failure])
 
-  /** An automation as the registry stores it: its `name`, the `checkpoint` up to which it handled every event that
-    * triggers it, and why its runner failed, if it hasn't advanced since.
+  /** A runner as the registry stores it: the `checkpoint` up to which it processed the event store, and why it failed,
+    * if it hasn't advanced since.
     */
-  final case class Registration(name: String, checkpoint: Position, failure: Option[Failure])
+  final case class Registration(checkpoint: Position, failure: Option[Failure])
+
+  /** Why a swap on the runner `id` from `from` to `next` is refused, if it is: on a read model version's id, one that
+    * would insert or delete its registration, or move its checkpoint, which moves only together with its rows.
+    */
+  def unswappable(id: RunnerId, from: Option[Position], next: Option[Registration]): Option[Defect.Unswappable] =
+    id match
+      case RunnerId.ReadModel(readModel) if !from.exists(from => next.exists(_.checkpoint == from)) =>
+        Some(Defect.Unswappable(readModel))
+      case _ => None
 
   /** Why a runner failed, as the registry records it: the `position` of the event it failed at, or its checkpoint if no
     * event is to blame, and the class of the `exception`, never its message, which may hold personal data.

@@ -41,6 +41,7 @@ import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import zio.Clock
@@ -253,52 +254,101 @@ object Conformance:
           failed <- backend.append(NonEmptyList.of(event(1, "A"), event(1, "B")), condition = None).exit
           head <- backend.head
         yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), head == Position.start),
-      on("an automation registers at the head, and registering it again keeps its checkpoint"): backend =>
+      on("a swap from no checkpoint inserts a registration only if there is none"): backend =>
+        val notify = RunnerId.Automation("Notify")
         for
-          _ <- backend.append(NonEmptyList.of(event(1, "A"), event(2, "A")), condition = None)
-          head <- backend.head
-          _ <- backend.registerAutomation("Notify")
-          _ <- backend.append(NonEmptyList.of(event(3, "A")), condition = None)
-          _ <- backend.registerAutomation("Notify")
-          registered <- backend.automations
-        yield assertTrue(registered == List(Backend.Registration("Notify", head, failure = None))),
-      on("an automation's checkpoint moves only from where it is expected, which clears its failure"): backend =>
-        for
-          appended <- backend.append(NonEmptyList.of(event(1, "A"), event(2, "A")), condition = None)
-          positions = appended.toOption.toList.flatMap(_.toList)
-          _ <- backend.registerAutomation("Notify")
-          head <- backend.head
-          failure = Backend.Failure(head, "java.lang.IllegalStateException")
-          _ <- backend.failAutomation("Notify", failure)
-          failed <- backend.automations
-          stale <- backend.advanceAutomation("Notify", positions(0), positions(1))
-          unknown <- backend.advanceAutomation("Other", Position.start, positions(1))
-          _ <- backend.append(NonEmptyList.of(event(3, "A")), condition = None)
-          moved <- backend.advanceAutomation("Notify", head, Position(head.value + 1))
-          registered <- backend.automations
+          inserted <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
+          again <- backend.swap(notify, from = None, Some(Backend.Registration(Position(5), failure = None)))
+          registry <- backend.registry
         yield assertTrue(
-          failed.flatMap(_.failure) == List(failure),
+          inserted,
+          !again,
+          registry == Map(notify -> Backend.Registration(Position(2), failure = None))
+        )
+      ,
+      on("a swap from a stale checkpoint writes nothing, and one from the stored checkpoint moves it"): backend =>
+        val notify = RunnerId.Automation("Notify")
+        for
+          _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
+          stale <- backend.swap(notify, Some(Position(1)), Some(Backend.Registration(Position(3), failure = None)))
+          unknown <- backend.swap(
+            RunnerId.Automation("Other"),
+            Some(Position(2)),
+            Some(Backend.Registration(Position(3), failure = None))
+          )
+          kept <- backend.registry
+          moved <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(3), failure = None)))
+          registry <- backend.registry
+        yield assertTrue(
           !stale,
           !unknown,
+          kept == Map(notify -> Backend.Registration(Position(2), failure = None)),
           moved,
-          registered == List(Backend.Registration("Notify", Position(head.value + 1), failure = None))
-        ),
-      on("an automation registered again once it was unregistered starts at the head"): backend =>
+          registry == Map(notify -> Backend.Registration(Position(3), failure = None))
+        )
+      ,
+      on("a swap to no registration deletes it, only from the stored checkpoint"): backend =>
+        val (notify, translate) = (RunnerId.Automation("Notify"), RunnerId.Automation("Translate"))
         for
-          _ <- backend.registerAutomation("Notify")
-          _ <- backend.registerAutomation("Translate")
-          _ <- backend.append(NonEmptyList.of(event(1, "A")), condition = None)
-          head <- backend.head
-          _ <- backend.unregisterAutomation("Notify")
-          unregistered <- backend.automations
-          _ <- backend.registerAutomation("Notify")
-          registered <- backend.automations
+          _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
+          _ <- backend.swap(translate, from = None, Some(Backend.Registration(Position.start, failure = None)))
+          stale <- backend.swap(notify, Some(Position(1)), next = None)
+          deleted <- backend.swap(notify, Some(Position(2)), next = None)
+          registry <- backend.registry
+          reinserted <- backend.swap(notify, from = None, Some(Backend.Registration(Position(4), failure = None)))
+          again <- backend.registry
         yield assertTrue(
-          unregistered.map(_.name) == List("Translate"),
-          registered.sortBy(_.name) == List(
-            Backend.Registration("Notify", head, failure = None),
-            Backend.Registration("Translate", Position.start, failure = None)
+          !stale,
+          deleted,
+          registry == Map(translate -> Backend.Registration(Position.start, failure = None)),
+          reinserted,
+          again.get(notify) == Some(Backend.Registration(Position(4), failure = None))
+        )
+      ,
+      on("a swap from no checkpoint to no registration holds only while there is none, and writes nothing"): backend =>
+        val notify = RunnerId.Automation("Notify")
+        for
+          absent <- backend.swap(notify, from = None, next = None)
+          _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
+          present <- backend.swap(notify, from = None, next = None)
+          registry <- backend.registry
+        yield assertTrue(
+          absent,
+          !present,
+          registry == Map(notify -> Backend.Registration(Position(2), failure = None))
+        )
+      ,
+      on("a swap records a failure and clears it without moving the checkpoint, comparing the checkpoint alone"):
+        backend =>
+          val notify = RunnerId.Automation("Notify")
+          val failure = Backend.Failure(Position(3), "java.lang.IllegalStateException")
+          for
+            _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
+            recorded <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(2), Some(failure))))
+            failed <- backend.registry
+            // The failure isn't compared, so a swap that clears it needn't know it
+            cleared <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(2), failure = None)))
+            recovered <- backend.registry
+            _ <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(2), Some(failure))))
+            advanced <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(5), failure = None)))
+            moved <- backend.registry
+          yield assertTrue(
+            recorded,
+            failed == Map(notify -> Backend.Registration(Position(2), Some(failure))),
+            cleared,
+            recovered == Map(notify -> Backend.Registration(Position(2), failure = None)),
+            advanced,
+            moved == Map(notify -> Backend.Registration(Position(5), failure = None))
           )
+      ,
+      on("a swap that would insert, delete or move a read model version's checkpoint is refused"): backend =>
+        val version = RunnerId.ReadModel(ReadModel.Id("Mentions", 1))
+        for
+          inserted <- backend.swap(version, from = None, Some(Backend.Registration(Position.start, None))).exit
+          deleted <- backend.swap(version, Some(Position.start), next = None).exit
+          moved <- backend.swap(version, Some(Position.start), Some(Backend.Registration(Position(1), None))).exit
+        yield assertTrue(
+          List(inserted, deleted, moved).forall(_ == Exit.fail(Defect.Unswappable(ReadModel.Id("Mentions", 1))))
         )
     )
 

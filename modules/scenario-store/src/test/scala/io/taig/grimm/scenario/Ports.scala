@@ -190,7 +190,7 @@ object Ports:
 
   /** The checkpoint of the bell in the database `factory` opens, if it is registered. */
   def checkpoint(factory: Backend.Factory[Task]): Task[Option[Position]] =
-    factory.backend.use(_.automations).map(_.find(_.name == "RingLoans").map(_.checkpoint))
+    factory.backend.use(_.registry).map(_.get(RunnerId.Automation("RingLoans")).map(_.checkpoint))
 
   /** The positions of the loans in the database `factory` opens, in order. */
   def loans(factory: Backend.Factory[Task]): Task[List[Position]] =

@@ -23,6 +23,7 @@ import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Names
 import io.taig.grimm.store.NewEvent
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.StoredEvent
 import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
@@ -42,9 +43,10 @@ import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events in one Postgres schema, in `event`, each read model version in a `<name>_v<n>`
   * table, the current one behind a `view_<name>` view, the registry of those versions in `read_model`, and the registry
-  * of automations in `automation` (ADR 0028). A version's table has a column per path its lookups use, named after the
-  * path and written with the row: of the scalar its schema writes, a `cube` of a point's unit vector, a `tstzrange` of
-  * a span, or `jsonb`. It has an index per lookup and index method, created before the version is made current.
+  * of the runners' checkpoints in `checkpoint` (ADR 0028, ADR 0031). A version's table has a column per path its
+  * lookups use, named after the path and written with the row: of the scalar its schema writes, a `cube` of a point's
+  * unit vector, a `tstzrange` of a span, or `jsonb`. It has an index per lookup and index method, created before the
+  * version is made current.
   *
   * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
   * its read models' indexes or columns need.
@@ -65,8 +67,8 @@ final private class PostgresBackend[F[_]](
 
   private val table: String = s"${quote(config.schema)}.event"
 
-  /** The registry of read model versions. */
-  private val registry: String = s"${quote(config.schema)}.read_model"
+  /** Every read model version stored. */
+  private val versionTable: String = s"${quote(config.schema)}.read_model"
 
   /** The lease of the node that runs the store's runners. */
   private val runnerLock: String = s"${quote(config.schema)}.runner_lock"
@@ -74,8 +76,8 @@ final private class PostgresBackend[F[_]](
   /** The erasure runner's registration. */
   private val erasures: String = s"${quote(config.schema)}.erasure"
 
-  /** The registry of automations. */
-  private val automation: String = s"${quote(config.schema)}.automation"
+  /** The registry of the runners' checkpoints. */
+  private val checkpoints: String = s"${quote(config.schema)}.checkpoint"
 
   override def head: F[Position] =
     sessions.use(_.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))).map(Position(_))
@@ -215,14 +217,14 @@ final private class PostgresBackend[F[_]](
   private def advance(session: Session[F], readModel: Backend.ReadModel, upTo: Position): F[Unit] =
     session
       .execute(
-        sql"UPDATE #$registry SET position = greatest(position, $int8) WHERE (name, version) = ($id)".command
+        sql"UPDATE #$versionTable SET position = greatest(position, $int8) WHERE (name, version) = ($id)".command
       )((upTo.value, readModel.id))
       .void
 
   override def versions: F[List[Backend.Version]] =
     sessions.use(
       _.execute(
-        sql"SELECT name, version, fingerprint, position, current, failed_position, failure FROM #$registry"
+        sql"SELECT name, version, fingerprint, position, current, failed_position, failure FROM #$versionTable"
           .query(version)
       )
     )
@@ -234,7 +236,7 @@ final private class PostgresBackend[F[_]](
           _ <- session.unique(lock)((Lock.Ddl, config.schema))
           _ <- tables(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command))
           _ <- session.execute(
-            sql"""INSERT INTO #$registry (name, version, fingerprint, position, current)
+            sql"""INSERT INTO #$versionTable (name, version, fingerprint, position, current)
                   VALUES ($id, $text, 0, false) ON CONFLICT DO NOTHING""".command
           )((readModel.id, readModel.fingerprint.value))
         yield ()
@@ -242,7 +244,9 @@ final private class PostgresBackend[F[_]](
   override def checkpoint(id: ReadModel.Id): F[Option[Position]] =
     sessions
       .use(
-        _.option(sql"SELECT position FROM #$registry WHERE (name, version) = (${PostgresBackend.id})".query(int8))(id)
+        _.option(sql"SELECT position FROM #$versionTable WHERE (name, version) = (${PostgresBackend.id})".query(int8))(
+          id
+        )
       )
       .map(_.map(Position(_)))
 
@@ -266,7 +270,7 @@ final private class PostgresBackend[F[_]](
           events <- handled.fold(F.pure(List.empty[StoredEvent]))(this.events(session, _, from, upTo, Some(maxBatch)))
           reached = Backend.reached(events, maxBatch, upTo)
           moved <- session.execute(
-            sql"""UPDATE #$registry SET position = $int8, failed_position = NULL, failure = NULL
+            sql"""UPDATE #$versionTable SET position = $int8, failed_position = NULL, failure = NULL
                   WHERE (name, version) = ($id) AND position = $int8""".command
           )((reached.value, readModel.id, from.value))
           caughtUp = moved == Completion.Update(1)
@@ -278,7 +282,7 @@ final private class PostgresBackend[F[_]](
     sessions
       .use(
         _.execute(
-          sql"""UPDATE #$registry SET failed_position = $int8, failure = $text
+          sql"""UPDATE #$versionTable SET failed_position = $int8, failure = $text
                 WHERE (name, version) = (${PostgresBackend.id})""".command
         )((failure.position.value, failure.exception, id))
       )
@@ -288,7 +292,7 @@ final private class PostgresBackend[F[_]](
     sessions
       .use(
         _.execute(
-          sql"""UPDATE #$registry SET failed_position = NULL, failure = NULL
+          sql"""UPDATE #$versionTable SET failed_position = NULL, failure = NULL
                 WHERE (name, version) = (${PostgresBackend.id})""".command
         )(id)
       )
@@ -366,53 +370,47 @@ final private class PostgresBackend[F[_]](
       )
       .void
 
-  override def automations: F[List[Backend.Registration]] =
-    sessions.use(
-      _.execute(sql"SELECT name, position, failed_position, failure FROM #$automation".query(registration))
-    )
+  override def registry: F[Map[RunnerId, Backend.Registration]] =
+    sessions
+      .use(
+        _.execute(sql"SELECT kind, identity, position, failed_position, failure FROM #$checkpoints".query(registered))
+      )
+      .map(_.toMap)
 
-  /** One statement, which reads the head as it inserts, so an append committed before it is behind the checkpoint and
-    * one committed after it is ahead of it.
+  /** One statement: an insert that does nothing on a registration, or an update or delete conditioned on the
+    * checkpoint.
     */
-  override def registerAutomation(name: String): F[Unit] =
-    sessions
-      .use(
-        _.execute(
-          sql"""INSERT INTO #$automation (name, position)
-                SELECT $text, coalesce(max(position), 0) FROM #$table
-                ON CONFLICT DO NOTHING""".command
-        )(name)
-      )
-      .void
-
-  override def unregisterAutomation(name: String): F[Unit] =
-    sessions.use(_.execute(sql"DELETE FROM #$automation WHERE name = $text".command)(name)).void
-
-  override def advanceAutomation(name: String, from: Position, to: Position): F[Boolean] =
-    sessions
-      .use(
-        _.execute(
-          sql"""UPDATE #$automation SET position = $int8, failed_position = NULL, failure = NULL
-                WHERE name = $text AND position = $int8""".command
-        )((to.value, name, from.value))
-      )
-      .map(_ == Completion.Update(1))
-
-  override def failAutomation(name: String, failure: Backend.Failure): F[Unit] =
-    sessions
-      .use(
-        _.execute(
-          sql"UPDATE #$automation SET failed_position = $int8, failure = $text WHERE name = $text".command
-        )((failure.position.value, failure.exception, name))
-      )
-      .void
-
-  override def recoverAutomation(name: String): F[Unit] =
-    sessions
-      .use(
-        _.execute(sql"UPDATE #$automation SET failed_position = NULL, failure = NULL WHERE name = $text".command)(name)
-      )
-      .void
+  override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
+    Backend.unswappable(id, from, next) match
+      case Some(refused) => F.raiseError(refused)
+      case None          =>
+        sessions.use: session =>
+          (from, next) match
+            case (None, Some(next)) =>
+              session
+                .execute(
+                  sql"""INSERT INTO #$checkpoints (kind, identity, position, failed_position, failure)
+                        VALUES ($runner, $registration) ON CONFLICT DO NOTHING""".command
+                )((id, next))
+                .map(_ == Completion.Insert(1))
+            case (Some(from), Some(next)) =>
+              session
+                .execute(
+                  sql"""UPDATE #$checkpoints SET (position, failed_position, failure) = ($registration)
+                        WHERE (kind, identity) = ($runner) AND position = $int8""".command
+                )((next, id, from.value))
+                .map(_ == Completion.Update(1))
+            case (Some(from), None) =>
+              session
+                .execute(
+                  sql"DELETE FROM #$checkpoints WHERE (kind, identity) = ($runner) AND position = $int8".command
+                )((id, from.value))
+                .map(_ == Completion.Delete(1))
+            // Deleting what isn't there writes nothing, but holds only while nothing is
+            case (None, None) =>
+              session.unique(
+                sql"SELECT NOT EXISTS (SELECT FROM #$checkpoints WHERE (kind, identity) = ($runner))".query(bool)
+              )(id)
 
   /** One statement, judging the lease at `at`, never by the database's clock: inserts the lock, or takes it over if it
     * is `node`'s or expired before `at`.
@@ -448,11 +446,11 @@ final private class PostgresBackend[F[_]](
       session.transaction.use: _ =>
         for
           _ <- session.unique(lock)((Lock.Ddl, config.schema))
-          current <- session.unique(sql"SELECT current FROM #$registry WHERE (name, version) = ($id)".query(bool))(
+          current <- session.unique(sql"SELECT current FROM #$versionTable WHERE (name, version) = ($id)".query(bool))(
             readModel.id
           )
           others <- session.execute(
-            sql"SELECT version FROM #$registry WHERE name = $text AND version <> $int4".query(int4)
+            sql"SELECT version FROM #$versionTable WHERE name = $text AND version <> $int4".query(int4)
           )((readModel.id.name, readModel.id.version))
           _ <- F.unlessA(current):
             val columns = Names.columns(readModel).map(quote).mkString(", ")
@@ -465,11 +463,11 @@ final private class PostgresBackend[F[_]](
             val replaced = s"${quote(config.schema)}.${quote(Names.table(readModel.id.name, other))}"
             unused(session, replaced) *>
               session.execute(sql"DROP TABLE #$replaced".command) *>
-              session.execute(sql"DELETE FROM #$registry WHERE (name, version) = ($id)".command)(
+              session.execute(sql"DELETE FROM #$versionTable WHERE (name, version) = ($id)".command)(
                 ReadModel.Id(readModel.id.name, other)
               )
           // Only now that the version it replaces is gone, so the index of current versions never sees two
-          _ <- session.execute(sql"UPDATE #$registry SET current = true WHERE (name, version) = ($id)".command)(
+          _ <- session.execute(sql"UPDATE #$versionTable SET current = true WHERE (name, version) = ($id)".command)(
             readModel.id
           )
         yield ()
@@ -645,14 +643,37 @@ object PostgresBackend:
         (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
       )
 
-  /** A row of the registry of automations. */
-  private val registration: Decoder[Backend.Registration] =
-    (text *: int8 *: int8.opt *: text.opt).map: (name, position, failedAt, failure) =>
-      Backend.Registration(
-        name,
-        Position(position),
-        (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
+  /** A runner's identity, as the `kind` and `identity` columns of the registry. */
+  private val runner: Encoder[RunnerId] = (text *: text).contramap:
+    case RunnerId.ReadModel(id)    => ("read_model", s"${id.name} v${id.version}")
+    case RunnerId.Erasure          => ("erasure", "")
+    case RunnerId.Automation(name) => ("automation", name)
+
+  /** A registration, as the `position`, `failed_position` and `failure` columns of the registry. */
+  private val registration: Encoder[Backend.Registration] =
+    (int8 *: int8.opt *: text.opt).contramap: registration =>
+      (
+        registration.checkpoint.value,
+        registration.failure.map(_.position.value),
+        registration.failure.map(_.exception)
       )
+
+  /** A row of the registry: the runner it registers, and its registration. */
+  private val registered: Decoder[(RunnerId, Backend.Registration)] =
+    (text *: text *: int8 *: int8.opt *: text.opt).emap: (kind, identity, position, failedAt, failure) =>
+      val id = (kind, identity) match
+        case ("read_model", Versioned(name, version)) => Right(RunnerId.ReadModel(ReadModel.Id(name, version.toInt)))
+        case ("erasure", _)                           => Right(RunnerId.Erasure)
+        case ("automation", name)                     => Right(RunnerId.Automation(name))
+        case _                                        => Left(s"No runner is of the kind $kind")
+      id.map: id =>
+        id -> Backend.Registration(
+          Position(position),
+          (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
+        )
+
+  /** A read model version's identity in the registry, `<name> v<version>`. */
+  private val Versioned = "(.*) v(\\d+)".r
 
   /** What depends on the table or view the argument names, or on its row type, other than the view itself: views by
     * their names, anything else, such as a function returning its rows, as Postgres describes it. Nothing if there is

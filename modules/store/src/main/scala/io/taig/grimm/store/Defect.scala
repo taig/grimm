@@ -53,6 +53,12 @@ object Defect:
   ) extends Defect(s"The read model ${readModel.show} can't fold the event at position ${position.value}: $reason"):
     cause.foreach(initCause)
 
+  /** A swap on the registration of the read model version `readModel` would have inserted or deleted it, or moved its
+    * checkpoint, which moves only together with its rows: by a catch-up or an append.
+    */
+  final case class Unswappable(readModel: ReadModel.Id)
+      extends Defect(s"The checkpoint of the read model ${readModel.show} moves only together with its rows")
+
   /** The automation `automation` issued its command for the event at `position`, which ended in `outcome`, a rejection
     * or `Conflict` that the automation doesn't drop: it stops at that event, keeping its checkpoint, until the event
     * succeeds. Only the outcome's name is held, never its data, which may be personal.
