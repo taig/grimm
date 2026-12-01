@@ -44,13 +44,9 @@ object Erased:
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
     def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
 
-    /** A store of `model` over `factory`. */
-    def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](factory: Backend.Factory[Task], model: X) =
-      Store[Task](model, factory)
-
     suite("Erasure")(
       on("a lookup through a personal value never finds a shredded one by what it was, and orders it last"): factory =>
-        store(factory, model).use: store =>
+        Store[Task](model, factory).use: store =>
           for
             _ <- store.seed(author)(
               introduce(linus, "Linus"),
@@ -68,7 +64,7 @@ object Erased:
       on(
         "once the erasure runner passed an erasure event, every row that held the subject's values reads them shredded"
       ): factory =>
-        store(factory, model).use: store =>
+        Store[Task](model, factory).use: store =>
           for
             _ <- store.seed(author)(
               introduce(ada, "Ada", phone = Some("+44 20 7946 0001")),
@@ -103,7 +99,7 @@ object Erased:
                     override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]) =
                       log.update(_ :+ s"rebuild ${readModel.id.show}") *> super.rebuild(readModel, keys)
           )
-          _ <- store(logged, model).use: store =>
+          _ <- Store[Task](model, logged).use: store =>
             store
               .seed(author)(introduce(ada, "Ada", phone = Some("+44 20 7946 0001")), memberErased(MemberErased(ada))) *>
               store.settle
@@ -113,7 +109,7 @@ object Erased:
         for
           racing <- Ref.make[Task[Unit]](ZIO.unit)
           raced = factory.map(backend => BeforeAppend(backend, racing.getAndSet(ZIO.unit).flatten))
-          outcome <- store(raced, model).use: store =>
+          outcome <- Store[Task](model, raced).use: store =>
             for
               _ <- store.seed(author)(introduce(ada, "Ada"), memberErased(MemberErased(ada)))
               // The command has its key already when the erasure runner destroys it, right before the append
@@ -123,7 +119,7 @@ object Erased:
             yield (accepted.isRight, profile)
         yield assertTrue(outcome == (true, Some(Fixture.Profile(Shredded(ada), None)))),
       on("a command that writes a revealed value once the subject's tombstone exists fails as a defect"): factory =>
-        store(factory, model).use: store =>
+        Store[Task](model, factory).use: store =>
           for
             _ <- store.seed(author)(introduce(ada, "Ada"), memberErased(MemberErased(ada)))
             _ <- store.settle
@@ -133,12 +129,12 @@ object Erased:
         for
           destroyed <- Ref.make(0)
           counted = Backend.Factory(factory.keys.map(recording(_, _ => destroyed.update(_ + 1))), factory.open)
-          before <- store(counted, unerasing).use: store =>
+          before <- Store[Task](unerasing, counted).use: store =>
             store.seed(author)(introduce(ada, "Ada"), memberErased(MemberErased(ada))) *> store.settle *>
               store.get(Directory, ada)
-          after <- store(counted, model).use(store => store.settle *> store.get(Directory, ada))
+          after <- Store[Task](model, counted).use(store => store.settle *> store.get(Directory, ada))
           once <- destroyed.get
-          again <- store(counted, model).use(store => store.settle *> store.get(Directory, ada))
+          again <- Store[Task](model, counted).use(store => store.settle *> store.get(Directory, ada))
           twice <- destroyed.get
         yield assertTrue(
           before == Some(Fixture.Profile(Revealed(ada, "Ada"), None)),

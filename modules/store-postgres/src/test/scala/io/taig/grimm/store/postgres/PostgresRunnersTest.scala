@@ -4,15 +4,16 @@ import cats.syntax.all.*
 import io.taig.grimm.Fixture.BookId
 import io.taig.grimm.Fixture.Move
 import io.taig.grimm.scenario.Conformance.accepted
+import io.taig.grimm.scenario.Conformance.takingAt
 import io.taig.grimm.scenario.Deliveries
 import io.taig.grimm.scenario.Deliveries.*
 import io.taig.grimm.scenario.Inventory
-import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import zio.*
 import zio.interop.catz.*
 import zio.test.*
 
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.DurationInt
 
@@ -25,11 +26,6 @@ object PostgresRunnersTest extends ZIOSpecDefault:
   val settings: Store.Settings = Store.Settings(poll = 10.milliseconds)
 
   val move: Move = Move(BookId("1"), front, back)
-
-  /** A handler of a node's signals that records the node in `taken` once it takes the runner lock. */
-  def taking(taken: Ref[Option[UUID]]): Signal => Task[Unit] =
-    case Signal.Runner.LockTaken(node) => taken.set(Some(node))
-    case _                             => ZIO.unit
 
   override def spec: Spec[TestEnvironment, Any] =
     suite("PostgresRunners")(
@@ -47,12 +43,12 @@ object PostgresRunnersTest extends ZIOSpecDefault:
         for
           config <- TestPostgres.fresh
           factory = PostgresBackend.factory[Task](config)
-          held <- Ref.make(Option.empty[UUID])
-          taken <- Ref.make(Option.empty[UUID])
+          held <- Ref.make(Option.empty[(UUID, Instant)])
+          taken <- Ref.make(Option.empty[(UUID, Instant)])
           // The holder's lease outlasts every wait here, so the standby can only take the lock once it is released,
           // and the standby's short one has it try every 100 ms
-          holding = Store[Task](Deliveries.model, factory, settings, taking(held))
-          standingBy = Store[Task](Deliveries.model, factory, settings.copy(lease = 300.milliseconds), taking(taken))
+          holding = Store[Task](Deliveries.model, factory, settings, takingAt(held))
+          standingBy = Store[Task](Deliveries.model, factory, settings.copy(lease = 300.milliseconds), takingAt(taken))
           (before, after, lock) <- (holding, standingBy).tupled.use: (holder, standby) =>
             for
               (_, stop) <- holder.runners.allocated
@@ -66,7 +62,8 @@ object PostgresRunnersTest extends ZIOSpecDefault:
                   lock <- standby.status.map(_.runnerLock)
                 yield (after, lock)
             yield (before, after, lock)
-          (holder, standby) <- (held.get, taken.get).tupled
+          holder <- held.get.map(_.map(_._1))
+          standby <- taken.get.map(_.map(_._1))
         yield assertTrue(
           before == Right(()),
           after == Right(()),

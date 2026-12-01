@@ -4,6 +4,7 @@ import cats.syntax.all.*
 import io.taig.grimm.Position
 import io.taig.grimm.scenario.Conformance
 import io.taig.grimm.scenario.Conformance.accepted
+import io.taig.grimm.scenario.Conformance.takingAt
 import io.taig.grimm.scenario.Deliveries
 import io.taig.grimm.scenario.Erased
 import io.taig.grimm.scenario.Erasing
@@ -24,10 +25,12 @@ import zio.Clock
 import zio.Promise
 import zio.Ref
 import zio.Task
+import zio.UIO
 import zio.ZIO
 import zio.interop.catz.*
 import zio.test.*
 
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
@@ -37,41 +40,42 @@ import scala.concurrent.duration.*
   * signals and status that report them. Only the in-memory store keeps a test clock deterministic, as nothing in it
   * waits for I/O that a test clock would move on without (ADR 0030).
   */
-object RunnersTest extends ZIOSpecDefault:
+object RunnerTimingTest extends ZIOSpecDefault:
   /** The settings every store here runs with: the defaults, as production runs them. */
   val settings: Store.Settings = Store.Settings.default
 
-  /** Advances the test clock by the poll interval until `condition` holds, or fails naming `what` never happened once
-    * the wait timeout has passed.
+  /** Advances the test clock by `duration`. */
+  def advance(duration: FiniteDuration): UIO[Unit] =
+    // Qualified, as `scala.concurrent.duration.Duration` is imported
+    TestClock.adjust(zio.Duration.fromScala(duration))
+
+  /** Whether `condition` came to hold within `span`, looking before each step as the test clock advances by the poll
+    * interval.
+    */
+  def within(span: FiniteDuration)(condition: Task[Boolean]): Task[Boolean] =
+    def polling(waited: FiniteDuration): Task[Boolean] =
+      condition.flatMap: met =>
+        if met || waited >= span then ZIO.succeed(met)
+        else advance(settings.poll) *> polling(waited + settings.poll)
+    polling(Duration.Zero)
+
+  /** Advances the test clock by the poll interval until `condition` holds, or fails naming `what` never happened. It
+    * gives up one poll interval after the wait timeout has passed, so a fiber that an await's timeout woke always gets
+    * a step to finish in.
     */
   def until(what: String)(condition: Task[Boolean]): Task[Unit] =
-    def waiting(waited: FiniteDuration): Task[Unit] =
-      condition.flatMap: met =>
-        if met then ZIO.unit
-        else if waited >= settings.timeout then
-          ZIO.fail(IllegalStateException(s"$what never happened within ${settings.timeout}"))
-        else TestClock.adjust(zio.Duration.fromScala(settings.poll)) *> waiting(waited + settings.poll)
-    waiting(Duration.Zero)
+    within(settings.timeout + settings.poll)(condition).flatMap: met =>
+      ZIO.fail(IllegalStateException(s"$what never happened within ${settings.timeout}")).unless(met).unit
 
   /** What `task` ends with, advancing the test clock by the poll interval until it ends, or failing naming `what` never
-    * happened once the wait timeout has passed.
+    * happened, as [[until]] does.
     */
   def waiting[A](what: String)(task: Task[A]): Task[A] =
     task.fork.flatMap: fiber =>
       until(what)(fiber.poll.map(_.isDefined)).onError(_ => fiber.interrupt) *> fiber.join
 
-  /** A handler of a node's signals that records the node in `taken` once it takes the runner lock. */
-  def taking(taken: Ref[Option[UUID]]): Signal => Task[Unit] =
-    case Signal.Runner.LockTaken(node) => taken.set(Some(node))
-    case _                             => ZIO.unit
-
-  /** A handler of a node's signals that records the node in `taken` once it takes the runner lock, and when it did. */
-  def takingAt(taken: Ref[Option[(UUID, java.time.Instant)]]): Signal => Task[Unit] =
-    case Signal.Runner.LockTaken(node) => Clock.instant.flatMap(at => taken.set(Some(node -> at)))
-    case _                             => ZIO.unit
-
   override def spec: Spec[TestEnvironment, Any] =
-    suite("RunnersTest")(runners, signals, erasure, automations, ports)
+    suite("RunnerTimingTest")(runners, signals, erasure, automations, ports)
 
   def runners: Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
@@ -108,6 +112,7 @@ object RunnersTest extends ZIOSpecDefault:
                   atFront <- store.get(Mentions, front)
                 yield assertTrue(
                   waited == Left(Timeout(settings.timeout)),
+                  // Qualified, as `scala.concurrent.duration.Duration` is imported
                   java.time.Duration.between(started, ended).toNanos == settings.timeout.toNanos,
                   atFront == 0
                 )
@@ -147,10 +152,10 @@ object RunnersTest extends ZIOSpecDefault:
       test("the runner lock passes to a standby node when its holder stops"):
         for
           database <- MemoryDatabase.empty[Task]
-          held <- Ref.make(Option.empty[UUID])
-          taken <- Ref.make(Option.empty[UUID])
-          holding = database.store(Deliveries.model, signals = taking(held))
-          standingBy = database.store(Deliveries.model, signals = taking(taken))
+          held <- Ref.make(Option.empty[(UUID, Instant)])
+          taken <- Ref.make(Option.empty[(UUID, Instant)])
+          holding = database.store(Deliveries.model, signals = takingAt(held))
+          standingBy = database.store(Deliveries.model, signals = takingAt(taken))
           (before, after, moves) <- (holding, standingBy).tupled.use: (holder, standby) =>
             for
               (_, stop) <- holder.runners.allocated
@@ -165,7 +170,8 @@ object RunnersTest extends ZIOSpecDefault:
                 yield after
               moves <- standby.get(AllMoves)
             yield (before, after, moves)
-          (holder, standby) <- (held.get, taken.get).tupled
+          holder <- held.get.map(_.map(_._1))
+          standby <- taken.get.map(_.map(_._1))
         yield assertTrue(
           before == Right(()),
           after == Right(()),
@@ -178,30 +184,31 @@ object RunnersTest extends ZIOSpecDefault:
       test("a node renews the runner lock while it runs, so a standby never takes it, however long it waits"):
         for
           database <- MemoryDatabase.empty[Task]
-          held <- Ref.make(Option.empty[UUID])
-          taken <- Ref.make(Option.empty[UUID])
-          holder = database.store(Inventory.model, signals = taking(held))
-          standby = database.store(Inventory.model, signals = taking(taken))
+          held <- Ref.make(Option.empty[(UUID, Instant)])
+          taken <- Ref.make(Option.empty[(UUID, Instant)])
+          holder = database.store(Inventory.model, signals = takingAt(held))
+          standby = database.store(Inventory.model, signals = takingAt(taken))
           lock <- (holder, standby).tupled.use: (holder, standby) =>
             holder.runners.surround:
               until("The holder taking the runner lock")(held.get.map(_.isDefined)) *>
-                standby.runners.surround(
-                  TestClock.adjust(zio.Duration.fromScala(settings.lease * 3)) *> standby.status.map(_.runnerLock)
-                )
-          (holder, standby) <- (held.get, taken.get).tupled
+                standby.runners.surround:
+                  // Three leases, any of which the standby would take over if the holder didn't renew it
+                  within(settings.lease * 3)(taken.get.map(_.isDefined)) *> standby.status.map(_.runnerLock)
+          holder <- held.get.map(_.map(_._1))
+          standby <- taken.get.map(_.map(_._1))
         yield assertTrue(holder.isDefined, lock == holder, standby.isEmpty)
       ,
       test("a standby takes the runner lock once its holder's lease expired, if the holder never released it"):
         for
           database <- MemoryDatabase.empty[Task]
-          held <- Ref.make(Option.empty[(UUID, java.time.Instant)])
-          taken <- Ref.make(Option.empty[UUID])
+          held <- Ref.make(Option.empty[(UUID, Instant)])
+          taken <- Ref.make(Option.empty[(UUID, Instant)])
           // A node that crashed, which never releases the lock
           crashing = database.factory.map: backend =>
             new Forwarding(backend):
               override def releaseRunnerLock(node: UUID): Task[Unit] = ZIO.unit
           holder = Store[Task](Inventory.model, crashing, signals = takingAt(held))
-          standby = database.store(Inventory.model, signals = taking(taken))
+          standby = database.store(Inventory.model, signals = takingAt(taken))
           (holder, expiring, expired) <- (holder, standby).tupled.use: (holder, standby) =>
             for
               _ <- holder.runners.surround(until("The holder taking the runner lock")(held.get.map(_.isDefined)))
@@ -215,7 +222,7 @@ object RunnersTest extends ZIOSpecDefault:
                   expired <- standby.status.map(_.runnerLock)
                 yield (expiring, expired)
             yield (holder, expiring, expired)
-          standby <- taken.get
+          standby <- taken.get.map(_.map(_._1))
         yield assertTrue(expiring.contains(holder), standby.isDefined, expired == standby)
       ,
       test("a follower reads every event its query selects, those appended before it started and after, in order"):
@@ -249,6 +256,11 @@ object RunnersTest extends ZIOSpecDefault:
     def backingOff(signals: List[Signal]): Boolean = signals.exists:
       case _: Signal.Runner.BackingOff => true
       case _                           => false
+
+    /** Whether `signals` holds one that a node took the runner lock. */
+    def lockTaken(signals: List[Signal]): Boolean = signals.exists:
+      case _: Signal.Runner.LockTaken => true
+      case _                          => false
 
     suite("Signals")(
       test("a failing runner reports that it backs off, and that it resumed once its fold succeeds"):
@@ -304,10 +316,12 @@ object RunnersTest extends ZIOSpecDefault:
                     _ <- waiting("The wait on Mentions ending")(store.await(Deliveries.Mentions, moved.position))
                     _ <- until("Fragile backing off")(recorded.map(backingOff))
                     // Retrying once, and failing again
-                    _ <- TestClock.adjust(zio.Duration.fromScala(settings.backoff.initial))
+                    _ <- advance(settings.backoff.initial)
                     asked <- Clock.instant
                     status <- store.status
-                  yield (moved.position, java.time.Duration.between(appended, asked).toNanos.nanos, status)
+                    // Qualified, as `scala.concurrent.duration.Duration` is imported
+                    waited = java.time.Duration.between(appended, asked).toNanos.nanos
+                  yield (moved.position, waited, status)
               yield (idle, failed)
           node <- recorded.map(_.collectFirst { case Signal.Runner.LockTaken(node) => node })
         yield
@@ -345,9 +359,7 @@ object RunnersTest extends ZIOSpecDefault:
           status <- Store[Task](Deliveries.model, database.factory.map(Outage(_, down)), signals = record).use: store =>
             store.runners.surround:
               for
-                _ <- until("The node taking the runner lock")(recorded.map(_.exists:
-                  case _: Signal.Runner.LockTaken => true
-                  case _                          => false))
+                _ <- until("The node taking the runner lock")(recorded.map(lockTaken))
                 // Not even its checkpoint, so it can't tell where it failed
                 _ <- ZIO.succeed(down.set(Set(Outage.Read.Head, Outage.Read.Checkpoint)))
                 _ <- until("A runner backing off where it can't tell")(recorded.map(_.exists:
@@ -377,9 +389,7 @@ object RunnersTest extends ZIOSpecDefault:
             .use: (store, other) =>
               store.runners.surround:
                 for
-                  _ <- until("The node taking the runner lock")(recorded.map(_.exists:
-                    case _: Signal.Runner.LockTaken => true
-                    case _                          => false))
+                  _ <- until("The node taking the runner lock")(recorded.map(lockTaken))
                   node <- recorded.map(_.collectFirst { case Signal.Runner.LockTaken(node) => node })
                   // Between two of its holder's renewals
                   stolen <- node.traverse(node =>
@@ -397,6 +407,8 @@ object RunnersTest extends ZIOSpecDefault:
 
   def erasure: Spec[Any, Throwable] =
     import Erasing.*
+    import io.taig.grimm.Fixture.Profile
+    import io.taig.grimm.Personal.Shredded
 
     suite("Erasure")(
       test("a wait for the erasure runner ends on a position no erasure event is at, and gives up if no runner runs"):
@@ -442,8 +454,7 @@ object RunnersTest extends ZIOSpecDefault:
           recorded.exists(_.checkpoint.value < position.value),
           erased == Right(()),
           cleared.flatMap(_.failure).isEmpty,
-          profile ==
-            Some(io.taig.grimm.Fixture.Profile(io.taig.grimm.Personal.Shredded(ada), None))
+          profile == Some(Profile(Shredded(ada), None))
         )
     )
 
@@ -573,7 +584,7 @@ object RunnersTest extends ZIOSpecDefault:
                     )
                     _ <- until("The bell's checkpoint past the first loan")(checkpoint(factory).map(_ == Some(first)))
                     // Long enough for the window to move past the slow event, if it did
-                    _ <- TestClock.adjust(zio.Duration.fromScala(settings.timeout))
+                    _ <- advance(settings.timeout)
                     held <- checkpoint(factory)
                   yield held
             yield (first, held)
@@ -595,7 +606,7 @@ object RunnersTest extends ZIOSpecDefault:
                 .surround:
                   until("The erasure runner reaching the head")(store.status.map: status =>
                     status.runners.find(_.runner == RunnerId.Erasure).exists(_.checkpoint == status.head)) *>
-                    TestClock.adjust(zio.Duration.fromScala(settings.timeout)) *> store.status
+                    advance(settings.timeout) *> store.status
               books <- rung.get
             yield (status, books)
         yield assertTrue(

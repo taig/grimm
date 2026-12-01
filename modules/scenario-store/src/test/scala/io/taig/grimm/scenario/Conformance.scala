@@ -43,6 +43,7 @@ import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
+import zio.Clock
 import zio.Exit
 import zio.Ref
 import zio.Task
@@ -827,6 +828,13 @@ object Conformance:
     def positions(backend: Backend[Task]): Task[List[Position]] =
       backend.head.flatMap(head => backend.read(Query.All, Position.start, head).map(_.position).compile.toList)
 
+    // Far from the live clock and the test clock alike, so a backend that reads either judges the runner lock at the
+    // wrong time
+    val start = Instant.parse("2000-01-01T00:00:00Z")
+
+    /** The instant `seconds` after `start`. */
+    def at(seconds: Long): Instant = start.plusSeconds(seconds)
+
     suite("Async read models")(
       on("an append leaves an async read model as it was, and a catch-up folds it and moves its checkpoint along"):
         (store, backend) =>
@@ -968,9 +976,6 @@ object Conformance:
       ,
       test("one node at a time holds the runner lock, and another takes it once its holder releases it or it expires") {
         val (ada, bob) = (UUID(1, 1), UUID(1, 2))
-        // Far from the live clock and the test clock alike, so a backend that reads either takes at the wrong time
-        val start = Instant.parse("2000-01-01T00:00:00Z")
-        def at(seconds: Long) = start.plusSeconds(seconds)
         Resource
           .eval(database)
           .flatMap(_.backend)
@@ -991,9 +996,6 @@ object Conformance:
       },
       test("the runner lock's holder is the node that took it, until it releases it or its lease expires") {
         val (ada, bob) = (UUID(1, 1), UUID(1, 2))
-        // Far from the live clock and the test clock alike, so a backend that reads either judges the wrong time
-        val start = Instant.parse("2000-01-01T00:00:00Z")
-        def at(seconds: Long) = start.plusSeconds(seconds)
         Resource
           .eval(database)
           .flatMap(_.backend)
@@ -1028,6 +1030,11 @@ object Conformance:
   /** A handler that records every signal it receives, and what it recorded so far, in order. */
   val recording: Task[(Signal => Task[Unit], Task[List[Signal]])] =
     Ref.make(List.empty[Signal]).map(signals => (signal => signals.update(_ :+ signal), signals.get))
+
+  /** A handler that records the node in `taken` once it takes the runner lock, and when it did. */
+  def takingAt(taken: Ref[Option[(UUID, Instant)]]): Signal => Task[Unit] =
+    case Signal.Runner.LockTaken(node) => Clock.instant.flatMap(at => taken.set(Some(node -> at)))
+    case _                             => ZIO.unit
 
   def signals(database: Database): Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
