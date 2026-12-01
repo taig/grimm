@@ -40,10 +40,9 @@ import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events in one Postgres schema, in `event`, each read model version in a `<name>_v<n>`
   * table, the current one behind a `view_<name>` view, the registry of those versions in `read_model`, and the registry
-  * of automations in `automation` (ADR 0028). A version's table has a column per path its lookups use,
-  * named after the path and written with the row: of the scalar its schema writes, a `cube` of a point's unit vector, a
-  * `tstzrange` of a span, or `jsonb`. It has an index per lookup and index method, created before the version is made
-  * current.
+  * of automations in `automation` (ADR 0028). A version's table has a column per path its lookups use, named after the
+  * path and written with the row: of the scalar its schema writes, a `cube` of a point's unit vector, a `tstzrange` of
+  * a span, or `jsonb`. It has an index per lookup and index method, created before the version is made current.
   *
   * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
   * its read models' indexes or columns need.
