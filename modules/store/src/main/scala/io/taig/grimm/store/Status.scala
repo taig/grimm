@@ -33,7 +33,7 @@ object Status:
     case BackingOff(position: Position, exception: String)
 
     /** The runner is an automation that the settings of the node asked switch off, so no node with those settings runs
-      * it (ADR 0027). Its checkpoint stays where it is, and it handles every event after it once it is switched on
+      * it (ADR 0029). Its checkpoint stays where it is, and it handles every event after it once it is switched on
       * again.
       */
     case Disabled

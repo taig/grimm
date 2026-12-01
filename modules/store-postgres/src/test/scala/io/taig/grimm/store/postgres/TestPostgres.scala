@@ -22,7 +22,16 @@ object TestPostgres:
   // Suites run their cases in parallel, and each case's store opens a pool of its own
   private lazy val started: PostgreSQLContainer =
     val container = new PostgreSQLContainer(image)
-    container.withCommand("postgres", "-c", "fsync=off", "-c", "max_connections=500")
+    // Commit timestamps show the order appends committed in, which the load test compares with their positions
+    container.withCommand(
+      "postgres",
+      "-c",
+      "fsync=off",
+      "-c",
+      "max_connections=500",
+      "-c",
+      "track_commit_timestamp=on"
+    )
     container.start()
     extensions.foreach(name => psql(container, container.getDatabaseName, s"CREATE EXTENSION IF NOT EXISTS $name"))
     container

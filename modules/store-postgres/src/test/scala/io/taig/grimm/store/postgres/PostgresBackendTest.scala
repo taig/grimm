@@ -16,6 +16,7 @@ import io.taig.grimm.store.Store
 import skunk.circe.codec.all.jsonb
 import skunk.codec.all.bool
 import skunk.codec.all.int4
+import skunk.codec.all.int8
 import skunk.implicits.*
 import zio.*
 import zio.interop.catz.*
@@ -53,7 +54,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
       .use(
         _.use(
           _.option(
-            sql"SELECT state FROM #${config.schema}.mentions WHERE shelf = ${skunk.codec.all.text}".query(jsonb)
+            sql"SELECT state FROM #${config.schema}.view_mentions WHERE shelf = ${skunk.codec.all.text}".query(jsonb)
           )(shelf)
         )
       )
@@ -151,7 +152,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
           .use(
             _.use(
               _.execute(
-                sql"SELECT member, last_shelf, loans FROM #${config.schema}.visiting ORDER BY member"
+                sql"SELECT member, last_shelf, loans FROM #${config.schema}.view_visiting ORDER BY member"
                   .query(skunk.codec.all.text *: skunk.codec.all.text.opt *: skunk.codec.all.numeric.opt)
               )
             )
@@ -257,7 +258,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
           .postgres[Task](Inventory.model, config)
           .use(_.seed(Inventory.author)(shelfBuilt(ShelfBuilt(front, 4))))
         _ <- execute(config)(
-          s"CREATE VIEW ${config.schema}.shelf_report AS SELECT shelf FROM ${config.schema}.mentions"
+          s"CREATE VIEW ${config.schema}.shelf_report AS SELECT shelf FROM ${config.schema}.view_mentions"
         )
         refused <- Store.postgres[Task](Inventory.Versions.bumped, config).use_.exit
         report <- exists(config, "shelf_report")
@@ -266,7 +267,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         mentions <- Store.postgres[Task](Inventory.model, config).use(_.get(Inventory.ShelfMentions, front))
       yield assertTrue(
         refused == Exit.fail(
-          Defect.InUse(s"\"${config.schema}\".\"mentions\"", NonEmptyList.one(s"${config.schema}.shelf_report"))
+          Defect.InUse(s"\"${config.schema}\".\"view_mentions\"", NonEmptyList.one(s"${config.schema}.shelf_report"))
         ),
         report,
         shown.contains(Json.fromInt(1)),
@@ -280,8 +281,8 @@ object PostgresBackendTest extends ZIOSpecDefault:
         returning <- TestPostgres.fresh
         _ <- Store.postgres[Task](Inventory.model, returning).use_
         _ <- execute(returning)(
-          s"CREATE FUNCTION ${returning.schema}.report() RETURNS SETOF ${returning.schema}.mentions " +
-            s"LANGUAGE sql BEGIN ATOMIC SELECT * FROM ${returning.schema}.mentions; END"
+          s"CREATE FUNCTION ${returning.schema}.report() RETURNS SETOF ${returning.schema}.view_mentions " +
+            s"LANGUAGE sql BEGIN ATOMIC SELECT * FROM ${returning.schema}.view_mentions; END"
         )
         byFunction <- Store.postgres[Task](Inventory.Versions.bumped, returning).use_.exit
         reading <- TestPostgres.fresh
@@ -293,7 +294,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
       yield assertTrue(
         byFunction == Exit.fail(
           Defect.InUse(
-            s"\"${returning.schema}\".\"mentions\"",
+            s"\"${returning.schema}\".\"view_mentions\"",
             NonEmptyList.one(s"function ${returning.schema}.report()")
           )
         ),
@@ -335,6 +336,50 @@ object PostgresBackendTest extends ZIOSpecDefault:
             backend.head.flatMap(backend.read(Query.All, Position.start, _).compile.toList)
       yield assertTrue(events.map(_.id.getLeastSignificantBits) == List(1L))
     ,
+    test("no name of Grimm's own in its schema starts like a view or holds a version, as a read model's names do"):
+      for
+        config <- TestPostgres.fresh
+        _ <- PostgresBackend.factory[Task](config).backend.use_
+        names <- PostgresBackend
+          .pool[Task](config, config.poolSize)
+          .use(
+            _.use(
+              _.execute(
+                sql"""SELECT relname::text FROM pg_class
+                      WHERE relnamespace = ${skunk.codec.all.text}::regnamespace ORDER BY relname"""
+                  .query(skunk.codec.all.text)
+              )(PostgresBackend.quote(config.schema))
+            )
+          )
+      yield assertTrue(
+        names.contains("event"),
+        names.contains("event_id_key"),
+        names.filter(name => name.startsWith("view_") || "_v[0-9]".r.findFirstIn(name).isDefined).isEmpty
+      )
+    ,
+    test("a store refuses a schema whose name is empty or longer than 63 bytes, naming it, and creates nothing"):
+      for
+        config <- TestPostgres.fresh
+        // 64 bytes, of which Postgres would keep the first 63, so another such name would share its schema
+        long = config.schema + "_" + "x" * (63 - config.schema.length)
+        tooLong <- PostgresBackend.factory[Task](config.copy(schema = long)).backend.use_.exit
+        empty <- PostgresBackend.factory[Task](config.copy(schema = "")).backend.use_.exit
+        created <- PostgresBackend
+          .pool[Task](config, config.poolSize)
+          .use(
+            _.use(
+              _.unique(sql"SELECT count(*) FROM pg_namespace WHERE nspname LIKE ${skunk.codec.all.text}".query(int8))(
+                config.schema + "%"
+              )
+            )
+          )
+      yield assertTrue(
+        long.getBytes("UTF-8").length == 64,
+        tooLong == Exit.fail(Defect.UnnameableSchema(long)),
+        empty == Exit.fail(Defect.UnnameableSchema("")),
+        created == 0L
+      )
+    ,
     test("a store refuses a schema that a newer release migrated, and leaves its version as it is"):
       val newer = Migrations.version + 1
       for
@@ -343,7 +388,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         // What a release with one more migration would have recorded
         _ <- PostgresBackend
           .pool[Task](config, config.poolSize)
-          .use(_.use(_.execute(sql"UPDATE #${config.schema}.grimm_meta SET version = $int4".command)(newer)))
+          .use(_.use(_.execute(sql"UPDATE #${config.schema}.meta SET version = $int4".command)(newer)))
         first <- PostgresBackend.factory[Task](config).backend.use_.exit
         second <- PostgresBackend.factory[Task](config).backend.use_.exit
       yield assertTrue(
