@@ -254,8 +254,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .eval(ids.next)
       .flatMap: node =>
         Resource
-          .make(F.start(Runners.run(backend, asynchronous, erasure, automations, settings, node, now, signal))): fiber =>
-            fiber.cancel *> backend.releaseRunnerLock(node).voidError
+          .make(F.start(Runners.run(backend, asynchronous, erasure, automations, settings, node, now, signal))):
+            fiber => fiber.cancel *> backend.releaseRunnerLock(node).voidError
           .void
 
   /** Runs every async read model, the erasure runner and every automation that the settings don't switch off until all
