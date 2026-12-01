@@ -1,10 +1,15 @@
 package io.taig.grimm.store
 
+import cats.syntax.all.*
+import io.taig.grimm.ReadModel
+
 import java.nio.charset.StandardCharsets
 
-/** The names a store gives what a read model derives: a column per kept-by tag type, `state`, `position`, a column per
-  * path its lookups use, and an index per lookup and index method. Every store refuses the same read models, so that a
-  * model that runs in memory runs on Postgres too, whose identifiers are at most 63 bytes.
+/** The names a store gives what a read model derives: a view, a table per version with a column per kept-by tag type,
+  * `state`, `position` and a column per path its lookups use, the table's primary key, and an index per lookup and
+  * index method. Every store refuses the same read models, so that a model that runs in memory runs on Postgres too,
+  * whose identifiers are at most 63 bytes, and where every table, view and index of one schema shares one namespace
+  * with Grimm's own tables.
   */
 private[grimm] object Names:
   /** The longest identifier Postgres keeps whole. */
@@ -56,13 +61,68 @@ private[grimm] object Names:
           io.taig.grimm.Lookup.Kind.Descending =>
         Btree
 
-  /** Why `readModel` can't be stored, if it can't: a name that two of its columns share, one that is too long, or the
-    * empty name of a column of the whole state, which a lookup reads by its root path.
+  /** The prefix of Grimm's own tables, which no read model's table, view or index may start with. */
+  val reserved: String = "grimm_"
+
+  /** The view of `readModel`'s current version: `shelf_stock`. */
+  def view(readModel: Backend.ReadModel): String = snake(readModel.id.name)
+
+  /** The table of `readModel`'s version: `shelf_stock_v1`. */
+  def table(readModel: Backend.ReadModel): String = table(readModel.id.name, readModel.id.version)
+
+  /** The table of the version `version` of the read model named `name`, declared or not. */
+  def table(name: String, version: Int): String = s"${snake(name)}_v$version"
+
+  /** The constraint of the primary key over `readModel`'s keys, and its index, if it has keys: `shelf_stock_v1_pkey`.
     */
-  def refusal(readModel: Backend.ReadModel): Option[Defect.Unnameable] =
-    val derived = readModel.columns.map(derivedColumn => column(derivedColumn.path))
-    val columns = readModel.keys.map(snake) ++ List("state", "position") ++ derived
-    val shared = columns.diff(columns.distinct)
-    val long = (derived ++ readModel.lookups.flatMap(indexes(readModel, _).toList))
-      .filter(_.getBytes(StandardCharsets.UTF_8).length > limit)
-    (derived.filter(_.isEmpty) ++ shared ++ long).headOption.map(Defect.Unnameable(readModel.id, _))
+  def primaryKey(readModel: Backend.ReadModel): Option[String] =
+    Option.when(readModel.keys.nonEmpty)(s"${table(readModel)}_pkey")
+
+  /** The index that keeps the single row of `readModel` unique, if it has no keys: `tally_v1_global`. */
+  def global(readModel: Backend.ReadModel): Option[String] =
+    Option.when(readModel.keys.isEmpty)(s"${table(readModel)}_global")
+
+  /** The columns of `readModel`'s table: a column per kept-by tag type, `state`, `position` and a column per path its
+    * lookups use.
+    */
+  def columns(readModel: Backend.ReadModel): List[String] =
+    readModel.keys.map(snake) ++ List("state", "position") ++ readModel.columns.map(derived => column(derived.path))
+
+  /** What `readModel` names in its schema, beside the store's own tables: its view, its version's table, the table's
+    * primary key or unique index, and the indexes of its lookups.
+    */
+  def relations(readModel: Backend.ReadModel): List[String] =
+    List(view(readModel), table(readModel)) ++ primaryKey(readModel) ++ global(readModel) ++
+      readModel.lookups.flatMap(indexes(readModel, _).toList)
+
+  /** Why `readModels` can't be stored together, if they can't: the first name, in their order, that is empty, starts
+    * with Grimm's prefix, is too long, or is given twice. Each read model's columns come before its tables, views and
+    * indexes. Columns need only differ within their table, and tables, views and indexes within the schema, across
+    * every read model.
+    */
+  def refusal(readModels: List[Backend.ReadModel]): Option[Defect.Unnameable] =
+    import Defect.Unnameable.Reason
+    val names = readModels.flatMap: readModel =>
+      columns(readModel).map((readModel.id, Namespace.Table(readModel.id), _)) ++
+        relations(readModel).map((readModel.id, Namespace.Schema, _))
+    names.zipWithIndex.collectFirstSome:
+      case ((readModel, namespace, name), index) =>
+        val reason =
+          if name.isEmpty then Some(Reason.Empty)
+          else if namespace == Namespace.Schema && name.startsWith(reserved) then Some(Reason.Reserved)
+          else if long(name) then Some(Reason.TooLong)
+          else names.take(index).collectFirst { case (owner, `namespace`, `name`) => Reason.Taken(owner) }
+        reason.map(Defect.Unnameable(readModel, name, _))
+
+  /** Where a name has to differ from every other: a column within its read model's table, anything else within the
+    * schema.
+    */
+  private enum Namespace:
+    /** The columns of the table of the read model `of`. */
+    case Table(of: ReadModel.Id)
+
+    /** The tables, views and indexes of the store's schema. */
+    case Schema
+
+  /** Whether `name` is longer than Postgres keeps whole. */
+  def long(name: String): Boolean = name.getBytes(StandardCharsets.UTF_8).length > limit

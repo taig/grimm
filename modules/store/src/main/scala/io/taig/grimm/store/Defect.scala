@@ -122,13 +122,45 @@ object Defect:
   /** A paged lookup was asked for a page of `size` rows, which is fewer than one. */
   final case class Unpageable(size: Int) extends Defect(s"A page holds at least one row, not $size")
 
-  /** The read model `readModel` derives the identifier `name`, which another of its columns has as well, or which is
-    * longer than Postgres keeps whole. Acquiring the store refused to start, in memory as on Postgres.
+  /** The store was configured with the schema `schema`, whose name is empty or longer than the 63 bytes Postgres keeps
+    * of a name. Acquiring the store refused to start, before it opened a connection.
     */
-  final case class Unnameable(readModel: ReadModel.Id, name: String)
+  final case class UnnameableSchema(schema: String)
       extends Defect(
-        s"The read model ${readModel.show} derives $name, which another of its columns is named, or which is too long"
+        s"The schema name '$schema' is empty or longer than the ${Names.limit} bytes Postgres keeps of a name"
       )
+
+  /** The read model `readModel` would name a column, table, view or index `name`, which no store can, as `reason` says.
+    * Acquiring the store refused to start, in memory as on Postgres.
+    */
+  final case class Unnameable(readModel: ReadModel.Id, name: String, reason: Unnameable.Reason)
+      extends Defect(s"The read model ${readModel.show} can't name anything $name: ${reason.describe(readModel)}")
+
+  /** Why a read model's name can't be given. */
+  object Unnameable:
+    /** Why a name can't be given. */
+    enum Reason:
+      /** It is the empty name of a column of the whole state, which a lookup reads by its root path. */
+      case Empty
+
+      /** It is longer than the 63 bytes Postgres keeps of an identifier. */
+      case TooLong
+
+      /** It starts with `grimm_`, the prefix of Grimm's own tables. */
+      case Reserved
+
+      /** The read model `by`, which may be the one refused, names another column of the same table, or another table,
+        * view or index of the store, alike.
+        */
+      case Taken(by: ReadModel.Id)
+
+      /** This reason, as a clause of a sentence about `readModel`. */
+      def describe(readModel: ReadModel.Id): String = this match
+        case Empty                        => "a lookup reads its whole state, whose column would have no name"
+        case TooLong                      => s"it is longer than the ${Names.limit} bytes Postgres keeps of a name"
+        case Reserved                     => s"it starts with ${Names.reserved}, the prefix of Grimm's own tables"
+        case Taken(by) if by == readModel => "it names something else that too"
+        case Taken(by)                    => s"the read model ${by.show} names something that too"
 
   /** The database lacks extensions that the read models' lookups need: `statements` create them. Grimm never creates an
     * extension itself, which takes more rights than it should hold, so acquiring the store refused to start, before it

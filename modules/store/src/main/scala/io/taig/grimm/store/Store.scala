@@ -561,7 +561,8 @@ object Store:
     * models with the reveal pass over those keys, ready to serve. Refuses an event model that [[EventModel#validate]]
     * finds violations in, a read model with two parts that would write one column in two ways, as a
     * [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as a [[Defect.Unorderable]],
-    * or one whose columns can't be named apart, as a [[Defect.Unnameable]], all before it acquires the backend. Then:
+    * or read models whose columns, tables, views or indexes can't be named apart, as a [[Defect.Unnameable]], all
+    * before it acquires the backend. Then:
     *
     *   1. refuses to start if a declared read model's stored version has another fingerprint, as a
     *      [[Defect.Unversioned]]
@@ -592,7 +593,7 @@ object Store:
         model.readModels
           .collectFirstSome(Columns.conflict)
           .orElse(model.readModels.collectFirstSome(Columns.unorderable))
-          .orElse(declared.collectFirstSome(Names.refusal)) match
+          .orElse(Names.refusal(declared)) match
           case Some(refused) => Resource.raiseError[F, Store[F, X], Throwable](refused)
           case None          => serve(model, backend, declared, settings, signals)
 
