@@ -1,10 +1,14 @@
 package io.taig.grimm.store
 
 import cats.Applicative
+import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
 
+import java.util.UUID
+import scala.concurrent.duration.FiniteDuration
+
 /** A typed report of something that happened while the store started, served or ran, handed to the `Signal => F[Unit]`
-  * the application supplies (ADR 0009). It carries identifiers only, never event data or state.
+  * the application supplies (ADR 0009). It carries identifiers only, never event data, state, input or tag values.
   */
 sealed trait Signal
 
@@ -12,8 +16,37 @@ object Signal:
   /** The handler that does nothing with a signal: the default wherever an application can supply one. */
   def ignore[F[_]](using F: Applicative[F]): Signal => F[Unit] = _ => F.unit
 
+  /** What executing a command reports. */
+  enum Command extends Signal:
+    /** The attempt numbered `attempt` at the command named `command` conflicted, so it reads and decides again. The
+      * attempt that conflicts with no retries left isn't reported: it returns as a [[Conflict]].
+      */
+    case Retried(command: String, attempt: Int)
+
+  /** What the runners report, on the node that runs them. */
+  enum Runner extends Signal:
+    /** The runner of `readModel` failed with an exception of the class `exception`, and tries again in `retryIn`. It
+      * failed at `position`: the event it failed at, or its checkpoint if no event is to blame, unless it couldn't even
+      * read that, as while the store can't be reached.
+      */
+    case BackingOff(readModel: ReadModel.Id, position: Option[Position], exception: String, retryIn: FiniteDuration)
+
+    /** The runner of `readModel`, which failed before, took a step again, and its failure is cleared. */
+    case Resumed(readModel: ReadModel.Id)
+
+    /** `node` took the runner lock, and runs the runners until it loses it. */
+    case LockTaken(node: UUID)
+
+    /** `node` lost the runner lock, because another node holds it or renewing it failed, and stopped the runners. */
+    case LockLost(node: UUID)
+
   /** What acquiring a store reports. */
   enum Startup extends Signal:
+    /** A batch of building the version `readModel`, which isn't current yet, moved its checkpoint to `reached`, on its
+      * way to `head`, the head it is built up to before the store serves.
+      */
+    case BuildProgress(readModel: ReadModel.Id, reached: Position, head: Position)
+
     /** The version `readModel` wasn't current, and is now built from the event store and current. */
     case Built(readModel: ReadModel.Id)
 

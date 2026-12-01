@@ -43,6 +43,7 @@ import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.Runners
 import io.taig.grimm.store.Signal
+import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.Timeout
 import zio.Exit
@@ -53,6 +54,7 @@ import zio.interop.catz.*
 import zio.test.Spec
 import zio.test.TestAspect
 import zio.test.TestResult
+import zio.test.assertNever
 import zio.test.assertTrue
 import zio.test.suite
 import zio.test.test
@@ -61,6 +63,7 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 
 /** The contract every backend keeps, as fixed interleavings of its operations, plus the fixture library's scenarios,
@@ -83,7 +86,8 @@ object Conformance:
       versions(database),
       catchUps(database),
       runners(database),
-      Encrypted(database)
+      Encrypted(database),
+      signals(database)
     )
 
   /** A store of `model` over a fresh database from `database`. */
@@ -827,6 +831,20 @@ object Conformance:
               cleared.isEmpty
             )
       ,
+      test("a recovered failure is cleared on every node, and the checkpoint stays where it was"):
+        database.flatMap: factory =>
+          val node = factory.backend(Store.readModels(Deliveries.model))
+          (Store[Task](Deliveries.model, factory), node, node).tupled.use: (store, failing, other) =>
+            def failure = other.versions.map(_.find(_.id == Mentions.id).flatMap(_.failure))
+            for
+              _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+              before <- other.checkpoint(Mentions.id)
+              _ <- failing.fail(Mentions.id, Backend.Failure(Position.start, "java.lang.ArithmeticException"))
+              _ <- failing.recover(Mentions.id)
+              cleared <- failure
+              after <- other.checkpoint(Mentions.id)
+            yield assertTrue(cleared.isEmpty, before == Some(Position.start), after == before)
+      ,
       test("a rebuild folds its rows again from the start, and a lagging catch-up folds none of their events twice"):
         val weights = Weights()
         deployed(database, weights.model): (store, backend) =>
@@ -870,6 +888,24 @@ object Conformance:
               expired <- backend.takeRunnerLock(ada, 1.minute)
               lost <- backend.takeRunnerLock(bob, 1.minute)
             yield assertTrue(first, !standby, renewed, released, !held, expired, !lost)
+      } @@ TestAspect.withLiveClock,
+      test("the runner lock's holder is the node that took it, until it releases it or its lease expires") {
+        val (ada, bob) = (UUID(1, 1), UUID(1, 2))
+        Resource
+          .eval(database)
+          .flatMap(_.backend)
+          .use: backend =>
+            for
+              nobody <- backend.runnerLockHolder
+              _ <- backend.takeRunnerLock(ada, 1.minute)
+              _ <- backend.takeRunnerLock(bob, 1.minute)
+              taken <- backend.runnerLockHolder
+              _ <- backend.releaseRunnerLock(ada)
+              released <- backend.runnerLockHolder
+              _ <- backend.takeRunnerLock(bob, 50.milliseconds)
+              _ <- ZIO.sleep(zio.Duration.fromMillis(200))
+              expired <- backend.runnerLockHolder
+            yield assertTrue(nobody.isEmpty, taken.contains(ada), released.isEmpty, expired.isEmpty)
       } @@ TestAspect.withLiveClock,
       test("a follower reads every event its query selects, those appended before it started and after, in order"):
         deployed(database, Deliveries.model): (store, backend) =>
@@ -986,6 +1022,190 @@ object Conformance:
               moves <- standby.get(AllMoves)
             yield assertTrue(position == (Right(()), Right(())), moves == 2)
     ) @@ TestAspect.withLiveClock
+
+  /** A handler that records every signal it receives, and what it recorded so far, in order. */
+  val recording: Task[(Signal => Task[Unit], Task[List[Signal]])] =
+    Ref.make(List.empty[Signal]).map(signals => (signal => signals.update(_ :+ signal), signals.get))
+
+  def signals(database: Database): Spec[Any, Throwable] =
+    import io.taig.grimm.Fixture.*
+    import Inventory.*
+
+    val move = Move(BookId("1"), front, back)
+
+    // A lease no renewal misses on a busy machine, so the lock stays with the node that took it
+    val steady = quick.copy(lease = 1.minute)
+
+    suite("Signals")(
+      test("a command that lost a race reports the conflict, and is decided again"):
+        for
+          (record, recorded) <- recording
+          interleave <- Ref.make[Task[Unit]](ZIO.unit)
+          factory <- database
+          racing = factory.map(BeforeAppend(_, interleave.getAndSet(ZIO.unit).flatten))
+          result <- Store[Task](Inventory.model, racing, signals = record).use: store =>
+            // Another move lands after the command read the moves, before it appends
+            interleave.set(store.execute(limitedMove)(move, author).unit) *>
+              store.execute(limitedMove)(move.copy(book = BookId("2")), author)
+          reported <- recorded
+        yield assertTrue(
+          result.isRight,
+          reported.collect { case signal: Signal.Command => signal } == List(Signal.Command.Retried("LimitedMove", 1))
+        )
+      ,
+      test("acquiring reports how far each batch built a new version, then that it is built"):
+        val bumped = Versions.TenfoldMentions.id
+        for
+          (record, recorded) <- recording
+          factory <- database
+          _ <- Store[Task](Inventory.model, factory).use:
+            _.seed(author)(
+              shelfBuilt(ShelfBuilt(front, 4)),
+              bookMoved(BookMoved(BookId("1"), front, back)),
+              bookMoved(BookMoved(BookId("2"), back, front))
+            )
+          positions <- factory.backend.use: backend =>
+            backend.head.flatMap(backend.read(Query.All, Position.start, _).map(_.position).compile.toList)
+          _ <- Store[Task](Versions.bumped, factory, Store.Settings(batch = 2), record).use_
+          reported <- recorded
+        yield assertTrue(
+          reported == List(
+            Signal.Startup.BuildProgress(bumped, positions(1), positions(2)),
+            Signal.Startup.BuildProgress(bumped, positions(2), positions(2)),
+            Signal.Startup.Built(bumped)
+          )
+        )
+      ,
+      test("a failing runner reports that it backs off, and that it resumed once its fold succeeds"):
+        val fragility = Fragility()
+        import fragility.*
+        for
+          (record, recorded) <- recording
+          factory <- database
+          moved <- Store[Task](fragility.model, factory, steady, record).use: store =>
+            store.runners.surround:
+              for
+                _ <- ZIO.succeed(failing.set(true))
+                moved <- store.execute(limitedMove)(move, author).accepted
+                _ <- until(recorded)(_.exists { case _: Signal.Runner.BackingOff => true; case _ => false })
+                _ <- ZIO.succeed(failing.set(false))
+                _ <- until(recorded)(_.contains(Signal.Runner.Resumed(Fragile.id)))
+              yield moved
+          reported <- recorded.map(_.collect { case signal: Signal.Runner => signal })
+        yield reported match
+          case Signal.Runner
+                .LockTaken(_) :: Signal.Runner.BackingOff(readModel, position, exception, retryIn) :: rest =>
+            assertTrue(
+              readModel == Fragile.id,
+              position.contains(moved.position),
+              exception == classOf[IllegalStateException].getName,
+              retryIn == quick.backoff.initial,
+              rest.lastOption.contains(Signal.Runner.Resumed(Fragile.id)),
+              rest.count(_ == Signal.Runner.Resumed(Fragile.id)) == 1
+            )
+          case other => assertNever(s"Unexpected $other")
+      ,
+      test("status shows every runner's checkpoint, how long its oldest pending event waited, and who runs it"):
+        val fragility = Fragility()
+        import fragility.*
+        for
+          (record, recorded) <- recording
+          factory <- database
+          (idle, failed) <- Store[Task](fragility.model, factory, steady, record).use: store =>
+            for
+              idle <- store.status
+              failed <- store.runners.surround:
+                for
+                  _ <- ZIO.succeed(failing.set(true))
+                  moved <- store.execute(limitedMove)(move, author).accepted
+                  _ <- store.await(Deliveries.Mentions, moved.position)
+                  _ <- until(recorded)(_.exists { case _: Signal.Runner.BackingOff => true; case _ => false })
+                  _ <- ZIO.sleep(zio.Duration.fromMillis(50))
+                  status <- store.status
+                yield (moved.position, status)
+            yield (idle, failed)
+          node <- recorded.map(_.collectFirst { case Signal.Runner.LockTaken(node) => node })
+        yield
+          val (moved, status) = failed
+          val byId = status.runners.map(runner => runner.readModel -> runner).toMap
+          assertTrue(
+            idle == Status(
+              Position.start,
+              runnerLock = None,
+              runners = List(
+                Status.Runner(Deliveries.Mentions.id, Position.start, oldestPending = None, Status.State.Running),
+                Status.Runner(Fragile.id, Position.start, oldestPending = None, Status.State.Running)
+              )
+            ),
+            status.head == moved,
+            node.isDefined,
+            status.runnerLock == node,
+            status.runners.map(_.readModel) == List(Deliveries.Mentions.id, Fragile.id),
+            byId(Deliveries.Mentions.id) ==
+              Status.Runner(Deliveries.Mentions.id, moved, oldestPending = None, Status.State.Running),
+            byId(Fragile.id).checkpoint == Position.start,
+            byId(Fragile.id).oldestPending.exists(_ >= 50.milliseconds),
+            byId(Fragile.id).state == Status.State.BackingOff(moved, classOf[IllegalStateException].getName)
+          )
+      ,
+      test("a runner that can't reach the store reports that it backs off, and runs again once it resumed"):
+        val down = AtomicReference(Set.empty[Outage.Read])
+        val failed = classOf[IllegalStateException].getName
+        for
+          (record, recorded) <- recording
+          factory <- database
+          status <- Store[Task](Deliveries.model, factory.map(Outage(_, down)), steady, record).use: store =>
+            store.runners.surround:
+              for
+                _ <- until(recorded)(_.exists { case _: Signal.Runner.LockTaken => true; case _ => false })
+                // Not even its checkpoint, so it can't tell where it failed
+                _ <- ZIO.succeed(down.set(Set(Outage.Read.Head, Outage.Read.Checkpoint)))
+                _ <- until(recorded)(_.exists:
+                  case Signal.Runner.BackingOff(_, None, `failed`, _) => true
+                  case _                                              => false)
+                // Its checkpoint, where it records the failure
+                _ <- ZIO.succeed(down.set(Set(Outage.Read.Head)))
+                _ <- until(recorded)(_.exists:
+                  case Signal.Runner.BackingOff(_, Some(Position.start), `failed`, _) => true
+                  case _                                                              => false)
+                _ <- ZIO.succeed(down.set(Set.empty))
+                // Each runner that backed off, as one busy with a step all along never did
+                _ <- until(recorded): signals =>
+                  signals
+                    .collect { case Signal.Runner.BackingOff(readModel, _, _, _) => readModel }
+                    .forall(readModel => signals.contains(Signal.Runner.Resumed(readModel)))
+                status <- store.status
+              yield status
+        yield assertTrue(status.runners.nonEmpty, status.runners.forall(_.state == Status.State.Running))
+      ,
+      test("a node that lost the runner lock to another reports it"):
+        val thief = UUID(2, 1)
+        for
+          (record, recorded) <- recording
+          factory <- database
+          status <- (Store[Task](Deliveries.model, factory, quick, record), factory.backend).tupled.use:
+            (store, other) =>
+              store.runners.surround:
+                for
+                  _ <- until(recorded)(_.exists { case _: Signal.Runner.LockTaken => true; case _ => false })
+                  node <- recorded.map(_.collectFirst { case Signal.Runner.LockTaken(node) => node })
+                  // Between two of its holder's renewals
+                  _ <- node.traverse_(node =>
+                    (other.releaseRunnerLock(node) *> other.takeRunnerLock(thief, 1.minute)).repeatUntil(identity)
+                  )
+                  _ <- until(recorded)(signals => node.exists(node => signals.contains(Signal.Runner.LockLost(node))))
+                  status <- store.status
+                yield status
+        yield assertTrue(status.runnerLock.contains(thief))
+    ) @@ TestAspect.withLiveClock
+
+  /** Waits until what `recorded` holds satisfies `predicate`, looking every few milliseconds, but no longer than half a
+    * minute.
+    */
+  def until(recorded: Task[List[Signal]])(predicate: List[Signal] => Boolean): Task[Unit] =
+    def looking: Task[Unit] = recorded.flatMap: signals =>
+      if predicate(signals) then ZIO.unit else ZIO.sleep(zio.Duration.fromMillis(5)) *> looking
+    looking.timeoutFail(IllegalStateException("The signals never came"))(zio.Duration.fromSeconds(30))
 
 /** Async read models over the fixture library: how many events concern each shelf, and how many moves there were. */
 object Deliveries:
