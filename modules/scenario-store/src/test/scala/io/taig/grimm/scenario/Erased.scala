@@ -49,7 +49,7 @@ object Erased:
     def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
 
     /** A store of `model` over `factory`, with settings that poll within milliseconds. */
-    def store[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](factory: Backend.Factory[Task], model: X) =
+    def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](factory: Backend.Factory[Task], model: X) =
       Store[Task](model, factory, Conformance.quick)
 
     /** The head of the store `factory` opens. */

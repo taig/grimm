@@ -169,7 +169,7 @@ A hash of the part of the event model a read model's rows depend on: its name, t
 _Avoid_: Checksum, signature, schema hash
 
 **Automation**:
-A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both.
+A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model at the head without guarding it, and issues the command, skips the event, or drops what the command ended in, a listed rejection or a conflict. Anything it doesn't drop stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones.
 _Avoid_: Process step, processor, policy, saga, process manager
 
 **Port**:

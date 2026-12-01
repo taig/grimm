@@ -209,6 +209,36 @@ final class MemoryBackend[F[_]] private (
       state.update(current => current.copy(erasure = current.erasure.map(_.copy(failure = Some(failure)))))
     )
 
+  override def automations: F[List[Backend.Registration]] = state.get.map(_.automations.values.toList)
+
+  override def registerAutomation(name: String): F[Unit] =
+    database.lock.lock.surround:
+      state.update: current =>
+        val registration = Backend.Registration(name, current.head, failure = None)
+        current.copy(automations = current.automations.updatedWith(name)(_.orElse(Some(registration))))
+
+  override def unregisterAutomation(name: String): F[Unit] =
+    database.lock.lock.surround(state.update(current => current.copy(automations = current.automations - name)))
+
+  override def advanceAutomation(name: String, from: Position, to: Position): F[Boolean] =
+    database.lock.lock.surround:
+      state.modify: current =>
+        current.automations.get(name).filter(_.checkpoint == from) match
+          case None               => (current, false)
+          case Some(registration) =>
+            val moved = registration.copy(checkpoint = to, failure = None)
+            (current.copy(automations = current.automations.updated(name, moved)), true)
+
+  override def failAutomation(name: String, failure: Backend.Failure): F[Unit] =
+    database.lock.lock.surround:
+      state.update: current =>
+        current.copy(automations = current.automations.updatedWith(name)(_.map(_.copy(failure = Some(failure)))))
+
+  override def recoverAutomation(name: String): F[Unit] =
+    database.lock.lock.surround:
+      state.update: current =>
+        current.copy(automations = current.automations.updatedWith(name)(_.map(_.copy(failure = None))))
+
   override def takeRunnerLock(node: UUID, lease: FiniteDuration): F[Boolean] =
     F.realTime.flatMap: now =>
       state.modify: current =>

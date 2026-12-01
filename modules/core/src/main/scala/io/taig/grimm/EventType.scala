@@ -80,6 +80,10 @@ object EventType:
   type Name[X] <: String = X match
     case EventType[n, ?, ?] => n
 
+  /** The names of the tag types an event type declares, as a union. */
+  type Tags[X] = X match
+    case EventType[?, ?, t] => t
+
   /** The names of a single event type or a tuple of them, as a union. */
   type Names[X] <: String = X match
     case EventType[n, ?, ?]      => n

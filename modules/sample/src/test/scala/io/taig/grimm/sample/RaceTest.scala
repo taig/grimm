@@ -1,9 +1,9 @@
 package io.taig.grimm.sample
 
+import io.taig.grimm.Conflict
 import io.taig.grimm.Held
 import io.taig.grimm.scenario.BeforeAppend
 import io.taig.grimm.store.Backend
-import io.taig.grimm.store.Conflict
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.memory.*
 import zio.Ref

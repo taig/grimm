@@ -10,6 +10,7 @@ import io.taig.grimm.Recorded
 import io.taig.otter.JsonCirce
 
 import scala.NamedTuple.AnyNamedTuple
+import scala.collection.immutable.SortedMap
 
 /** A scenario's JSON as typed values, read through the declarations of the event model it runs with. Every failure
   * means the scenario doesn't fit the model, and says why.
@@ -42,9 +43,12 @@ private object Decode:
 
   /** The supplied values as the named tuple `decide` receives, in the order the command declares them. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
-  def supplied[Sup <: AnyNamedTuple](command: Command[?, ?, ?, ?, ?, ?, Sup, ?], when: When): Either[String, Sup] =
+  def supplied[Sup <: AnyNamedTuple](
+      command: Command[?, ?, ?, ?, ?, ?, Sup, ?],
+      supplied: SortedMap[String, io.circe.Json]
+  ): Either[String, Sup] =
     command.supplies
       .traverse: (name, supply) =>
-        when.supplied.get(name).toRight(s"No value supplied for $name").flatMap(Decode(supply.schema, _, name))
+        supplied.get(name).toRight(s"No value supplied for $name").flatMap(Decode(supply.schema, _, name))
       // A named tuple is a tuple at run time, its values in the order `supplies` declared them
       .map(values => Tuple.fromArray(values.toArray[Any]).asInstanceOf[Sup])

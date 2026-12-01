@@ -90,6 +90,11 @@ final class BareTagType[N <: String] @publicInBinary private[grimm] (val name: N
 
   def description(text: String): BareTagType[N] = BareTagType(name, Some(text))
 
+object BareTagType:
+  /** The name of a bare tag type. */
+  type Name[X] <: String = X match
+    case BareTagType[n] => n
+
 /** How an `R` derives the tags of the tag type `N`: through a declared field path, with a cardinality. */
 final class TagSelector[-R, N <: String] private[grimm] (
     val tagType: N,

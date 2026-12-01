@@ -22,7 +22,7 @@ object Interpreter:
 
   /** Decides `command` of `model` over `events`, a plain list in position order, and guards the model's constraints.
     */
-  def decide[X <: EventModel[?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
+  def decide[X <: EventModel[?, ?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
     String
   ], Sup <: AnyNamedTuple, M](
       model: X
@@ -41,7 +41,7 @@ object Interpreter:
     * of every value the decision can take out of a constraint's bound, except what the model already read, at the same
     * head.
     */
-  def execute[F[_], X <: EventModel[?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
+  def execute[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
     String
   ], Sup <: AnyNamedTuple, M](
       model: X
@@ -61,6 +61,24 @@ object Interpreter:
               .check(guarded.fold.state, accept.events)
               .leftMap(refused[X, E])
               .as(Decision(accept, NonEmptyList.fromList(condition.distinct).map(Query.Items(_))))
+
+  /** The input of the command `automation` issues for the triggering `event`, or `None` if it skips the event: it reads
+    * the automation's decision model through `read`, as far as it reaches, unguarded, and builds the input from the
+    * event and the state. The command it issues guards again.
+    */
+  def react[F[_], A, S, I, M](automation: Automation[?, ?, A, S, I, ?, ?, M])(event: Event[A, M])(
+      read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]]
+  )(using F: Monad[F]): F[Option[I]] =
+    settle(start(automation.model, event.data), read).map: settled =>
+      automation.input(event, settled.fold.state, ())
+
+  /** The input of the command `automation` issues for the triggering `event`, reading from `events`, a plain list in
+    * position order up to the head, the trigger among them.
+    */
+  def input[A, S, I, M](automation: Automation[?, ?, A, S, I, ?, ?, M])(
+      event: Event[A, M],
+      events: Iterable[Event[Any, M]]
+  ): Option[I] = react[Id, A, S, I, M](automation)(event)(from(events))
 
   /** The state of the command's decision model after `events`, a plain list in position order. */
   def state[I, S, M](command: Command[?, I, ?, S, ?, ?, ?, M])(input: I, events: Iterable[Event[Any, M]]): S =
@@ -107,11 +125,14 @@ object Interpreter:
   private def from[M](events: Iterable[Event[Any, M]])(items: NonEmptyList[QueryItem]): Id[List[Event[Any, M]]] =
     events.filter(event => items.exists(_.matches(event.eventType, event.tags))).toList
 
-  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def start[I, S, M](command: Command[?, I, ?, S, ?, ?, ?, M], input: I): Fold[M, S] =
-    command.model match
+    start(command.model, input)
+
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private def start[I, S, M](model: Option[DecisionModel.Bound[I, ?, S, M]], input: I): Fold[M, S] =
+    model match
       case Some(model) => model.start(input)
-      // A command that reads no model is decided against the empty named tuple
+      // A reader of no model is given the empty named tuple
       case None => Fold.Many(Nil, _ => EmptyTuple.asInstanceOf[S])
 
   /** A constraint's rejection, which the guard only returns for a constraint of the model on an event the command emits

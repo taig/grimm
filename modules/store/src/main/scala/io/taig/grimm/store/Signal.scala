@@ -40,6 +40,18 @@ object Signal:
     /** `node` lost the runner lock, because another node holds it or renewing it failed, and stopped the runners. */
     case LockLost(node: UUID)
 
+  /** What a step of an automation reports, on the node that takes it, beside issuing its command. */
+  enum Automation extends Signal:
+    /** The automation named `automation` issued its command for the event at `position`, which ended in the rejection
+      * or the conflict named `outcome`, which the automation drops, so it moved on past the event.
+      */
+    case Dropped(automation: String, position: Position, outcome: String)
+
+    /** The automation named `automation` built no input from the event at `position` and its state, so it issued
+      * nothing for it.
+      */
+    case Skipped(automation: String, position: Position)
+
   /** What acquiring a store reports. */
   enum Startup extends Signal:
     /** A batch of building the version `readModel`, which isn't current yet, moved its checkpoint to `reached`, on its

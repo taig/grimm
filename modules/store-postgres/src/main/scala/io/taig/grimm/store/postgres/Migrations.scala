@@ -61,6 +61,15 @@ private[postgres] object Migrations:
                    |  failed_position bigint,
                    |  failure text
                    |)""".stripMargin
+    ),
+    List(
+      // Every automation registered, with its checkpoint and why its runner failed last, if it hasn't advanced since
+      schema => s"""CREATE TABLE $schema.grimm_automation (
+                   |  name text PRIMARY KEY,
+                   |  position bigint NOT NULL,
+                   |  failed_position bigint,
+                   |  failure text
+                   |)""".stripMargin
     )
   )
 

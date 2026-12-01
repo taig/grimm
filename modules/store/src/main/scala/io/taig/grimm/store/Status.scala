@@ -12,8 +12,8 @@ import scala.concurrent.duration.FiniteDuration
 final case class Status(head: Position, runnerLock: Option[UUID], runners: List[Status.Runner])
 
 object Status:
-  /** The runner `runner`, of an async read model version or the erasure runner: its `checkpoint`, how long the oldest
-    * event after its checkpoint has waited, none at the head, and its state.
+  /** The runner `runner`, of an async read model version, the erasure runner or an automation: its `checkpoint`, how
+    * long the oldest event after its checkpoint has waited, none at the head, and its state.
     */
   final case class Runner(
       runner: RunnerId,

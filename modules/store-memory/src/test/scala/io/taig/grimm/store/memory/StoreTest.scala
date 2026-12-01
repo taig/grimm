@@ -4,6 +4,7 @@ import cats.data.NonEmptyList
 import cats.effect.Resource
 import io.circe.Json
 import io.taig.grimm.Accept
+import io.taig.grimm.Conflict
 import io.taig.grimm.Event
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
@@ -20,7 +21,6 @@ import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.store.Accepted
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
-import io.taig.grimm.store.Conflict
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.Store

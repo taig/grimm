@@ -11,13 +11,14 @@ import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
 /** What runs a store's runners: the runner lock that decides which node runs them, a loop per async read model that
-  * catches it up, step by step, each step one commit of at most a batch of events and the checkpoint they move, and a
-  * loop that runs the erasure runner. All of it polls: nothing tells a runner that an event was appended.
+  * catches it up, step by step, each step one commit of at most a batch of events and the checkpoint they move, a loop
+  * that runs the erasure runner, and a loop per automation, each step one event. All of it polls: nothing tells a
+  * runner that an event was appended.
   */
 private[grimm] object Runners:
-  /** Runs `readModels`' loops and `erasure`'s for as long as `node` holds the runner lock, renewing it three times per
-    * lease, and stands by while another node holds it, trying to take it as often. Never ends: cancelling it stops the
-    * loops.
+  /** Runs `readModels`' loops, `erasure`'s and `automations`' for as long as `node` holds the runner lock, renewing it
+    * three times per lease, and stands by while another node holds it, trying to take it as often. Never ends:
+    * cancelling it stops the loops.
     *
     * Losing the lock, because a renewal found another holder or failed, stops the loops and goes back to standing by.
     * The checkpoints keep a node that lost the lock without noticing yet from folding anything twice. Taking and losing
@@ -27,6 +28,7 @@ private[grimm] object Runners:
       backend: Backend[F],
       readModels: List[Backend.ReadModel],
       erasure: ErasureRunner[F],
+      automations: List[Looped[F]],
       settings: Store.Settings,
       node: UUID,
       signal: Signal => F[Unit]
@@ -39,7 +41,7 @@ private[grimm] object Runners:
 
     val running: F[Unit] =
       Stream
-        .emits(erasing(backend, erasure) :: readModels.map(catchingUp(backend, _, settings.batch)))
+        .emits(erasing(backend, erasure) :: readModels.map(catchingUp(backend, _, settings.batch)) ++ automations)
         .map(runner => Stream.eval(loop(runner, settings, signal)))
         .parJoinUnbounded
         .compile
@@ -56,7 +58,7 @@ private[grimm] object Runners:
   /** What a loop runs: the runner it reports as, one `step` towards the head, true if it is there, where an `error` of
     * a step failed it, and how its registry records a failure and clears it.
     */
-  final private case class Looped[F[_]](
+  final private[grimm] case class Looped[F[_]](
       runner: RunnerId,
       step: F[Boolean],
       failedAt: Throwable => F[Position],
@@ -130,13 +132,15 @@ private[grimm] object Runners:
       case _                                 => checkpointOf(backend, readModel)
 
   /** The class of what failed a runner: what a fold's handler or a column threw, if anything did, what failed erasing
-    * an erasure event, else `error`'s own. Never its message, which may hold personal data.
+    * an erasure event, what an automation's declaration threw, else `error`'s own. Never its message, which may hold
+    * personal data.
     */
   private def exceptionOf(error: Throwable): String =
     error match
-      case unfoldable: Defect.Unfoldable  => unfoldable.cause.getOrElse(unfoldable).getClass.getName
-      case ErasureRunner.Failed(_, cause) => cause.getClass.getName
-      case _                              => error.getClass.getName
+      case unfoldable: Defect.Unfoldable   => unfoldable.cause.getOrElse(unfoldable).getClass.getName
+      case ErasureRunner.Failed(_, cause)  => cause.getClass.getName
+      case unreactable: Defect.Unreactable => unreactable.cause.getClass.getName
+      case _                               => error.getClass.getName
 
   /** Catches `readModel` up to `upTo` in steps of at most `batch` events, from its checkpoint, handing `progress` where
     * each step moved the checkpoint to. A step that finds the checkpoint moved by another catch-up goes on from where

@@ -39,10 +39,11 @@ import scala.collection.immutable.SortedSet
 import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events in one Postgres schema, in `grimm_event`, each read model version in a
-  * `<name>_v<n>` table, the current one behind a `<name>` view, and the registry of those versions in
-  * `grimm_read_model`. A version's table has a column per path its lookups use, named after the path and written with
-  * the row: of the scalar its schema writes, a `cube` of a point's unit vector, a `tstzrange` of a span, or `jsonb`. It
-  * has an index per lookup and index method, created before the version is made current.
+  * `<name>_v<n>` table, the current one behind a `<name>` view, the registry of those versions in `grimm_read_model`,
+  * and the registry of automations in `grimm_automation`. A version's table has a column per path its lookups use,
+  * named after the path and written with the row: of the scalar its schema writes, a `cube` of a point's unit vector, a
+  * `tstzrange` of a span, or `jsonb`. It has an index per lookup and index method, created before the version is made
+  * current.
   *
   * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
   * its read models' indexes or columns need.
@@ -71,6 +72,9 @@ final private class PostgresBackend[F[_]](
 
   /** The erasure runner's registration. */
   private val erasures: String = s"${quote(config.schema)}.grimm_erasure"
+
+  /** The registry of automations. */
+  private val automation: String = s"${quote(config.schema)}.grimm_automation"
 
   override def head: F[Position] =
     sessions.use(_.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))).map(Position(_))
@@ -364,6 +368,54 @@ final private class PostgresBackend[F[_]](
       )
       .void
 
+  override def automations: F[List[Backend.Registration]] =
+    sessions.use(
+      _.execute(sql"SELECT name, position, failed_position, failure FROM #$automation".query(registration))
+    )
+
+  /** One statement, which reads the head as it inserts, so an append committed before it is behind the checkpoint and
+    * one committed after it is ahead of it.
+    */
+  override def registerAutomation(name: String): F[Unit] =
+    sessions
+      .use(
+        _.execute(
+          sql"""INSERT INTO #$automation (name, position)
+                SELECT $text, coalesce(max(position), 0) FROM #$table
+                ON CONFLICT DO NOTHING""".command
+        )(name)
+      )
+      .void
+
+  override def unregisterAutomation(name: String): F[Unit] =
+    sessions.use(_.execute(sql"DELETE FROM #$automation WHERE name = $text".command)(name)).void
+
+  override def advanceAutomation(name: String, from: Position, to: Position): F[Boolean] =
+    sessions
+      .use(
+        _.execute(
+          sql"""UPDATE #$automation SET position = $int8, failed_position = NULL, failure = NULL
+                WHERE name = $text AND position = $int8""".command
+        )((to.value, name, from.value))
+      )
+      .map(_ == Completion.Update(1))
+
+  override def failAutomation(name: String, failure: Backend.Failure): F[Unit] =
+    sessions
+      .use(
+        _.execute(
+          sql"UPDATE #$automation SET failed_position = $int8, failure = $text WHERE name = $text".command
+        )((failure.position.value, failure.exception, name))
+      )
+      .void
+
+  override def recoverAutomation(name: String): F[Unit] =
+    sessions
+      .use(
+        _.execute(sql"UPDATE #$automation SET failed_position = NULL, failure = NULL WHERE name = $text".command)(name)
+      )
+      .void
+
   /** One statement, judging the lease by the database's clock: inserts the lock, or takes it over if it is `node`'s or
     * expired.
     */
@@ -590,6 +642,15 @@ object PostgresBackend:
     (jsonb *: int8 *: int8.opt *: text.opt).map: (types, position, failedAt, failure) =>
       Backend.Erasure(
         types.asArray.toList.flatten.flatMap(_.asString).toSet,
+        Position(position),
+        (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
+      )
+
+  /** A row of the registry of automations. */
+  private val registration: Decoder[Backend.Registration] =
+    (text *: int8 *: int8.opt *: text.opt).map: (name, position, failedAt, failure) =>
+      Backend.Registration(
+        name,
         Position(position),
         (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
       )
