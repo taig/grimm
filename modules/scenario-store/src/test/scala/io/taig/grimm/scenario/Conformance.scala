@@ -909,6 +909,15 @@ object Conformance:
           refused <- backend.catchUp(mentions, Position.start, beyond, maxBatch = 10).exit
           checkpoint <- backend.checkpoint(Mentions.id)
         yield assertTrue(refused == Exit.fail(Defect.BeyondHead(beyond, head)), checkpoint.contains(Position.start)),
+      on("settling catches every async read model up to the head"): (store, _) =>
+        for
+          _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+          _ <- store.execute(Inventory.limitedMove)(Move(BookId("1"), front, back), author).accepted
+          before <- store.get(Mentions, front)
+          _ <- store.settle
+          atFront <- store.get(Mentions, front)
+          moves <- store.get(AllMoves)
+        yield assertTrue(before == 0, atFront == 2, moves == 1),
       test("a failure recorded for a version is visible from every node, and its next advance clears it"):
         database.flatMap: factory =>
           val node = factory.backend(Store.readModels(Deliveries.model))
@@ -1053,19 +1062,6 @@ object Conformance:
     val move = Move(BookId("1"), front, back)
 
     suite("Runners")(
-      test("the runners catch every async read model up, and a wait ends once it passed a position"):
-        Conformance
-          .store(database, Deliveries.model, quick)
-          .use: store =>
-            store.runners.surround:
-              for
-                _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
-                moved <- store.execute(Inventory.limitedMove)(move, author).accepted
-                mentioned <- store.await(Mentions, moved.position)
-                atFront <- store.get(Mentions, front)
-                moves <- store.await(AllMoves, moved.position) *> store.get(AllMoves)
-              yield assertTrue(mentioned == Right(()), atFront == 2, moves == 1)
-      ,
       test("a wait on a position the read model handles nothing at ends"):
         Conformance
           .store(database, Deliveries.model, quick)

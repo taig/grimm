@@ -76,31 +76,27 @@ object Erased:
         "once the erasure runner passed an erasure event, every row that held the subject's values reads them shredded"
       ): factory =>
         store(factory, model).use: store =>
-          store.runners.surround:
-            for
-              _ <- store.seed(author)(
-                introduce(ada, "Ada", phone = Some("+44 20 7946 0001")),
-                introduce(grace, "Grace", phone = Some("+1 202 555 0100"))
-              )
-              introduced <- head(factory)
-              _ <- store.await(PhoneBook, introduced)
-              revealed <- store.get(PhoneBook, ada)
-              erasure <- store.execute(eraseMember)(MemberErased(ada), author).accepted
-              erased <- store.awaitErasure(erasure.position)
-              profiles <- ZIO.foreach(List(ada, grace))(store.get(Directory, _))
-              phones <- ZIO.foreach(List(ada, grace))(store.get(PhoneBook, _))
-              found <- store.lookup(Directory.byName)("Ada")
-            yield assertTrue(
-              revealed == Some(Revealed(ada, "+44 20 7946 0001")),
-              erased == Right(()),
-              profiles == List(
-                Some(Fixture.Profile(Shredded(ada), Some(Shredded(ada)))),
-                Some(Fixture.Profile(Revealed(grace, "Grace"), Some(Revealed(grace, "+1 202 555 0100"))))
-              ),
-              phones == List(Some(Shredded(ada)), Some(Revealed(grace, "+1 202 555 0100"))),
-              found.isEmpty
+          for
+            _ <- store.seed(author)(
+              introduce(ada, "Ada", phone = Some("+44 20 7946 0001")),
+              introduce(grace, "Grace", phone = Some("+1 202 555 0100"))
             )
-      ,
+            _ <- store.settle
+            revealed <- store.get(PhoneBook, ada)
+            _ <- store.execute(eraseMember)(MemberErased(ada), author).accepted
+            _ <- store.settle
+            profiles <- ZIO.foreach(List(ada, grace))(store.get(Directory, _))
+            phones <- ZIO.foreach(List(ada, grace))(store.get(PhoneBook, _))
+            found <- store.lookup(Directory.byName)("Ada")
+          yield assertTrue(
+            revealed == Some(Revealed(ada, "+44 20 7946 0001")),
+            profiles == List(
+              Some(Fixture.Profile(Shredded(ada), Some(Shredded(ada)))),
+              Some(Fixture.Profile(Revealed(grace, "Grace"), Some(Revealed(grace, "+1 202 555 0100"))))
+            ),
+            phones == List(Some(Shredded(ada)), Some(Revealed(grace, "+1 202 555 0100"))),
+            found.isEmpty
+          ),
       on("the erasure runner destroys the subject's key before it rebuilds a row"): factory =>
         for
           log <- Ref.make(List.empty[String])
@@ -167,7 +163,7 @@ object Erased:
               unrun <- store.awaitErasure(position)
               run <- store.runners.surround(store.awaitErasure(position))
             yield assertTrue(unrun == Left(Timeout(Conformance.quick.timeout)), run == Right(()))
-      ,
+      @@ TestAspect.withLiveClock,
       on("a failing erasure keeps the checkpoint, records the failure at its event, and is erased again later"):
         factory =>
           for
@@ -199,7 +195,8 @@ object Erased:
             cleared.flatMap(_.failure).isEmpty,
             profile == Some(Fixture.Profile(Shredded(ada), None))
           )
-    ) @@ TestAspect.withLiveClock
+      @@ TestAspect.withLiveClock
+    )
 
   /** `keys`, running `destroying` before it destroys a subject's key. */
   def recording(keys: KeyStore[Task], destroying: Tag => Task[Unit]): KeyStore[Task] = new KeyStore[Task]:

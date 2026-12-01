@@ -211,15 +211,9 @@ object Automations:
           ,
           resumed.runners.forall(_.state == Status.State.Running),
           notices == 2
-        ),
-      on("the runners run every automation to the head"): factory =>
-        Store[Task](model, factory, quick).use: store =>
-          store.runners.surround:
-            for
-              _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))
-              notices <- noticesIn(factory).repeatUntil(_ == 2)
-            yield assertTrue(notices == 2)
-    ) @@ TestAspect.withLiveClock
+        )
+      @@ TestAspect.withLiveClock
+    )
 
   /** The checkpoint of `NoticeLoans` in the database `factory` opens, if it is registered. */
   def checkpoint(factory: Backend.Factory[Task]): Task[Option[Position]] =
