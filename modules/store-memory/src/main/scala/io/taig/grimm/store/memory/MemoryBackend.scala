@@ -185,32 +185,6 @@ final class MemoryBackend[F[_]] private (
                   val rows = (built ++ folded).map(row => row.row.key -> row)
                   state.set(current.version(readModel.id)(version => version.copy(rows = version.rows ++ rows)))
 
-  override def erasure: F[Option[Backend.Erasure]] = state.get.map(_.erasure)
-
-  override def registerErasure(types: Set[String]): F[Unit] =
-    database.lock.lock.surround:
-      state.update: current =>
-        if current.erasure.exists(_.types == types) then current
-        else current.copy(erasure = Some(Backend.Erasure(types, Position.start, failure = None)))
-
-  override def advanceErasure(from: Position, to: Position): F[Boolean] =
-    database.lock.lock.surround:
-      state.modify: current =>
-        current.erasure match
-          case Some(erasure) if erasure.checkpoint == from =>
-            (current.copy(erasure = Some(erasure.copy(checkpoint = to, failure = None))), true)
-          case _ => (current, false)
-
-  override def recoverErasure: F[Unit] =
-    database.lock.lock.surround(
-      state.update(current => current.copy(erasure = current.erasure.map(_.copy(failure = None))))
-    )
-
-  override def failErasure(failure: Backend.Failure): F[Unit] =
-    database.lock.lock.surround(
-      state.update(current => current.copy(erasure = current.erasure.map(_.copy(failure = Some(failure)))))
-    )
-
   override def registry: F[Map[RunnerId, Backend.Registration]] = state.get.map(_.registry)
 
   override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =

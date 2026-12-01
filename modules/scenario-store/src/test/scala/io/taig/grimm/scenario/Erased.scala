@@ -21,8 +21,10 @@ import io.taig.grimm.projection
 import io.taig.grimm.readModel
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
+import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Key
 import io.taig.grimm.store.KeyStore
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Store
 import zio.Ref
 import zio.Task
@@ -125,23 +127,32 @@ object Erased:
             _ <- store.settle
             refused <- store.execute(reintroduce)(Fixture.Profile(Revealed(ada, "Ada L."), None), author).exit
           yield assertTrue(refused.causeOption.flatMap(_.failureOption) == Some(Defect.Erased(Tag("Member", "ada")))),
-      on("the erasure runner starts over from the start when the erasure event types change, and only then"): factory =>
+      on(
+        "an erasure runner declared for other erasure event types starts from the start, and is the one registered"
+      ): factory =>
+        val erasures = factory.backend.use(_.registry).map(_.keySet.collect { case id: RunnerId.Erasure => id })
         for
           destroyed <- Ref.make(0)
           counted = Backend.Factory(factory.keys.map(recording(_, _ => destroyed.update(_ + 1))), factory.open)
           before <- Store[Task](unerasing, counted).use: store =>
             store.seed(author)(introduce(ada, "Ada"), memberErased(MemberErased(ada))) *> store.settle *>
               store.get(Directory, ada)
+          unerased <- erasures
           after <- Store[Task](model, counted).use(store => store.settle *> store.get(Directory, ada))
           once <- destroyed.get
+          erased <- erasures
           again <- Store[Task](model, counted).use(store => store.settle *> store.get(Directory, ada))
           twice <- destroyed.get
+          kept <- erasures
         yield assertTrue(
           before == Some(Fixture.Profile(Revealed(ada, "Ada"), None)),
+          unerased == Set(RunnerId.Erasure(Fingerprint.erasure(Set.empty))),
           after == Some(Fixture.Profile(Shredded(ada), None)),
+          erased == Set(RunnerId.Erasure(Fingerprint.erasure(Set("MemberErased")))),
           again == after,
           once == 1,
-          twice == 1
+          twice == 1,
+          kept == erased
         )
     )
 

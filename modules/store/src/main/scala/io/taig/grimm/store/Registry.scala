@@ -13,12 +13,27 @@ private[store] object Registry:
     /** Makes this swap on `backend`: true if it wrote. */
     def on[F[_]](backend: Backend[F]): F[Boolean] = backend.swap(id, from, next)
 
-  /** The deletes of every automation's registration in `registry` that isn't among `declared`, so one declared again
-    * later starts at the head.
+  /** The insert of the erasure runner `erasure` at the start, unless `registry` has it, so it erases every subject an
+    * erasure event of its types names.
     */
-  def undeclared(registry: Map[RunnerId, Backend.Registration], declared: List[String]): List[Swap] =
+  def erasure(registry: Map[RunnerId, Backend.Registration], erasure: RunnerId.Erasure): Option[Swap] =
+    Option.unless(registry.contains(erasure))(
+      Swap(erasure, from = None, Some(Backend.Registration(Position.start, failure = None)))
+    )
+
+  /** The deletes of every registration in `registry` that isn't declared: an erasure runner other than `erasure`, for
+    * other erasure event types, and an automation that isn't among `automations`, so one declared again later starts at
+    * the head.
+    */
+  def undeclared(
+      registry: Map[RunnerId, Backend.Registration],
+      erasure: RunnerId.Erasure,
+      automations: List[String]
+  ): List[Swap] =
     registry.toList.collect:
-      case (id @ RunnerId.Automation(name), registration) if !declared.contains(name) =>
+      case (id: RunnerId.Erasure, registration) if id != erasure =>
+        Swap(id, Some(registration.checkpoint), next = None)
+      case (id @ RunnerId.Automation(name), registration) if !automations.contains(name) =>
         Swap(id, Some(registration.checkpoint), next = None)
 
   /** The inserts at `head` of every automation among `declared` that `registry` lacks, so it reacts to what happens

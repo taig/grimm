@@ -206,7 +206,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * checkpoint every [[Store.Settings.poll]], so it ends on any position, and on any node, whichever runs the runners.
     */
   def awaitErasure(position: Position): F[Either[Timeout, Unit]] =
-    passing(backend.erasure.map(_.map(_.checkpoint)), position)
+    passing(backend.registry.map(_.get(erasure.id).map(_.checkpoint)), position)
 
   /** Waits until `checkpoint` is at or past `position`, looking every [[Store.Settings.poll]], or gives up as a
     * [[Timeout]] after [[Store.Settings.timeout]].
@@ -302,7 +302,6 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     for
       // The registries before the head, so that no checkpoint is past it
       versions <- backend.versions.map(_.map(version => version.id -> version).toMap)
-      registered <- backend.erasure
       registry <- backend.registry
       head <- backend.head
       asked <- now
@@ -323,10 +322,11 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
               .map: status =>
                 if settings.automation(automation.name).enabled then status
                 else status.copy(state = Status.State.Disabled)
-      erasure <- registered
+      erasing <- registry
+        .get(erasure.id)
         .liftTo[F](IllegalStateException("The erasure runner isn't registered"))
-        .flatMap(erasure => runner(RunnerId.Erasure, erasure.checkpoint, erasure.failure, head, asked))
-    yield Status(head, runnerLock, runners ++ automations :+ erasure)
+        .flatMap(registration => runner(erasure.id, registration.checkpoint, registration.failure, head, asked))
+    yield Status(head, runnerLock, runners ++ automations :+ erasing)
 
   /** The status of the runner `id` at `checkpoint`, which failed as `failure` says, if it did, with the store at `head`
     * and its oldest pending event's wait measured up to `asked`.
@@ -912,7 +912,9 @@ object Store:
     *      reporting each batch of a version that isn't current yet as a [[Signal.Startup.BuildProgress]]
     *   1. makes each declared version current and drops the version it replaces, reporting each one that wasn't current
     *      as a [[Signal.Startup.Built]]
-    *   1. registers the erasure runner for the event model's erasure event types, from the start if they changed
+    *   1. registers the erasure runner for the event model's erasure event types at the start, unless it is registered,
+    *      and deletes the registration of the erasure runner for any other types, so declaring other types starts from
+    *      the start
     *   1. registers every declared automation that isn't registered at the head, so it ignores what came before, keeps
     *      the checkpoint of one that is, whatever changed in its declaration, and deletes the registration of every
     *      automation that isn't declared, so one added again later starts at the head
@@ -961,26 +963,29 @@ object Store:
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
       opened <- backend.open(declared, Encryption.reveal(keys))
       _ <- Resource.eval(acquire(opened, declared, settings, signal))
-      _ <- Resource.eval(opened.registerErasure(model.erasing.keySet))
-      _ <- Resource.eval(register(opened, model.automations.map(_.name)))
+      _ <- Resource.eval(register(opened, ErasureRunner.id(model.erasing), model.automations.map(_.name)))
     yield new Store(model, opened, declared, keys, settings, signal, random)
 
-  /** Deletes the registrations of the automations that aren't among `declared`, so one added again later starts at the
-    * head, then reads the head and registers every one among them that isn't registered there, as [[Registry]] decides.
-    * A lost insert means another node registered it. A lost delete reads the registry again and tries again while the
-    * registration exists.
+  /** Registers the erasure runner `erasure` at the start unless it is registered, then deletes the registrations that
+    * aren't declared, the erasure runner's for other types and those of the automations that aren't among
+    * `automations`, so one added again later starts at the head, then reads the head and registers every one among them
+    * that isn't registered there, all as [[Registry]] decides. A lost insert means another node registered it. A lost
+    * delete reads the registry again and tries again while the registration exists.
     */
-  private def register[F[_]](backend: Backend[F], declared: List[String])(using F: Async[F]): F[Unit] =
+  private def register[F[_]](backend: Backend[F], erasure: RunnerId.Erasure, automations: List[String])(using
+      F: Async[F]
+  ): F[Unit] =
     def deleting: F[Unit] =
       backend.registry
-        .map(Registry.undeclared(_, declared))
+        .map(Registry.undeclared(_, erasure, automations))
         .flatMap(_.traverse(_.on(backend)))
         .flatMap(deleted => deleting.unlessA(deleted.forall(identity)))
     for
+      _ <- backend.registry.flatMap(Registry.erasure(_, erasure).traverse_(_.on(backend)))
       _ <- deleting
       head <- backend.head
       registry <- backend.registry
-      _ <- Registry.missing(registry, declared, head).traverse_(_.on(backend))
+      _ <- Registry.missing(registry, automations, head).traverse_(_.on(backend))
     yield ()
 
   /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */

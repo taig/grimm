@@ -73,9 +73,6 @@ final private class PostgresBackend[F[_]](
   /** The lease of the node that runs the store's runners. */
   private val runnerLock: String = s"${quote(config.schema)}.runner_lock"
 
-  /** The erasure runner's registration. */
-  private val erasures: String = s"${quote(config.schema)}.erasure"
-
   /** The registry of the runners' checkpoints. */
   private val checkpoints: String = s"${quote(config.schema)}.checkpoint"
 
@@ -332,48 +329,12 @@ final private class PostgresBackend[F[_]](
           .adaptError { case SqlState.LockNotAvailable(_) => Defect.LockTimeout(config.lockTimeout) }
       yield ()
 
-  override def erasure: F[Option[Backend.Erasure]] =
-    sessions.use(_.option(sql"SELECT types, position, failed_position, failure FROM #$erasures".query(erasing)))
-
-  /** One statement: inserts the registration at the start, or starts it over there if its types differ. */
-  override def registerErasure(types: Set[String]): F[Unit] =
-    sessions
-      .use(
-        _.execute(
-          sql"""INSERT INTO #$erasures AS e (types, position) VALUES ($jsonb, 0)
-                ON CONFLICT (singleton) DO UPDATE SET
-                  types = excluded.types, position = 0, failed_position = NULL, failure = NULL
-                WHERE e.types <> excluded.types""".command
-        )(Json.fromValues(types.toList.sorted.map(Json.fromString)))
-      )
-      .void
-
-  override def advanceErasure(from: Position, to: Position): F[Boolean] =
-    sessions
-      .use(
-        _.execute(
-          sql"""UPDATE #$erasures SET position = $int8, failed_position = NULL, failure = NULL
-                WHERE position = $int8""".command
-        )((to.value, from.value))
-      )
-      .map(_ == Completion.Update(1))
-
-  override def recoverErasure: F[Unit] =
-    sessions.use(_.execute(sql"UPDATE #$erasures SET failed_position = NULL, failure = NULL".command)).void
-
-  override def failErasure(failure: Backend.Failure): F[Unit] =
-    sessions
-      .use(
-        _.execute(sql"UPDATE #$erasures SET failed_position = $int8, failure = $text".command)(
-          (failure.position.value, failure.exception)
-        )
-      )
-      .void
-
   override def registry: F[Map[RunnerId, Backend.Registration]] =
     sessions
       .use(
-        _.execute(sql"SELECT kind, identity, position, failed_position, failure FROM #$checkpoints".query(registered))
+        _.execute(
+          sql"SELECT kind, name, version, position, failed_position, failure FROM #$checkpoints".query(registered)
+        )
       )
       .map(_.toMap)
 
@@ -389,7 +350,7 @@ final private class PostgresBackend[F[_]](
             case (None, Some(next)) =>
               session
                 .execute(
-                  sql"""INSERT INTO #$checkpoints (kind, identity, position, failed_position, failure)
+                  sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure)
                         VALUES ($runner, $registration) ON CONFLICT DO NOTHING""".command
                 )((id, next))
                 .map(_ == Completion.Insert(1))
@@ -397,19 +358,19 @@ final private class PostgresBackend[F[_]](
               session
                 .execute(
                   sql"""UPDATE #$checkpoints SET (position, failed_position, failure) = ($registration)
-                        WHERE (kind, identity) = ($runner) AND position = $int8""".command
+                        WHERE (kind, name, version) = ($runner) AND position = $int8""".command
                 )((next, id, from.value))
                 .map(_ == Completion.Update(1))
             case (Some(from), None) =>
               session
                 .execute(
-                  sql"DELETE FROM #$checkpoints WHERE (kind, identity) = ($runner) AND position = $int8".command
+                  sql"DELETE FROM #$checkpoints WHERE (kind, name, version) = ($runner) AND position = $int8".command
                 )((id, from.value))
                 .map(_ == Completion.Delete(1))
             // Deleting what isn't there writes nothing, but holds only while nothing is
             case (None, None) =>
               session.unique(
-                sql"SELECT NOT EXISTS (SELECT FROM #$checkpoints WHERE (kind, identity) = ($runner))".query(bool)
+                sql"SELECT NOT EXISTS (SELECT FROM #$checkpoints WHERE (kind, name, version) = ($runner))".query(bool)
               )(id)
 
   /** One statement, judging the lease at `at`, never by the database's clock: inserts the lock, or takes it over if it
@@ -634,20 +595,14 @@ object PostgresBackend:
           (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
         )
 
-  /** The erasure runner's registration. */
-  private val erasing: Decoder[Backend.Erasure] =
-    (jsonb *: int8 *: int8.opt *: text.opt).map: (types, position, failedAt, failure) =>
-      Backend.Erasure(
-        types.asArray.toList.flatten.flatMap(_.asString).toSet,
-        Position(position),
-        (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
-      )
-
-  /** A runner's identity, as the `kind` and `identity` columns of the registry. */
-  private val runner: Encoder[RunnerId] = (text *: text).contramap:
-    case RunnerId.ReadModel(id)    => ("read_model", s"${id.name} v${id.version}")
-    case RunnerId.Erasure          => ("erasure", "")
-    case RunnerId.Automation(name) => ("automation", name)
+  /** A runner's identity, as the `kind`, `name` and `version` columns of the registry: a read model version by its read
+    * model's name and its version, the erasure runner by the fingerprint of its erasure event types, and an automation
+    * by its name, both with version 0.
+    */
+  private val runner: Encoder[RunnerId] = (text *: text *: int4).contramap:
+    case RunnerId.ReadModel(id)    => ("read_model", id.name, id.version)
+    case RunnerId.Erasure(types)   => ("erasure", types.value, 0)
+    case RunnerId.Automation(name) => ("automation", name, 0)
 
   /** A registration, as the `position`, `failed_position` and `failure` columns of the registry. */
   private val registration: Encoder[Backend.Registration] =
@@ -660,20 +615,17 @@ object PostgresBackend:
 
   /** A row of the registry: the runner it registers, and its registration. */
   private val registered: Decoder[(RunnerId, Backend.Registration)] =
-    (text *: text *: int8 *: int8.opt *: text.opt).emap: (kind, identity, position, failedAt, failure) =>
-      val id = (kind, identity) match
-        case ("read_model", Versioned(name, version)) => Right(RunnerId.ReadModel(ReadModel.Id(name, version.toInt)))
-        case ("erasure", _)                           => Right(RunnerId.Erasure)
-        case ("automation", name)                     => Right(RunnerId.Automation(name))
-        case _                                        => Left(s"No runner is of the kind $kind")
+    (text *: text *: int4 *: int8 *: int8.opt *: text.opt).emap: (kind, name, version, position, failedAt, failure) =>
+      val id = kind match
+        case "read_model" => Right(RunnerId.ReadModel(ReadModel.Id(name, version)))
+        case "erasure"    => Right(RunnerId.Erasure(Fingerprint.stored(name)))
+        case "automation" => Right(RunnerId.Automation(name))
+        case _            => Left(s"No runner is of the kind $kind")
       id.map: id =>
         id -> Backend.Registration(
           Position(position),
           (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
         )
-
-  /** A read model version's identity in the registry, `<name> v<version>`. */
-  private val Versioned = "(.*) v(\\d+)".r
 
   /** What depends on the table or view the argument names, or on its row type, other than the view itself: views by
     * their names, anything else, such as a function returning its rows, as Postgres describes it. Nothing if there is

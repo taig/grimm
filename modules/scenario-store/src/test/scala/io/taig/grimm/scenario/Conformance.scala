@@ -40,6 +40,7 @@ import io.taig.grimm.rejection
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
+import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
@@ -254,8 +255,35 @@ object Conformance:
           failed <- backend.append(NonEmptyList.of(event(1, "A"), event(1, "B")), condition = None).exit
           head <- backend.head
         yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), head == Position.start),
+      swapping(on, "an automation", RunnerId.Automation("Notify"), RunnerId.Automation("Translate")),
+      swapping(
+        on,
+        "the erasure runner",
+        RunnerId.Erasure(Fingerprint.erasure(Set("MemberErased", "AccountClosed"))),
+        RunnerId.Erasure(Fingerprint.erasure(Set("MemberErased")))
+      ),
+      on("a swap that would insert, delete or move a read model version's checkpoint is refused"): backend =>
+        val version = RunnerId.ReadModel(ReadModel.Id("Mentions", 1))
+        for
+          inserted <- backend.swap(version, from = None, Some(Backend.Registration(Position.start, None))).exit
+          deleted <- backend.swap(version, Some(Position.start), next = None).exit
+          moved <- backend.swap(version, Some(Position.start), Some(Backend.Registration(Position(1), None))).exit
+        yield assertTrue(
+          List(inserted, deleted, moved).forall(_ == Exit.fail(Defect.Unswappable(ReadModel.Id("Mentions", 1))))
+        )
+    )
+
+  /** The swaps every runner that isn't a read model version takes alike, on the runner `notify`, beside the runner
+    * `translate` of the same kind.
+    */
+  def swapping(
+      on: String => (Backend[Task] => Task[TestResult]) => Spec[Any, Throwable],
+      kind: String,
+      notify: RunnerId,
+      translate: RunnerId
+  ): Spec[Any, Throwable] =
+    suite(s"A swap on $kind")(
       on("a swap from no checkpoint inserts a registration only if there is none"): backend =>
-        val notify = RunnerId.Automation("Notify")
         for
           inserted <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
           again <- backend.swap(notify, from = None, Some(Backend.Registration(Position(5), failure = None)))
@@ -264,18 +292,12 @@ object Conformance:
           inserted,
           !again,
           registry == Map(notify -> Backend.Registration(Position(2), failure = None))
-        )
-      ,
+        ),
       on("a swap from a stale checkpoint writes nothing, and one from the stored checkpoint moves it"): backend =>
-        val notify = RunnerId.Automation("Notify")
         for
           _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
           stale <- backend.swap(notify, Some(Position(1)), Some(Backend.Registration(Position(3), failure = None)))
-          unknown <- backend.swap(
-            RunnerId.Automation("Other"),
-            Some(Position(2)),
-            Some(Backend.Registration(Position(3), failure = None))
-          )
+          unknown <- backend.swap(translate, Some(Position(2)), Some(Backend.Registration(Position(3), failure = None)))
           kept <- backend.registry
           moved <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(3), failure = None)))
           registry <- backend.registry
@@ -285,10 +307,8 @@ object Conformance:
           kept == Map(notify -> Backend.Registration(Position(2), failure = None)),
           moved,
           registry == Map(notify -> Backend.Registration(Position(3), failure = None))
-        )
-      ,
+        ),
       on("a swap to no registration deletes it, only from the stored checkpoint"): backend =>
-        val (notify, translate) = (RunnerId.Automation("Notify"), RunnerId.Automation("Translate"))
         for
           _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
           _ <- backend.swap(translate, from = None, Some(Backend.Registration(Position.start, failure = None)))
@@ -303,10 +323,8 @@ object Conformance:
           registry == Map(translate -> Backend.Registration(Position.start, failure = None)),
           reinserted,
           again.get(notify) == Some(Backend.Registration(Position(4), failure = None))
-        )
-      ,
+        ),
       on("a swap from no checkpoint to no registration holds only while there is none, and writes nothing"): backend =>
-        val notify = RunnerId.Automation("Notify")
         for
           absent <- backend.swap(notify, from = None, next = None)
           _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
@@ -316,11 +334,9 @@ object Conformance:
           absent,
           !present,
           registry == Map(notify -> Backend.Registration(Position(2), failure = None))
-        )
-      ,
+        ),
       on("a swap records a failure and clears it without moving the checkpoint, comparing the checkpoint alone"):
         backend =>
-          val notify = RunnerId.Automation("Notify")
           val failure = Backend.Failure(Position(3), "java.lang.IllegalStateException")
           for
             _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
@@ -340,16 +356,6 @@ object Conformance:
             advanced,
             moved == Map(notify -> Backend.Registration(Position(5), failure = None))
           )
-      ,
-      on("a swap that would insert, delete or move a read model version's checkpoint is refused"): backend =>
-        val version = RunnerId.ReadModel(ReadModel.Id("Mentions", 1))
-        for
-          inserted <- backend.swap(version, from = None, Some(Backend.Registration(Position.start, None))).exit
-          deleted <- backend.swap(version, Some(Position.start), next = None).exit
-          moved <- backend.swap(version, Some(Position.start), Some(Backend.Registration(Position(1), None))).exit
-        yield assertTrue(
-          List(inserted, deleted, moved).forall(_ == Exit.fail(Defect.Unswappable(ReadModel.Id("Mentions", 1))))
-        )
     )
 
   def scenarios(database: Database): Spec[Any, Throwable] =

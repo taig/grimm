@@ -47,7 +47,7 @@ object MemoryDatabase:
   def empty[F[_]](using Async[F]): F[MemoryDatabase[F]] =
     (
       Ref.of[F, State](
-        State(Vector.empty, Set.empty, Map.empty, erasure = None, registry = Map.empty, runnerLock = None)
+        State(Vector.empty, Set.empty, Map.empty, registry = Map.empty, runnerLock = None)
       ),
       Mutex[F],
       MemoryKeyStore.empty[F]
@@ -71,15 +71,14 @@ object MemoryDatabase:
         rows = rows.foldLeft(this.rows)((table, folded) => table.updated(folded.row.key, folded))
       )
 
-  /** Everything the database holds: the events in position order, their ids, the read model versions, the erasure
-    * runner's registration, the registry of the runners' checkpoints, and the node holding the runner lock with the
-    * time its lease expires, by the clock of the node that took it.
+  /** Everything the database holds: the events in position order, their ids, the read model versions, the registry of
+    * the runners' checkpoints, and the node holding the runner lock with the time its lease expires, by the clock of
+    * the node that took it.
     */
   final private[memory] case class State(
       events: Vector[StoredEvent],
       ids: Set[UUID],
       versions: Map[ReadModel.Id, Version],
-      erasure: Option[Backend.Erasure],
       registry: Map[RunnerId, Backend.Registration],
       runnerLock: Option[(UUID, Instant)]
   ):

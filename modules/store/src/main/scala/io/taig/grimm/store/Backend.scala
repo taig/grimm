@@ -18,8 +18,8 @@ import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements: events as JSON, in one total order, the rows of the read models it is built
-  * with, every read model version stored with its checkpoint and its runner's failure, the erasure runner's
-  * registration, the registry of the runners' checkpoints (ADR 0031), and the runner lock.
+  * with, every read model version stored with its checkpoint and its runner's failure, the registry of the other
+  * runners' checkpoints (ADR 0031), and the runner lock.
   *
   * Every append takes one store-wide lock, so positions are commit order: once [[head]] returns `p`, no event at or
   * below `p` ever appears.
@@ -137,30 +137,6 @@ trait Backend[F[_]]:
     */
   def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): F[Unit]
 
-  /** The erasure runner's registration, once it is [[registerErasure]]ed. */
-  def erasure: F[Option[Backend.Erasure]]
-
-  /** Registers the erasure runner for the erasure event types `types` with its checkpoint at the start, unless it is
-    * registered for exactly these already: then it keeps its checkpoint. Registered for other types, it starts over
-    * from the start, and its failure is cleared.
-    */
-  def registerErasure(types: Set[String]): F[Unit]
-
-  /** Moves the erasure runner's checkpoint from `from` to `to`, and clears its failure, if its checkpoint is `from`:
-    * true if it moved. Otherwise another node moved it, and this writes nothing. It is registered.
-    */
-  def advanceErasure(from: Position, to: Position): F[Boolean]
-
-  /** Clears the failure recorded by [[failErasure]], if any, leaving the erasure runner's checkpoint where it is: it
-    * took a step again. It is registered.
-    */
-  def recoverErasure: F[Unit]
-
-  /** Records why the erasure runner failed, so that every node sees it in [[erasure]] until its checkpoint next
-    * advances. It is registered.
-    */
-  def failErasure(failure: Backend.Failure): F[Unit]
-
   /** Every registration in the registry, by the runner it registers: its checkpoint and why its runner failed, if it
     * hasn't advanced since.
     */
@@ -257,11 +233,6 @@ object Backend:
       current: Boolean,
       failure: Option[Failure]
   )
-
-  /** The erasure runner as the registry stores it: the erasure event `types` it is registered for, the `checkpoint` up
-    * to which it erased every subject that an erasure event names, and why it failed, if it hasn't advanced since.
-    */
-  final case class Erasure(types: Set[String], checkpoint: Position, failure: Option[Failure])
 
   /** A runner as the registry stores it: the `checkpoint` up to which it processed the event store, and why it failed,
     * if it hasn't advanced since.

@@ -10,10 +10,11 @@ import io.taig.otter.codec.JsonSchemaRenderer
 
 import java.nio.charset.StandardCharsets
 
-/** A hash of the part of the event model a read model's rows depend on: its name, the tag types it is kept by, the
-  * event types it handles, its state schema, its initial state, and its lookups with the columns they derive, and the
-  * paths within a value that a column reads parts of. A version whose fingerprint changed holds rows the declaration no
-  * longer describes, so a store refuses to start on it.
+/** A hash of the part of the event model a checkpoint depends on: for the erasure runner, the erasure event types it
+  * erases ([[Fingerprint.erasure]]), and for a read model, the part its rows depend on: its name, the tag types it is
+  * kept by, the event types it handles, its state schema, its initial state, and its lookups with the columns they
+  * derive, and the paths within a value that a column reads parts of. A version whose fingerprint changed holds rows
+  * the declaration no longer describes, so a store refuses to start on it.
   *
   * The handlers are code and can't be hashed, so changing what one computes still needs a version bump by hand. The
   * versions of the event types it handles are left out on purpose: upcasting keeps the current version's shape what a
@@ -45,6 +46,12 @@ object Fingerprint:
         Json.fromFields(List("path" := part.path, "schema" := render(part.column.schema)) ++ inner)
     )
     hash(description.printWith(Printer.noSpacesSortKeys))
+
+  /** The fingerprint of the erasure event types named `types`, whatever their order, which identifies the erasure
+    * runner that erases them (ADR 0031).
+    */
+  private[grimm] def erasure(types: Set[String]): Fingerprint =
+    hash(Json.fromValues(types.toList.sorted.map(Json.fromString)).noSpaces)
 
   /** A lookup's part as the fingerprint describes it: its kind and its path. */
   private def part(part: io.taig.grimm.Lookup.Part[?]): Json =

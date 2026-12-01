@@ -53,26 +53,18 @@ private[postgres] object Migrations:
                    |)""".stripMargin
     ),
     List(
-      // The erasure runner: the erasure event types it is registered for, as a sorted JSON array of their names, its
-      // checkpoint, and why it failed last, if it hasn't advanced since
-      schema => s"""CREATE TABLE $schema.erasure (
-                   |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-                   |  types jsonb NOT NULL,
-                   |  position bigint NOT NULL,
-                   |  failed_position bigint,
-                   |  failure text
-                   |)""".stripMargin
-    ),
-    List(
-      // The registry: every runner registered, by its kind and its identity within it, with its checkpoint and why it
-      // failed last, if it hasn't advanced since (ADR 0031)
+      // The registry: every runner registered, by its kind and its name and version within it, with its checkpoint and
+      // why it failed last, if it hasn't advanced since (ADR 0031). A read model version is named by its read model's
+      // name and its version, so it joins `read_model`. The erasure runner is named by the fingerprint of its erasure
+      // event types and an automation by its name, both with version 0
       schema => s"""CREATE TABLE $schema.checkpoint (
                    |  kind text NOT NULL,
-                   |  identity text NOT NULL,
+                   |  name text NOT NULL,
+                   |  version integer NOT NULL,
                    |  position bigint NOT NULL,
                    |  failed_position bigint,
                    |  failure text,
-                   |  PRIMARY KEY (kind, identity)
+                   |  PRIMARY KEY (kind, name, version)
                    |)""".stripMargin
     )
   )

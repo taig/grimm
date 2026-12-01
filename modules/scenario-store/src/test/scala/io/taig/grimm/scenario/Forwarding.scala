@@ -38,11 +38,6 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def recover(id: ReadModel.Id) = backend.recover(id)
   override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]) =
     backend.rebuild(readModel, keys)
-  override def erasure = backend.erasure
-  override def registerErasure(types: Set[String]) = backend.registerErasure(types)
-  override def advanceErasure(from: Position, to: Position) = backend.advanceErasure(from, to)
-  override def recoverErasure = backend.recoverErasure
-  override def failErasure(failure: Backend.Failure) = backend.failErasure(failure)
   override def registry = backend.registry
   override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
     backend.swap(id, from, next)

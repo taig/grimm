@@ -81,8 +81,8 @@ private[grimm] object Runners:
     )
 
   /** The erasure runner, which erases one erasure event per step. */
-  private def erasing[F[_]](backend: Backend[F], erasure: ErasureRunner[F]): Looped[F] =
-    Looped(RunnerId.Erasure, erasure.step, erasure.failedAt, backend.failErasure, backend.recoverErasure)
+  private def erasing[F[_]](backend: Backend[F], erasure: ErasureRunner[F])(using F: MonadThrow[F]): Looped[F] =
+    Looped(erasure.id, erasure.step, erasure.failedAt, fail(backend, erasure.id, _), recover(backend, erasure.id))
 
   /** Records `failure` for the runner `id` in the registry, keeping its checkpoint: lost if the checkpoint moved
     * meanwhile, as a stale failure never sticks to a checkpoint that moved on.
