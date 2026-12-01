@@ -46,7 +46,7 @@ private[postgres] object Migrations:
                    |)""".stripMargin
     ),
     List(
-      // A tombstone is a subject without a key. It keeps no time: the erasure event records when (ADR 0029)
+      // A tombstone is a subject without a key. It keeps no time: the erasure event records when (ADR 0030)
       schema => s"""CREATE TABLE $schema.key (
                    |  subject text PRIMARY KEY,
                    |  key bytea

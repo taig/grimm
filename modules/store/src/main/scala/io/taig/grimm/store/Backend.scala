@@ -192,7 +192,7 @@ trait Backend[F[_]]:
 
   /** Takes the runner lock for `node` at `at`, or renews it if `node` holds it already, until `lease` after `at`. True
     * if `node` holds it now: if nobody held it, its lease expired before `at`, or `node` held it already. `at` is the
-    * time by the clock of the node that takes it, as nothing behind this port reads a clock (ADR 0029).
+    * time by the clock of the node that takes it, as nothing behind this port reads a clock (ADR 0030).
     */
   def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean]
 

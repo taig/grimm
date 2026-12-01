@@ -13,7 +13,8 @@ final case class Status(head: Position, runnerLock: Option[UUID], runners: List[
 
 object Status:
   /** The runner `runner`, of an async read model version, the erasure runner or an automation: its `checkpoint`, how
-    * long the oldest event after its checkpoint has waited, none at the head, and its state.
+    * long the oldest event after its checkpoint has waited, none at the head, and whether it runs, backs off or is
+    * switched off.
     */
   final case class Runner(
       runner: RunnerId,
@@ -30,3 +31,9 @@ object Status:
       * exception of the class `exception`, and waits for its backoff before it tries again. It never skips the event.
       */
     case BackingOff(position: Position, exception: String)
+
+    /** The runner is an automation that the settings of the node asked switch off, so no node with those settings runs
+      * it (ADR 0029). Its checkpoint stays where it is, and it handles every event after it once it is switched on
+      * again.
+      */
+    case Disabled

@@ -19,7 +19,7 @@ import skunk.implicits.*
 import java.util.Base64
 
 /** The key store that keeps each subject's key in `key` of the store's schema, a tombstone being a subject without a
-  * key. It reads no clock (ADR 0029): a tombstone keeps no time. It runs on a small pool of its own, and only plain
+  * key. It reads no clock (ADR 0030): a tombstone keeps no time. It runs on a small pool of its own, and only plain
   * statements, none of which ever waits on the store-wide advisory lock: an append that holds the lock, on a connection
   * of the store's pool, can always fetch its keys, even with every other connection queued behind it (ADR 0005).
   *

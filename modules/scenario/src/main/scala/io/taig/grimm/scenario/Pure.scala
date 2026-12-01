@@ -47,24 +47,26 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def reaction[A, S, I, E <: String, Sup <: AnyNamedTuple, Meta](
-      automation: Automation[?, ?, A, S, I, E, Sup, Meta],
+      automation: Automation[?, ?, A, S, ?, I, E, Sup, Meta],
       scenario: Scenario.Reaction
   ): Result =
-    val command = automation.command
-    val schema = command.metadata
+    val schema = automation.metadata
     val observed = for
+      // Resolving the scenario refused an automation that calls a port, so this one issues a command
+      issue <- automation.issue.toRight(s"${automation.name} issues no command")
       events <- shredded(schema, scenario.history, scenario.when.event :: Nil)
-      supplied <- Decode.supplied(command, scenario.when.supplied)
+      supplied <- Decode.supplied(issue.command, scenario.when.supplied)
     yield
       // Resolving the scenario held the trigger to an event type the automation is triggered by, whose data is `A`
       val trigger = events.last.asInstanceOf[Event[A, Meta]]
       if !automation.trigger.matches(trigger.eventType, trigger.tags) then Outcome.Idle
       else
-        Interpreter.input(automation)(trigger, events) match
+        val state = Interpreter.state(automation)(trigger, events)
+        issue.input(trigger, state, ()) match
           case None        => Outcome.Skipped
           case Some(input) =>
-            val metadata = automation.metadata(trigger)
-            Interpreter.decide(model)(command)(input, supplied, metadata, events) match
+            val metadata = issue.metadata(trigger)
+            Interpreter.decide(model)(issue.command)(input, supplied, metadata, events) match
               case Right(accept) => Outcome.Issued(accept.events.map(Encode.event(_, Encode(schema.schema, metadata))))
               case Left(rejection) =>
                 if automation.dropping(rejection) then Encode.dropped(rejection) else Encode.rejection(rejection)

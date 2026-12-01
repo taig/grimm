@@ -62,23 +62,22 @@ object Interpreter:
               .leftMap(refused[X, E])
               .as(Decision(accept, NonEmptyList.fromList(condition.distinct).map(Query.Items(_))))
 
-  /** The input of the command `automation` issues for the triggering `event`, or `None` if it skips the event: it reads
-    * the automation's decision model through `read`, as far as it reaches, unguarded, and builds the input from the
-    * event and the state. The command it issues guards again.
+  /** The state `automation` reacts to the triggering `event` with: it reads the automation's decision model through
+    * `read`, as far as it reaches, unguarded. The port it calls and the command it issues build their request and input
+    * from the event and this state, and the command guards again.
     */
-  def react[F[_], A, S, I, M](automation: Automation[?, ?, A, S, I, ?, ?, M])(event: Event[A, M])(
+  def react[F[_], A, S, M](automation: Automation[?, ?, A, S, ?, ?, ?, ?, M])(event: Event[A, M])(
       read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]]
-  )(using F: Monad[F]): F[Option[I]] =
-    settle(start(automation.model, event.data), read).map: settled =>
-      automation.input(event, settled.fold.state, ())
+  )(using F: Monad[F]): F[S] =
+    settle(start(automation.model, event.data), read).map(_.fold.state)
 
-  /** The input of the command `automation` issues for the triggering `event`, reading from `events`, a plain list in
-    * position order up to the head, the trigger among them.
+  /** The state `automation` reacts to the triggering `event` with, reading from `events`, a plain list in position
+    * order up to the head, the trigger among them.
     */
-  def input[A, S, I, M](automation: Automation[?, ?, A, S, I, ?, ?, M])(
+  def state[A, S, M](automation: Automation[?, ?, A, S, ?, ?, ?, ?, M])(
       event: Event[A, M],
       events: Iterable[Event[Any, M]]
-  ): Option[I] = react[Id, A, S, I, M](automation)(event)(from(events))
+  ): S = react[Id, A, S, M](automation)(event)(from(events))
 
   /** The state of the command's decision model after `events`, a plain list in position order. */
   def state[I, S, M](command: Command[?, I, ?, S, ?, ?, ?, M])(input: I, events: Iterable[Event[Any, M]]): S =

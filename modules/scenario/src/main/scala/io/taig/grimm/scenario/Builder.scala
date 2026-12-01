@@ -35,9 +35,11 @@ def scenario[N <: String, S, K, D <: Delivery, M](
     title: String
 ): ReadScenario.Setup[N, S, K, D, M] = ReadScenario.Setup(readModel, title, history = Nil)
 
-/** Starts a scenario of `automation`, titled uniquely among the scenarios of that automation. */
+/** Starts a scenario of `automation`, titled uniquely among the scenarios of that automation. It calls no port: a
+  * scenario can't answer one yet.
+  */
 def scenario[N <: String, T <: String, A, S, I, E <: String, Sup <: AnyNamedTuple, M](
-    automation: Automation[N, T, A, S, I, E, Sup, M],
+    automation: Automation[N, T, A, S, EmptyTuple, I, E, Sup, M],
     title: String
 ): ReactionScenario.Setup[N, T, A, S, I, E, Sup, M] = ReactionScenario.Setup(automation, title, history = Nil)
 
@@ -235,7 +237,7 @@ object ReadScenario:
   */
 object ReactionScenario:
   final class Setup[N <: String, T <: String, A, S, I, E <: String, Sup <: AnyNamedTuple, M] private[scenario] (
-      automation: Automation[N, T, A, S, I, E, Sup, M],
+      automation: Automation[N, T, A, S, EmptyTuple, I, E, Sup, M],
       title: String,
       history: List[Past]
   ):
@@ -254,8 +256,9 @@ object ReactionScenario:
       */
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     def when(trigger: Emitted[T], metadata: M, supplied: Sup): Expectation[N, T, A, S, I, E, Sup, M] =
-      val command = automation.command
-      val meta = Encode(command.metadata.schema, metadata)
+      val meta = Encode(automation.metadata.schema, metadata)
+      // An automation that calls no port issues a command
+      val supplies = automation.command.fold(Nil)(_.supplies)
       // A named tuple is a tuple at run time, its values in the order `supplies` declared them
       val values = supplied.asInstanceOf[Product].productIterator.toList
       val events = history :+ Past(trigger.eventType.name, trigger.eventType.version, Encode.data(trigger))
@@ -266,7 +269,7 @@ object ReactionScenario:
         stamped.init,
         Trigger(
           event = stamped.last,
-          supplied = SortedMap.from(command.supplies.zip(values).map { case ((name, supply), value) =>
+          supplied = SortedMap.from(supplies.zip(values).map { case ((name, supply), value) =>
             name -> encode(supply, value)
           })
         )
@@ -281,7 +284,7 @@ object ReactionScenario:
     private def encode[X](supply: Supply[X], value: Any): io.circe.Json = Encode(supply.schema, value.asInstanceOf[X])
 
   final class Expectation[N <: String, T <: String, A, S, I, E <: String, Sup <: AnyNamedTuple, M] private[scenario] (
-      automation: Automation[N, T, A, S, I, E, Sup, M],
+      automation: Automation[N, T, A, S, EmptyTuple, I, E, Sup, M],
       title: String,
       history: List[Given],
       when: Trigger
@@ -290,7 +293,7 @@ object ReactionScenario:
       * the metadata the automation issues it with.
       */
     def thenIssued(events: List[Emitted[E]], metadata: M): Scenario.Reaction =
-      val meta = Encode(automation.command.metadata.schema, metadata)
+      val meta = Encode(automation.metadata.schema, metadata)
       outcome(Outcome.Issued(events.map(Encode.event(_, meta))))
 
     /** The automation issues its command, which is rejected with `rejection`, which the automation drops. */

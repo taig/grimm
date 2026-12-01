@@ -24,19 +24,22 @@ private object Resolve:
     case scenario: Scenario.Read     => read(model, scenario).void
     case scenario: Scenario.Reaction => reaction(model, scenario).void
 
-  /** The automation of `model` that `scenario` is tied to, once every name the scenario holds resolves: the event that
-    * triggers it is of a type it is triggered by, and what it is expected to drop it drops, and what it is expected to
-    * stop at it doesn't.
+  /** The automation of `model` that `scenario` is tied to, once every name the scenario holds resolves: it calls no
+    * port, which a scenario can't answer yet, so it issues a command, the event that triggers it is of a type it is
+    * triggered by, and what it is expected to drop it drops, and what it is expected to stop at it doesn't.
     */
   def reaction[M](
       model: EventModel[?, ?, ?, ?, ?, ?, M],
       scenario: Scenario.Reaction
-  ): Either[String, Automation[?, ?, ?, ?, ?, ?, ?, M]] =
+  ): Either[String, Automation[?, ?, ?, ?, ?, ?, ?, ?, M]] =
     for
       automation <- model
         .automation(scenario.automation)
         .toRight(s"The event model ${model.name} has no automation ${scenario.automation}")
-      command = automation.command
+      _ <- automation.port
+        .toLeft(())
+        .leftMap(port => s"${automation.name} calls the port ${port.name}, which a reaction scenario can't answer yet")
+      command <- automation.command.toRight(s"${automation.name} issues no command")
       trigger = scenario.when.event
       _ <- (scenario.history :+ trigger).traverse_(event =>
         Decode.eventType(model.events, event.eventType, event.version)

@@ -1,0 +1,131 @@
+package io.taig.grimm.sample
+
+import cats.effect.Resource
+import io.taig.grimm.store.Step
+import io.taig.grimm.store.Store
+import io.taig.grimm.store.memory.*
+import io.taig.grimm.store.postgres.*
+import zio.Ref
+import zio.Task
+import zio.ZIO
+import zio.interop.catz.*
+import zio.test.*
+
+/** The sample's automations end to end: a registration mails one confirmation, and an abstract is translated once, with
+  * the mail server and the translator as fakes that record what they were asked.
+  */
+object AutomationTest extends ZIOSpecDefault:
+  import AbstractScenarios.*
+  import AgendaScenarios.adaSignedUp
+  import RegistrationScenarios.*
+
+  /** What fails a test if it is called: a port the test doesn't expect to be called. */
+  def unexpected[Q, R](port: String): Q => Task[R] = _ => ZIO.fail(IllegalStateException(s"$port was called"))
+
+  /** A fake of `port`'s handler that answers with `answer` and records every request it gets. */
+  def recording[Q, R](answer: Q => Task[R]): Task[(Ref[List[Q]], Q => Task[R])] =
+    Ref.make(List.empty[Q]).map(requests => requests -> (request => requests.update(_ :+ request) *> answer(request)))
+
+  def translate(request: TranslationRequest): Task[Translation] =
+    ZIO.succeed(Translation(s"Übersetzt: ${request.text}"))
+
+  def automations(acquire: Resource[Task, Store[Task, conferenceModel.type]]): Spec[Any, Throwable] =
+    suite("automations")(
+      test("one registration mails exactly one confirmation, to the address the user signed up with"):
+        acquire.use: store =>
+          for
+            (mails, mail) <- recording[Mail, Unit](_ => ZIO.unit)
+            _ <- store.seed(byAda)(
+              userSignedUp(adaSignedUp),
+              conferencePublished(ConferencePublished(devconf)),
+              sessionScheduled(SessionScheduled(keynote, devconf, morning, capacity = 10))
+            )
+            _ <- store.execute(registerForSession)(register, byAda)
+            _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
+            _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
+            sent <- mails.get
+          yield assertTrue(sent.map(_.to) == List("ada@example.com"))
+      ,
+      test("a user erased before the mail goes out is sent nothing, as their address reads shredded"):
+        acquire.use: store =>
+          for
+            (mails, mail) <- recording[Mail, Unit](_ => ZIO.unit)
+            _ <- store.seed(byAda)(
+              userSignedUp(adaSignedUp),
+              conferencePublished(ConferencePublished(devconf)),
+              sessionScheduled(SessionScheduled(keynote, devconf, morning, capacity = 10))
+            )
+            _ <- store.execute(registerForSession)(register, byAda)
+            _ <- store.execute(eraseUser)(UserErased(ada), byAda)
+            _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
+            sent <- mails.get
+          yield assertTrue(sent.isEmpty)
+      ,
+      test("a submitted abstract is translated once, and the translation recorded for its hash"):
+        acquire.use: store =>
+          for
+            (requests, translator) <- recording(translate)
+            _ <- store
+              .seed(byAda)(conferenceCreated(ConferenceScenarios.created), chairAppointed(ChairAppointed(devconf, ada)))
+            _ <- store.execute(submitAbstract)(SubmitAbstract(devconf, keynote, draft), byAda)
+            step <- store.step(translateAbstract, (Translator = translator))
+            asked <- requests.get
+          yield assertTrue(
+            asked == List(TranslationRequest(draft, "de")),
+            step match
+              case Step.Issued(List(event)) => event.data == translated(draft)
+              case _                        => false
+          )
+      ,
+      test("an abstract that changed before the paid call is skipped, so only the current one is translated"):
+        acquire.use: store =>
+          for
+            (requests, translator) <- recording(translate)
+            _ <- store
+              .seed(byAda)(conferenceCreated(ConferenceScenarios.created), chairAppointed(ChairAppointed(devconf, ada)))
+            _ <- store.execute(submitAbstract)(SubmitAbstract(devconf, keynote, draft), byAda)
+            _ <- store.execute(submitAbstract)(SubmitAbstract(devconf, keynote, revised), byAda)
+            stale <- store.step(translateAbstract, (Translator = translator))
+            current <- store.step(translateAbstract, (Translator = translator))
+            asked <- requests.get
+          yield assertTrue(
+            stale == Step.Skipped,
+            current match
+              case Step.Issued(List(event)) => event.data == translated(revised)
+              case _                        => false
+            ,
+            asked == List(TranslationRequest(revised, "de"))
+          )
+      ,
+      test("an abstract that changes during the call drops the translation, and the new one is translated in turn"):
+        acquire.use: store =>
+          // The chair submits the final abstract while the translator works on the draft
+          val racing = (request: TranslationRequest) =>
+            ZIO
+              .when(request.text == draft)(
+                store.execute(submitAbstract)(SubmitAbstract(devconf, keynote, revised), byAda)
+              )
+              .zipRight(translate(request))
+          for
+            (requests, translator) <- recording(racing)
+            _ <- store
+              .seed(byAda)(conferenceCreated(ConferenceScenarios.created), chairAppointed(ChairAppointed(devconf, ada)))
+            _ <- store.execute(submitAbstract)(SubmitAbstract(devconf, keynote, draft), byAda)
+            dropped <- store.step(translateAbstract, (Translator = translator))
+            current <- store.step(translateAbstract, (Translator = translator))
+            asked <- requests.get
+          yield assertTrue(
+            dropped == Step.Dropped(AbstractChanged),
+            current match
+              case Step.Issued(List(event)) => event.data == translated(revised)
+              case _                        => false
+            ,
+            asked == List(TranslationRequest(draft, "de"), TranslationRequest(revised, "de"))
+          )
+    )
+
+  override def spec: Spec[TestEnvironment, Any] = suite("AutomationTest")(
+    suite("memory")(automations(Store.memory[Task](conferenceModel))),
+    suite("postgres")(automations(Resource.eval(TestPostgres.fresh).flatMap(Store.postgres[Task](conferenceModel, _))))
+      @@ TestAspect.tag("postgres") @@ TestAspect.withLiveClock
+  )

@@ -791,6 +791,63 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(dropping.isEmpty, other.nonEmpty)
     ,
+    test("an automation calls a port, issues a command, or both, and is no automation before it does either"):
+      val called = typeCheckErrors("""
+        import io.taig.grimm.Noticing.*
+        EventModel("Noticing")(events, EmptyTuple, EmptyTuple, EmptyTuple, ringLoans)
+      """)
+      val both = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        val noticeRung = automation("NoticeRung")
+          .triggeredBy(borrowed)
+          .calls(Bell)((event, _) => Some(event.data.book))
+          .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+          .metadata(_ => automaton)
+        EventModel("Noticing")(Noticing.events, EmptyTuple, noticing, EmptyTuple, noticeRung)
+      """)
+      val neither = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        EventModel("Noticing")(Noticing.events, EmptyTuple, EmptyTuple, EmptyTuple, automation("Idle").triggeredBy(borrowed))
+      """)
+      assertTrue(called.isEmpty, both.isEmpty, neither.nonEmpty)
+    ,
+    test("an automation calls at most one port, with a request of its type, and reads its response's type"):
+      val answered = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        val Catalog = port("Catalog", request = bookId, response = io.taig.otter.component.JsonComponent.boolean)
+        automation("NoticeCatalogued")
+          .triggeredBy(borrowed)
+          .calls(Catalog)((event, _) => Some(event.data.book))
+          .issues(noticing)((event, _, catalogued) => Option.when(catalogued)(Notice(event.data.member, event.data.book)))
+          .metadata(_ => automaton)
+      """)
+      val misread = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        val Catalog = port("Catalog", request = bookId, response = io.taig.otter.component.JsonComponent.boolean)
+        automation("NoticeCatalogued")
+          .triggeredBy(borrowed)
+          .calls(Catalog)((event, _) => Some(event.data.book))
+          .issues(noticing)((event, _, catalogued) => Option.when(catalogued.isEmpty)(Notice(event.data.member, event.data.book)))
+      """)
+      val mistyped = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        automation("RingLoans").triggeredBy(borrowed).calls(Bell)((event, _) => Some(event.data.member))
+      """)
+      val twice = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        automation("RingLoans")
+          .triggeredBy(borrowed)
+          .calls(Bell)((event, _) => Some(event.data.book))
+          .calls(Bell)((event, _) => Some(event.data.book))
+      """)
+      assertTrue(answered.isEmpty, misread.nonEmpty, mistyped.nonEmpty, twice.nonEmpty)
+    ,
     test("the automations of an event model are only triggered by event types of its event set"):
       val inside = typeCheckErrors("""
         import io.taig.grimm.Noticing.*

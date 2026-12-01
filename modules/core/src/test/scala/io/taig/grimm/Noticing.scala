@@ -67,6 +67,12 @@ object Noticing:
         .map(Notice(_, event.data.book))
     .metadata(_.metadata)
 
+  /** A bell at the front desk, rung with the book lent: it answers nothing but that it rang. */
+  val Bell = port("Bell", request = bookId)
+
+  /** Rings the bell for every book lent. */
+  val ringLoans = automation("RingLoans").triggeredBy(borrowed).calls(Bell)((event, _) => Some(event.data.book))
+
   val model = EventModel("Noticing")(
     events,
     constraints = EmptyTuple,

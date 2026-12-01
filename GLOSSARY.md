@@ -169,8 +169,12 @@ A hash of the part of the event model a read model's rows depend on: its name, t
 _Avoid_: Checksum, signature, schema hash
 
 **Automation**:
-A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model at the head without guarding it, and issues the command, skips the event, or drops what the command ended in, a listed rejection or a conflict. Anything it doesn't drop stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones.
+A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model at the head without guarding it, and issues the command, skips the event, or drops what the command ended in, a listed rejection or a conflict. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.
 _Avoid_: Process step, processor, policy, saga, process manager
+
+**Concurrency Window**:
+How many of the events that trigger an automation it handles at once. Its checkpoint moves past an event only once that event and every one before it are handled, so a slow event holds it, and whatever came after it is handled again after a crash. A window of one handles them strictly in order.
+_Avoid_: Parallelism, batch, prefetch
 
 **Port**:
 A declared external system that an automation calls, given by the shape of its requests and its responses. The application supplies what answers it.
@@ -195,7 +199,7 @@ A typed report of something that happened while the store started, served or ran
 _Avoid_: Log event, notification, hook, alert
 
 **Status**:
-What a store's runners are doing, as every node reads it from the store: the head, the node that holds the runner lock, and each runner's checkpoint, how long the oldest event after it has waited, and whether it runs or backs off.
+What a store's runners are doing, as every node reads it from the store: the head, the node that holds the runner lock, and each runner's checkpoint, how long the oldest event after it has waited, and whether it runs, backs off or is switched off.
 _Avoid_: Health, metrics, lag report
 
 ### The whole
