@@ -51,7 +51,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
   private val reveal: Backend.Reveal[F] = Encryption.reveal(keys)
 
   /** The erasure runner over this store's keys and the read models it keeps. */
-  private val erasure: ErasureRunner[F] = ErasureRunner(backend, keys, ErasureRunner.erasing(model), readModels)
+  private val erasure: ErasureRunner[F] = ErasureRunner(backend, keys, model.erasing, readModels)
 
   /** `events` with their personal values encrypted, as every append stores them. */
   private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] = Encryption.seal(keys, random)(events)
@@ -186,11 +186,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
       readModel: ReadModel[N, S, K, D, M, L],
       position: Position
   )(using Store.Reads[X, ReadModel[N, S, K, D, M, L]], Store.Awaits[D]): F[Either[Timeout, Unit]] =
-    def passed: F[Unit] =
-      backend
-        .checkpoint(readModel.id)
-        .flatMap(checkpoint => if checkpoint.exists(_ >= position) then F.unit else F.sleep(settings.poll) *> passed)
-    F.race(F.sleep(settings.timeout), passed).map(_.leftMap(_ => Timeout(settings.timeout)))
+    passing(backend.checkpoint(readModel.id), position)
 
   /** Waits until the erasure runner passed `position`, such as an [[Accepted]] erasure command's, so that every subject
     * an erasure event up to there names is erased: its key is destroyed, and every read model row that held its values
@@ -198,9 +194,15 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
     * checkpoint every [[Store.Settings.poll]], so it ends on any position, and on any node, whichever runs the runners.
     */
   def awaitErasure(position: Position): F[Either[Timeout, Unit]] =
+    passing(backend.erasure.map(_.map(_.checkpoint)), position)
+
+  /** Waits until `checkpoint` is at or past `position`, looking every [[Store.Settings.poll]], or gives up as a
+    * [[Timeout]] after [[Store.Settings.timeout]].
+    */
+  private def passing(checkpoint: F[Option[Position]], position: Position): F[Either[Timeout, Unit]] =
     def passed: F[Unit] =
-      erasure.checkpoint.flatMap(checkpoint =>
-        if checkpoint >= position then F.unit else F.sleep(settings.poll) *> passed
+      checkpoint.flatMap(checkpoint =>
+        if checkpoint.exists(_ >= position) then F.unit else F.sleep(settings.poll) *> passed
       )
     F.race(F.sleep(settings.timeout), passed).map(_.leftMap(_ => Timeout(settings.timeout)))
 
@@ -548,7 +550,7 @@ object Store:
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
       opened <- backend.open(declared, Encryption.reveal(keys))
       _ <- Resource.eval(acquire(opened, declared, settings, signal => signals(signal).voidError))
-      _ <- Resource.eval(opened.registerErasure(ErasureRunner.erasing(model).keySet))
+      _ <- Resource.eval(opened.registerErasure(model.erasing.keySet))
     yield new Store(model, opened, declared, keys, settings, random)
 
   /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */

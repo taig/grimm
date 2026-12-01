@@ -14,7 +14,7 @@ import scala.collection.immutable.SortedMap
   */
 final case class AgendaPage(name: Option[Personal[UserId, String]], sessions: SortedMap[SessionId, TimeSlot])
 
-val AgendaPages = projection("MyAgenda", by = User)(AgendaPage(name = None, sessions = SortedMap.empty))
+val AgendaPages = projection("AgendaPages", by = User)(AgendaPage(name = None, sessions = SortedMap.empty))
   .on(userSignedUp)((page, event) => page.copy(name = Some(event.data.name)))
   .on(registered)((page, event) => page.copy(sessions = page.sessions.updated(event.data.session, event.data.slot)))
 

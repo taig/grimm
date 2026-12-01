@@ -43,7 +43,7 @@ import zio.test.test
   */
 object Erased:
   import Conformance.accepted
-  import Forgetting.*
+  import Erasing.*
 
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
     def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
@@ -85,8 +85,8 @@ object Erased:
               introduced <- head(factory)
               _ <- store.await(PhoneBook, introduced)
               revealed <- store.get(PhoneBook, ada)
-              forgot <- store.execute(forget)(Forgotten(ada), author).accepted
-              erased <- store.awaitErasure(forgot.position)
+              erasure <- store.execute(eraseMember)(MemberErased(ada), author).accepted
+              erased <- store.awaitErasure(erasure.position)
               profiles <- ZIO.foreach(List(ada, grace))(store.get(Directory, _))
               phones <- ZIO.foreach(List(ada, grace))(store.get(PhoneBook, _))
               found <- store.lookup(Directory.byName)("Ada")
@@ -115,7 +115,8 @@ object Erased:
                       log.update(_ :+ s"rebuild ${readModel.id.show}") *> super.rebuild(readModel, keys)
           )
           _ <- store(logged, model).use: store =>
-            store.seed(author)(introduce(ada, "Ada", phone = Some("+44 20 7946 0001")), forgotten(Forgotten(ada))) *>
+            store
+              .seed(author)(introduce(ada, "Ada", phone = Some("+44 20 7946 0001")), memberErased(MemberErased(ada))) *>
               store.settle
           logged <- log.get
         yield assertTrue(logged.headOption == Some("destroy Member:ada"), logged.exists(_.startsWith("rebuild"))),
@@ -125,7 +126,7 @@ object Erased:
           raced = factory.map(backend => BeforeAppend(backend, racing.getAndSet(ZIO.unit).flatten))
           outcome <- store(raced, model).use: store =>
             for
-              _ <- store.seed(author)(introduce(ada, "Ada"), forgotten(Forgotten(ada)))
+              _ <- store.seed(author)(introduce(ada, "Ada"), memberErased(MemberErased(ada)))
               // The command has its key already when the erasure runner destroys it, right before the append
               _ <- racing.set(store.settle)
               accepted <- store.execute(reintroduce)(Fixture.Profile(Revealed(ada, "Ada L."), None), author)
@@ -135,7 +136,7 @@ object Erased:
       on("a command that writes a revealed value once the subject's tombstone exists fails as a defect"): factory =>
         store(factory, model).use: store =>
           for
-            _ <- store.seed(author)(introduce(ada, "Ada"), forgotten(Forgotten(ada)))
+            _ <- store.seed(author)(introduce(ada, "Ada"), memberErased(MemberErased(ada)))
             _ <- store.settle
             refused <- store.execute(reintroduce)(Fixture.Profile(Revealed(ada, "Ada L."), None), author).exit
           yield assertTrue(refused.causeOption.flatMap(_.failureOption) == Some(Defect.Erased(Tag("Member", "ada")))),
@@ -144,7 +145,7 @@ object Erased:
           destroyed <- Ref.make(0)
           counted = Backend.Factory(factory.keys.map(recording(_, _ => destroyed.update(_ + 1))), factory.open)
           before <- store(counted, unerasing).use: store =>
-            store.seed(author)(introduce(ada, "Ada"), forgotten(Forgotten(ada))) *> store.settle *>
+            store.seed(author)(introduce(ada, "Ada"), memberErased(MemberErased(ada))) *> store.settle *>
               store.get(Directory, ada)
           after <- store(counted, model).use(store => store.settle *> store.get(Directory, ada))
           once <- destroyed.get
@@ -181,15 +182,15 @@ object Erased:
               store.runners.surround:
                 for
                   _ <- store.seed(author)(introduce(ada, "Ada"))
-                  forgot <- store.execute(forget)(Forgotten(ada), author).accepted
+                  erasure <- store.execute(eraseMember)(MemberErased(ada), author).accepted
                   recorded <- (ZIO.sleep(zio.Duration.fromMillis(10)) *> other.erasure)
                     .repeatUntil(_.exists(_.failure.isDefined))
                     .timeoutFail(IllegalStateException("No failure was recorded"))(zio.Duration.fromSeconds(5))
                   _ <- failing.set(false)
-                  erased <- store.awaitErasure(forgot.position)
+                  erased <- store.awaitErasure(erasure.position)
                   cleared <- other.erasure
                   profile <- store.get(Directory, ada)
-                yield (forgot.position, recorded, erased, cleared, profile)
+                yield (erasure.position, recorded, erased, cleared, profile)
             (position, recorded, erased, cleared, profile) = outcome
           yield assertTrue(
             recorded.flatMap(_.failure) == Some(Backend.Failure(position, classOf[IllegalStateException].getName)),
@@ -206,22 +207,23 @@ object Erased:
     override def get(subjects: Set[Tag]): Task[Map[Tag, KeyStore.Entry]] = keys.get(subjects)
     override def destroy(subject: Tag): Task[Unit] = destroying(subject) *> keys.destroy(subject)
 
-/** Members who introduce themselves to the library and may ask it to forget them. */
-object Forgetting:
+/** Members who introduce themselves to the library and may ask it to eraseMember them. */
+object Erasing:
   import Fixture.{Member, Profile, given}
   import io.taig.otter.component.JsonComponent.*
 
   export Members.{ada, author, grace, introduce, introduced, linus}
 
-  final case class Forgotten(member: MemberId)
+  final case class MemberErased(member: MemberId)
 
-  val forgetting: io.taig.otter.Json.Record[Forgotten] = field("member", Fixture.memberId).toRecord.to[Forgotten]
+  val erasingMember: io.taig.otter.Json.Record[MemberErased] =
+    field("member", Fixture.memberId).toRecord.to[MemberErased]
 
-  /** Forgets the member: an erasure event of the member's values. */
-  val forgotten = event("Forgotten")(forgetting).tags(e => Member.of(e.member)).erases(Member)
+  /** Erases the member: an erasure event of the member's values. */
+  val memberErased = event("MemberErased")(erasingMember).tags(e => Member.of(e.member)).erases(Member)
 
   /** The same event type, before it was declared to erase anything. */
-  val remembered = event("Forgotten")(forgetting).tags(e => Member.of(e.member))
+  val unerasedMember = event("MemberErased")(erasingMember).tags(e => Member.of(e.member))
 
   /** What each member told the library about themself. */
   val Profiles = projection("Profiles", by = Member)(Option.empty[Profile])
@@ -240,9 +242,9 @@ object Forgetting:
 
   val PhoneBook = readModel(Phones, personal(Member, string).nullable, version = 1, Async)
 
-  val forget = command("Forget", input = forgetting)
-    .emits(forgotten)
-    .decide((input, _, _, _) => Right(Accept(List(forgotten(input)), ())))
+  val eraseMember = command("EraseMember", input = erasingMember)
+    .emits(memberErased)
+    .decide((input, _, _, _) => Right(Accept(List(memberErased(input)), ())))
 
   /** Introduces the author again, with the profile given. */
   val reintroduce = command("Reintroduce", input = Fixture.profile)
@@ -250,16 +252,16 @@ object Forgetting:
     .decide: (profile, _, _, _) =>
       Right(Accept(List(introduced(Fixture.Introduced(profile.name.subject, profile))), ()))
 
-  val model = EventModel("Forgetting")(
-    Events(introduced, forgotten),
+  val model = EventModel("Erasing")(
+    Events(introduced, memberErased),
     constraints = EmptyTuple,
-    commands = (forget, reintroduce),
+    commands = (eraseMember, reintroduce),
     readModels = (Directory, PhoneBook)
   )
 
   /** The same model, before its erasure event type was declared to erase anything. */
-  val unerasing = EventModel("Forgetting")(
-    Events(introduced, remembered),
+  val unerasing = EventModel("Erasing")(
+    Events(introduced, unerasedMember),
     constraints = EmptyTuple,
     commands = EmptyTuple,
     readModels = (Directory, PhoneBook)

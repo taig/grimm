@@ -13,14 +13,14 @@ import io.taig.grimm.personal
 import io.taig.grimm.projection
 import io.taig.otter.component.JsonComponent.*
 
-/** A library that greets its members by the name they introduced themselves with, and forgets a member who asks it to:
+/** A library that greets its members by the name they introduced themselves with, and erases a member who asks it to:
   * scenarios whose history holds an erasure event, which every runner reads the same.
   */
 object Greetings:
-  final case class Forgotten(member: MemberId)
+  final case class MemberErased(member: MemberId)
 
-  /** Forgets the member: an erasure event of the member's values. */
-  val forgotten = event("Forgotten")(field("member", memberId).toRecord.to[Forgotten])
+  /** Erases the member: an erasure event of the member's values. */
+  val memberErased = event("MemberErased")(field("member", memberId).toRecord.to[MemberErased])
     .tags(e => Member.of(e.member))
     .erases(Member)
 
@@ -32,7 +32,7 @@ object Greetings:
     .reads(member => (named = Named.of(member)))
     .decide((_, state, _, _) => Right(Accept(Nil, state.named)))
 
-  val model = EventModel("Greetings")(Events(introduced, forgotten), commands = greet)
+  val model = EventModel("Greetings")(Events(introduced, memberErased), commands = greet)
 
   val alice: MemberId = MemberId("alice")
   val bob: MemberId = MemberId("bob")
@@ -43,11 +43,11 @@ object Greetings:
 
   val commands: List[Scenario.Command] = List(
     scenario(greet, "A member is greeted by the name they introduced themselves with")
-      .givenEvents(introducing(alice, "Alice"), forgotten(Forgotten(bob)))
+      .givenEvents(introducing(alice, "Alice"), memberErased(MemberErased(bob)))
       .when(alice, librarian)
       .thenAccepted(Nil, Some(Revealed(alice, "Alice"))),
     scenario(greet, "A member's name reads shredded once an erasure event names them")
-      .givenEvents(introducing(alice, "Alice"), forgotten(Forgotten(alice)))
+      .givenEvents(introducing(alice, "Alice"), memberErased(MemberErased(alice)))
       .when(alice, librarian)
       .thenAccepted(Nil, Some(Shredded(alice)))
   )

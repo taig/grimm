@@ -73,7 +73,7 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, M]):
     * decides.
     */
   private def erased(history: List[Event[Any, ?]]): Set[Tag] =
-    val erasing = model.events.types.map(eventType => (eventType.name: String) -> eventType.erasing.toSet).toMap
+    val erasing = model.erasing
     history.flatMap(event => event.tags.filter(tag => erasing.get(event.eventType).exists(_(tag.tagType)))).toSet
 
   private def compare(expected: Outcome, actual: Outcome): Result =

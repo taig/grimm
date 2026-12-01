@@ -26,7 +26,7 @@ final class EventType[N <: String, A, T] private[grimm] (
     private[grimm] val upcasts: List[EventType.Upcast],
     private[grimm] val selectors: List[TagSelector[A, ?]],
     val description: Option[String],
-    val erasing: List[String] = Nil
+    val erasing: List[String]
 ):
   /** Declares the tags every event of this type carries, each derived from its data by a field path:
     * `.tags(e => (Session.of(e.session), Voucher.optional(e.voucher), Administrator.always))`. They are derived from
@@ -144,7 +144,7 @@ object EventType:
       val all = upcasts :+ Upcast(k, reader, upcaster.asInstanceOf[(Any, Recorded[Any]) => Any], reads)
       // `Upcasting` is an `EventType` exactly when `k` is 1, which is the case the condition picks
       val declared =
-        if k == 1 then EventType(name, version, schema, all, selectors, description)
+        if k == 1 then EventType(name, version, schema, all, selectors, description, erasing = Nil)
         else Evolving[N, A, T, K, P](name, version, schema, all, selectors, description)
       declared.asInstanceOf[Upcasting[N, A, T, K, P]]
 

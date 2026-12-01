@@ -65,7 +65,7 @@ An event whose type is declared to erase the data subjects among its tags.
 _Avoid_: Forgotten event, deletion event, tombstone
 
 **Erasure Runner**:
-The runner that erases the data subjects that erasure events name, one event at a time and in order: it destroys each subject's key, then computes every read model row that held one of their personal values again. Until it passes an erasure event, the subjects it names still read revealed.
+The runner that erases the data subjects that erasure events name, one event at a time and in order: it destroys each subject's key, then rebuilds every read model row that held one of their personal values. Until it passes an erasure event, the subjects it names still read revealed.
 _Avoid_: Shredder, eraser, erasure job
 
 **Revealed**:

@@ -4,7 +4,6 @@ import cats.data.NonEmptyList
 import cats.data.NonEmptySet
 import cats.effect.Concurrent
 import cats.syntax.all.*
-import io.taig.grimm.EventModel
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
@@ -29,21 +28,16 @@ final private[grimm] class ErasureRunner[F[_]](
     erasing: Map[String, Set[String]],
     readModels: List[Backend.ReadModel]
 )(using F: Concurrent[F]):
-  /** The erasure event types, which the runner is registered for. */
-  val types: Set[String] = erasing.keySet
 
   /** The erasure events, if the event model has an erasure event type. */
   private val erasures: Option[Query] =
-    NonEmptySet.fromSet(types.to(scala.collection.immutable.SortedSet)).map(types => query(types, Set.empty))
+    NonEmptySet.fromSet(erasing.keySet.to(scala.collection.immutable.SortedSet)).map(types => query(types, Set.empty))
 
   /** Every event type a read model handles: those whose events may have left a subject's values in a row. */
   private val handled: Option[NonEmptySet[String]] =
     NonEmptySet.fromSet(readModels.flatMap(_.handles).to(scala.collection.immutable.SortedSet))
 
-  /** Registers the runner for its erasure event types, starting over from the start if they changed. */
-  def register: F[Unit] = backend.registerErasure(types)
-
-  /** The runner's checkpoint, which [[register]] created. */
+  /** The runner's checkpoint, which acquiring the store registered. */
   def checkpoint: F[Position] =
     backend.erasure.flatMap(_.map(_.checkpoint).liftTo[F](IllegalStateException("The erasure runner isn't registered")))
 
@@ -110,12 +104,5 @@ final private[grimm] class ErasureRunner[F[_]](
     Query.Items(NonEmptyList.one(QueryItem(types, tags)))
 
 private[grimm] object ErasureRunner:
-  /** The subjects each erasure event type of `model` erases, by the event type's name. */
-  def erasing(model: EventModel[?, ?, ?, ?, ?, ?]): Map[String, Set[String]] =
-    model.events.types
-      .filter(_.erasing.nonEmpty)
-      .map(eventType => (eventType.name: String) -> eventType.erasing.toSet)
-      .toMap
-
   /** Erasing the erasure event at `position` failed with `cause`. */
   final case class Failed(position: Position, cause: Throwable) extends RuntimeException(cause)
