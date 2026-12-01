@@ -226,4 +226,43 @@ object EventModelTest extends ZIOSpecDefault:
         Lockers.model.rejections(label).map(_.name) == List("LabelTaken"),
         model.validate == List(Violation.DuplicateName("command:Clash/rejection:LockerOccupied"))
       )
+    ,
+    test("the decision models and projections are reached through the automations too, after the commands'"):
+      import Noticing.*
+      assertTrue(
+        model.automations.map(_.name) == List("NoticeLoans", "NoticeRareGifts"),
+        model.automation("NoticeLoans").map(_.name) == Some("NoticeLoans"),
+        model.automation("Burn").isEmpty,
+        model.decisionModels.map(_.name) == List("Notice", "NoticeLoans", "Giving"),
+        model.projections.map(_.name) == List("Notices", "Membership", "Loans", "Shelves"),
+        model.validate.isEmpty
+      )
+    ,
+    test("an automation issues a command of the event model"):
+      import Noticing.*
+      val model = EventModel("Noticing")(events, EmptyTuple, borrow, EmptyTuple, noticeLoans)
+      assertTrue(model.validate == List(Violation.UndeclaredCommand("automation:NoticeLoans", "Notice")))
+    ,
+    test("an automation drops only rejections its command can return, those of its guards included"):
+      import Noticing.*
+      val dropping = automation("NoticeLoans")
+        .triggeredBy(borrowed)
+        .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+        .drops(AlreadyNoticed, ShelfFull, Conflict)
+        .metadata(_ => automaton)
+      val model = EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple, dropping)
+      assertTrue(
+        model.validate == List(Violation.UnreturnedRejection("automation:NoticeLoans", "Notice", "ShelfFull")),
+        dropping.dropped == List("AlreadyNoticed", "ShelfFull", "Conflict")
+      )
+    ,
+    test("an automation's inline model is named after it, so it can't share a name with another decision model"):
+      import Noticing.*
+      val giving = automation("Giving")
+        .triggeredBy(borrowed)
+        .reads(e => (loans = Loans.of(e.member)))
+        .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+        .metadata(_ => automaton)
+      val model = EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple, (noticeRareGifts, giving))
+      assertTrue(model.validate == List(Violation.DuplicateName("decisionModel:Giving")))
   )

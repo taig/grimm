@@ -7,3 +7,6 @@ enum RunnerId:
 
   /** The erasure runner. */
   case Erasure
+
+  /** The runner of the automation named `name`. */
+  case Automation(name: String)

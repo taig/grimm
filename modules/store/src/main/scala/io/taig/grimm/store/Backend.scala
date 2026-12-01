@@ -18,7 +18,8 @@ import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements: events as JSON, in one total order, the rows of the read models it is built
   * with, the registry of every read model version stored with its checkpoint and its runner's failure, the erasure
-  * runner's registration, and the runner lock.
+  * runner's registration, the registry of every automation with its checkpoint and its runner's failure, and the runner
+  * lock.
   *
   * Every append takes one store-wide lock, so positions are commit order: once [[head]] returns `p`, no event at or
   * below `p` ever appears.
@@ -160,6 +161,34 @@ trait Backend[F[_]]:
     */
   def failErasure(failure: Backend.Failure): F[Unit]
 
+  /** Every automation registered, by name, with its checkpoint and why its runner failed, in no particular order. */
+  def automations: F[List[Backend.Registration]]
+
+  /** Registers the automation `name` with its checkpoint at the head, unless it is registered already: then it keeps
+    * its checkpoint, whatever changed in its declaration.
+    */
+  def registerAutomation(name: String): F[Unit]
+
+  /** Deletes the registration of the automation `name`, if there is one, so registering it again starts at the head.
+    */
+  def unregisterAutomation(name: String): F[Unit]
+
+  /** Moves the checkpoint of the automation `name` from `from` to `to`, and clears its failure, if its checkpoint is
+    * `from`: true if it moved. Otherwise another node moved it, or the automation isn't registered, and this writes
+    * nothing.
+    */
+  def advanceAutomation(name: String, from: Position, to: Position): F[Boolean]
+
+  /** Records why the runner of the automation `name` failed, so that every node sees it in [[automations]] until its
+    * checkpoint next advances. The automation is registered.
+    */
+  def failAutomation(name: String, failure: Backend.Failure): F[Unit]
+
+  /** Clears the failure recorded for the automation `name`, leaving its checkpoint where it is: its runner took a step
+    * again, which may have moved nothing. The automation is registered.
+    */
+  def recoverAutomation(name: String): F[Unit]
+
   /** Takes the runner lock for `node`, or renews it if `node` holds it already, for `lease` from now by the store's own
     * clock. True if `node` holds it now: if nobody held it, its lease expired, or `node` held it already.
     */
@@ -243,6 +272,11 @@ object Backend:
     * to which it erased every subject that an erasure event names, and why it failed, if it hasn't advanced since.
     */
   final case class Erasure(types: Set[String], checkpoint: Position, failure: Option[Failure])
+
+  /** An automation as the registry stores it: its `name`, the `checkpoint` up to which it handled every event that
+    * triggers it, and why its runner failed, if it hasn't advanced since.
+    */
+  final case class Registration(name: String, checkpoint: Position, failure: Option[Failure])
 
   /** Why a runner failed, as the registry records it: the `position` of the event it failed at, or its checkpoint if no
     * event is to blame, and the class of the `exception`, never its message, which may hold personal data.

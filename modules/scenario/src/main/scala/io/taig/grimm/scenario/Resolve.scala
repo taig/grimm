@@ -1,6 +1,7 @@
 package io.taig.grimm.scenario
 
 import cats.syntax.all.*
+import io.taig.grimm.Automation
 import io.taig.grimm.Command
 import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
@@ -17,14 +18,65 @@ import io.taig.grimm.ReadModel
   * way whether it was read from JSON or built in code.
   */
 private object Resolve:
-  def apply(model: EventModel[?, ?, ?, ?, ?, ?], scenario: Scenario): Either[String, Unit] = scenario match
-    case scenario: Scenario.Command => command(model, scenario).void
-    case scenario: Scenario.Decode  => decode(model, scenario).void
-    case scenario: Scenario.Read    => read(model, scenario).void
+  def apply(model: EventModel[?, ?, ?, ?, ?, ?, ?], scenario: Scenario): Either[String, Unit] = scenario match
+    case scenario: Scenario.Command  => command(model, scenario).void
+    case scenario: Scenario.Decode   => decode(model, scenario).void
+    case scenario: Scenario.Read     => read(model, scenario).void
+    case scenario: Scenario.Reaction => reaction(model, scenario).void
+
+  /** The automation of `model` that `scenario` is tied to, once every name the scenario holds resolves: the event that
+    * triggers it is of a type it is triggered by, and what it is expected to drop it drops, and what it is expected to
+    * stop at it doesn't.
+    */
+  def reaction[M](
+      model: EventModel[?, ?, ?, ?, ?, ?, M],
+      scenario: Scenario.Reaction
+  ): Either[String, Automation[?, ?, ?, ?, ?, ?, ?, M]] =
+    for
+      automation <- model
+        .automation(scenario.automation)
+        .toRight(s"The event model ${model.name} has no automation ${scenario.automation}")
+      command = automation.command
+      trigger = scenario.when.event
+      _ <- (scenario.history :+ trigger).traverse_(event =>
+        Decode.eventType(model.events, event.eventType, event.version)
+      )
+      _ <- Either.cond(
+        automation.triggers.exists(_.name == trigger.eventType),
+        (),
+        s"${automation.name} isn't triggered by ${trigger.eventType}"
+      )
+      _ <- scenario.when.supplied.keys.toList.traverse_ : name =>
+        Either.cond(command.supplies.exists(_._1 == name), (), s"${command.name} is supplied no $name")
+      _ <- scenario.expected match
+        case Outcome.Issued(events) =>
+          events.traverse_ : event =>
+            Either.cond(
+              command.emits.exists(_.name == event.eventType),
+              (),
+              s"${command.name} doesn't emit ${event.eventType}"
+            )
+        case Outcome.Dropped(rejection, _) =>
+          Either.cond(automation.dropped.contains(rejection), (), s"${automation.name} doesn't drop $rejection")
+        case Outcome.Rejected(rejection, _) =>
+          for
+            _ <- Either.cond(
+              model.rejections(command).exists(_.name == rejection),
+              (),
+              s"${command.name} has no rejection $rejection"
+            )
+            _ <- Either.cond(
+              !automation.dropped.contains(rejection),
+              (),
+              s"${automation.name} drops $rejection, so it never stops at it"
+            )
+          yield ()
+        case Outcome.Skipped | Outcome.Idle => Right(())
+    yield automation
 
   /** The read model of `model` that `scenario` is tied to, once every name the scenario holds resolves. */
   def read[M](
-      model: EventModel[?, ?, ?, ?, ?, M],
+      model: EventModel[?, ?, ?, ?, ?, ?, M],
       scenario: Scenario.Read
   ): Either[String, ReadModel[?, ?, ?, ?, M, ?]] =
     for
@@ -56,12 +108,12 @@ private object Resolve:
     yield lookup
 
   /** The event type of `model` that `scenario` is tied to, if it has the version the scenario's data is stored in. */
-  def decode(model: EventModel[?, ?, ?, ?, ?, ?], scenario: Scenario.Decode): Either[String, EventType[?, ?, ?]] =
+  def decode(model: EventModel[?, ?, ?, ?, ?, ?, ?], scenario: Scenario.Decode): Either[String, EventType[?, ?, ?]] =
     Decode.eventType(model.events, scenario.stored.eventType, scenario.stored.version)
 
   /** The command of `model` that `scenario` is tied to, once every name the scenario holds resolves. */
   def command[M](
-      model: EventModel[?, ?, ?, ?, ?, M],
+      model: EventModel[?, ?, ?, ?, ?, ?, M],
       scenario: Scenario.Command
   ): Either[String, Command[?, ?, ?, ?, ?, ?, ?, M]] =
     for

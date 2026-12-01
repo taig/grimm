@@ -58,6 +58,36 @@ object PureTest extends ZIOSpecDefault:
       val pure = Pure(io.taig.grimm.Staff.model)
       assertTrue(StaffScenarios.commands.map(pure.run).forall(_ == Result.Passed))
     ,
+    test("the reaction scenarios of the fixture's automations pass: issued, skipped, dropped, rejected and idle"):
+      val pure = Pure(io.taig.grimm.Noticing.model)
+      assertTrue(NoticingScenarios.reactions.map(pure.run).forall(_ == Result.Passed))
+    ,
+    test("a reaction compares the events issued, with the metadata the automation issued them with"):
+      val pure = Pure(io.taig.grimm.Noticing.model)
+      val issued = NoticingScenarios.reactions.head
+      val other = issued.copy(expected = issued.expected match
+        case Outcome.Issued(events) =>
+          Outcome.Issued(events.map(_.copy(metadata = Json.obj("member" -> Json.fromString("librarian")))))
+        case outcome => outcome)
+      val skipped = issued.copy(expected = Outcome.Skipped)
+      assertTrue(pure.run(issued) == Result.Passed, failed(pure.run(other)), failed(pure.run(skipped)))
+    ,
+    test("a reaction scenario names an automation of the event model, an event type triggering it and what it drops"):
+      val pure = Pure(io.taig.grimm.Noticing.model)
+      val issued = NoticingScenarios.reactions.head
+      val dropped = NoticingScenarios.reactions(2)
+      assertTrue(
+        pure.run(issued.copy(automation = "Burn")) == Result.Invalid("The event model Noticing has no automation Burn"),
+        pure.run(
+          issued.copy(when = issued.when.copy(event = issued.when.event.copy(eventType = "Joined", version = 1)))
+        ) ==
+          Result.Invalid("NoticeLoans isn't triggered by Joined"),
+        pure.run(dropped.copy(expected = Outcome.Dropped("NoMember", None))) ==
+          Result.Invalid("NoticeLoans doesn't drop NoMember"),
+        pure.run(dropped.copy(expected = Outcome.Rejected("AlreadyNoticed", None))) ==
+          Result.Invalid("NoticeLoans drops AlreadyNoticed, so it never stops at it")
+      )
+    ,
     test("a constraint's rejection resolves only for a model that registers the constraint"):
       // The library registers no constraint, so the expected rejection names none of its command's
       val unregistered =

@@ -6,18 +6,27 @@ import scala.compiletime.erasedValue
 import scala.compiletime.summonInline
 
 /** The complete declaration of one bounded context, with a permanent literal name `N`: its event set `T`, its
-  * constraints `K`, its commands `C` and its read models `R`, with the metadata `M`. Decision models and projections
-  * are reached through the commands and read models that read them.
+  * constraints `K`, its commands `C`, its read models `R` and its automations `A`, with the metadata `M`. Decision
+  * models and projections are reached through the commands, read models and automations that read them.
   *
   * Every store and runner interprets this one value. It can be walked without its types: what a rule needs that the
   * types don't carry, [[validate]] checks.
   */
-final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tuple, M] @publicInBinary private[grimm] (
+final class EventModel[
+    N <: String,
+    T <: Tuple,
+    K <: Tuple,
+    C <: Tuple,
+    R <: Tuple,
+    A <: Tuple,
+    M
+] @publicInBinary private[grimm] (
     val name: N,
     val events: Events[T, M],
     val constraints: List[Constraint[?, ?, ?, ?, ?, ?]],
     val commands: List[Command[?, ?, ?, ?, ?, ?, ?, M]],
-    val readModels: List[ReadModel[?, ?, ?, ?, M, ?]]
+    val readModels: List[ReadModel[?, ?, ?, ?, M, ?]],
+    val automations: List[Automation[?, ?, ?, ?, ?, ?, ?, M]]
 ):
   /** The command named `name`, if the model has one. */
   def command(name: String): Option[Command[?, ?, ?, ?, ?, ?, ?, M]] = commands.find(_.name == name)
@@ -25,16 +34,19 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
   /** The read model named `name`, if the model has one. */
   def readModel(name: String): Option[ReadModel[?, ?, ?, ?, M, ?]] = readModels.find(_.name == name)
 
-  /** Every decision model a command reads, and every model those nest, once, in the order the commands are declared and
-    * each model before the ones it nests.
+  /** The automation named `name`, if the model has one. */
+  def automation(name: String): Option[Automation[?, ?, ?, ?, ?, ?, ?, M]] = automations.find(_.name == name)
+
+  /** Every decision model a command or an automation reads, and every model those nest, once: the commands' in the
+    * order they are declared, then the automations', each model before the ones it nests.
     */
-  def decisionModels: List[DecisionModel[?, ?, ?, M]] = once(commands.flatMap(_.model.toList.flatMap(_.model.reached)))
+  def decisionModels: List[DecisionModel[?, ?, ?, M]] = once(bound.flatMap(_.model.reached))
 
   /** Every projection a decision model or a read model reads, once: the decision models' in the order they are reached,
     * then the read models'.
     */
   def projections: List[Projection[?, ?, ?, M]] = once(
-    commands.flatMap(_.model.toList.flatMap(_.model.projections)) ++ readModels.map(_.projection)
+    bound.flatMap(_.model.projections) ++ readModels.map(_.projection)
   )
 
   /** The subjects each erasure event type of the event set erases, by the event type's name: the tag types whose tags
@@ -42,6 +54,10 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
     */
   def erasing: Map[String, Set[String]] =
     events.types.filter(_.erasing.nonEmpty).map(eventType => (eventType.name: String) -> eventType.erasing.toSet).toMap
+
+  /** The decision models the commands and then the automations read, as they bind them. */
+  private def bound: List[DecisionModel.Bound[?, ?, ?, M]] =
+    commands.flatMap(_.model.toList) ++ automations.flatMap(_.model.toList)
 
   /** The constraints that guard `command`: those it can take out of their bound, with a claim of an at-most-one value
     * or a release of an at-least-one value on an event type it emits.
@@ -59,7 +75,8 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
   def validate: List[EventModel.Violation] =
     val names = duplicates(decisionModels.map(_.name), "decisionModel") ++
       duplicates(projections.map(_.name), "projection") ++
-      duplicates(once(readModels).map(_.name), "readModel")
+      duplicates(once(readModels).map(_.name), "readModel") ++
+      duplicates(once(automations).map(_.name), "automation")
     // What a command emits is checked at compile time, through its type
     val consumed = projections.flatMap(projection => unknown(s"projection:${projection.name}", projection.handles))
     // The metadata an upcaster reads is typed by whichever `Metadata` was given where it was declared
@@ -67,7 +84,7 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
       .filter(_.upcasts.exists(_.metadata.exists(_ ne events.metadata)))
       .map(eventType => EventModel.Violation.ForeignMetadata(s"eventType:${eventType.name}"))
     names ++ consumed ++ foreign ++ events.types.flatMap(personal) ++ metadata ++ readModels.flatMap(revealing) ++
-      constraints.flatMap(claiming) ++ unregistered ++ commands.flatMap(ambiguous)
+      constraints.flatMap(claiming) ++ unregistered ++ commands.flatMap(ambiguous) ++ automations.flatMap(reacting)
 
   /** What breaks the rules of personal values in `eventType`'s data, in any of its versions: one whose subject it
     * doesn't carry as a tag, one inside another, or a field named [[Personal.Field]]. It erases only subjects it
@@ -100,6 +117,21 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
     val survey = Personal.Survey.writer(events.metadata.schema)
     Option.when(survey.subjects.nonEmpty)(EventModel.Violation.PersonalMetadata("metadata")).toList ++
       Option.when(survey.reserved)(EventModel.Violation.ReservedField("metadata"))
+
+  /** What breaks the rules of an automation: a command the event model doesn't declare, or a rejection it drops that
+    * its command can't return. What triggers it is checked at compile time, through its type.
+    */
+  private def reacting(automation: Automation[?, ?, ?, ?, ?, ?, ?, M]): List[EventModel.Violation] =
+    val element = s"automation:${automation.name}"
+    val command = automation.command
+    val undeclared = Option
+      .unless(commands.exists(_ eq command))(EventModel.Violation.UndeclaredCommand(element, command.name))
+      .toList
+    val returned = rejections(command).map(_.name)
+    val impossible = automation.drops.collect:
+      case rejection: Rejection[?] if !returned.contains(rejection.name) =>
+        EventModel.Violation.UnreturnedRejection(element, command.name, rejection.name)
+    undeclared ++ impossible
 
   /** What breaks the rules of a constraint's claims and releases: an event type outside the event set, a path that
     * isn't a tag selector its event type declares for that tag type, or a bare tag type it doesn't declare at all.
@@ -144,23 +176,27 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
 object EventModel:
   /** The commands of an event model, as a tuple of their types. */
   type Commands[X] <: Tuple = X match
-    case EventModel[?, ?, ?, c, ?, ?] => c
+    case EventModel[?, ?, ?, c, ?, ?, ?] => c
 
   /** The constraints of an event model, as a tuple of their types. */
   type Constraints[X] <: Tuple = X match
-    case EventModel[?, ?, k, ?, ?, ?] => k
+    case EventModel[?, ?, k, ?, ?, ?, ?] => k
 
   /** The read models of an event model, as a tuple of their types. */
   type ReadModels[X] <: Tuple = X match
-    case EventModel[?, ?, ?, ?, r, ?] => r
+    case EventModel[?, ?, ?, ?, r, ?, ?] => r
+
+  /** The automations of an event model, as a tuple of their types. */
+  type Automations[X] <: Tuple = X match
+    case EventModel[?, ?, ?, ?, ?, a, ?] => a
 
   /** The names of the event types of an event model's event set, as a union. */
   type EventTypeNames[X] = X match
-    case EventModel[?, t, ?, ?, ?, ?] => Tuple.Union[Tuple.Map[t, EventType.Name]]
+    case EventModel[?, t, ?, ?, ?, ?, ?] => Tuple.Union[Tuple.Map[t, EventType.Name]]
 
   /** The metadata of an event model. */
   type Meta[X] = X match
-    case EventModel[?, ?, ?, ?, ?, m] => m
+    case EventModel[?, ?, ?, ?, ?, ?, m] => m
 
   /** The rejections of the constraints of the event model `X` that guard a command emitting the event types named `E`,
     * which join the command's own.
@@ -177,10 +213,10 @@ object EventModel:
     /** The event model of `events` and `commands`, a single command or a tuple of them, without constraints. */
     inline def apply[T <: Tuple, M, X](events: Events[T, M], commands: X)(using
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]]
-    ): EventModel[N, T, EmptyTuple, Several.Tupled[X], EmptyTuple, M] =
+    ): EventModel[N, T, EmptyTuple, Several.Tupled[X], EmptyTuple, EmptyTuple, M] =
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
       emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
-      new EventModel(name, events, constraints = Nil, several.toList(commands), readModels = Nil)
+      new EventModel(name, events, constraints = Nil, several.toList(commands), readModels = Nil, automations = Nil)
 
     /** The event model of `events`, `constraints` and `commands`, each a single declaration or a tuple of them. No two
       * of its constraints or of its commands share a name, and its commands only emit event types of `events`, which is
@@ -189,11 +225,11 @@ object EventModel:
     inline def apply[T <: Tuple, M, Y, X](events: Events[T, M], constraints: Y, commands: X)(using
         constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]]
-    ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], EmptyTuple, M] =
+    ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], EmptyTuple, EmptyTuple, M] =
       distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
       emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
-      new EventModel(name, events, constrained.toList(constraints), several.toList(commands), readModels = Nil)
+      new EventModel(name, events, constrained.toList(constraints), several.toList(commands), Nil, automations = Nil)
 
     /** The event model of `events`, `constraints`, `commands` and `readModels`, each a single declaration or a tuple of
       * them. No two of its read models share a name, which is checked at compile time like its other names.
@@ -202,12 +238,50 @@ object EventModel:
         constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]],
         read: Several[Z, ReadModel[?, ?, ?, ?, M, ?]]
-    ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], Several.Tupled[Z], M] =
+    ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], Several.Tupled[Z], EmptyTuple, M] =
       distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
       distinct["read models", Tuple.Map[Several.Tupled[Z], ReadModel.Name]]
       emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
-      new EventModel(name, events, constrained.toList(constraints), several.toList(commands), read.toList(readModels))
+      new EventModel(
+        name,
+        events,
+        constrained.toList(constraints),
+        several.toList(commands),
+        read.toList(readModels),
+        automations = Nil
+      )
+
+    /** The event model of `events`, `constraints`, `commands`, `readModels` and `automations`, each a single
+      * declaration or a tuple of them. No two of its automations share a name, which is checked at compile time like
+      * its other names.
+      */
+    inline def apply[T <: Tuple, M, Y, X, Z, W](
+        events: Events[T, M],
+        constraints: Y,
+        commands: X,
+        readModels: Z,
+        automations: W
+    )(using
+        constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
+        several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]],
+        read: Several[Z, ReadModel[?, ?, ?, ?, M, ?]],
+        reacting: Several[W, Automation[?, ?, ?, ?, ?, ?, ?, M]]
+    ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], Several.Tupled[Z], Several.Tupled[W], M] =
+      distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
+      distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
+      distinct["read models", Tuple.Map[Several.Tupled[Z], ReadModel.Name]]
+      distinct["automations", Tuple.Map[Several.Tupled[W], Automation.Name]]
+      emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
+      triggeredOnly[Several.Tupled[W], Tuple.Union[Tuple.Map[T, EventType.Name]]]
+      new EventModel(
+        name,
+        events,
+        constrained.toList(constraints),
+        several.toList(commands),
+        read.toList(readModels),
+        reacting.toList(automations)
+      )
 
   /** A rule of the event model that doesn't hold. Elements are named by their ids, such as `command:Borrow`. */
   enum Violation:
@@ -253,6 +327,12 @@ object EventModel:
     /** `element` has a field named `$personal`, which only a personal value is written under. */
     case ReservedField(element: String)
 
+    /** The automation `element` issues the command named `command`, which the event model doesn't declare. */
+    case UndeclaredCommand(element: String, command: String)
+
+    /** The automation `element` drops the rejection named `rejection`, which its command `command` can't return. */
+    case UnreturnedRejection(element: String, command: String, rejection: String)
+
     /** The violation as a reader would want it explained. */
     def message: String = this match
       case DuplicateName(element)               => s"Two different declarations are named $element"
@@ -274,6 +354,11 @@ object EventModel:
       case ReservedField(element) =>
         s"$element has a field named ${Personal.Field}, which only a personal value is written under"
 
+      case UndeclaredCommand(element, command) =>
+        s"$element issues the command $command, which the event model doesn't declare"
+      case UnreturnedRejection(element, command, rejection) =>
+        s"$element drops the rejection $rejection, which its command $command can't return"
+
   /** Fails to compile unless every command of `Cs` only emits event types named in `Names`. Checked one command at a
     * time: a union over all of them doesn't reduce once a command that emits nothing contributes `Nothing`.
     */
@@ -283,6 +368,25 @@ object EventModel:
       // Only its existence is the proof
       val _ = summonInline[Emits[Command.Name[c], Command.Emits[c], Names]]
       emitsOnly[t, Names]
+
+  /** Fails to compile unless every automation of `As` is only triggered by event types named in `Names`, one automation
+    * at a time, as [[emitsOnly]] checks commands.
+    */
+  private inline def triggeredOnly[As <: Tuple, Names]: Unit = inline erasedValue[As] match
+    case _: EmptyTuple => ()
+    case _: (a *: t)   =>
+      // Only its existence is the proof
+      val _ = summonInline[Triggers[Automation.Name[a], Automation.Triggers[a], Names]]
+      triggeredOnly[t, Names]
+
+  /** Proof that the automation `A` is only triggered by event types whose names `E` are among the names `T`. */
+  @implicitNotFound(
+    "The automation ${A} is triggered by an event type the event set doesn't contain: ${E} isn't among ${T}"
+  )
+  sealed trait Triggers[A, E, T]
+
+  object Triggers:
+    given [A, E, T] => (E <:< T) => Triggers[A, E, T] = new Triggers[A, E, T] {}
 
   /** Proof that the command `C` only emits event types whose names `E` are among the names `T`. */
   @implicitNotFound("The command ${C} emits an event type the event set doesn't contain: ${E} isn't among ${T}")

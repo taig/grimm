@@ -114,6 +114,12 @@ def command[N <: String & Singleton, I, M](name: N, input: Json[I])(using
 ): Command.Builder[N, I, Unit, NamedTuple.Empty, Nothing, Nothing, NamedTuple.Empty, M] =
   command(name, input, JsonComponent.RNil)
 
+/** An automation, a reaction to the events that trigger it, declared in order:
+  * `automation("TranslateAbstract").triggeredBy(…).reads(…).issues(…)(…).drops(…).metadata(…)`.
+  */
+def automation[N <: String & Singleton, M](name: N)(using @unused metadata: Metadata[M]): Automation.Named[N, M] =
+  Automation.Named(name)
+
 /** A constraint that lets at most one holder, a value of `holder`, hold each of its values, made of `value`: a valued
   * tag type, or a tuple of them for a value scoped by another, `(VoucherCode, Conference)`. Its claims and releases
   * follow, and its rejection last: `.claimedBy(…)(…).releasedBy(…)(…).rejects("SlugTaken")`. Every command that emits

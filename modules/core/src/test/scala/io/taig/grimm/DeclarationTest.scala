@@ -732,4 +732,90 @@ object DeclarationTest extends ZIOSpecDefault:
         messages(member) == "A lookup can't be named version, which is a member of every read model",
         messages(inherited) == "A lookup can't be named toString, which is a member of every read model"
       )
+    ,
+    test("an automation is narrowed only by bare tag types that every event type triggering it declares"):
+      val declared = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        automation("Thank").triggeredBy(donated, (Rare, Gift))
+      """)
+      val undeclared = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        automation("Thank").triggeredBy((donated, borrowed), Rare)
+      """)
+      assertTrue(
+        declared.isEmpty,
+        messages(undeclared) ==
+          "The event type Borrowed doesn't declare every bare tag type the automation is narrowed by, so its trigger can't name both"
+      )
+    ,
+    test(
+      "an automation binds its model into the triggering event's data and builds the input of the command it issues"
+    ):
+      val bound = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        automation("Notice")
+          .triggeredBy(borrowed)
+          .reads(Giving)(e => (shelf = e.location.shelf))
+          .issues(noticing)((event, state, _) => Option.when(state.shelf.capacity > 0)(Notice(event.data.member, event.data.book)))
+          .metadata(_ => automaton)
+      """)
+      val unbound = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        automation("Notice").triggeredBy(borrowed).reads(Giving)(e => (shelf = e.member))
+      """)
+      val mistyped = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        automation("Notice").triggeredBy(borrowed).issues(noticing)((event, _, _) => Some(event.data.book))
+      """)
+      assertTrue(bound.isEmpty, unbound.nonEmpty, mistyped.nonEmpty)
+    ,
+    test("an automation drops rejections and conflicts, and nothing else"):
+      val dropping = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        automation("Notice")
+          .triggeredBy(borrowed)
+          .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+          .drops(AlreadyNoticed, NoMember, Conflict)
+      """)
+      val other = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Noticing.*
+        automation("Notice")
+          .triggeredBy(borrowed)
+          .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+          .drops(AlreadyNoticed, "Conflict")
+      """)
+      assertTrue(dropping.isEmpty, other.nonEmpty)
+    ,
+    test("the automations of an event model are only triggered by event types of its event set"):
+      val inside = typeCheckErrors("""
+        import io.taig.grimm.Noticing.*
+        EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple, noticeLoans)
+      """)
+      val outside = typeCheckErrors("""
+        import io.taig.grimm.Fixture.given
+        import io.taig.grimm.Noticing.*
+        EventModel("Noticing")(Events(noticed), EmptyTuple, noticing, EmptyTuple, noticeLoans)
+      """)
+      assertTrue(
+        inside.isEmpty,
+        messages(outside).contains(
+          "is triggered by an event type the event set doesn't contain: (\"Borrowed\" : String)"
+        )
+      )
+    ,
+    test("no two automations of an event model share a name"):
+      val distinct = typeCheckErrors("""
+        import io.taig.grimm.Noticing.*
+        EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple, (noticeLoans, noticeRareGifts))
+      """)
+      val duplicate = typeCheckErrors("""
+        import io.taig.grimm.Noticing.*
+        EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple, (noticeLoans, noticeLoans))
+      """)
+      assertTrue(distinct.isEmpty, messages(duplicate).contains("automations"))
   )

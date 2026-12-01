@@ -12,7 +12,7 @@ extension (store: Store.type)
     */
   def memory[F[_]](using
       Async[F]
-  )[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](
+  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
       settings: Store.Settings = Store.Settings.default,
       signals: Signal => F[Unit] = Signal.ignore[F]

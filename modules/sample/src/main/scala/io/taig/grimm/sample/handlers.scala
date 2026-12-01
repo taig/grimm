@@ -2,8 +2,8 @@ package io.taig.grimm.sample
 
 import cats.Monad
 import cats.syntax.all.*
+import io.taig.grimm.Conflict
 import io.taig.grimm.Rejected
-import io.taig.grimm.store.Conflict
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.Timeout
 

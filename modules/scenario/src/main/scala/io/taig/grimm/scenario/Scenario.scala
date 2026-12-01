@@ -73,6 +73,26 @@ object Scenario:
         field("given", collection.list(Given.schema)) :*
         field("then", Outcome.Read.schema)).to[Scenario.Read]
 
+  /** A scenario of the automation named `automation`: the events before the one that triggers it, that event and the
+    * values the command it issues is supplied, and what one step of the automation leads to.
+    */
+  final case class Reaction(
+      automation: String,
+      title: String,
+      history: List[Given],
+      when: Trigger,
+      expected: Outcome.Reacted
+  ) extends Scenario:
+    override def element: String = s"automation:$automation"
+
+  object Reaction:
+    val schema: otter.Json.Record[Scenario.Reaction] =
+      (field("automation", string) :*
+        field("title", string) :*
+        field("given", collection.list(Given.schema)) :*
+        field("when", Trigger.schema) :*
+        field("then", Outcome.Reacted.schema)).to[Scenario.Reaction]
+
   // Before `schema`, which reads it while the object initializes
   private val kind = JsonDiscriminator.Merged("kind")
 
@@ -82,12 +102,13 @@ object Scenario:
   val schema: otter.Json.Union[Scenario] =
     (branch.merged("command", Command.schema, kind) :+
       branch.merged("decode", Decode.schema, kind) :+
-      branch.merged("read", Read.schema, kind)).to[Scenario]
+      branch.merged("read", Read.schema, kind) :+
+      branch.merged("reaction", Reaction.schema, kind)).to[Scenario]
 
   /** Reads a scenario written by [[schema]] and refuses it as a decoding failure unless every name it holds resolves in
     * `model`.
     */
-  def decoder(model: grimm.EventModel[?, ?, ?, ?, ?, ?]): io.circe.Decoder[Scenario] =
+  def decoder(model: grimm.EventModel[?, ?, ?, ?, ?, ?, ?]): io.circe.Decoder[Scenario] =
     JsonCirce.decoder(schema).emap(scenario => Resolve(model, scenario).map(_ => scenario))
 
 /** An event of a scenario's history, at the version its data is written in. Its id and time recorded are pinned, so
@@ -111,9 +132,18 @@ object When:
   val schema: otter.Json.Record[When] =
     (field("input", payload) :* field("metadata", payload) :* field("supplied", dictionary.map(payload))).to[When]
 
-/** The outcome of a scenario, expected or observed: what a command was decided as, what stored data decoded to, or what
-  * a read model's row or lookup holds. Event ids, times recorded and positions are not part of it, so comparing two
-  * outcomes ignores them.
+/** What triggers an automation in a scenario: the `event`, appended after the scenario's history, and every value the
+  * command it issues is supplied, pinned by name.
+  */
+final case class Trigger(event: Given, supplied: SortedMap[String, Json])
+
+object Trigger:
+  val schema: otter.Json.Record[Trigger] =
+    (field("event", Given.schema) :* field("supplied", dictionary.map(payload))).to[Trigger]
+
+/** The outcome of a scenario, expected or observed: what a command was decided as, what stored data decoded to, what a
+  * read model's row or lookup holds, or what a step of an automation led to. Event ids, times recorded and positions
+  * are not part of it, so comparing two outcomes ignores them.
   */
 sealed trait Outcome:
   /** The outcome as one JSON document, for a reader comparing an expected and an actual outcome. */
@@ -121,6 +151,7 @@ sealed trait Outcome:
     case decided: Outcome.Decided => JsonCirce.encoder(Outcome.Decided.schema)(decided)
     case Outcome.Decoded(data)    => data
     case read: Outcome.Read       => JsonCirce.encoder(Outcome.Read.schema)(read)
+    case reacted: Outcome.Reacted => JsonCirce.encoder(Outcome.Reacted.schema)(reacted)
 
 object Outcome:
   /** What a command was decided as. */
@@ -128,7 +159,25 @@ object Outcome:
 
   final case class Accepted(events: List[Outcome.Event], reply: Json) extends Decided
 
-  final case class Rejected(rejection: String, data: Option[Json]) extends Decided
+  /** Rejected with `rejection`, carrying `data` if its declaration has a schema. An automation that issued the command
+    * and doesn't drop the rejection stops at the event that triggered it.
+    */
+  final case class Rejected(rejection: String, data: Option[Json]) extends Decided, Reacted
+
+  /** What one step of an automation led to, for the event that triggered it. */
+  sealed trait Reacted extends Outcome
+
+  /** The automation issued its command, which was accepted with `events`, possibly none. */
+  final case class Issued(events: List[Outcome.Event]) extends Reacted
+
+  /** The automation issued its command, which was rejected with `rejection`, which the automation drops. */
+  final case class Dropped(rejection: String, data: Option[Json]) extends Reacted
+
+  /** The automation built no input from the event and its state, so it issued nothing. */
+  case object Skipped extends Reacted
+
+  /** The event doesn't trigger the automation. */
+  case object Idle extends Reacted
 
   /** The current version's data that stored data decoded to. */
   final case class Decoded(data: Json) extends Outcome
@@ -193,6 +242,32 @@ object Outcome:
     /** Flat and tagged: `{"outcome": "fetched", "key": […], "state": …}` or `{"outcome": "found", …}`. */
     val schema: otter.Json.Union[Outcome.Read] =
       (branch.merged("fetched", Fetched.schema, tag) :+ branch.merged("found", Found.schema, tag)).to[Outcome.Read]
+
+  private val issued: otter.Json.Record[Outcome.Issued] =
+    field("events", collection.list(Event.schema)).toRecord.to[Outcome.Issued]
+
+  /** A rejection without data has no `data` key, as [[rejected]]. */
+  private val dropped: otter.Json.Record[Outcome.Dropped] =
+    (field("rejection", string) :* field("data", payload).optional(otter.Field.Presence.Omitted)).to[Outcome.Dropped]
+
+  private given Convert[Unit, Outcome.Skipped.type]:
+    override def to(unit: Unit): Outcome.Skipped.type = Outcome.Skipped
+    override def from(skipped: Outcome.Skipped.type): Unit = ()
+
+  private given Convert[Unit, Outcome.Idle.type]:
+    override def to(unit: Unit): Outcome.Idle.type = Outcome.Idle
+    override def from(idle: Outcome.Idle.type): Unit = ()
+
+  object Reacted:
+    /** Flat and tagged: `{"outcome": "rejected", …}`, `{"outcome": "issued", "events": […]}`, `{"outcome": "dropped",
+      * "rejection": …}`, `{"outcome": "skipped"}` or `{"outcome": "idle"}`. In the order the outcomes are declared.
+      */
+    val schema: otter.Json.Union[Outcome.Reacted] =
+      (branch.merged("rejected", rejected, tag) :+
+        branch.merged("issued", issued, tag) :+
+        branch.merged("dropped", dropped, tag) :+
+        branch.merged("skipped", RNil.to[Outcome.Skipped.type], tag) :+
+        branch.merged("idle", RNil.to[Outcome.Idle.type], tag)).to[Outcome.Reacted]
 
   object Decided:
     /** Flat and tagged: `{"outcome": "accepted", "events": […], "reply": …}` or `{"outcome": "rejected", …}`. */

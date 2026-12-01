@@ -13,7 +13,7 @@ extension (store: Store.type)
     */
   def postgres[F[_]](using
       Async[F]
-  )[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](
+  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
       config: PostgresConfig,
       settings: Store.Settings = Store.Settings.default,

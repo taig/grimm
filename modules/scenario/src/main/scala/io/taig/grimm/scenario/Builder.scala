@@ -1,5 +1,6 @@
 package io.taig.grimm.scenario
 
+import io.taig.grimm.Automation
 import io.taig.grimm.Command
 import io.taig.grimm.Constraint
 import io.taig.grimm.Delivery
@@ -33,6 +34,12 @@ def scenario[N <: String, S, K, D <: Delivery, M](
     readModel: ReadModel[N, S, K, D, M, ?],
     title: String
 ): ReadScenario.Setup[N, S, K, D, M] = ReadScenario.Setup(readModel, title, history = Nil)
+
+/** Starts a scenario of `automation`, titled uniquely among the scenarios of that automation. */
+def scenario[N <: String, T <: String, A, S, I, E <: String, Sup <: AnyNamedTuple, M](
+    automation: Automation[N, T, A, S, I, E, Sup, M],
+    title: String
+): ReactionScenario.Setup[N, T, A, S, I, E, Sup, M] = ReactionScenario.Setup(automation, title, history = Nil)
 
 /** An event as a scenario stores it: its event type's name, the version its data is written in, and the data. */
 final private case class Past(eventType: String, version: Int, data: io.circe.Json)
@@ -222,3 +229,83 @@ object ReadScenario:
           lookup.answer.expected(states).map(Encode(readModel.schema, _))
         )
       )
+
+/** The typed builder of a reaction scenario. The events, the trigger and what its command emits are checked against the
+  * declarations at compile time.
+  */
+object ReactionScenario:
+  final class Setup[N <: String, T <: String, A, S, I, E <: String, Sup <: AnyNamedTuple, M] private[scenario] (
+      automation: Automation[N, T, A, S, I, E, Sup, M],
+      title: String,
+      history: List[Past]
+  ):
+    /** The events in the store before the one that triggers the automation, in order, written in the current version of
+      * their event types. They are stamped with the metadata of `when`.
+      */
+    def givenEvents(events: Emitted[String]*): Setup[N, T, A, S, I, E, Sup, M] =
+      Setup(
+        automation,
+        title,
+        history ++ events.map(event => Past(event.eventType.name, event.eventType.version, Encode.data(event)))
+      )
+
+    /** `trigger`, an event of a type the automation is triggered by, is appended with `metadata` after the history, and
+      * the command the automation issues for it is supplied the pinned `supplied` values.
+      */
+    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+    def when(trigger: Emitted[T], metadata: M, supplied: Sup): Expectation[N, T, A, S, I, E, Sup, M] =
+      val command = automation.command
+      val meta = Encode(command.metadata.schema, metadata)
+      // A named tuple is a tuple at run time, its values in the order `supplies` declared them
+      val values = supplied.asInstanceOf[Product].productIterator.toList
+      val events = history :+ Past(trigger.eventType.name, trigger.eventType.version, Encode.data(trigger))
+      val stamped = events.zipWithIndex.map((event, index) => past(event, meta, index))
+      Expectation(
+        automation,
+        title,
+        stamped.init,
+        Trigger(
+          event = stamped.last,
+          supplied = SortedMap.from(command.supplies.zip(values).map { case ((name, supply), value) =>
+            name -> encode(supply, value)
+          })
+        )
+      )
+
+    /** `trigger` triggers an automation whose command is supplied nothing. */
+    def when(trigger: Emitted[T], metadata: M)(using
+        empty: NamedTuple.Empty =:= Sup
+    ): Expectation[N, T, A, S, I, E, Sup, M] = when(trigger, metadata, empty(NamedTuple.Empty))
+
+    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+    private def encode[X](supply: Supply[X], value: Any): io.circe.Json = Encode(supply.schema, value.asInstanceOf[X])
+
+  final class Expectation[N <: String, T <: String, A, S, I, E <: String, Sup <: AnyNamedTuple, M] private[scenario] (
+      automation: Automation[N, T, A, S, I, E, Sup, M],
+      title: String,
+      history: List[Given],
+      when: Trigger
+  ):
+    /** The automation issues its command, which is accepted with exactly `events`, in order, stamped with `metadata`:
+      * the metadata the automation issues it with.
+      */
+    def thenIssued(events: List[Emitted[E]], metadata: M): Scenario.Reaction =
+      val meta = Encode(automation.command.metadata.schema, metadata)
+      outcome(Outcome.Issued(events.map(Encode.event(_, meta))))
+
+    /** The automation issues its command, which is rejected with `rejection`, which the automation drops. */
+    def thenDropped(rejection: Rejected[String]): Scenario.Reaction = outcome(Encode.dropped(rejection))
+
+    /** The automation issues its command, which is rejected with `rejection`, which the automation doesn't drop, so it
+      * stops at the event.
+      */
+    def thenRejected(rejection: Rejected[String]): Scenario.Reaction = outcome(Encode.rejection(rejection))
+
+    /** The automation builds no input from the event and its state, so it issues nothing. */
+    def thenSkipped: Scenario.Reaction = outcome(Outcome.Skipped)
+
+    /** The event doesn't trigger the automation: it lacks a bare tag the automation is narrowed by. */
+    def thenIdle: Scenario.Reaction = outcome(Outcome.Idle)
+
+    private def outcome(expected: Outcome.Reacted): Scenario.Reaction =
+      Scenario.Reaction(automation.name, title, history, when, expected)

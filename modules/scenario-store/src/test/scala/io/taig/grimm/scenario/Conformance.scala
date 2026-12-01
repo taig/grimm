@@ -89,11 +89,12 @@ object Conformance:
       runners(database),
       Encrypted(database),
       Erased(database),
-      signals(database)
+      signals(database),
+      Automations(database)
     )
 
   /** A store of `model` over a fresh database from `database`. */
-  def store[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](
+  def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
       database: Database,
       model: X,
       settings: Store.Settings = Store.Settings.default
@@ -257,7 +258,54 @@ object Conformance:
         for
           failed <- backend.append(NonEmptyList.of(event(1, "A"), event(1, "B")), condition = None).exit
           head <- backend.head
-        yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), head == Position.start)
+        yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), head == Position.start),
+      on("an automation registers at the head, and registering it again keeps its checkpoint"): backend =>
+        for
+          _ <- backend.append(NonEmptyList.of(event(1, "A"), event(2, "A")), condition = None)
+          head <- backend.head
+          _ <- backend.registerAutomation("Notify")
+          _ <- backend.append(NonEmptyList.of(event(3, "A")), condition = None)
+          _ <- backend.registerAutomation("Notify")
+          registered <- backend.automations
+        yield assertTrue(registered == List(Backend.Registration("Notify", head, failure = None))),
+      on("an automation's checkpoint moves only from where it is expected, which clears its failure"): backend =>
+        for
+          appended <- backend.append(NonEmptyList.of(event(1, "A"), event(2, "A")), condition = None)
+          positions = appended.toOption.toList.flatMap(_.toList)
+          _ <- backend.registerAutomation("Notify")
+          head <- backend.head
+          failure = Backend.Failure(head, "java.lang.IllegalStateException")
+          _ <- backend.failAutomation("Notify", failure)
+          failed <- backend.automations
+          stale <- backend.advanceAutomation("Notify", positions(0), positions(1))
+          unknown <- backend.advanceAutomation("Other", Position.start, positions(1))
+          _ <- backend.append(NonEmptyList.of(event(3, "A")), condition = None)
+          moved <- backend.advanceAutomation("Notify", head, Position(head.value + 1))
+          registered <- backend.automations
+        yield assertTrue(
+          failed.flatMap(_.failure) == List(failure),
+          !stale,
+          !unknown,
+          moved,
+          registered == List(Backend.Registration("Notify", Position(head.value + 1), failure = None))
+        ),
+      on("an automation registered again once it was unregistered starts at the head"): backend =>
+        for
+          _ <- backend.registerAutomation("Notify")
+          _ <- backend.registerAutomation("Translate")
+          _ <- backend.append(NonEmptyList.of(event(1, "A")), condition = None)
+          head <- backend.head
+          _ <- backend.unregisterAutomation("Notify")
+          unregistered <- backend.automations
+          _ <- backend.registerAutomation("Notify")
+          registered <- backend.automations
+        yield assertTrue(
+          unregistered.map(_.name) == List("Translate"),
+          registered.sortBy(_.name) == List(
+            Backend.Registration("Notify", head, failure = None),
+            Backend.Registration("Translate", Position.start, failure = None)
+          )
+        )
     )
 
   def scenarios(database: Database): Spec[Any, Throwable] =
@@ -729,7 +777,7 @@ object Conformance:
   /** A store of `model` over a fresh database, and a backend of its read models over the same database, as another
     * node's: the store writes events as the application does, and the backend is what the test drives.
     */
-  def deployed[X <: EventModel[?, ?, ?, ?, ?, ?] & Singleton](database: Database, model: X)(
+  def deployed[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](database: Database, model: X)(
       f: (Store[Task, X], Backend[Task]) => Task[TestResult]
   ): Task[TestResult] =
     database.flatMap: factory =>

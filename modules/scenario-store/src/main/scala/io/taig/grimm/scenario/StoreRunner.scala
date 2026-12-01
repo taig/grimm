@@ -4,27 +4,29 @@ import cats.data.NonEmptyList
 import cats.effect.MonadCancelThrow
 import cats.effect.Resource
 import cats.syntax.all.*
+import io.taig.grimm.Automation
 import io.taig.grimm.Command
+import io.taig.grimm.Conflict
 import io.taig.grimm.Cursor
 import io.taig.grimm.EventModel
 import io.taig.grimm.Lookup
 import io.taig.grimm.Page
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Rejected
-import io.taig.grimm.store.Conflict
+import io.taig.grimm.store.Step
 import io.taig.grimm.store.Store
 
 import scala.NamedTuple.AnyNamedTuple
 
 /** The Store runner: runs a scenario through a whole store, each on a fresh one that `acquire` yields, so the codecs,
-  * the backend's reads and appends and everything a store does on the way are part of what it checks. Between the
-  * history and what a scenario observes, it catches every async read model up to the head, as the runners would, so a
-  * scenario reads the same whatever the delivery.
+  * the backend's reads and appends, the registry of automations and everything a store does on the way are part of what
+  * it checks. Between the history and what a scenario observes, it catches every async read model up to the head, as
+  * the runners would, so a scenario reads the same whatever the delivery.
   *
   * Like the Pure runner, it fails every run of an event model that [[EventModel#validate]] finds violations in, and it
   * observes the outcome as data, never asserting. Only a failure of the store itself is raised in `F`.
   */
-final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](model: X, acquire: Resource[F, Store[F, X]])(using
+final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, acquire: Resource[F, Store[F, X]])(using
     F: MonadCancelThrow[F]
 ):
   private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)
@@ -32,7 +34,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](model: X, acqui
   /** Runs `scenario` on a fresh store and compares its outcome with the expected one. Decode scenarios need no store,
     * so the Pure runner runs them instead.
     */
-  def run(scenario: Scenario.Command | Scenario.Read): F[Result] = violations match
+  def run(scenario: Scenario.Command | Scenario.Read | Scenario.Reaction): F[Result] = violations match
     case Some(violations) => F.pure(Result.InvalidModel(violations))
     case None             =>
       scenario match
@@ -40,6 +42,50 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](model: X, acqui
           Resolve.command(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), command(_, scenario))
         case scenario: Scenario.Read =>
           Resolve.read(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), read(_, scenario))
+        case scenario: Scenario.Reaction =>
+          Resolve.reaction(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), reaction(_, scenario))
+
+  /** Seeds the history and settles every async read model to the head, registers the one automation at the head, as
+    * acquiring a store over that history would, then appends the trigger and takes exactly one step, with the command's
+    * supplied values pinned.
+    */
+  private def reaction[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
+      automation: Automation[?, ?, A, S, I, E, Sup, M],
+      scenario: Scenario.Reaction
+  ): F[Result] =
+    val command = automation.command
+    Decode
+      .supplied(command, scenario.when.supplied)
+      .fold(
+        reason => F.pure(Result.Invalid(reason)),
+        supplied =>
+          acquire
+            .use: store =>
+              store
+                .seed(history(scenario.history))
+                .flatMap(_.flatTraverse: _ =>
+                  store.settle *> store.reregister(automation) *>
+                    store
+                      .seed(history(List(scenario.when.event)))
+                      .flatMap(_.traverse(_ => store.react(automation, Some(supplied)))))
+            .flatMap:
+              case Left(reason)               => F.pure(Result.Invalid(reason))
+              case Right(Left((_, rejected))) =>
+                rejected match
+                  case rejection: Rejected[String] @unchecked =>
+                    F.pure(compare(scenario.expected, Right(Encode.rejection(rejection))))
+                  case conflict => F.raiseError(raced(conflict))
+              case Right(Right(step)) =>
+                step match
+                  case Step.Issued(events) =>
+                    val issued = events.traverse(Encode.envelope(model.events, command.metadata, _))
+                    F.pure(compare(scenario.expected, issued.map(Outcome.Issued(_))))
+                  case Step.Dropped(rejection: Rejected[String] @unchecked) =>
+                    F.pure(compare(scenario.expected, Right(Encode.dropped(rejection))))
+                  case Step.Dropped(conflict) => F.raiseError(raced(conflict))
+                  case Step.Skipped           => F.pure(compare(scenario.expected, Right(Outcome.Skipped)))
+                  case Step.Idle              => F.pure(compare(scenario.expected, Right(Outcome.Idle)))
+      )
 
   /** Seeds the history and settles every async read model to the head, then fetches the row the scenario names, or runs
     * its lookup. A paged lookup is read page by page, a row at a time, so every cursor is followed. Its rows are
@@ -98,7 +144,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](model: X, acqui
     val decoded = for
       input <- Decode(command.input, scenario.when.input, "input")
       metadata <- Decode(command.metadata.schema, scenario.when.metadata, "metadata")
-      supplied <- Decode.supplied(command, scenario.when)
+      supplied <- Decode.supplied(command, scenario.when.supplied)
     yield (input, metadata, supplied)
     decoded.fold(
       reason => F.pure(Result.Invalid(reason)),
@@ -119,6 +165,11 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]](model: X, acqui
               val events = accepted.events.traverse(Encode.envelope(model.events, command.metadata, _))
               F.pure(compare(scenario.expected, events.map(Outcome.Accepted(_, Encode(command.reply, accepted.reply)))))
     )
+
+  /** A conflict the command a scenario's automation issued ended in, which can't happen: the runner is the store's only
+    * writer, so nothing can have raced it.
+    */
+  private def raced(conflict: Any): Throwable = IllegalStateException(s"A scenario's command ended in $conflict")
 
   private def compare(expected: Outcome, actual: Either[String, Outcome]): Result =
     actual.fold(

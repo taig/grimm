@@ -120,6 +120,29 @@ object JsonTest extends ZIOSpecDefault:
           Left("ShelfBuilt has no version 4, only 1 to 3")
       )
     ,
+    test("the reaction scenarios survive a JSON round trip, read against the model that declares the automations"):
+      val reactions = NoticingScenarios.reactions
+      val decoder = Scenario.decoder(io.taig.grimm.Noticing.model)
+      assertTrue(
+        reactions.map(scenario => decoder.decodeJson(encode(scenario))) == reactions.map(Right(_)),
+        reactions.map(encode).forall(decode(_).isLeft)
+      )
+    ,
+    test("a reaction scenario is written as the trigger and the supplied values, and a skip as its outcome alone"):
+      val skipped = NoticingScenarios.reactions(1)
+      val json = encode(skipped)
+      assertTrue(
+        json.hcursor.get[String]("kind") == Right("reaction"),
+        json.hcursor.get[String]("automation") == Right("NoticeLoans"),
+        json.hcursor.downField("when").downField("event").get[String]("type") == Right("Borrowed"),
+        json.hcursor.downField("when").downField("event").get[String]("id") ==
+          Right("00000000-0000-0000-0000-000000000002"),
+        json.hcursor.downField("when").downField("supplied").get[String]("id") ==
+          Right("00000000-0000-0000-0000-0000000000b1"),
+        json.hcursor.downField("then").focus == Some(Json.obj("outcome" -> Json.fromString("skipped"))),
+        skipped.element == "automation:NoticeLoans"
+      )
+    ,
     test("a rejection whose data is JSON null survives the round trip"):
       val nothing = Scenario.Command(
         "Borrow",

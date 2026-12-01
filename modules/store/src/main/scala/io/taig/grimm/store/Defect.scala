@@ -53,6 +53,23 @@ object Defect:
   ) extends Defect(s"The read model ${readModel.show} can't fold the event at position ${position.value}: $reason"):
     cause.foreach(initCause)
 
+  /** The automation `automation` issued its command for the event at `position`, which ended in `outcome`, a rejection
+    * or `Conflict` that the automation doesn't drop: it stops at that event, keeping its checkpoint, until the event
+    * succeeds. Only the outcome's name is held, never its data, which may be personal.
+    */
+  final case class Undropped(automation: String, position: Position, outcome: String)
+      extends Defect(
+        s"The automation $automation doesn't drop $outcome, which its command ended in for the event at position " +
+          position.value
+      )
+
+  /** The automation `automation` failed at the event at `position`: a function it declares, or the decision model it
+    * reads, threw `cause`, which a runner records as the failure's class.
+    */
+  final case class Unreactable(automation: String, position: Position)(val cause: Throwable)
+      extends Defect(s"The automation $automation failed at the event at position ${position.value}"):
+    initCause(cause)
+
   /** A catch-up was asked to fold up to `upTo`, past the head `head`: it would move its checkpoint past events appended
     * later, which it would then never fold.
     */
