@@ -1,7 +1,7 @@
 package io.taig.grimm.store.memory
 
 import cats.data.NonEmptyList
-import cats.effect.Temporal
+import cats.effect.MonadCancelThrow
 import cats.syntax.all.*
 import fs2.Chunk
 import fs2.Stream
@@ -17,6 +17,7 @@ import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.Sphere
 import io.taig.grimm.store.StoredEvent
 
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
@@ -32,7 +33,7 @@ final class MemoryBackend[F[_]] private (
     readModels: List[Backend.ReadModel],
     reveal: Backend.Reveal[F],
     database: MemoryDatabase[F]
-)(using F: Temporal[F])
+)(using F: MonadCancelThrow[F])
     extends Backend[F]:
   private val state = database.state
 
@@ -239,18 +240,16 @@ final class MemoryBackend[F[_]] private (
       state.update: current =>
         current.copy(automations = current.automations.updatedWith(name)(_.map(_.copy(failure = None))))
 
-  override def takeRunnerLock(node: UUID, lease: FiniteDuration): F[Boolean] =
-    F.realTime.flatMap: now =>
-      state.modify: current =>
-        val free = current.runnerLock.forall((holder, expires) => holder == node || expires < now)
-        if free then (current.copy(runnerLock = Some(node -> (now + lease))), true) else (current, false)
+  override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
+    state.modify: current =>
+      val free = current.runnerLock.forall((holder, expires) => holder == node || expires.isBefore(at))
+      if free then (current.copy(runnerLock = Some(node -> at.plusNanos(lease.toNanos))), true) else (current, false)
 
   override def releaseRunnerLock(node: UUID): F[Unit] =
     state.update(current => current.copy(runnerLock = current.runnerLock.filterNot((holder, _) => holder == node)))
 
-  override def runnerLockHolder: F[Option[UUID]] =
-    (F.realTime, state.get).mapN: (now, current) =>
-      current.runnerLock.collect { case (holder, expires) if expires >= now => holder }
+  override def runnerLockHolder(at: Instant): F[Option[UUID]] =
+    state.get.map(_.runnerLock.collect { case (holder, expires) if !expires.isBefore(at) => holder })
 
   override def replace(readModel: Backend.ReadModel): F[Unit] =
     database.lock.lock.surround:
@@ -350,5 +349,5 @@ object MemoryBackend:
 
   /** A backend over `database`, keeping the rows of `readModels`, which folds what `reveal` reveals. */
   def apply[F[_]](readModels: List[Backend.ReadModel], reveal: Backend.Reveal[F], database: MemoryDatabase[F])(using
-      Temporal[F]
+      MonadCancelThrow[F]
   ): Backend[F] = new MemoryBackend(readModels, reveal, database)

@@ -15,8 +15,8 @@ import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.StoredEvent
 
+import java.time.Instant
 import java.util.UUID
-import scala.concurrent.duration.FiniteDuration
 
 /** What in-memory stores keep, outliving every store acquired over it, as a Postgres schema outlives the nodes that
   * serve it: the events, every read model version with its rows, the store-wide lock, and the key store. Acquiring a
@@ -72,7 +72,7 @@ object MemoryDatabase:
 
   /** Everything the database holds: the events in position order, their ids, the read model versions, the erasure
     * runner's registration, the automations registered, by name, and the node holding the runner lock with the time its
-    * lease expires, by the clock of `F`, as the database's own clock judges it in Postgres.
+    * lease expires, by the clock of the node that took it.
     */
   final private[memory] case class State(
       events: Vector[StoredEvent],
@@ -80,7 +80,7 @@ object MemoryDatabase:
       versions: Map[ReadModel.Id, Version],
       erasure: Option[Backend.Erasure],
       automations: Map[String, Backend.Registration],
-      runnerLock: Option[(UUID, FiniteDuration)]
+      runnerLock: Option[(UUID, Instant)]
   ):
     /** The position of the last event, or the start while there is none. */
     def head: Position = events.lastOption.fold(Position.start)(_.position)

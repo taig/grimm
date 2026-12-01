@@ -9,6 +9,7 @@ import io.taig.grimm.store.Backend
 import io.taig.grimm.store.NewEvent
 import zio.Task
 
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
@@ -48,7 +49,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
     backend.advanceAutomation(name, from, to)
   override def failAutomation(name: String, failure: Backend.Failure) = backend.failAutomation(name, failure)
   override def recoverAutomation(name: String) = backend.recoverAutomation(name)
-  override def takeRunnerLock(node: UUID, lease: FiniteDuration) = backend.takeRunnerLock(node, lease)
+  override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration) = backend.takeRunnerLock(node, at, lease)
   override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
-  override def runnerLockHolder = backend.runnerLockHolder
+  override def runnerLockHolder(at: Instant) = backend.runnerLockHolder(at)
   override def replace(readModel: Backend.ReadModel) = backend.replace(readModel)

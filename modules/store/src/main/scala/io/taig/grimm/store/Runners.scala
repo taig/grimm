@@ -7,6 +7,7 @@ import fs2.Stream
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
@@ -17,8 +18,8 @@ import scala.concurrent.duration.FiniteDuration
   */
 private[grimm] object Runners:
   /** Runs `readModels`' loops, `erasure`'s and `automations`' for as long as `node` holds the runner lock, renewing it
-    * three times per lease, and stands by while another node holds it, trying to take it as often. Never ends:
-    * cancelling it stops the loops.
+    * three times per lease, and stands by while another node holds it, trying to take it as often. Each take and
+    * renewal is at the time `now` reads, the node's clock. Never ends: cancelling it stops the loops.
     *
     * Losing the lock, because a renewal found another holder or failed, stops the loops and goes back to standing by.
     * The checkpoints keep a node that lost the lock without noticing yet from folding anything twice. Taking and losing
@@ -31,10 +32,11 @@ private[grimm] object Runners:
       automations: List[Looped[F]],
       settings: Store.Settings,
       node: UUID,
+      now: F[Instant],
       signal: Signal => F[Unit]
   )(using F: Temporal[F]): F[Nothing] =
     val renewal = settings.lease / 3
-    val take = backend.takeRunnerLock(node, settings.lease).handleError(_ => false)
+    val take = now.flatMap(backend.takeRunnerLock(node, _, settings.lease)).handleError(_ => false)
 
     def held: F[Unit] =
       F.sleep(renewal) *> take.flatMap(renewed => if renewed then held else signal(Signal.Runner.LockLost(node)))

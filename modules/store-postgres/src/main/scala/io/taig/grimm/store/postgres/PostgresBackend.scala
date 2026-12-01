@@ -34,6 +34,8 @@ import skunk.data.Completion
 import skunk.implicits.*
 
 import java.nio.charset.Charset
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
 import scala.collection.immutable.SortedSet
 import scala.concurrent.duration.FiniteDuration
@@ -412,28 +414,28 @@ final private class PostgresBackend[F[_]](
       )
       .void
 
-  /** One statement, judging the lease by the database's clock: inserts the lock, or takes it over if it is `node`'s or
-    * expired.
+  /** One statement, judging the lease at `at`, never by the database's clock: inserts the lock, or takes it over if it
+    * is `node`'s or expired before `at`.
     */
-  override def takeRunnerLock(node: UUID, lease: FiniteDuration): F[Boolean] =
+  override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
     sessions
       .use(
         _.option(
           sql"""INSERT INTO #$runnerLock AS l (holder, expires)
-                VALUES ($uuid, now() + $int8 * interval '1 microsecond')
+                VALUES ($uuid, $instant)
                 ON CONFLICT (singleton) DO UPDATE SET holder = excluded.holder, expires = excluded.expires
-                WHERE l.holder = excluded.holder OR l.expires < now()
+                WHERE l.holder = excluded.holder OR l.expires < $instant
                 RETURNING true""".query(bool)
-        )((node, lease.toMicros))
+        )((node, at.plusNanos(lease.toNanos), at))
       )
       .map(_.isDefined)
 
   override def releaseRunnerLock(node: UUID): F[Unit] =
     sessions.use(_.execute(sql"DELETE FROM #$runnerLock WHERE holder = $uuid".command)(node)).void
 
-  /** Judges the lease by the database's clock, as taking the lock does. */
-  override def runnerLockHolder: F[Option[UUID]] =
-    sessions.use(_.option(sql"SELECT holder FROM #$runnerLock WHERE expires >= now()".query(uuid)))
+  /** Judges the lease at `at`, as taking the lock does. */
+  override def runnerLockHolder(at: Instant): F[Option[UUID]] =
+    sessions.use(_.option(sql"SELECT holder FROM #$runnerLock WHERE expires >= $instant".query(uuid))(at))
 
   /** Under the DDL lock and in one transaction: unless `readModel`'s version is current already, creates its lookups'
     * indexes, now that its rows are built, and replaces the view, then drops every other version of its name and makes
@@ -615,6 +617,9 @@ object PostgresBackend:
 
   private[postgres] val lock: skunk.Query[(Int, String), Boolean] =
     sql"SELECT true FROM pg_advisory_xact_lock($int4, hashtext($text))".query(bool)
+
+  /** A time, as the `timestamptz` that holds it to the microsecond. */
+  private val instant: Encoder[Instant] = timestamptz.contramap(_.atOffset(ZoneOffset.UTC))
 
   /** A read model version's identity, as the `name` and `version` columns of the registry. */
   private val id: Encoder[ReadModel.Id] = (text *: int4).contramap(id => (id.name, id.version))

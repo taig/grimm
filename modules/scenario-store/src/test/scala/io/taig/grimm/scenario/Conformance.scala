@@ -47,6 +47,7 @@ import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.Timeout
+import zio.Clock
 import zio.Exit
 import zio.Ref
 import zio.Task
@@ -966,40 +967,57 @@ object Conformance:
       ,
       test("one node at a time holds the runner lock, and another takes it once its holder releases it or it expires") {
         val (ada, bob) = (UUID(1, 1), UUID(1, 2))
+        // Far from the live clock and the test clock alike, so a backend that reads either takes at the wrong time
+        val start = Instant.parse("2000-01-01T00:00:00Z")
+        def at(seconds: Long) = start.plusSeconds(seconds)
         Resource
           .eval(database)
           .flatMap(_.backend)
           .use: backend =>
             for
-              first <- backend.takeRunnerLock(ada, 1.minute)
-              standby <- backend.takeRunnerLock(bob, 1.minute)
-              renewed <- backend.takeRunnerLock(ada, 1.minute)
+              first <- backend.takeRunnerLock(ada, at(0), 1.minute)
+              standby <- backend.takeRunnerLock(bob, at(30), 1.minute)
+              renewed <- backend.takeRunnerLock(ada, at(30), 1.minute)
+              // Past the first lease, but not the renewed one
+              outlasted <- backend.takeRunnerLock(bob, at(61), 1.minute)
               _ <- backend.releaseRunnerLock(ada)
-              released <- backend.takeRunnerLock(bob, 50.milliseconds)
-              held <- backend.takeRunnerLock(ada, 1.minute)
-              _ <- ZIO.sleep(zio.Duration.fromMillis(200))
-              expired <- backend.takeRunnerLock(ada, 1.minute)
-              lost <- backend.takeRunnerLock(bob, 1.minute)
-            yield assertTrue(first, !standby, renewed, released, !held, expired, !lost)
-      } @@ TestAspect.withLiveClock,
+              released <- backend.takeRunnerLock(bob, at(61), 1.minute)
+              // The lease holds up to its very expiry
+              held <- backend.takeRunnerLock(ada, at(121), 1.minute)
+              expired <- backend.takeRunnerLock(ada, at(122), 1.minute)
+              lost <- backend.takeRunnerLock(bob, at(122), 1.minute)
+            yield assertTrue(first, !standby, renewed, !outlasted, released, !held, expired, !lost)
+      },
       test("the runner lock's holder is the node that took it, until it releases it or its lease expires") {
         val (ada, bob) = (UUID(1, 1), UUID(1, 2))
+        // Far from the live clock and the test clock alike, so a backend that reads either judges the wrong time
+        val start = Instant.parse("2000-01-01T00:00:00Z")
+        def at(seconds: Long) = start.plusSeconds(seconds)
         Resource
           .eval(database)
           .flatMap(_.backend)
           .use: backend =>
             for
-              nobody <- backend.runnerLockHolder
-              _ <- backend.takeRunnerLock(ada, 1.minute)
-              _ <- backend.takeRunnerLock(bob, 1.minute)
-              taken <- backend.runnerLockHolder
-              _ <- backend.releaseRunnerLock(ada)
-              released <- backend.runnerLockHolder
-              _ <- backend.takeRunnerLock(bob, 50.milliseconds)
-              _ <- ZIO.sleep(zio.Duration.fromMillis(200))
-              expired <- backend.runnerLockHolder
-            yield assertTrue(nobody.isEmpty, taken.contains(ada), released.isEmpty, expired.isEmpty)
-      } @@ TestAspect.withLiveClock,
+              nobody <- backend.runnerLockHolder(at(0))
+              _ <- backend.takeRunnerLock(ada, at(0), 1.minute)
+              _ <- backend.takeRunnerLock(bob, at(0), 1.minute)
+              taken <- backend.runnerLockHolder(at(0))
+              // The lease holds up to its very expiry
+              expiring <- backend.runnerLockHolder(at(60))
+              expired <- backend.runnerLockHolder(at(61))
+              _ <- backend.takeRunnerLock(bob, at(61), 1.minute)
+              takenOver <- backend.runnerLockHolder(at(61))
+              _ <- backend.releaseRunnerLock(bob)
+              released <- backend.runnerLockHolder(at(61))
+            yield assertTrue(
+              nobody.isEmpty,
+              taken.contains(ada),
+              expiring.contains(ada),
+              expired.isEmpty,
+              takenOver.contains(bob),
+              released.isEmpty
+            )
+      },
       test("a follower reads every event its query selects, those appended before it started and after, in order"):
         deployed(database, Deliveries.model): (store, backend) =>
           val moved = query(item("BookMoved")())
@@ -1286,7 +1304,8 @@ object Conformance:
                   node <- recorded.map(_.collectFirst { case Signal.Runner.LockTaken(node) => node })
                   // Between two of its holder's renewals
                   _ <- node.traverse_(node =>
-                    (other.releaseRunnerLock(node) *> other.takeRunnerLock(thief, 1.minute)).repeatUntil(identity)
+                    (other.releaseRunnerLock(node) *> Clock.instant.flatMap(other.takeRunnerLock(thief, _, 1.minute)))
+                      .repeatUntil(identity)
                   )
                   _ <- until(recorded)(signals => node.exists(node => signals.contains(Signal.Runner.LockLost(node))))
                   status <- store.status
