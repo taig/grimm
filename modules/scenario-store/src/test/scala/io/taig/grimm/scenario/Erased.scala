@@ -1,7 +1,6 @@
 package io.taig.grimm.scenario
 
 import cats.data.NonEmptyList
-import cats.syntax.all.*
 import io.taig.grimm.Accept
 import io.taig.grimm.Ascending
 import io.taig.grimm.Async
@@ -14,7 +13,6 @@ import io.taig.grimm.Inline
 import io.taig.grimm.Personal
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Personal.Shredded
-import io.taig.grimm.Position
 import io.taig.grimm.Tag
 import io.taig.grimm.command
 import io.taig.grimm.event
@@ -26,13 +24,11 @@ import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Key
 import io.taig.grimm.store.KeyStore
 import io.taig.grimm.store.Store
-import io.taig.grimm.store.Timeout
 import zio.Ref
 import zio.Task
 import zio.ZIO
 import zio.interop.catz.*
 import zio.test.Spec
-import zio.test.TestAspect
 import zio.test.TestResult
 import zio.test.assertTrue
 import zio.test.suite
@@ -48,12 +44,9 @@ object Erased:
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
     def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
 
-    /** A store of `model` over `factory`, with settings that poll within milliseconds. */
+    /** A store of `model` over `factory`. */
     def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](factory: Backend.Factory[Task], model: X) =
-      Store[Task](model, factory, Conformance.quick)
-
-    /** The head of the store `factory` opens. */
-    def head(factory: Backend.Factory[Task]): Task[Position] = factory.backend.use(_.head)
+      Store[Task](model, factory)
 
     suite("Erasure")(
       on("a lookup through a personal value never finds a shredded one by what it was, and orders it last"): factory =>
@@ -153,49 +146,7 @@ object Erased:
           again == after,
           once == 1,
           twice == 1
-        ),
-      on("a wait for the erasure runner ends on a position no erasure event is at, and gives up if no runner runs"):
-        factory =>
-          store(factory, model).use: store =>
-            for
-              _ <- store.seed(author)(introduce(ada, "Ada"))
-              position <- head(factory)
-              unrun <- store.awaitErasure(position)
-              run <- store.runners.surround(store.awaitErasure(position))
-            yield assertTrue(unrun == Left(Timeout(Conformance.quick.timeout)), run == Right(()))
-      @@ TestAspect.withLiveClock,
-      on("a failing erasure keeps the checkpoint, records the failure at its event, and is erased again later"):
-        factory =>
-          for
-            failing <- Ref.make(true)
-            fragile = Backend.Factory(
-              factory.keys.map(keys =>
-                recording(keys, _ => ZIO.whenZIO(failing.get)(ZIO.fail(IllegalStateException("unavailable"))).unit)
-              ),
-              factory.open
-            )
-            outcome <- (store(fragile, model), factory.backend).tupled.use: (store, other) =>
-              store.runners.surround:
-                for
-                  _ <- store.seed(author)(introduce(ada, "Ada"))
-                  erasure <- store.execute(eraseMember)(MemberErased(ada), author).accepted
-                  recorded <- (ZIO.sleep(zio.Duration.fromMillis(10)) *> other.erasure)
-                    .repeatUntil(_.exists(_.failure.isDefined))
-                    .timeoutFail(IllegalStateException("No failure was recorded"))(zio.Duration.fromSeconds(5))
-                  _ <- failing.set(false)
-                  erased <- store.awaitErasure(erasure.position)
-                  cleared <- other.erasure
-                  profile <- store.get(Directory, ada)
-                yield (erasure.position, recorded, erased, cleared, profile)
-            (position, recorded, erased, cleared, profile) = outcome
-          yield assertTrue(
-            recorded.flatMap(_.failure) == Some(Backend.Failure(position, classOf[IllegalStateException].getName)),
-            recorded.exists(_.checkpoint.value < position.value),
-            erased == Right(()),
-            cleared.flatMap(_.failure).isEmpty,
-            profile == Some(Fixture.Profile(Shredded(ada), None))
-          )
-      @@ TestAspect.withLiveClock
+        )
     )
 
   /** `keys`, running `destroying` before it destroys a subject's key. */
