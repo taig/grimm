@@ -157,7 +157,7 @@ A consumer that processes the event store from its own checkpoint, such as an as
 _Avoid_: Worker, processor, subscription, consumer group
 
 **Runner Lock**:
-A lease, one per store, that lets the node holding it run every runner. Its holder renews it, and its expiry is judged by the store's own clock; a node that stands by takes it once it is released or expired.
+A lease, one per store, that lets the node holding it run every runner. Its holder renews it, and each node judges its expiry by its own clock, never the store's; a node that stands by takes it once it is released or expired.
 _Avoid_: Leader election, mutex, runner lease
 
 **Rebuild**:

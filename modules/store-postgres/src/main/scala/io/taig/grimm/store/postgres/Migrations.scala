@@ -38,7 +38,7 @@ private[postgres] object Migrations:
     List(
       // Why a version's runner failed last, if it hasn't advanced since: where, and the exception's class
       schema => s"ALTER TABLE $schema.read_model ADD COLUMN failed_position bigint, ADD COLUMN failure text",
-      // The lease of the one node that runs the store's runners, until it expires by the database's clock
+      // The lease of the one node that runs the store's runners, until it expires by the clock of the node that took it
       schema => s"""CREATE TABLE $schema.runner_lock (
                    |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
                    |  holder uuid NOT NULL,
@@ -46,12 +46,10 @@ private[postgres] object Migrations:
                    |)""".stripMargin
     ),
     List(
-      // A tombstone is a subject without a key, destroyed at some time
+      // A tombstone is a subject without a key. It keeps no time: the erasure event records when (ADR 0030)
       schema => s"""CREATE TABLE $schema.key (
                    |  subject text PRIMARY KEY,
-                   |  key bytea,
-                   |  destroyed_at timestamptz,
-                   |  CHECK ((key IS NULL) = (destroyed_at IS NOT NULL))
+                   |  key bytea
                    |)""".stripMargin
     ),
     List(

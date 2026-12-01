@@ -12,6 +12,7 @@ import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 
+import java.time.Instant
 import java.util.UUID
 import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
@@ -189,16 +190,19 @@ trait Backend[F[_]]:
     */
   def recoverAutomation(name: String): F[Unit]
 
-  /** Takes the runner lock for `node`, or renews it if `node` holds it already, for `lease` from now by the store's own
-    * clock. True if `node` holds it now: if nobody held it, its lease expired, or `node` held it already.
+  /** Takes the runner lock for `node` at `at`, or renews it if `node` holds it already, until `lease` after `at`. True
+    * if `node` holds it now: if nobody held it, its lease expired before `at`, or `node` held it already. `at` is the
+    * time by the clock of the node that takes it, as nothing behind this port reads a clock (ADR 0030).
     */
-  def takeRunnerLock(node: UUID, lease: FiniteDuration): F[Boolean]
+  def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean]
 
   /** Releases the runner lock if `node` holds it, so another node can take it right away. */
   def releaseRunnerLock(node: UUID): F[Unit]
 
-  /** The node that holds the runner lock, unless nobody does or its lease expired by the store's own clock. */
-  def runnerLockHolder: F[Option[UUID]]
+  /** The node that holds the runner lock at `at`, unless nobody does or its lease expired before `at`, the time by the
+    * clock of the node that asks.
+    */
+  def runnerLockHolder(at: Instant): F[Option[UUID]]
 
   /** Makes `readModel`'s version the current one of its name, so the read model's view shows it, and drops every other
     * stored version of that name, all in one step. Its version is [[register]]ed. What the application's own objects

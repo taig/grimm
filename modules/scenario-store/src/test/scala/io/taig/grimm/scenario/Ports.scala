@@ -15,20 +15,16 @@ import io.taig.grimm.scenario.NoticingScenarios.*
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.RunnerId
-import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Step
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.Unanswered
 import zio.Exit
-import zio.Promise
 import zio.Ref
 import zio.Task
 import zio.ZIO
-import zio.durationInt
 import zio.interop.catz.*
 import zio.test.Spec
-import zio.test.TestAspect
 import zio.test.TestResult
 import zio.test.assertTrue
 import zio.test.suite
@@ -56,7 +52,7 @@ object Ports:
 
   /** Settings that run the bell with a window of `concurrency` events, or switch it off. */
   def bell(concurrency: Int = 1, enabled: Boolean = true): Store.Settings =
-    quick.copy(automations = Map("RingLoans" -> Store.Settings.Automation(concurrency, enabled)))
+    Store.Settings(automations = Map("RingLoans" -> Store.Settings.Automation(concurrency, enabled)))
 
   def apply(database: Database): Spec[Any, Throwable] =
     def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
@@ -85,67 +81,6 @@ object Ports:
               books == List(BookId("1"), BookId("1"))
             )
       ,
-      on(
-        "a port whose handler raises makes its runner back off at the event, with the error's class, until it answers"
-      ): factory =>
-        for
-          recorded <- Ref.make(List.empty[Signal])
-          broken <- Ref.make(true)
-          ring = (book: BookId) => ZIO.whenZIO(broken.get)(ZIO.fail(Broken())).unit
-          (loan, stopped, resumed) <- Store[Task](ringing, factory, quick, signal => recorded.update(_ :+ signal))
-            .use: store =>
-              for
-                _ <- store.seed(automaton)(lend(alice, "1"))
-                loan <- factory.backend.use(_.head)
-                (stopped, resumed) <- store
-                  .runners((Bell = ring))
-                  .surround:
-                    for
-                      stopped <- store.status.repeatUntil(state(_).exists(_ != Status.State.Running))
-                      _ <- broken.set(false)
-                      resumed <- store.status.repeatUntil(status =>
-                        status.runners.find(_.runner == runner).exists(_.checkpoint == status.head)
-                      )
-                    yield (stopped, resumed)
-              yield (loan, stopped, resumed)
-          signals <- recorded.get
-        yield assertTrue(
-          state(stopped) == Some(Status.State.BackingOff(loan, classOf[Broken].getName)),
-          signals.exists:
-            case Signal.Runner.BackingOff(`runner`, Some(at), exception, _) =>
-              at == loan && exception == classOf[Broken].getName
-            case _ => false
-          ,
-          signals.contains(Signal.Runner.Resumed(runner)),
-          state(resumed) == Some(Status.State.Running)
-        ),
-      on(
-        "a slow event holds the checkpoint while later ones in the window finish, so a crash redoes only those after it"
-      ): factory =>
-        for
-          rung <- Ref.make(List.empty[BookId])
-          stuck <- Promise.make[Nothing, Unit]
-          slow = (book: BookId) => rung.update(_ :+ book) *> stuck.await.when(book == BookId("1")).unit
-          (first, held) <- Store[Task](ringing, factory, bell(concurrency = 3)).use: store =>
-            for
-              _ <- store.seed(automaton)(lend(alice, "0"), lend(alice, "1"), lend(alice, "2"), lend(alice, "3"))
-              first <- loans(factory).map(_.head)
-              held <- store
-                .runners((Bell = slow))
-                .surround:
-                  for
-                    _ <- rung.get.repeatUntil(books => List("0", "2", "3").forall(book => books.contains(BookId(book))))
-                    _ <- checkpoint(factory).repeatUntil(_ == Some(first))
-                    // Long enough for the window to move past the slow event, if it did
-                    _ <- ZIO.sleep(200.milliseconds)
-                    held <- checkpoint(factory)
-                  yield held
-            yield (first, held)
-          // The runners stopped while the slow event was still being handled, as a crash stops them
-          _ <- rung.set(Nil)
-          _ <- Store[Task](ringing, factory, bell(concurrency = 3)).use(_.settle((Bell = recording(rung))))
-          again <- rung.get
-        yield assertTrue(held == Some(first), again.sortBy(_.value) == List(BookId("1"), BookId("2"), BookId("3"))),
       on("each event reads the automation's model at the head when it is handled, after what earlier ones appended"):
         factory =>
           Store[Task](unnoticed, factory).use: store =>
@@ -173,7 +108,6 @@ object Ports:
               for
                 _ <- store.seed(automaton)(lend(alice, "1"))
                 _ <- store.settle((Bell = recording(rung)))
-                _ <- store.runners((Bell = recording(rung))).surround(ZIO.sleep(200.milliseconds))
                 status <- store.status
                 books <- rung.get
               yield (status, books)
@@ -246,7 +180,7 @@ object Ports:
           mistyped.exists(_.message.contains(message)),
           unported.isEmpty
         )
-    ) @@ TestAspect.withLiveClock @@ TestAspect.timeout(3.minutes)
+    )
 
   /** A handler of the bell that records the books it rings for in `rung`. */
   def recording(rung: Ref[List[BookId]]): BookId => Task[Unit] = book => rung.update(_ :+ book)

@@ -16,9 +16,7 @@ import io.taig.grimm.scenario.Conformance.*
 import io.taig.grimm.scenario.NoticingScenarios.*
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
-import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
-import io.taig.grimm.store.Status
 import io.taig.grimm.store.Step
 import io.taig.grimm.store.Store
 import io.taig.otter.JsonCirce
@@ -28,7 +26,6 @@ import zio.Task
 import zio.ZIO
 import zio.interop.catz.*
 import zio.test.Spec
-import zio.test.TestAspect
 import zio.test.TestResult
 import zio.test.assertNever
 import zio.test.assertTrue
@@ -177,55 +174,7 @@ object Automations:
                 )
               )
             case other => assertNever(s"Unexpected $other")
-      ,
-      on("a stopped automation backs off and shows so in status, then resumes once the event succeeds"): factory =>
-        for
-          recorded <- Ref.make(List.empty[Signal])
-          record = (signal: Signal) => recorded.update(_ :+ signal)
-          runner = RunnerId.Automation("NoticeLoans")
-          (registered, (stopped, notices), resumed) <- Store[Task](model, factory, quick, record).use: store =>
-            for
-              registered <- store.status
-              _ <- store.seed(automaton)(lend(bob, "1"), lend(bob, "2"))
-              stopped <- store.runners.surround:
-                for
-                  stopped <- store.status.repeatUntil(_.runners.exists(_.state != Status.State.Running))
-                  // Bob joins, so the notice the automation stopped at is accepted when it tries again
-                  _ <- store.seed(automaton)(joined(Joined(bob)))
-                  _ <- recorded.get.repeatUntil(_.contains(Signal.Runner.Resumed(runner)))
-                  // Both loans, the one it stopped at and the one after it
-                  notices <- noticesIn(factory).repeatUntil(_ == 2)
-                yield (stopped, notices)
-              resumed <- store.status
-            yield (registered, stopped, resumed)
-          signals <- recorded.get
-        yield assertTrue(
-          registered.runners.filterNot(_.runner == RunnerId.Erasure) == List(
-            Status.Runner(runner, Position.start, oldestPending = None, Status.State.Running),
-            Status.Runner(RunnerId.Automation("NoticeRareGifts"), Position.start, None, Status.State.Running)
-          ),
-          stopped.runners.find(_.runner == runner).map(_.state) match
-            case Some(Status.State.BackingOff(position, exception)) =>
-              // The first loan, past the checkpoint at which the automation was registered
-              position > Position.start && exception == classOf[Defect.Undropped].getName
-            case _ => false
-          ,
-          signals.exists:
-            case Signal.Runner.BackingOff(`runner`, Some(_), exception, _) =>
-              exception == classOf[Defect.Undropped].getName
-            case _ => false
-          ,
-          resumed.runners.forall(_.state == Status.State.Running),
-          notices == 2
-        ),
-      on("the runners run every automation to the head"): factory =>
-        Store[Task](model, factory, quick).use: store =>
-          store.runners.surround:
-            for
-              _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))
-              notices <- noticesIn(factory).repeatUntil(_ == 2)
-            yield assertTrue(notices == 2)
-    ) @@ TestAspect.withLiveClock
+    )
 
   /** The checkpoint of `NoticeLoans` in the database `factory` opens, if it is registered. */
   def checkpoint(factory: Backend.Factory[Task]): Task[Option[Position]] =

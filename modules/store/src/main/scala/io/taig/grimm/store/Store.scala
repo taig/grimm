@@ -254,8 +254,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .eval(ids.next)
       .flatMap: node =>
         Resource
-          .make(F.start(Runners.run(backend, asynchronous, erasure, automations, settings, node, signal))): fiber =>
-            fiber.cancel *> backend.releaseRunnerLock(node).voidError
+          .make(F.start(Runners.run(backend, asynchronous, erasure, automations, settings, node, now, signal))):
+            fiber => fiber.cancel *> backend.releaseRunnerLock(node).voidError
           .void
 
   /** Runs every async read model, the erasure runner and every automation that the settings don't switch off until all
@@ -295,8 +295,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * head, the node that holds the runner lock, the runner of each async read model, then of each automation, in the
     * order the event model declares them, and the erasure runner last. An automation is [[Status.State.Disabled]] if
     * this node's settings switch it off, the one thing status reads from them. A runner's oldest pending event is the
-    * first one after its checkpoint, and how long it has waited is measured from the time it was recorded by this
-    * node's clock.
+    * first one after its checkpoint. Who holds the runner lock and how long that event has waited since it was recorded
+    * are both judged at one time, read from this node's clock.
     */
   def status: F[Status] =
     for
@@ -305,8 +305,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       registered <- backend.erasure
       registrations <- backend.automations.map(_.map(registration => registration.name -> registration).toMap)
       head <- backend.head
-      runnerLock <- backend.runnerLockHolder
       asked <- now
+      runnerLock <- backend.runnerLockHolder(asked)
       runners <- asynchronous.traverse: readModel =>
         versions
           .get(readModel.id)
