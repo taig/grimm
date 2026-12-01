@@ -17,8 +17,8 @@ import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements: events as JSON, in one total order, the rows of the read models it is built
-  * with, the registry of every read model version stored with its checkpoint and its runner's failure, and the runner
-  * lock.
+  * with, the registry of every read model version stored with its checkpoint and its runner's failure, the erasure
+  * runner's registration, and the runner lock.
   *
   * Every append takes one store-wide lock, so positions are commit order: once [[head]] returns `p`, no event at or
   * below `p` ever appears.
@@ -26,6 +26,12 @@ import scala.concurrent.duration.FiniteDuration
 trait Backend[F[_]]:
   /** The position of the last event appended, or [[Position.start]] while there is none. */
   def head: F[Position]
+
+  /** The head once every append in progress has committed or rolled back: it waits for the store-wide lock, as an
+    * append does, and reads the head while it holds it. Every append that revealed a personal value before this was
+    * called is at or below it.
+    */
+  def committedHead: F[Position]
 
   /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order, as they are
     * stored: their personal values encrypted. Read up to a head, it returns the same events every time.
@@ -130,6 +136,30 @@ trait Backend[F[_]]:
     */
   def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): F[Unit]
 
+  /** The erasure runner's registration, once it is [[registerErasure]]ed. */
+  def erasure: F[Option[Backend.Erasure]]
+
+  /** Registers the erasure runner for the erasure event types `types` with its checkpoint at the start, unless it is
+    * registered for exactly these already: then it keeps its checkpoint. Registered for other types, it starts over
+    * from the start, and its failure is cleared.
+    */
+  def registerErasure(types: Set[String]): F[Unit]
+
+  /** Moves the erasure runner's checkpoint from `from` to `to`, and clears its failure, if its checkpoint is `from`:
+    * true if it moved. Otherwise another node moved it, and this writes nothing. It is registered.
+    */
+  def advanceErasure(from: Position, to: Position): F[Boolean]
+
+  /** Clears the failure recorded by [[failErasure]], if any, leaving the erasure runner's checkpoint where it is: it
+    * took a step again. It is registered.
+    */
+  def recoverErasure: F[Unit]
+
+  /** Records why the erasure runner failed, so that every node sees it in [[erasure]] until its checkpoint next
+    * advances. It is registered.
+    */
+  def failErasure(failure: Backend.Failure): F[Unit]
+
   /** Takes the runner lock for `node`, or renews it if `node` holds it already, for `lease` from now by the store's own
     * clock. True if `node` holds it now: if nobody held it, its lease expired, or `node` held it already.
     */
@@ -208,6 +238,11 @@ object Backend:
       current: Boolean,
       failure: Option[Failure]
   )
+
+  /** The erasure runner as the registry stores it: the erasure event `types` it is registered for, the `checkpoint` up
+    * to which it erased every subject that an erasure event names, and why it failed, if it hasn't advanced since.
+    */
+  final case class Erasure(types: Set[String], checkpoint: Position, failure: Option[Failure])
 
   /** Why a runner failed, as the registry records it: the `position` of the event it failed at, or its checkpoint if no
     * event is to blame, and the class of the `exception`, never its message, which may hold personal data.

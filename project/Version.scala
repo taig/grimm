@@ -6,7 +6,7 @@ object Version:
   val Fs2 = "3.16.0"
   val Java = "17"
   val Otel4s = "1.2.0"
-  val Otter = "0.0.0+1943-db83d9f5-SNAPSHOT"
+  val Otter = "0.0.0+1957-7dfe9194-SNAPSHOT"
   val Scala3 = "3.9.0"
   val ScalaJavaTime = "2.11.0"
   val Skunk = "2.0.0-RC3"

@@ -50,6 +50,17 @@ private[postgres] object Migrations:
                    |  destroyed_at timestamptz,
                    |  CHECK ((key IS NULL) = (destroyed_at IS NOT NULL))
                    |)""".stripMargin
+    ),
+    List(
+      // The erasure runner: the erasure event types it is registered for, as a sorted JSON array of their names, its
+      // checkpoint, and why it failed last, if it hasn't advanced since
+      schema => s"""CREATE TABLE $schema.grimm_erasure (
+                   |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+                   |  types jsonb NOT NULL,
+                   |  position bigint NOT NULL,
+                   |  failed_position bigint,
+                   |  failure text
+                   |)""".stripMargin
     )
   )
 

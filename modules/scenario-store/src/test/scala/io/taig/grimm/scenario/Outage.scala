@@ -14,14 +14,15 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.FiniteDuration
 
-/** `backend`, whose reads of the head and of checkpoints fail while `down` names them, as they do while the database
-  * can't be reached.
+/** `backend`, whose reads of the head and of checkpoints, the erasure runner's included, fail while `down` names them,
+  * as they do while the database can't be reached.
   */
 final class Outage(backend: Backend[Task], down: AtomicReference[Set[Outage.Read]]) extends Backend[Task]:
   private def unless[A](read: Outage.Read)(task: Task[A]): Task[A] =
     ZIO.suspendSucceed(if down.get.contains(read) then ZIO.fail(IllegalStateException(s"$read is down")) else task)
 
   override def head: Task[Position] = unless(Outage.Read.Head)(backend.head)
+  override def committedHead: Task[Position] = unless(Outage.Read.Head)(backend.committedHead)
   override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
   override def append(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
     backend.append(events, condition)
@@ -42,6 +43,11 @@ final class Outage(backend: Backend[Task], down: AtomicReference[Set[Outage.Read
   override def recover(id: ReadModel.Id) = backend.recover(id)
   override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]) =
     backend.rebuild(readModel, keys)
+  override def erasure = unless(Outage.Read.Checkpoint)(backend.erasure)
+  override def registerErasure(types: Set[String]) = backend.registerErasure(types)
+  override def advanceErasure(from: Position, to: Position) = backend.advanceErasure(from, to)
+  override def recoverErasure = backend.recoverErasure
+  override def failErasure(failure: Backend.Failure) = backend.failErasure(failure)
   override def takeRunnerLock(node: UUID, lease: FiniteDuration) = backend.takeRunnerLock(node, lease)
   override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
   override def runnerLockHolder = backend.runnerLockHolder

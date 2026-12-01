@@ -148,6 +148,30 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(beside.isEmpty, into.nonEmpty, whole.nonEmpty, through.nonEmpty)
     ,
+    test("an event type erases a subject it carries as a tag, and no other tag type"):
+      val carried = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        import io.taig.otter.component.JsonComponent.*
+        event("Left")(field("member", memberId).toRecord).tags(e => Member.of(e)).erases(Member)
+      """)
+      val uncarried = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        import io.taig.otter.component.JsonComponent.*
+        val Reader = subject("Reader", memberId)
+        event("Left")(field("member", memberId).toRecord).tags(e => Member.of(e)).erases(Reader)
+      """)
+      val untagged = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        import io.taig.otter.component.JsonComponent.*
+        event("Left")(field("member", memberId).toRecord).erases(Member)
+      """)
+      val tagType = typeCheckErrors("""
+        import io.taig.grimm.Fixture.*
+        import io.taig.otter.component.JsonComponent.*
+        event("Emptied")(field("shelf", shelfId).toRecord).tags(e => Shelf.of(e)).erases(Shelf)
+      """)
+      assertTrue(carried.isEmpty, uncarried.nonEmpty, untagged.nonEmpty, tagType.nonEmpty)
+    ,
     test("a subject is a valued tag type, and its name has no colon either"):
       val valued = typeCheckErrors("""
         import io.taig.grimm.Fixture.*

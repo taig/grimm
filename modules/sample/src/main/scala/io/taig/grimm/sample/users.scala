@@ -73,8 +73,10 @@ val administratorGranted = event("AdministratorGranted")(administering.to[Admini
 val administratorRevoked = event("AdministratorRevoked")(administering.to[AdministratorRevoked])
   .tags(e => (User.of(e.user), Administrator.always))
 
-/** Names only the user, so it releases whatever the user holds through release by holder. */
-val userErased = event("UserErased")(administering.to[UserErased]).tags(e => User.of(e.user))
+/** Names only the user, so it releases whatever the user holds through release by holder. It erases the user: their
+  * name and email address read shredded from then on, everywhere, read models included.
+  */
+val userErased = event("UserErased")(administering.to[UserErased]).tags(e => User.of(e.user)).erases(User)
 
 /** The last administrator can't be revoked or erased. `Administrator` is bare, so this is one global group, and an
   * erasure releases it by holder: erasing a user who isn't an administrator releases nothing.

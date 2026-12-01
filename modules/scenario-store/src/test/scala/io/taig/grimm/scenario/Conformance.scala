@@ -41,6 +41,7 @@ import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Runners
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Status
@@ -87,6 +88,7 @@ object Conformance:
       catchUps(database),
       runners(database),
       Encrypted(database),
+      Erased(database),
       signals(database)
     )
 
@@ -261,10 +263,13 @@ object Conformance:
   def scenarios(database: Database): Spec[Any, Throwable] =
     import LibraryScenarios.library
     val runner = StoreRunner(library, store(database, library))
+    val greetings = StoreRunner(Greetings.model, store(database, Greetings.model))
     suite("The fixture library on a store")(
-      LibraryScenarios.commands.map(scenario =>
+      (LibraryScenarios.commands.map(scenario =>
         test(scenario.title)(runner.run(scenario).map(result => assertTrue(result == Result.Passed)))
-      )*
+      ) ++ Greetings.commands.map(scenario =>
+        test(scenario.title)(greetings.run(scenario).map(result => assertTrue(result == Result.Passed)))
+      ))*
     )
 
   def constraints(database: Database): Spec[Any, Throwable] =
@@ -1089,19 +1094,19 @@ object Conformance:
                 moved <- store.execute(limitedMove)(move, author).accepted
                 _ <- until(recorded)(_.exists { case _: Signal.Runner.BackingOff => true; case _ => false })
                 _ <- ZIO.succeed(failing.set(false))
-                _ <- until(recorded)(_.contains(Signal.Runner.Resumed(Fragile.id)))
+                _ <- until(recorded)(_.contains(Signal.Runner.Resumed(RunnerId.ReadModel(Fragile.id))))
               yield moved
           reported <- recorded.map(_.collect { case signal: Signal.Runner => signal })
         yield reported match
           case Signal.Runner
                 .LockTaken(_) :: Signal.Runner.BackingOff(readModel, position, exception, retryIn) :: rest =>
             assertTrue(
-              readModel == Fragile.id,
+              readModel == RunnerId.ReadModel(Fragile.id),
               position.contains(moved.position),
               exception == classOf[IllegalStateException].getName,
               retryIn == quick.backoff.initial,
-              rest.lastOption.contains(Signal.Runner.Resumed(Fragile.id)),
-              rest.count(_ == Signal.Runner.Resumed(Fragile.id)) == 1
+              rest.lastOption.contains(Signal.Runner.Resumed(RunnerId.ReadModel(Fragile.id))),
+              rest.count(_ == Signal.Runner.Resumed(RunnerId.ReadModel(Fragile.id))) == 1
             )
           case other => assertNever(s"Unexpected $other")
       ,
@@ -1127,25 +1132,27 @@ object Conformance:
           node <- recorded.map(_.collectFirst { case Signal.Runner.LockTaken(node) => node })
         yield
           val (moved, status) = failed
-          val byId = status.runners.map(runner => runner.readModel -> runner).toMap
+          val (mentions, fragile) = (RunnerId.ReadModel(Deliveries.Mentions.id), RunnerId.ReadModel(Fragile.id))
+          val byId = status.runners.map(runner => runner.runner -> runner).toMap
           assertTrue(
             idle == Status(
               Position.start,
               runnerLock = None,
               runners = List(
-                Status.Runner(Deliveries.Mentions.id, Position.start, oldestPending = None, Status.State.Running),
-                Status.Runner(Fragile.id, Position.start, oldestPending = None, Status.State.Running)
+                Status.Runner(mentions, Position.start, oldestPending = None, Status.State.Running),
+                Status.Runner(fragile, Position.start, oldestPending = None, Status.State.Running),
+                Status.Runner(RunnerId.Erasure, Position.start, oldestPending = None, Status.State.Running)
               )
             ),
             status.head == moved,
             node.isDefined,
             status.runnerLock == node,
-            status.runners.map(_.readModel) == List(Deliveries.Mentions.id, Fragile.id),
-            byId(Deliveries.Mentions.id) ==
-              Status.Runner(Deliveries.Mentions.id, moved, oldestPending = None, Status.State.Running),
-            byId(Fragile.id).checkpoint == Position.start,
-            byId(Fragile.id).oldestPending.exists(_ >= 50.milliseconds),
-            byId(Fragile.id).state == Status.State.BackingOff(moved, classOf[IllegalStateException].getName)
+            status.runners.map(_.runner) == List(mentions, fragile, RunnerId.Erasure),
+            byId(mentions) == Status.Runner(mentions, moved, oldestPending = None, Status.State.Running),
+            byId(fragile).checkpoint == Position.start,
+            byId(fragile).oldestPending.exists(_ >= 50.milliseconds),
+            byId(fragile).state == Status.State.BackingOff(moved, classOf[IllegalStateException].getName),
+            byId(RunnerId.Erasure).state == Status.State.Running
           )
       ,
       test("a runner that can't reach the store reports that it backs off, and runs again once it resumed"):

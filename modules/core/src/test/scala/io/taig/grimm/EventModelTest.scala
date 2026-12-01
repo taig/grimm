@@ -9,6 +9,7 @@ object EventModelTest extends ZIOSpecDefault:
   final case class Signed(shelf: ShelfId, by: Personal[MemberId, String])
   final case class Placed(shelf: ShelfId)
   final case class Vouched(member: MemberId, note: Personal[MemberId, Personal[MemberId, String]])
+  final case class Departed(member: MemberId, shelf: ShelfId)
 
   val library = EventModel("Library")(events, commands = (borrow, move, peek))
 
@@ -121,6 +122,30 @@ object EventModelTest extends ZIOSpecDefault:
       ).tags(e => Member.of(e.member))
       val model = EventModel("Library")(events ++ Events(nested), commands = borrow)
       assertTrue(model.validate == List(Violation.NestedPersonal("eventType:Vouched", "Member")))
+    ,
+    test("an event type erases only subjects it carries as a tag"):
+      import JsonComponent.*
+      // Erases the member, then is retagged by the shelf alone, which leaves the member out of its tags
+      val departed = event("Departed")((field("member", memberId) :* field("shelf", shelfId)).to[Departed])
+        .tags(e => Member.of(e.member))
+        .erases(Member)
+        .tags(e => Shelf.of(e.shelf))
+      val model = EventModel("Library")(events ++ Events(departed), commands = borrow)
+      assertTrue(model.validate == List(Violation.UncarriedErasure("eventType:Departed", "Member")))
+    ,
+    test("a lookup reads a personal value only through revealed, never in the form a store keeps it"):
+      import JsonComponent.*
+      val Names = projection("Names", by = Member)(Option.empty[Personal[MemberId, String]])
+        .on(introduced)((_, event) => Some(event.data.profile.name))
+      val names = personal(Member, string).nullable
+      val revealed = readModel(Names, names, version = 1, Inline).lookup("byName")(s => Equal(s.revealed, string)).list
+      val kept = readModel(Names, names, version = 1, Inline).lookup("byName")(s => Equal(s, names)).list
+      val reading = EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = revealed)
+      val keeping = EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = kept)
+      assertTrue(
+        reading.validate.isEmpty,
+        keeping.validate == List(Violation.PersonalLookup("readModel:Names/lookup:byName", Nil))
+      )
     ,
     test("a projection only consumes event types of the event set"):
       // Reads `Stock`, which consumes `BookMoved`, without emitting it

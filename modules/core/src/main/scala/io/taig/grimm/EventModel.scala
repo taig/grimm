@@ -37,6 +37,12 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
     commands.flatMap(_.model.toList.flatMap(_.model.projections)) ++ readModels.map(_.projection)
   )
 
+  /** The subjects each erasure event type of the event set erases, by the event type's name: the tag types whose tags
+    * among an erasure event's tags name the data subjects it erases.
+    */
+  def erasing: Map[String, Set[String]] =
+    events.types.filter(_.erasing.nonEmpty).map(eventType => (eventType.name: String) -> eventType.erasing.toSet).toMap
+
   /** The constraints that guard `command`: those it can take out of their bound, with a claim of an at-most-one value
     * or a release of an at-least-one value on an event type it emits.
     */
@@ -60,11 +66,12 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
     val foreign = events.types
       .filter(_.upcasts.exists(_.metadata.exists(_ ne events.metadata)))
       .map(eventType => EventModel.Violation.ForeignMetadata(s"eventType:${eventType.name}"))
-    names ++ consumed ++ foreign ++ events.types.flatMap(personal) ++ metadata ++ constraints.flatMap(claiming) ++
-      unregistered ++ commands.flatMap(ambiguous)
+    names ++ consumed ++ foreign ++ events.types.flatMap(personal) ++ metadata ++ readModels.flatMap(revealing) ++
+      constraints.flatMap(claiming) ++ unregistered ++ commands.flatMap(ambiguous)
 
   /** What breaks the rules of personal values in `eventType`'s data, in any of its versions: one whose subject it
-    * doesn't carry as a tag, one inside another, or a field named [[Personal.Field]].
+    * doesn't carry as a tag, one inside another, or a field named [[Personal.Field]]. It erases only subjects it
+    * carries as a tag, too.
     */
   private def personal(eventType: EventType[?, ?, ?]): List[EventModel.Violation] =
     val element = s"eventType:${eventType.name}"
@@ -74,7 +81,19 @@ final class EventModel[N <: String, T <: Tuple, K <: Tuple, C <: Tuple, R <: Tup
     val carried = eventType.selectors.map(_.tagType: String).toSet
     survey.subjects.toList.sorted.filterNot(carried.contains).map(EventModel.Violation.UncarriedSubject(element, _)) ++
       survey.nested.toList.sorted.map(EventModel.Violation.NestedPersonal(element, _)) ++
-      Option.when(survey.reserved)(EventModel.Violation.ReservedField(element))
+      Option.when(survey.reserved)(EventModel.Violation.ReservedField(element)) ++
+      eventType.erasing.filterNot(carried.contains).map(EventModel.Violation.UncarriedErasure(element, _))
+
+  /** The parts of `readModel`'s lookups that read a personal value as it is written, rather than through
+    * [[Path.revealed]], so a shredded one would still be compared, and ordered, as something.
+    */
+  private def revealing(readModel: ReadModel[?, ?, ?, ?, ?, ?]): List[EventModel.Violation] =
+    readModel.lookups.flatMap: lookup =>
+      lookup.parts
+        .filter(part => Personal.Survey.writer(part.column.schema).subjects.nonEmpty)
+        .map(part =>
+          EventModel.Violation.PersonalLookup(s"readModel:${readModel.name}/lookup:${lookup.name}", part.path)
+        )
 
   /** What breaks the rules of personal values in the metadata: it holds none, nor a field named [[Personal.Field]]. */
   private def metadata: List[EventModel.Violation] =
@@ -222,6 +241,15 @@ object EventModel:
     /** The metadata holds a personal value, which no erasure reaches: only an event's data is encrypted. */
     case PersonalMetadata(element: String)
 
+    /** The event type `element` erases `subject`, which it doesn't carry as a tag, so its events name no one to erase.
+      */
+    case UncarriedErasure(element: String, subject: String)
+
+    /** The lookup `element` reads a personal value at `path` as it is written, so a shredded one would still match and
+      * sort as something. It reads it through `revealed`, which is absent once the value is shredded.
+      */
+    case PersonalLookup(element: String, path: List[String])
+
     /** `element` has a field named `$personal`, which only a personal value is written under. */
     case ReservedField(element: String)
 
@@ -240,7 +268,10 @@ object EventModel:
       case NestedPersonal(element, subject) =>
         s"$element holds a personal value of $subject inside another personal value"
       case PersonalMetadata(element) => s"The $element holds a personal value, which only an event's data may hold"
-      case ReservedField(element)    =>
+      case UncarriedErasure(element, subject) => s"$element erases $subject, which it doesn't carry as a tag"
+      case PersonalLookup(element, path)      =>
+        s"$element reads the personal value at ${path.mkString(".")} as it is written: read it through revealed"
+      case ReservedField(element) =>
         s"$element has a field named ${Personal.Field}, which only a personal value is written under"
 
   /** Fails to compile unless every command of `Cs` only emits event types named in `Names`. Checked one command at a

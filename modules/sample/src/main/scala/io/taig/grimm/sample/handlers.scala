@@ -34,7 +34,7 @@ def handleRegistration[F[_]: Monad](store: Store[F, conferenceModel.type])(
     .execute(registerForSession)(RegisterForSession(user, session, conference), Author(user = Some(user)))
     .flatMap:
       case Right(accepted) =>
-        store.get(MyAgenda, user).map(RegistrationResponse.Created(accepted.reply, _))
+        store.get(MyAgenda, user).map(page => RegistrationResponse.Created(accepted.reply, page.sessions))
       case Left(Conflict(_))           => RegistrationResponse.Busy.pure[F].widen
       case Left(rejected: Rejected[?]) => RegistrationResponse.Refused(rejected.rejection.name).pure[F].widen
 

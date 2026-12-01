@@ -69,8 +69,22 @@ final private class PostgresBackend[F[_]](
   /** The lease of the node that runs the store's runners. */
   private val runnerLock: String = s"${quote(config.schema)}.grimm_runner_lock"
 
+  /** The erasure runner's registration. */
+  private val erasures: String = s"${quote(config.schema)}.grimm_erasure"
+
   override def head: F[Position] =
     sessions.use(_.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))).map(Position(_))
+
+  /** One transaction that takes the store-wide lock, which waits for every append that holds it, and reads the head. */
+  override def committedHead: F[Position] =
+    sessions
+      .use: session =>
+        session.transaction.use: _ =>
+          session.unique(configure)(s"${config.lockTimeout.toMillis}ms") *>
+            session.unique(lock)((Lock.Append, config.schema)) *>
+            session.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))
+      .map(Position(_))
+      .adaptError { case SqlState.LockNotAvailable(_) => Defect.LockTimeout(config.lockTimeout) }
 
   override def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent] =
     Stream.unfoldChunkEval(Option(after)):
@@ -312,6 +326,44 @@ final private class PostgresBackend[F[_]](
           .adaptError { case SqlState.LockNotAvailable(_) => Defect.LockTimeout(config.lockTimeout) }
       yield ()
 
+  override def erasure: F[Option[Backend.Erasure]] =
+    sessions.use(_.option(sql"SELECT types, position, failed_position, failure FROM #$erasures".query(erasing)))
+
+  /** One statement: inserts the registration at the start, or starts it over there if its types differ. */
+  override def registerErasure(types: Set[String]): F[Unit] =
+    sessions
+      .use(
+        _.execute(
+          sql"""INSERT INTO #$erasures AS e (types, position) VALUES ($jsonb, 0)
+                ON CONFLICT (singleton) DO UPDATE SET
+                  types = excluded.types, position = 0, failed_position = NULL, failure = NULL
+                WHERE e.types <> excluded.types""".command
+        )(Json.fromValues(types.toList.sorted.map(Json.fromString)))
+      )
+      .void
+
+  override def advanceErasure(from: Position, to: Position): F[Boolean] =
+    sessions
+      .use(
+        _.execute(
+          sql"""UPDATE #$erasures SET position = $int8, failed_position = NULL, failure = NULL
+                WHERE position = $int8""".command
+        )((to.value, from.value))
+      )
+      .map(_ == Completion.Update(1))
+
+  override def recoverErasure: F[Unit] =
+    sessions.use(_.execute(sql"UPDATE #$erasures SET failed_position = NULL, failure = NULL".command)).void
+
+  override def failErasure(failure: Backend.Failure): F[Unit] =
+    sessions
+      .use(
+        _.execute(sql"UPDATE #$erasures SET failed_position = $int8, failure = $text".command)(
+          (failure.position.value, failure.exception)
+        )
+      )
+      .void
+
   /** One statement, judging the lease by the database's clock: inserts the lock, or takes it over if it is `node`'s or
     * expired.
     */
@@ -398,7 +450,8 @@ final private class PostgresBackend[F[_]](
     session.execute(statement.fragment.query(rowOf))(statement.argument)
 
   /** Writes `rows` of `readModel`, each only over a row whose position is below its own, the fold-once rule, unless
-    * they `overwrite` what is there, as a rebuild's do.
+    * they `overwrite` what is there, as a rebuild's do. A state written as JSON `null`, such as an empty `Option`, is
+    * stored as that, where `jsonb_to_recordset` would read it as SQL `NULL`.
     */
   private def upsert(
       session: Session[F],
@@ -426,7 +479,7 @@ final private class PostgresBackend[F[_]](
     val updated = ("state" :: "position" :: derived).map(column => s"$column = excluded.$column")
     val statement =
       sql"""INSERT INTO #${table(readModel)} AS t (#${(columns ++ derived :+ "state" :+ "position").mkString(", ")})
-          SELECT #${(selected :+ "r.state" :+ "r.position").mkString(", ")}
+          SELECT #${(selected :+ "coalesce(r.state, 'null')" :+ "r.position").mkString(", ")}
           FROM jsonb_to_recordset($jsonb) AS r(#${types.mkString(", ")})
           ON CONFLICT #$target DO UPDATE SET #${updated.mkString(", ")}
           #${if overwrite then "" else "WHERE t.position < excluded.position"}""".apply(json)
@@ -531,6 +584,15 @@ object PostgresBackend:
           current,
           (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
         )
+
+  /** The erasure runner's registration. */
+  private val erasing: Decoder[Backend.Erasure] =
+    (jsonb *: int8 *: int8.opt *: text.opt).map: (types, position, failedAt, failure) =>
+      Backend.Erasure(
+        types.asArray.toList.flatten.flatMap(_.asString).toSet,
+        Position(position),
+        (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
+      )
 
   /** What depends on the table or view the argument names, or on its row type, other than the view itself: views by
     * their names, anything else, such as a function returning its rows, as Postgres describes it. Nothing if there is

@@ -1,7 +1,6 @@
 package io.taig.grimm.store
 
 import io.taig.grimm.Position
-import io.taig.grimm.ReadModel
 
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
@@ -13,11 +12,11 @@ import scala.concurrent.duration.FiniteDuration
 final case class Status(head: Position, runnerLock: Option[UUID], runners: List[Status.Runner])
 
 object Status:
-  /** The runner of the async read model version `readModel`: its `checkpoint`, how long the oldest event after its
-    * checkpoint has waited, none at the head, and its state.
+  /** The runner `runner`, of an async read model version or the erasure runner: its `checkpoint`, how long the oldest
+    * event after its checkpoint has waited, none at the head, and its state.
     */
   final case class Runner(
-      readModel: ReadModel.Id,
+      runner: RunnerId,
       checkpoint: Position,
       oldestPending: Option[FiniteDuration],
       state: State

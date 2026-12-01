@@ -58,7 +58,7 @@ object DeployTest extends ZIOSpecDefault:
       reported <- signals.get
     yield assertTrue(
       registered,
-      agenda == SortedMap(keynote -> morning, workshop -> afternoon),
+      agenda.sessions == SortedMap(keynote -> morning, workshop -> afternoon),
       reported.contains(Signal.Startup.Built(MyAgenda.id))
     )
 

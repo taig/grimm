@@ -25,14 +25,14 @@ object Signal:
 
   /** What the runners report, on the node that runs them. */
   enum Runner extends Signal:
-    /** The runner of `readModel` failed with an exception of the class `exception`, and tries again in `retryIn`. It
-      * failed at `position`: the event it failed at, or its checkpoint if no event is to blame, unless it couldn't even
-      * read that, as while the store can't be reached.
+    /** The runner `runner` failed with an exception of the class `exception`, and tries again in `retryIn`. It failed
+      * at `position`: the event it failed at, or its checkpoint if no event is to blame, unless it couldn't even read
+      * that, as while the store can't be reached.
       */
-    case BackingOff(readModel: ReadModel.Id, position: Option[Position], exception: String, retryIn: FiniteDuration)
+    case BackingOff(runner: RunnerId, position: Option[Position], exception: String, retryIn: FiniteDuration)
 
-    /** The runner of `readModel`, which failed before, took a step again, and its failure is cleared. */
-    case Resumed(readModel: ReadModel.Id)
+    /** The runner `runner`, which failed before, took a step again, and its failure is cleared. */
+    case Resumed(runner: RunnerId)
 
     /** `node` took the runner lock, and runs the runners until it loses it. */
     case LockTaken(node: UUID)
