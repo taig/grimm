@@ -2,11 +2,14 @@ package io.taig.grimm.store.postgres
 
 /** Grimm's own tables, as forward-only migrations: the `n`th entry takes a schema from internal version `n` to `n + 1`.
   * A released migration is never edited, only followed by another one. Each statement is given the quoted schema.
+  *
+  * No name these tables, their indexes and constraints are given, or that Postgres gives them, may start with `view_`
+  * or hold `_v` followed by a digit: those are the names of the read models' views and versions (ADR 0028).
   */
 private[postgres] object Migrations:
   val all: List[List[String => String]] = List(
     List(
-      schema => s"""CREATE TABLE $schema.grimm_event (
+      schema => s"""CREATE TABLE $schema.event (
                    |  position bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                    |  id uuid NOT NULL UNIQUE,
                    |  type text NOT NULL,
@@ -17,11 +20,11 @@ private[postgres] object Migrations:
                    |  recorded timestamptz NOT NULL
                    |)""".stripMargin,
       // With a pending list, whichever append happens to fill it would flush it while holding the store-wide lock
-      schema => s"CREATE INDEX grimm_event_tags ON $schema.grimm_event USING gin (tags) WITH (fastupdate = off)",
-      schema => s"CREATE INDEX grimm_event_type_position ON $schema.grimm_event (type, position)"
+      schema => s"CREATE INDEX event_tags ON $schema.event USING gin (tags) WITH (fastupdate = off)",
+      schema => s"CREATE INDEX event_type_position ON $schema.event (type, position)"
     ),
     List(
-      schema => s"""CREATE TABLE $schema.grimm_read_model (
+      schema => s"""CREATE TABLE $schema.read_model (
                    |  name text NOT NULL,
                    |  version integer NOT NULL,
                    |  fingerprint text NOT NULL,
@@ -30,13 +33,13 @@ private[postgres] object Migrations:
                    |  PRIMARY KEY (name, version)
                    |)""".stripMargin,
       // Exactly one current version per read model, which its view shows
-      schema => s"CREATE UNIQUE INDEX grimm_read_model_current ON $schema.grimm_read_model (name) WHERE current"
+      schema => s"CREATE UNIQUE INDEX read_model_current ON $schema.read_model (name) WHERE current"
     ),
     List(
       // Why a version's runner failed last, if it hasn't advanced since: where, and the exception's class
-      schema => s"ALTER TABLE $schema.grimm_read_model ADD COLUMN failed_position bigint, ADD COLUMN failure text",
+      schema => s"ALTER TABLE $schema.read_model ADD COLUMN failed_position bigint, ADD COLUMN failure text",
       // The lease of the one node that runs the store's runners, until it expires by the database's clock
-      schema => s"""CREATE TABLE $schema.grimm_runner_lock (
+      schema => s"""CREATE TABLE $schema.runner_lock (
                    |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
                    |  holder uuid NOT NULL,
                    |  expires timestamptz NOT NULL
@@ -44,7 +47,7 @@ private[postgres] object Migrations:
     ),
     List(
       // A tombstone is a subject without a key, destroyed at some time
-      schema => s"""CREATE TABLE $schema.grimm_key (
+      schema => s"""CREATE TABLE $schema.key (
                    |  subject text PRIMARY KEY,
                    |  key bytea,
                    |  destroyed_at timestamptz,
@@ -54,7 +57,7 @@ private[postgres] object Migrations:
     List(
       // The erasure runner: the erasure event types it is registered for, as a sorted JSON array of their names, its
       // checkpoint, and why it failed last, if it hasn't advanced since
-      schema => s"""CREATE TABLE $schema.grimm_erasure (
+      schema => s"""CREATE TABLE $schema.erasure (
                    |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
                    |  types jsonb NOT NULL,
                    |  position bigint NOT NULL,
@@ -64,7 +67,7 @@ private[postgres] object Migrations:
     ),
     List(
       // Every automation registered, with its checkpoint and why its runner failed last, if it hasn't advanced since
-      schema => s"""CREATE TABLE $schema.grimm_automation (
+      schema => s"""CREATE TABLE $schema.automation (
                    |  name text PRIMARY KEY,
                    |  position bigint NOT NULL,
                    |  failed_position bigint,

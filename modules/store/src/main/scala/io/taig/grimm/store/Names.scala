@@ -8,8 +8,11 @@ import java.nio.charset.StandardCharsets
 /** The names a store gives what a read model derives: a view, a table per version with a column per kept-by tag type,
   * `state`, `position` and a column per path its lookups use, the table's primary key, and an index per lookup and
   * index method. Every store refuses the same read models, so that a model that runs in memory runs on Postgres too,
-  * whose identifiers are at most 63 bytes, and where every table, view and index of one schema shares one namespace
-  * with Grimm's own tables.
+  * whose identifiers are at most 63 bytes, and where every table, view and index of one schema shares one namespace.
+  *
+  * None of these names can be one of Grimm's own tables or indexes (ADR 0028): every view starts with `view_`, and
+  * every other name starts with a version's table, `<name>_v<n>`, while no name of Grimm's own starts with `view_` or
+  * holds `_v` and a digit.
   */
 private[grimm] object Names:
   /** The longest identifier Postgres keeps whole. */
@@ -61,11 +64,8 @@ private[grimm] object Names:
           io.taig.grimm.Lookup.Kind.Descending =>
         Btree
 
-  /** The prefix of Grimm's own tables, which no read model's table, view or index may start with. */
-  val reserved: String = "grimm_"
-
-  /** The view of `readModel`'s current version: `shelf_stock`. */
-  def view(readModel: Backend.ReadModel): String = snake(readModel.id.name)
+  /** The view of `readModel`'s current version: `view_shelf_stock`. */
+  def view(readModel: Backend.ReadModel): String = s"view_${snake(readModel.id.name)}"
 
   /** The table of `readModel`'s version: `shelf_stock_v1`. */
   def table(readModel: Backend.ReadModel): String = table(readModel.id.name, readModel.id.version)
@@ -95,10 +95,9 @@ private[grimm] object Names:
     List(view(readModel), table(readModel)) ++ primaryKey(readModel) ++ global(readModel) ++
       readModel.lookups.flatMap(indexes(readModel, _).toList)
 
-  /** Why `readModels` can't be stored together, if they can't: the first name, in their order, that is empty, starts
-    * with Grimm's prefix, is too long, or is given twice. Each read model's columns come before its tables, views and
-    * indexes. Columns need only differ within their table, and tables, views and indexes within the schema, across
-    * every read model.
+  /** Why `readModels` can't be stored together, if they can't: the first name, in their order, that is empty, is too
+    * long, or is given twice. Each read model's columns come before its tables, views and indexes. Columns need only
+    * differ within their table, and tables, views and indexes within the schema, across every read model.
     */
   def refusal(readModels: List[Backend.ReadModel]): Option[Defect.Unnameable] =
     import Defect.Unnameable.Reason
@@ -109,7 +108,6 @@ private[grimm] object Names:
       case ((readModel, namespace, name), index) =>
         val reason =
           if name.isEmpty then Some(Reason.Empty)
-          else if namespace == Namespace.Schema && name.startsWith(reserved) then Some(Reason.Reserved)
           else if long(name) then Some(Reason.TooLong)
           else names.take(index).collectFirst { case (owner, `namespace`, `name`) => Reason.Taken(owner) }
         reason.map(Defect.Unnameable(readModel, name, _))

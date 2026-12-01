@@ -54,7 +54,7 @@ object TagIndexBenchmark extends ZIOSpecDefault:
     */
   def fill(config: PostgresConfig): Task[Unit] =
     PostgresBackendTest.execute(config):
-      s"""INSERT INTO ${PostgresBackend.quote(config.schema)}.grimm_event
+      s"""INSERT INTO ${PostgresBackend.quote(config.schema)}.event
             (id, type, version, tags, data, metadata, recorded)
           SELECT gen_random_uuid(), (ARRAY[${types.map(t => s"'$t'").mkString(", ")}])[n % ${types.size} + 1], 1,
             ARRAY['Member:m' || (n % $members), 'Shelf:s' || ((n % $members + n / $members) % $shelves)],
@@ -91,7 +91,7 @@ object TagIndexBenchmark extends ZIOSpecDefault:
     test("reads by tag and append conditions go through an index at a million events, the GIN unless near the head"):
       for
         config <- TestPostgres.fresh
-        table = s"${PostgresBackend.quote(config.schema)}.grimm_event"
+        table = s"${PostgresBackend.quote(config.schema)}.event"
         (filling, _) <- PostgresBackend.factory[Task](config).backend.use_.zipRight(fill(config)).timed
         _ <- PostgresBackendTest.execute(config)(s"ANALYZE $table")
         results <- PostgresBackend
@@ -133,9 +133,9 @@ object TagIndexBenchmark extends ZIOSpecDefault:
         _ <- Live.live(Console.printLine(report.mkString("Tag index at store size\n  ", "\n  ", "")))
       yield assertTrue(
         sizes == List(events / members, 1, events / shelves),
-        reads.forall(_.contains("grimm_event_tags")),
-        conditions.head.contains("grimm_event_pkey"),
-        conditions(1).contains("grimm_event_tags"),
+        reads.forall(_.contains("event_tags")),
+        conditions.head.contains("event_pkey"),
+        conditions(1).contains("event_tags"),
         !(reads ++ conditions).exists(_.contains("Seq Scan"))
       )
   ) @@ TestAspect.tag("postgres") @@ TestAspect.withLiveClock @@ TestAspect.timeout(10.minutes)

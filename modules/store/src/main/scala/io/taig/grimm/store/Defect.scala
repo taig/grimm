@@ -163,9 +163,6 @@ object Defect:
       /** It is longer than the 63 bytes Postgres keeps of an identifier. */
       case TooLong
 
-      /** It starts with `grimm_`, the prefix of Grimm's own tables. */
-      case Reserved
-
       /** The read model `by`, which may be the one refused, names another column of the same table, or another table,
         * view or index of the store, alike.
         */
@@ -175,7 +172,6 @@ object Defect:
       def describe(readModel: ReadModel.Id): String = this match
         case Empty                        => "a lookup reads its whole state, whose column would have no name"
         case TooLong                      => s"it is longer than the ${Names.limit} bytes Postgres keeps of a name"
-        case Reserved                     => s"it starts with ${Names.reserved}, the prefix of Grimm's own tables"
         case Taken(by) if by == readModel => "it names something else that too"
         case Taken(by)                    => s"the read model ${by.show} names something that too"
 

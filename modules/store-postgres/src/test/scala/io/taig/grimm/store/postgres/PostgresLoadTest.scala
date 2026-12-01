@@ -43,7 +43,7 @@ object PostgresLoadTest extends ZIOSpecDefault:
         _.use(
           _.execute(
             sql"""SELECT position, pg_xact_commit_timestamp(xmin)
-                  FROM #${PostgresBackend.quote(config.schema)}.grimm_event ORDER BY position"""
+                  FROM #${PostgresBackend.quote(config.schema)}.event ORDER BY position"""
               .query(int8 *: timestamptz)
           )
         )

@@ -5,8 +5,15 @@ import scala.concurrent.duration.*
 /** Where a Postgres store lives and how it connects. The store opens every connection it uses itself (ADR 0005), so the
   * driver never appears here.
   *
+  * The schema belongs to the store alone (ADR 0028). It holds Grimm's own tables, such as `event` and `key`, each read
+  * model version's table, `<name>_v<n>`, and the view of each read model's current version, `view_<name>`, which is
+  * what the application's own SQL reads. Grimm grants nothing. A role that only reads the read models needs `USAGE` on
+  * the schema and `SELECT` on each `view_<name>`, granted again for every read model a deploy adds. A grant on every
+  * table in the schema would cover `key` as well, which holds the key of every data subject's personal values.
+  *
   * @param schema
-  *   the one store this schema holds, created if it doesn't exist
+  *   the one store this schema holds, created if it doesn't exist. A second store in the same database needs a schema
+  *   of its own
   * @param poolSize
   *   the most connections the store holds open at once
   * @param keyPoolSize
@@ -23,7 +30,7 @@ final case class PostgresConfig(
     database: String,
     user: String,
     password: String,
-    schema: String,
+    schema: String = PostgresConfig.Defaults.schema,
     poolSize: Int = PostgresConfig.Defaults.poolSize,
     keyPoolSize: Int = PostgresConfig.Defaults.keyPoolSize,
     lockTimeout: FiniteDuration = PostgresConfig.Defaults.lockTimeout,
@@ -32,6 +39,7 @@ final case class PostgresConfig(
 
 object PostgresConfig:
   object Defaults:
+    val schema: String = "grimm"
     val poolSize: Int = 10
     val keyPoolSize: Int = 2
     val lockTimeout: FiniteDuration = 5.seconds

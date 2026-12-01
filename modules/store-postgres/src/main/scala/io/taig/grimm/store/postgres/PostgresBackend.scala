@@ -38,9 +38,9 @@ import java.util.UUID
 import scala.collection.immutable.SortedSet
 import scala.concurrent.duration.FiniteDuration
 
-/** The backend that keeps its events in one Postgres schema, in `grimm_event`, each read model version in a
-  * `<name>_v<n>` table, the current one behind a `<name>` view, the registry of those versions in `grimm_read_model`,
-  * and the registry of automations in `grimm_automation`. A version's table has a column per path its lookups use,
+/** The backend that keeps its events in one Postgres schema, in `event`, each read model version in a `<name>_v<n>`
+  * table, the current one behind a `view_<name>` view, the registry of those versions in `read_model`, and the registry
+  * of automations in `automation` (ADR 0028). A version's table has a column per path its lookups use,
   * named after the path and written with the row: of the scalar its schema writes, a `cube` of a point's unit vector, a
   * `tstzrange` of a span, or `jsonb`. It has an index per lookup and index method, created before the version is made
   * current.
@@ -62,19 +62,19 @@ final private class PostgresBackend[F[_]](
     extends Backend[F]:
   import PostgresBackend.*
 
-  private val table: String = s"${quote(config.schema)}.grimm_event"
+  private val table: String = s"${quote(config.schema)}.event"
 
   /** The registry of read model versions. */
-  private val registry: String = s"${quote(config.schema)}.grimm_read_model"
+  private val registry: String = s"${quote(config.schema)}.read_model"
 
   /** The lease of the node that runs the store's runners. */
-  private val runnerLock: String = s"${quote(config.schema)}.grimm_runner_lock"
+  private val runnerLock: String = s"${quote(config.schema)}.runner_lock"
 
   /** The erasure runner's registration. */
-  private val erasures: String = s"${quote(config.schema)}.grimm_erasure"
+  private val erasures: String = s"${quote(config.schema)}.erasure"
 
   /** The registry of automations. */
-  private val automation: String = s"${quote(config.schema)}.grimm_automation"
+  private val automation: String = s"${quote(config.schema)}.automation"
 
   override def head: F[Position] =
     sessions.use(_.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))).map(Position(_))
@@ -124,7 +124,7 @@ final private class PostgresBackend[F[_]](
         .map(_.toRight(Backend.Conflict))
         .recoverWith:
           case SqlState.LockNotAvailable(_) => F.raiseError(Defect.LockTimeout(config.lockTimeout))
-          case SqlState.UniqueViolation(e) if e.constraintName.contains("grimm_event_id_key") =>
+          case SqlState.UniqueViolation(e) if e.constraintName.contains("event_id_key") =>
             duplicate(ids).flatMap(F.raiseError)
 
   override def get(id: ReadModel.Id, key: List[String]): F[Option[Json]] =
@@ -926,7 +926,7 @@ object PostgresBackend:
       F: Async[F]
   ): F[Unit] =
     val schema = quote(name)
-    val meta = s"$schema.grimm_meta"
+    val meta = s"$schema.meta"
     session.transaction.use: _ =>
       for
         _ <- session.unique(lock)((Lock.Ddl, name))
