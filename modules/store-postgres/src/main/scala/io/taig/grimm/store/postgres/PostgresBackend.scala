@@ -268,6 +268,16 @@ final private class PostgresBackend[F[_]](
       )
       .void
 
+  override def recover(id: ReadModel.Id): F[Unit] =
+    sessions
+      .use(
+        _.execute(
+          sql"""UPDATE #$registry SET failed_position = NULL, failure = NULL
+                WHERE (name, version) = (${PostgresBackend.id})""".command
+        )(id)
+      )
+      .void
+
   /** Reads, reveals and folds the rows up to the head outside any transaction, then, in one that holds the store-wide
     * lock, reveals and folds the events appended since into them and overwrites them: each holds every event up to the
     * head, so no catch-up's write may keep it.

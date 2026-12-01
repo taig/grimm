@@ -34,6 +34,7 @@ final class BeforeAppend(backend: Backend[Task], before: Task[Unit]) extends Bac
   override def catchUp(readModel: Backend.ReadModel, from: Position, upTo: Position, maxBatch: Int) =
     backend.catchUp(readModel, from, upTo, maxBatch)
   override def fail(id: ReadModel.Id, failure: Backend.Failure) = backend.fail(id, failure)
+  override def recover(id: ReadModel.Id) = backend.recover(id)
   override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]) =
     backend.rebuild(readModel, keys)
   override def takeRunnerLock(node: UUID, lease: FiniteDuration) = backend.takeRunnerLock(node, lease)

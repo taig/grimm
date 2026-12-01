@@ -158,6 +158,9 @@ final class MemoryBackend[F[_]] private (
   override def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit] =
     database.lock.lock.surround(state.update(_.version(id)(_.copy(failure = Some(failure)))))
 
+  override def recover(id: ReadModel.Id): F[Unit] =
+    database.lock.lock.surround(state.update(_.version(id)(_.copy(failure = None))))
+
   /** Folds the rows from a snapshot of the database, without the lock, then takes it to fold the events appended since
     * and write the rows.
     */

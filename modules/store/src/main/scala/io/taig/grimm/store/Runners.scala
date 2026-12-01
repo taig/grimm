@@ -19,8 +19,8 @@ private[grimm] object Runners:
     * stands by while another node holds it, trying to take it as often. Never ends: cancelling it stops the loops.
     *
     * Losing the lock, because a renewal found another holder or failed, stops the loops and goes back to standing by.
-    * The checkpoints keep a node that lost the lock without noticing yet from folding anything twice. Taking and
-    * losing the lock are reported to `signal`, as are the loops' failures.
+    * The checkpoints keep a node that lost the lock without noticing yet from folding anything twice. Taking and losing
+    * the lock are reported to `signal`, as are the loops' failures.
     */
   def run[F[_]](
       backend: Backend[F],
@@ -52,8 +52,9 @@ private[grimm] object Runners:
     standby
 
   /** Catches `readModel` up whenever events came after its checkpoint, and waits [[Store.Settings.poll]] once it is at
-    * the head. A failing step records its failure, reports that it backs off, and waits for its backoff before it
-    * tries again. The first step that succeeds after one failed reports that the runner resumed.
+    * the head. A failing step records its failure, reports that it backs off, and waits for its backoff before it tries
+    * again. The first step that succeeds after one failed clears the failure, even if it had no event to fold, and
+    * reports that the runner resumed.
     */
   private def loop[F[_]](
       backend: Backend[F],
@@ -64,16 +65,22 @@ private[grimm] object Runners:
     def from(failures: Int): F[Nothing] =
       step(backend, readModel, settings.batch).attempt.flatMap:
         case Right(idle) =>
-          signal(Signal.Runner.Resumed(readModel.id)).whenA(failures > 0) *>
+          // A failure that can't be cleared stays until the checkpoint next advances
+          (backend.recover(readModel.id).voidError *> signal(Signal.Runner.Resumed(readModel.id)))
+            .whenA(failures > 0) *>
             F.sleep(settings.poll).whenA(idle) *> from(failures = 0)
         case Left(error) =>
           val retryIn = settings.backoff.after(failures + 1)
-          failure(backend, readModel, error)
-            .flatMap: failure =>
-              backend.fail(readModel.id, failure).voidError *>
-                signal(Signal.Runner.BackingOff(readModel.id, failure.position, failure.exception, retryIn))
-            // A failure that can't be told is left for the next one
-            .voidError *> F.sleep(retryIn) *> from(failures + 1)
+          val exception = exceptionOf(error)
+          // Reported before it is recorded, so no node sees a failure its signal hasn't announced. A failure whose
+          // position can't be read isn't recorded, but reported all the same
+          failedAt(backend, readModel, error).attempt
+            .map(_.toOption)
+            .flatTap(position => signal(Signal.Runner.BackingOff(readModel.id, position, exception, retryIn)))
+            .flatMap(
+              _.traverse_(position => backend.fail(readModel.id, Backend.Failure(position, exception)).voidError)
+            ) *>
+            F.sleep(retryIn) *> from(failures + 1)
     from(failures = 0)
 
   /** One step of catching `readModel` up to the head: true if it is there, so there is nothing to do for now. */
@@ -87,16 +94,22 @@ private[grimm] object Runners:
       reached <- if checkpoint >= head then F.pure(Some(head)) else backend.catchUp(readModel, checkpoint, head, batch)
     yield reached.contains(head)
 
-  /** `error` of `readModel`'s runner as [[Backend.fail]] records it: a fold that failed at the event it names, with the
-    * class of what its handler or a column threw, if anything did, and anything else at the checkpoint.
+  /** Where `readModel`'s runner failed with `error`: a fold at the event it names, and anything else at the checkpoint.
     */
-  private def failure[F[_]](backend: Backend[F], readModel: Backend.ReadModel, error: Throwable)(using
+  private def failedAt[F[_]](backend: Backend[F], readModel: Backend.ReadModel, error: Throwable)(using
       F: MonadThrow[F]
-  ): F[Backend.Failure] =
+  ): F[Position] =
     error match
-      case unfoldable @ Defect.Unfoldable(_, position, _) =>
-        F.pure(Backend.Failure(position, unfoldable.cause.getOrElse(unfoldable).getClass.getName))
-      case _ => checkpointOf(backend, readModel).map(Backend.Failure(_, error.getClass.getName))
+      case Defect.Unfoldable(_, position, _) => F.pure(position)
+      case _                                 => checkpointOf(backend, readModel)
+
+  /** The class of what failed a runner: what a fold's handler or a column threw, if anything did, else `error`'s own.
+    * Never its message, which may hold personal data.
+    */
+  private def exceptionOf(error: Throwable): String =
+    error match
+      case unfoldable: Defect.Unfoldable => unfoldable.cause.getOrElse(unfoldable).getClass.getName
+      case _                             => error.getClass.getName
 
   /** Catches `readModel` up to `upTo` in steps of at most `batch` events, from its checkpoint, handing `progress` where
     * each step moved the checkpoint to. A step that finds the checkpoint moved by another catch-up goes on from where

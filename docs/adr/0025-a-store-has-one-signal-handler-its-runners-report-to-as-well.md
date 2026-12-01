@@ -8,4 +8,4 @@ The application supplies one `Signal => F[Unit]` when it acquires a store, and e
 
 - The store wraps the handler once, so that anything it raises, even while it builds its effect, is ignored wherever it is called.
 - A node that serves and runs sends both kinds of signals to one place. An application that wants runner signals apart matches on `Signal.Runner`.
-- `store.status` is not a signal: it is read from the backend, so every node answers alike, and it shows a runner's lag as the age of its oldest pending event, which signals, reported on the node that runs it, can't.
+- `store.status` is not a signal: it is read from the backend, so every node answers alike, and it shows how long a runner's oldest pending event has waited, which signals, reported on the node that runs it, can't.

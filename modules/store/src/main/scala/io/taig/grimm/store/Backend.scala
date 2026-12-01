@@ -115,6 +115,11 @@ trait Backend[F[_]]:
     */
   def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit]
 
+  /** Clears the failure recorded for the read model version `id` by [[fail]], if any, leaving its checkpoint where it
+    * is: its runner took a step again. Its version is [[register]]ed.
+    */
+  def recover(id: ReadModel.Id): F[Unit]
+
   /** Folds the rows of `readModel` at `keys` again, from the projection's initial state, from every event they route
     * to, and replaces them, leaving the checkpoint as it is. It folds outside the store-wide lock up to a head `h`,
     * then takes the lock only to fold the events after `h` into those rows and write them, so appends wait for the tail

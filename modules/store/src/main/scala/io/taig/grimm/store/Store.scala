@@ -220,8 +220,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
       // The versions before the head, so that no checkpoint is past it
       versions <- backend.versions.map(_.map(version => version.id -> version).toMap)
       head <- backend.head
-      holder <- backend.runnerLockHolder
-      now <- now
+      runnerLock <- backend.runnerLockHolder
+      asked <- now
       runners <- asynchronous.traverse: readModel =>
         versions
           .get(readModel.id)
@@ -231,12 +231,12 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?]] private (
               Status.Runner(
                 readModel.id,
                 version.checkpoint,
-                recorded.map(recorded => java.time.Duration.between(recorded, now).toNanos.max(0).nanoseconds),
-                version.failure.fold(Status.State.Running)(failure =>
-                  Status.State.BackingOff(failure.position, failure.exception)
-                )
+                // Qualified, as `scala.concurrent.duration.Duration` is imported
+                recorded.map(recorded => java.time.Duration.between(recorded, asked).toNanos.max(0).nanoseconds),
+                version.failure
+                  .fold(Status.State.Running)(failure => Status.State.BackingOff(failure.position, failure.exception))
               )
-    yield Status(head, holder, runners)
+    yield Status(head, runnerLock, runners)
 
   /** The time the first event after `checkpoint` and up to `head` was recorded, if there is one. */
   private def oldestPending(checkpoint: Position, head: Position): F[Option[Instant]] =
@@ -533,11 +533,12 @@ object Store:
     *      keeps it
     *   1. builds each declared version that isn't stored from the start, and catches the stored ones up to the head,
     *      reporting each batch of a version that isn't current yet as a [[Signal.Startup.BuildProgress]]
-    *   1. makes each declared version current and drops the version it replaces, reporting each one that wasn't
-    *      current as a [[Signal.Startup.Built]]
+    *   1. makes each declared version current and drops the version it replaces, reporting each one that wasn't current
+    *      as a [[Signal.Startup.Built]]
     *
     * One code version writes to a store at a time (ADR 0010): nodes of the old code are stopped before this runs.
-    * `signals` receives what acquiring reports; anything it raises is ignored.
+    * `signals` receives everything the store reports: what acquiring reports, and later a command's retried conflicts
+    * and what its runners report (ADR 0025). It is called inline, and anything it raises is ignored.
     */
   def apply[F[_]](using
       F: Async[F]
