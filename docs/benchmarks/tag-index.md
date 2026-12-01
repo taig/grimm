@@ -1,6 +1,6 @@
 # Tag index at store size
 
-`TagIndexBenchmark` in `store-postgres`'s tests measures the `text[]` tag column of `grimm_event` and its GIN index (`fastupdate = off`) at store size. It fails if Postgres plans Grimm's own read statement, or the condition of its append, without `grimm_event_tags`. It asserts no timings, since a shared CI runner can't hold to them. It prints what it measured.
+`TagIndexBenchmark` in `store-postgres`'s tests measures the `text[]` tag column of `event` and its GIN index (`fastupdate = off`) at store size. It fails if Postgres plans Grimm's own read statement, or the condition of its append, without `event_tags`. It asserts no timings, since a shared CI runner can't hold to them. It prints what it measured.
 
 It runs with every other Postgres suite. To run it alone: `sbt "store-postgres/testOnly io.taig.grimm.store.postgres.TagIndexBenchmark"`.
 
@@ -24,6 +24,6 @@ It runs with every other Postgres suite. To run it alone: `sbt "store-postgres/t
 
 Filling the million events took 27 s. Runs vary by up to a factor of two, more so when other suites share the container.
 
-Postgres reads one or two tags through `grimm_event_tags`. An append condition whose decision read up to the current head scans the few positions after it through the primary key, and filters them by tag. A condition from further back goes through the GIN index.
+Postgres reads one or two tags through `event_tags`. An append condition whose decision read up to the current head scans the few positions after it through the primary key, and filters them by tag. A condition from further back goes through the GIN index.
 
 Each figure includes Grimm's own work around the statement: reading the head first on a connection of its own, as a decision does, checking a connection out of the pool, and decoding the rows.
