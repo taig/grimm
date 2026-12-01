@@ -11,8 +11,10 @@ import zio.ZIO
 import zio.interop.catz.*
 import zio.test.*
 
-/** The sample's automations end to end: a registration mails one confirmation, and an abstract is translated once, with
-  * the mail server and the translator as fakes that record what they were asked.
+/** The sample's automations end to end, where one step of a reaction scenario can't show it: a registration mails one
+  * confirmation however often the runners settle, and an abstract that changes before or during the paid call is
+  * translated once, in its final version. The mail server and the translator are fakes that record what they were
+  * asked.
   */
 object AutomationTest extends ZIOSpecDefault:
   import AbstractScenarios.*
@@ -27,7 +29,7 @@ object AutomationTest extends ZIOSpecDefault:
     Ref.make(List.empty[Q]).map(requests => requests -> (request => requests.update(_ :+ request) *> answer(request)))
 
   def translate(request: TranslationRequest): Task[Translation] =
-    ZIO.succeed(Translation(s"Übersetzt: ${request.text}"))
+    ZIO.succeed(translation(request.text))
 
   def automations(acquire: Resource[Task, Store[Task, conferenceModel.type]]): Spec[Any, Throwable] =
     suite("automations")(
@@ -60,22 +62,6 @@ object AutomationTest extends ZIOSpecDefault:
             _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
             sent <- mails.get
           yield assertTrue(sent.isEmpty)
-      ,
-      test("a submitted abstract is translated once, and the translation recorded for its hash"):
-        acquire.use: store =>
-          for
-            (requests, translator) <- recording(translate)
-            _ <- store
-              .seed(byAda)(conferenceCreated(ConferenceScenarios.created), chairAppointed(ChairAppointed(devconf, ada)))
-            _ <- store.execute(submitAbstract)(SubmitAbstract(devconf, keynote, draft), byAda)
-            step <- store.step(translateAbstract, (Translator = translator))
-            asked <- requests.get
-          yield assertTrue(
-            asked == List(TranslationRequest(draft, "de")),
-            step match
-              case Step.Issued(List(event)) => event.data == translated(draft)
-              case _                        => false
-          )
       ,
       test("an abstract that changed before the paid call is skipped, so only the current one is translated"):
         acquire.use: store =>

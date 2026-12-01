@@ -95,7 +95,22 @@ object RegistrationScenarios:
       .thenRejected(ScheduleOverlap(workshop))
   )
 
+  /** Ada's registration as version 1 stored it, before vouchers. */
+  val registeredV1: Json = Json.obj(
+    "registration" -> Json.fromString(registration.toString),
+    "user" -> Json.fromString(ada.toString),
+    "session" -> Json.fromString(keynote.toString),
+    "conference" -> Json.fromString(devconf.toString),
+    "slot" -> Json.obj(
+      "start" -> Json.fromString("2026-05-04T09:00:00Z"),
+      "end" -> Json.fromString("2026-05-04T10:00:00Z")
+    )
+  )
+
   val decodes: List[Scenario.Decode] = List(
+    scenario(registered, "A version 1 registration, from before vouchers, decodes as one that redeemed none")
+      .givenStored(version = 1, registeredV1, byAda)
+      .thenDecodes(Registered(registration, ada, keynote, devconf, morning, voucher = None)),
     scenario(sessionScheduled, "A version 1 slot of a start and minutes upcasts to a time slot")
       .givenStored(version = 1, scheduledV1(keynote, devconf, "2026-05-04T09:00:00Z", 60, capacity = 1), byAda)
       .thenDecodes(SessionScheduled(keynote, devconf, morning, capacity = 1)),
@@ -105,3 +120,21 @@ object RegistrationScenarios:
   )
 
   val all: List[Scenario.Command | Scenario.Decode] = commands ++ decodes
+
+  /** The registration of Ada's seat in the keynote. */
+  val adaRegistered: Registered = Registered(registration, ada, keynote, devconf, morning)
+
+  val reactions: List[Scenario.Reaction] = List(
+    scenario(confirmRegistration, "A registration is confirmed by mail, to the address the user signed up with")
+      .givenEvents(userSignedUp(AgendaScenarios.adaSignedUp))
+      .when(registered(adaRegistered), byAda)
+      .answering(Mail("ada@example.com", "You're registered", s"Your seat: $registration"), ())
+      .thenCalled(Mail("ada@example.com", "You're registered", s"Your seat: $registration")),
+    scenario(
+      confirmRegistration,
+      "A user erased before the mail goes out is sent nothing, as their address is shredded"
+    )
+      .givenEvents(userSignedUp(AgendaScenarios.adaSignedUp), userErased(UserErased(ada)))
+      .when(registered(adaRegistered), byAda)
+      .thenSkipped
+  )

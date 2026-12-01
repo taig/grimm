@@ -35,7 +35,7 @@ object NoticingScenarios:
     scenario(noticeLoans, "A borrower who never joined is a rejection the automation doesn't drop, so it stops")
       .givenEvents(lend(bob, "1"))
       .when(lend(bob, "2"), librarian, supplied)
-      .thenRejected(NoMember(bob)),
+      .thenUndropped(NoMember(bob)),
     scenario(noticeRareGifts, "The first donor of a rare gift to a built shelf is noticed, as whoever recorded it")
       .givenEvents(joined(Joined(alice)), joined(Joined(bob)), shelfBuilt(ShelfBuilt(front, capacity = 9)))
       .when(donated(Donated(BookId("1"), front, donors = Set(bob, alice), rare = true)), librarian, supplied)
@@ -48,4 +48,31 @@ object NoticingScenarios:
       .givenEvents(joined(Joined(alice)), shelfBuilt(ShelfBuilt(front, capacity = 9)))
       .when(donated(Donated(BookId("1"), front, donors = Set(alice), rare = false)), librarian, supplied)
       .thenIdle
+  )
+
+  /** The bell's automations, with reaction scenarios of a port: one for each step a call can lead to. */
+  val rings: List[Scenario.Reaction] = List(
+    scenario(ringLoans, "The bell is rung with the book lent, and nothing is issued")
+      .givenEvents(joined(Joined(alice)))
+      .when(lend(alice, "1"), librarian)
+      .answering(BookId("1"), ())
+      .thenCalled(BookId("1")),
+    scenario(ringLoans, "A bell the port table doesn't answer for the book stops the automation at the loan")
+      .givenEvents(joined(Joined(alice)))
+      .when(lend(alice, "1"), librarian)
+      .answering(BookId("2"), ())
+      .thenUnanswered(BookId("1")),
+    scenario(ringUnnoticed, "A book lent to a member not noticed of it rings the bell, then notices them")
+      .givenEvents(joined(Joined(alice)))
+      .when(lend(alice, "1"), librarian, supplied)
+      .answering(BookId("1"), ())
+      .thenIssued(BookId("1"), List(noticed(Noticed(id, alice, BookId("1")))), automaton),
+    scenario(ringUnnoticed, "A book the member was noticed of already is skipped before the bell rings")
+      .givenEvents(joined(Joined(alice)), noticed(Noticed(id, alice, BookId("1"))))
+      .when(lend(alice, "1"), librarian, supplied)
+      .thenSkipped,
+    scenario(ringUnnoticed, "A borrower who never joined rings the bell, then stops at the rejection it doesn't drop")
+      .when(lend(bob, "1"), librarian, supplied)
+      .answering(BookId("1"), ())
+      .thenUndropped(BookId("1"), NoMember(bob))
   )

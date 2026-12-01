@@ -73,6 +73,18 @@ object Noticing:
   /** Rings the bell for every book lent. */
   val ringLoans = automation("RingLoans").triggeredBy(borrowed).calls(Bell)((event, _) => Some(event.data.book))
 
+  /** Rings the bell for a book lent to a member not noticed of it yet, then notices them of it. */
+  val ringUnnoticed = automation("RingUnnoticed")
+    .triggeredBy(borrowed)
+    .reads(e => (notices = Notices.of(e.member)))
+    .calls(Bell)((event, state) => Option.unless(state.notices.contains(event.data.book))(event.data.book))
+    .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+    .drops(AlreadyNoticed, Conflict)
+    .metadata(_ => automaton)
+
+  /** The bell's automations: one that calls it alone, and one that issues a command after the call. */
+  val bells = EventModel("Bells")(events, EmptyTuple, noticing, EmptyTuple, (ringLoans, ringUnnoticed))
+
   val model = EventModel("Noticing")(
     events,
     constraints = EmptyTuple,

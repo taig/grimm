@@ -58,7 +58,7 @@ object PureTest extends ZIOSpecDefault:
       val pure = Pure(io.taig.grimm.Staff.model)
       assertTrue(StaffScenarios.commands.map(pure.run).forall(_ == Result.Passed))
     ,
-    test("the reaction scenarios of the fixture's automations pass: issued, skipped, dropped, rejected and idle"):
+    test("the reaction scenarios of the fixture's automations pass: issued, skipped, dropped, undropped and idle"):
       val pure = Pure(io.taig.grimm.Noticing.model)
       assertTrue(NoticingScenarios.reactions.map(pure.run).forall(_ == Result.Passed))
     ,
@@ -66,10 +66,10 @@ object PureTest extends ZIOSpecDefault:
       val pure = Pure(io.taig.grimm.Noticing.model)
       val issued = NoticingScenarios.reactions.head
       val other = issued.copy(expected = issued.expected match
-        case Outcome.Issued(events) =>
-          Outcome.Issued(events.map(_.copy(metadata = Json.obj("member" -> Json.fromString("librarian")))))
+        case Outcome.Issued(request, events) =>
+          Outcome.Issued(request, events.map(_.copy(metadata = Json.obj("member" -> Json.fromString("librarian")))))
         case outcome => outcome)
-      val skipped = issued.copy(expected = Outcome.Skipped)
+      val skipped = issued.copy(expected = Outcome.Skipped(request = None))
       assertTrue(pure.run(issued) == Result.Passed, failed(pure.run(other)), failed(pure.run(skipped)))
     ,
     test("a reaction scenario names an automation of the event model, an event type triggering it and what it drops"):
@@ -82,11 +82,44 @@ object PureTest extends ZIOSpecDefault:
           issued.copy(when = issued.when.copy(event = issued.when.event.copy(eventType = "Joined", version = 1)))
         ) ==
           Result.Invalid("NoticeLoans isn't triggered by Joined"),
-        pure.run(dropped.copy(expected = Outcome.Dropped("NoMember", None))) ==
+        pure.run(dropped.copy(expected = Outcome.Dropped(None, "NoMember", None))) ==
           Result.Invalid("NoticeLoans doesn't drop NoMember"),
-        pure.run(dropped.copy(expected = Outcome.Rejected("AlreadyNoticed", None))) ==
+        pure.run(dropped.copy(expected = Outcome.Undropped(None, "AlreadyNoticed", None))) ==
           Result.Invalid("NoticeLoans drops AlreadyNoticed, so it never stops at it")
       )
+    ,
+    test("the reaction scenarios of automations that call a port pass: called, unanswered, issued, skipped, undropped"):
+      val pure = Pure(io.taig.grimm.Noticing.bells)
+      assertTrue(NoticingScenarios.rings.map(pure.run) == NoticingScenarios.rings.map(_ => Result.Passed))
+    ,
+    test("a reaction compares the request made of the port as JSON, and shows the one made when it differs"):
+      val pure = Pure(io.taig.grimm.Noticing.bells)
+      val called = NoticingScenarios.rings.head
+      val other = called.copy(expected = Outcome.Called(Json.fromString("2")))
+      assertTrue(pure.run(other) == Result.Failed(other.expected, Outcome.Called(Json.fromString("1"))))
+    ,
+    test("a reaction scenario answers a port only for an automation that calls one, and states its request"):
+      val bells = Pure(io.taig.grimm.Noticing.bells)
+      val issued = NoticingScenarios.rings(2)
+      val answer = Answer(Json.fromString("1"), Json.obj())
+      val loans = NoticingScenarios.reactions.head
+      assertTrue(
+        Pure(io.taig.grimm.Noticing.model).run(loans.copy(when = loans.when.copy(portTable = List(answer)))) ==
+          Result.Invalid("NoticeLoans calls no port, so nothing answers it"),
+        bells.run(issued.copy(expected = Outcome.Issued(None, Nil))) ==
+          Result.Invalid("RingUnnoticed calls Bell before it issues its command"),
+        bells.run(NoticingScenarios.rings.head.copy(expected = Outcome.Issued(Some(Json.fromString("1")), Nil))) ==
+          Result.Invalid("RingLoans issues no command"),
+        bells.run(NoticingScenarios.rings.head.copy(expected = Outcome.Skipped(Some(Json.fromString("1"))))) ==
+          Result.Invalid("RingLoans issues no command, so it skips only before it calls its port")
+      )
+    ,
+    test("a port table's response that the port's schema can't read makes the scenario invalid"):
+      val issued = NoticingScenarios.rings(2)
+      val broken = issued.copy(when = issued.when.copy(portTable = List(Answer(Json.fromString("1"), Json.fromInt(1)))))
+      assertTrue(Pure(io.taig.grimm.Noticing.bells).run(broken) match
+        case Result.Invalid(reason) => reason.startsWith("Can't decode the response of Bell")
+        case _                      => false)
     ,
     test("a constraint's rejection resolves only for a model that registers the constraint"):
       // The library registers no constraint, so the expected rejection names none of its command's

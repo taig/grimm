@@ -46,10 +46,15 @@ private object Encode:
   def arguments[A](lookup: Lookup[?, ?, ?, A, ?], arguments: A): List[Json] =
     lookup.arguments(arguments)([X] => (schema: io.taig.otter.Json[X], argument: X) => Encode(schema, argument))
 
-  /** `rejected`, which an automation drops. */
-  def dropped(rejected: Rejected[String]): Outcome.Dropped =
+  /** `rejected`, which an automation drops, after it made `request` of its port, if it made one. */
+  def dropped(request: Option[Json], rejected: Rejected[String]): Outcome.Dropped =
     val encoded = rejection(rejected)
-    Outcome.Dropped(encoded.rejection, encoded.data)
+    Outcome.Dropped(request, encoded.rejection, encoded.data)
+
+  /** `rejected`, which an automation doesn't drop, after it made `request` of its port, if it made one. */
+  def undropped(request: Option[Json], rejected: Rejected[String]): Outcome.Undropped =
+    val encoded = rejection(rejected)
+    Outcome.Undropped(request, encoded.rejection, encoded.data)
 
   def rejection(rejected: Rejected[String]): Outcome.Rejected = rejected match
     case plain: Rejection.Plain[?] => Outcome.Rejected(plain.name, data = None)

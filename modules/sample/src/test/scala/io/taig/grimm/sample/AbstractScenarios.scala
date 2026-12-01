@@ -41,3 +41,21 @@ object AbstractScenarios:
       .when(recording(draft), Author(user = None))
       .thenAccepted(Nil)
   )
+
+  /** What the translator answers for `text`. */
+  def translation(text: String): Translation = Translation(s"Übersetzt: $text")
+
+  val reactions: List[Scenario.Reaction] = List(
+    scenario(translateAbstract, "A submitted abstract is translated into German, and the translation recorded")
+      .when(abstractSubmitted(submitted(draft)), byAda)
+      .answering(TranslationRequest(draft, "de"), translation(draft))
+      .thenIssued(TranslationRequest(draft, "de"), List(abstractTranslated(translated(draft))), Author(user = None)),
+    scenario(translateAbstract, "An abstract submitted again with a text translated already records nothing more")
+      .givenEvents(abstractSubmitted(submitted(draft)), abstractTranslated(translated(draft)))
+      .when(abstractSubmitted(submitted(draft)), byAda)
+      .answering(TranslationRequest(draft, "de"), translation(draft))
+      .thenIssued(TranslationRequest(draft, "de"), Nil, Author(user = None)),
+    scenario(translateAbstract, "A translator that doesn't answer stops the automation at the abstract")
+      .when(abstractSubmitted(submitted(draft)), byAda)
+      .thenUnanswered(TranslationRequest(draft, "de"))
+  )
