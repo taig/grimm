@@ -5,6 +5,7 @@ import io.taig.grimm.store.Store
 import io.taig.grimm.store.memory.*
 import io.taig.grimm.store.postgres.*
 import zio.Task
+import zio.ZIO
 import zio.interop.catz.*
 import zio.test.*
 
@@ -24,7 +25,7 @@ object SchedulingHandlerTest extends ZIOSpecDefault:
     suite("handleScheduling")(
       test("answers with the conference's schedule that already holds the new session, in the order of their slots"):
         acquire.use: store =>
-          store.runners.surround:
+          runners(store, request => ZIO.succeed(Translation(request.text)), _ => ZIO.unit).surround:
             for
               _ <- store.seed(RegistrationScenarios.byAda)(
                 conferenceCreated(ConferenceScenarios.created),

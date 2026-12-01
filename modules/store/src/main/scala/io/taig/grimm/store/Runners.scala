@@ -132,14 +132,15 @@ private[grimm] object Runners:
       case _                                 => checkpointOf(backend, readModel)
 
   /** The class of what failed a runner: what a fold's handler or a column threw, if anything did, what failed erasing
-    * an erasure event, what an automation's declaration threw, else `error`'s own. Never its message, which may hold
-    * personal data.
+    * an erasure event, what an automation's declaration threw, what a port's handler raised, else `error`'s own. Never
+    * its message, which may hold personal data.
     */
   private def exceptionOf(error: Throwable): String =
     error match
       case unfoldable: Defect.Unfoldable   => unfoldable.cause.getOrElse(unfoldable).getClass.getName
       case ErasureRunner.Failed(_, cause)  => cause.getClass.getName
       case unreactable: Defect.Unreactable => unreactable.cause.getClass.getName
+      case unanswered: Unanswered          => unanswered.cause.getClass.getName
       case _                               => error.getClass.getName
 
   /** Catches `readModel` up to `upTo` in steps of at most `batch` events, from its checkpoint, handing `progress` where

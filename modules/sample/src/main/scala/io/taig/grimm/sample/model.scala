@@ -16,7 +16,9 @@ val events = Events(
   voucherIssued,
   sessionScheduled,
   speakerErased,
-  registered
+  registered,
+  abstractSubmitted,
+  abstractTranslated
 )
 
 /** The bounded context: everything that a store or a runner interprets, reached from one value. */
@@ -34,7 +36,10 @@ val conferenceModel = EventModel("Conference")(
     issueVoucher,
     scheduleSession,
     eraseSpeaker,
-    registerForSession
+    registerForSession,
+    submitAbstract,
+    recordTranslation
   ),
-  readModels = (MyAgenda, ConferenceDirectory, PublicSchedule)
+  readModels = (MyAgenda, ConferenceDirectory, PublicSchedule),
+  automations = (translateAbstract, confirmRegistration)
 )

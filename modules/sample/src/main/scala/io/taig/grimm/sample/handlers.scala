@@ -1,6 +1,7 @@
 package io.taig.grimm.sample
 
 import cats.Monad
+import cats.effect.Resource
 import cats.syntax.all.*
 import io.taig.grimm.Conflict
 import io.taig.grimm.Rejected
@@ -76,3 +77,13 @@ def handleScheduling[F[_]: Monad](store: Store[F, conferenceModel.type])(
             case Left(Timeout(_)) => SchedulingResponse.Pending(accepted.reply).pure[F].widen
       case Left(Conflict(_))           => SchedulingResponse.Busy.pure[F].widen
       case Left(rejected: Rejected[?]) => SchedulingResponse.Refused(rejected.rejection.name).pure[F].widen
+
+/** Runs the store's runners, with the translator and the mail server the automations call, while the resource is in
+  * use. It compiles only because both are bound: leaving one out is a build error, not a failure at startup.
+  */
+def runners[F[_]](
+    store: Store[F, conferenceModel.type],
+    translate: Translator.Handler[F],
+    mail: Mailer.Handler[F]
+): Resource[F, Unit] =
+  store.runners((Translator = translate, Mailer = mail))

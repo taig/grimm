@@ -70,6 +70,12 @@ object Defect:
       extends Defect(s"The automation $automation failed at the event at position ${position.value}"):
     initCause(cause)
 
+  /** The settings give the automation `automation` a concurrency window of `concurrency` events, fewer than one, so it
+    * could never handle an event. Acquiring the store refused to start.
+    */
+  final case class Windowless(automation: String, concurrency: Int)
+      extends Defect(s"The automation $automation has a concurrency window of $concurrency events, fewer than one")
+
   /** A catch-up was asked to fold up to `upTo`, past the head `head`: it would move its checkpoint past events appended
     * later, which it would then never fold.
     */

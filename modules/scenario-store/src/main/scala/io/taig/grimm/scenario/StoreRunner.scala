@@ -50,12 +50,14 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
     * supplied values pinned.
     */
   private def reaction[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
-      automation: Automation[?, ?, A, S, I, E, Sup, M],
+      automation: Automation[?, ?, A, S, ?, I, E, Sup, M],
       scenario: Scenario.Reaction
   ): F[Result] =
+    // Resolving the scenario refused an automation that calls a port, so this one issues a command
     val command = automation.command
-    Decode
-      .supplied(command, scenario.when.supplied)
+    command
+      .toRight(s"${automation.name} issues no command")
+      .flatMap(Decode.supplied(_, scenario.when.supplied))
       .fold(
         reason => F.pure(Result.Invalid(reason)),
         supplied =>
@@ -64,10 +66,10 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
               store
                 .seed(history(scenario.history))
                 .flatMap(_.flatTraverse: _ =>
-                  store.settle *> store.reregister(automation) *>
+                  store.settleReadModels *> store.reregister(automation) *>
                     store
                       .seed(history(List(scenario.when.event)))
-                      .flatMap(_.traverse(_ => store.react(automation, Some(supplied)))))
+                      .flatMap(_.traverse(_ => store.react(automation, handlers = Map.empty, Some(supplied)))))
             .flatMap:
               case Left(reason)               => F.pure(Result.Invalid(reason))
               case Right(Left((_, rejected))) =>
@@ -78,13 +80,14 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
               case Right(Right(step)) =>
                 step match
                   case Step.Issued(events) =>
-                    val issued = events.traverse(Encode.envelope(model.events, command.metadata, _))
+                    val issued = events.traverse(Encode.envelope(model.events, automation.metadata, _))
                     F.pure(compare(scenario.expected, issued.map(Outcome.Issued(_))))
                   case Step.Dropped(rejection: Rejected[String] @unchecked) =>
                     F.pure(compare(scenario.expected, Right(Encode.dropped(rejection))))
                   case Step.Dropped(conflict) => F.raiseError(raced(conflict))
                   case Step.Skipped           => F.pure(compare(scenario.expected, Right(Outcome.Skipped)))
-                  case Step.Idle              => F.pure(compare(scenario.expected, Right(Outcome.Idle)))
+                  case Step.Called => F.raiseError(IllegalStateException("A scenario's automation called a port"))
+                  case Step.Idle   => F.pure(compare(scenario.expected, Right(Outcome.Idle)))
       )
 
   /** Seeds the history and settles every async read model to the head, then fetches the row the scenario names, or runs
@@ -95,7 +98,9 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
     /** Runs `answer` after the history and compares it with the expected outcome, both as `normal` leaves them. */
     def observe[O <: Outcome.Read](answer: Store[F, X] => F[O], normal: Outcome.Read => Outcome.Read): F[Result] =
       acquire
-        .use(store => store.seed(history(scenario.history)).flatMap(_.traverse(_ => store.settle *> answer(store))))
+        .use(store =>
+          store.seed(history(scenario.history)).flatMap(_.traverse(_ => store.settleReadModels *> answer(store)))
+        )
         .map:
           case Left(reason)  => Result.Invalid(reason)
           case Right(actual) => compare(normal(scenario.expected), Right(normal(actual)))
@@ -153,7 +158,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
           .use: store =>
             store
               .seed(history(scenario.history))
-              .flatMap(_.traverse(_ => store.settle *> store.run(command)(input, supplied, metadata)))
+              .flatMap(_.traverse(_ => store.settleReadModels *> store.run(command)(input, supplied, metadata)))
           .flatMap:
             case Left(reason)                    => F.pure(Result.Invalid(reason))
             case Right(Left(Conflict(attempts))) =>

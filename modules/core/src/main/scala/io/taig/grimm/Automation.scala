@@ -12,30 +12,51 @@ import scala.compiletime.summonFrom
 
 /** A declared reaction to the events that trigger it, as they occur: a permanent literal name `N`, the event types it
   * is triggered by, whose names are the union `T` and whose data is `A`, narrowed by bare tags it may name, the
-  * decision model it reads, giving the state `S`, and the one command it issues, with the input `I`, emitting the event
-  * types named `E` and supplied the values `Sup`.
+  * decision model it reads, giving the state `S`, the port it calls, if any, as the tuple `P` of at most one port, and
+  * the command it issues, if any, with the input `I`, emitting the event types named `E` and supplied the values `Sup`.
+  * It calls a port, issues a command, or both.
   *
-  * For each triggering event it reads its model at the head, unguarded, and builds the command's input from the event
-  * and the state, or skips the event. The command it issues guards again, as every command does. The rejections it
-  * lists, and a conflict if it lists [[Conflict]], are dropped: anything else stops it until the event succeeds.
+  * For each triggering event it reads its model at the head, unguarded. It builds the port's request from the event and
+  * the state, or skips the event, and calls the port. It builds the command's input from the event, the state and the
+  * port's response, or skips the event, and issues the command, which guards again, as every command does. The
+  * rejections it lists, and a conflict if it lists [[Conflict]], are dropped: anything else stops it until the event
+  * succeeds, and so does a port that raises an error. It reads every event with the metadata `metadata`.
   *
-  * It is at least once (ADR 0004): the command's `fresh` values are derived from the triggering event's id, so an event
-  * delivered again issues the command with the same ids.
+  * It is at least once (ADR 0004): a port may be called again for an event, and the command's `fresh` values are
+  * derived from the triggering event's id, so an event delivered again issues the command with the same ids.
   */
-final class Automation[N <: String, T <: String, A, S, I, E <: String, Sup <: AnyNamedTuple, M] private[grimm] (
+final class Automation[
+    N <: String,
+    T <: String,
+    A,
+    S,
+    P <: Tuple,
+    I,
+    E <: String,
+    Sup <: AnyNamedTuple,
+    M
+] private[grimm] (
     val name: N,
+    val metadata: Metadata[M],
     val triggers: List[EventType[?, ?, ?]],
     val narrowedBy: List[BareTagType[?]],
     val model: Option[DecisionModel.Bound[A, ?, S, M]],
-    val command: Command[?, I, ?, ?, E, ?, Sup, M],
-    private[grimm] val input: (Event[A, M], S, Unit) => Option[I],
-    val drops: List[Rejection[?] | Conflict.type],
-    private[grimm] val metadata: Event[A, M] => M
+    val call: Option[Automation.Call[A, S, M]],
+    val issue: Option[Automation.Issue[A, S, I, E, Sup, M]]
 ):
   /** What triggers this automation: an event of one of its event types that carries every bare tag it is narrowed by.
     */
   def trigger: QueryItem =
     QueryItem(NonEmptySet.fromSetUnsafe(SortedSet.from(triggers.map(_.name))), narrowedBy.map(_.tag).toSet)
+
+  /** The port this automation calls, if it calls one. */
+  def port: Option[Port[?, ?, ?]] = call.map(_.port)
+
+  /** The command this automation issues, if it issues one. */
+  def command: Option[Command[?, I, ?, ?, E, ?, Sup, M]] = issue.map(_.command)
+
+  /** What this automation drops of what its command can return: nothing if it issues no command. */
+  def drops: List[Rejection[?] | Conflict.type] = issue.fold(Nil)(_.drops)
 
   /** Whether this automation drops `outcome` of its command, so it moves on past the event. */
   def dropping(outcome: Rejected[String] | Conflict): Boolean = dropped.contains(Automation.named(outcome))
@@ -49,13 +70,36 @@ object Automation:
   /** The name a dropped conflict is listed under. */
   val conflict: String = "Conflict"
 
+  /** What an automation calls: the `port`, with the request `request` builds from the triggering event and the state,
+    * or `None` to skip the event. The request is of the port's request type, which the typed declaration checked.
+    */
+  final class Call[A, S, M] private[grimm] (
+      val port: Port[?, ?, ?],
+      private[grimm] val request: (Event[A, M], S) => Option[Any]
+  )
+
+  /** What an automation issues: the `command`, with the input `input` builds from the triggering event, the state and
+    * the port's response, `()` if it calls no port, or `None` to skip the event, what it `drops` of what the command
+    * ends in, and the `metadata` it issues it with.
+    */
+  final class Issue[A, S, I, E <: String, Sup <: AnyNamedTuple, M] private[grimm] (
+      val command: Command[?, I, ?, ?, E, ?, Sup, M],
+      private[grimm] val input: (Event[A, M], S, Any) => Option[I],
+      val drops: List[Rejection[?] | Conflict.type],
+      private[grimm] val metadata: Event[A, M] => M
+  )
+
   /** The name of an automation. */
   type Name[X] <: String = X match
-    case Automation[n, ?, ?, ?, ?, ?, ?, ?] => n
+    case Automation[n, ?, ?, ?, ?, ?, ?, ?, ?] => n
 
   /** The names of the event types that trigger an automation, as a union. */
   type Triggers[X] <: String = X match
-    case Automation[?, t, ?, ?, ?, ?, ?, ?] => t
+    case Automation[?, t, ?, ?, ?, ?, ?, ?, ?] => t
+
+  /** The ports an automation calls, as a tuple of at most one. */
+  type Ports[X] <: Tuple = X match
+    case Automation[?, ?, ?, ?, p, ?, ?, ?, ?] => p
 
   /** The name of `outcome`, as an automation lists it among what it drops: its rejection's, or `Conflict`. */
   def named(outcome: Rejected[String] | Conflict): String = outcome match
@@ -68,14 +112,39 @@ object Automation:
     case EmptyTuple              => Nothing
     case EventType[?, a, ?] *: t => a | Data[t]
 
+  extension [N <: String, T <: String, A, S, PN <: String, Q, R, M](
+      automation: Automation[N, T, A, S, Port[PN, Q, R] *: EmptyTuple, Nothing, Nothing, NamedTuple.Empty, M]
+  )
+    /** Issues `command` after calling the port, with the input `input` builds from the triggering event, the state and
+      * the port's response `R`, or skips the event with `None`.
+      */
+    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+    def issues[I, E <: String, Sup <: AnyNamedTuple](command: Command[?, I, ?, ?, E, ?, Sup, M])(
+        input: (Event[A, M], S, R) => Option[I]
+    ): Issuing[N, T, A, S, Port[PN, Q, R] *: EmptyTuple, I, E, Sup, M] =
+      // The response is the one the port's handler answered the request this automation built with
+      val answered = (event: Event[A, M], state: S, response: Any) => input(event, state, response.asInstanceOf[R])
+      Issuing(
+        automation.name,
+        automation.metadata,
+        automation.triggers,
+        automation.narrowedBy,
+        automation.model,
+        automation.call
+      )(
+        command,
+        answered,
+        drops = Nil
+      )
+
   /** An automation being declared, before it knows what triggers it. */
-  final class Named[N <: String, M] @publicInBinary private[grimm] (name: N):
+  final class Named[N <: String, M] @publicInBinary private[grimm] (name: N, schema: Metadata[M]):
     /** Triggered by every event of `eventTypes`, a single event type or a tuple of them: `.triggeredBy(registered)`.
       */
     def triggeredBy[X](eventTypes: X)(using
         several: Several[X, EventType[?, ?, ?]]
     ): Triggered[N, EventType.Names[X], Data[X], NamedTuple.Empty, M] =
-      Triggered(name, several.toList(eventTypes), narrowedBy = Nil, model = None)
+      Triggered(name, schema, several.toList(eventTypes), narrowedBy = Nil, model = None)
 
     /** Triggered by the events of `eventTypes` that carry every bare tag of `tags`, a single bare tag type or a tuple
       * of them: `.triggeredBy(donated, Rare)`. Compiles only if every one of the event types declares every one of the
@@ -86,7 +155,7 @@ object Automation:
         bare: Several[B, BareTagType[?]]
     ): Triggered[N, EventType.Names[X], Data[X], NamedTuple.Empty, M] =
       carried[Several.Tupled[X], Tuple.Union[Tuple.Map[Several.Tupled[B], BareTagType.Name]]]
-      Triggered(name, several.toList(eventTypes), bare.toList(tags), model = None)
+      Triggered(name, schema, several.toList(eventTypes), bare.toList(tags), model = None)
 
   /** Fails to compile unless every event type of `Ts` declares every bare tag type named in `B`. */
   private inline def carried[Ts <: Tuple, B]: Unit = inline erasedValue[Ts] match
@@ -101,9 +170,12 @@ object Automation:
           " doesn't declare every bare tag type the automation is narrowed by, so its trigger can't name both"
       )
 
-  /** An automation that knows what triggers it, and reads the decision model giving the state `S`, if any. */
+  /** What an automation reacts to: what triggers it, and the decision model giving the state `S` it reads, if any. It
+    * isn't an automation yet, until it calls a port, issues a command, or both.
+    */
   final class Triggered[N <: String, T <: String, A, S, M] @publicInBinary private[grimm] (
       name: N,
+      schema: Metadata[M],
       triggers: List[EventType[?, ?, ?]],
       narrowedBy: List[BareTagType[?]],
       model: Option[DecisionModel.Bound[A, ?, S, M]]
@@ -114,7 +186,7 @@ object Automation:
     def reads[P <: AnyNamedTuple, R <: AnyNamedTuple](model: DecisionModel[?, P, R, M])(
         bindings: Path[A, A] => NamedTuple.Map[DecisionModel.Values[P], [x] =>> Path[A, x]]
     ): Triggered[N, T, A, DecisionModel.State[R], M] =
-      Triggered(name, triggers, narrowedBy, Some(model.bind(bindings)))
+      Triggered(name, schema, triggers, narrowedBy, Some(model.bind(bindings)))
 
     /** The one decision model this automation reads, declared inline and named after the automation, each read keyed by
       * a path into the triggering event's data: `.reads(e => (abstract = AbstractStatus.of(e.session)))`.
@@ -126,15 +198,25 @@ object Automation:
         name,
         Several.named(declare(Path.root))
       )
-      Triggered(name, triggers, narrowedBy, Some(model))
+      Triggered(name, schema, triggers, narrowedBy, Some(model))
 
-    /** Issues `command` with the input `input` builds from the triggering event, the state and the port's response,
-      * which is `()` while the automation calls no port, or skips the event with `None`.
+    /** Calls `port` with the request `request` builds from the triggering event and the state, or skips the event with
+      * `None` before the call: `.calls(Translator)((event, state) => Option.when(…)(…))`. That is an automation
+      * already, which may go on to issue a command with the port's response.
+      */
+    def calls[PN <: String, Q, R](port: Port[PN, Q, R])(
+        request: (Event[A, M], S) => Option[Q]
+    ): Automation[N, T, A, S, Port[PN, Q, R] *: EmptyTuple, Nothing, Nothing, NamedTuple.Empty, M] =
+      Automation(name, schema, triggers, narrowedBy, model, Some(Call(port, request)), issue = None)
+
+    /** Issues `command` with the input `input` builds from the triggering event, the state and `()`, which stands for
+      * the response of the port it doesn't call, or skips the event with `None`.
       */
     def issues[I, E <: String, Sup <: AnyNamedTuple](command: Command[?, I, ?, ?, E, ?, Sup, M])(
         input: (Event[A, M], S, Unit) => Option[I]
-    ): Issuing[N, T, A, S, I, E, Sup, M] =
-      Issuing(name, triggers, narrowedBy, model, command, input, drops = Nil)
+    ): Issuing[N, T, A, S, EmptyTuple, I, E, Sup, M] =
+      val answered = (event: Event[A, M], state: S, _: Any) => input(event, state, ())
+      Issuing(name, schema, triggers, narrowedBy, model, call = None)(command, answered, drops = Nil)
 
   /** An automation that issues a command, before it knows the metadata the command is issued with. */
   final class Issuing[
@@ -142,17 +224,21 @@ object Automation:
       T <: String,
       A,
       S,
+      P <: Tuple,
       I,
       E <: String,
       Sup <: AnyNamedTuple,
       M
   ] @publicInBinary private[grimm] (
       name: N,
+      schema: Metadata[M],
       triggers: List[EventType[?, ?, ?]],
       narrowedBy: List[BareTagType[?]],
       model: Option[DecisionModel.Bound[A, ?, S, M]],
+      call: Option[Call[A, S, M]]
+  )(
       command: Command[?, I, ?, ?, E, ?, Sup, M],
-      input: (Event[A, M], S, Unit) => Option[I],
+      input: (Event[A, M], S, Any) => Option[I],
       drops: List[Rejection[?] | Conflict.type]
   ):
     /** What this automation drops of what its command can return, moving on past the event: rejections, and
@@ -161,9 +247,9 @@ object Automation:
       */
     def drops[X](outcomes: X)(using
         several: Several[X, Rejection[?] | Conflict.type]
-    ): Issuing[N, T, A, S, I, E, Sup, M] =
-      Issuing(name, triggers, narrowedBy, model, command, input, several.toList(outcomes))
+    ): Issuing[N, T, A, S, P, I, E, Sup, M] =
+      Issuing(name, schema, triggers, narrowedBy, model, call)(command, input, several.toList(outcomes))
 
     /** The metadata the command is issued with, from the triggering event: `.metadata(_ => Author(user = None))`. */
-    def metadata(metadata: Event[A, M] => M): Automation[N, T, A, S, I, E, Sup, M] =
-      Automation(name, triggers, narrowedBy, model, command, input, drops, metadata)
+    def metadata(metadata: Event[A, M] => M): Automation[N, T, A, S, P, I, E, Sup, M] =
+      Automation(name, schema, triggers, narrowedBy, model, call, Some(Issue(command, input, drops, metadata)))
