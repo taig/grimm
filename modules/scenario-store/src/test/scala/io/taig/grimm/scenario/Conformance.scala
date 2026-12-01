@@ -90,7 +90,8 @@ object Conformance:
       Encrypted(database),
       Erased(database),
       signals(database),
-      Automations(database)
+      Automations(database),
+      Ports(database)
     )
 
   /** A store of `model` over a fresh database from `database`. */

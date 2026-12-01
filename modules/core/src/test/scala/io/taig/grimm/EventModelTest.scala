@@ -265,4 +265,18 @@ object EventModelTest extends ZIOSpecDefault:
         .metadata(_ => automaton)
       val model = EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple, (noticeRareGifts, giving))
       assertTrue(model.validate == List(Violation.DuplicateName("decisionModel:Giving")))
+    ,
+    test("no two ports that automations call share a name, while one port called twice is one port"):
+      import Noticing.*
+      val chime = port("Bell", request = memberId)
+      val ringMembers =
+        automation("RingMembers").triggeredBy(borrowed).calls(chime)((event, _) => Some(event.data.member))
+      val ringAgain = automation("RingAgain").triggeredBy(borrowed).calls(Bell)((event, _) => Some(event.data.book))
+      val twice = EventModel("Noticing")(events, EmptyTuple, EmptyTuple, EmptyTuple, (ringLoans, ringAgain))
+      val clash = EventModel("Noticing")(events, EmptyTuple, EmptyTuple, EmptyTuple, (ringLoans, ringMembers))
+      assertTrue(
+        twice.validate.isEmpty,
+        twice.ports.map(_.name) == List("Bell"),
+        clash.validate == List(Violation.DuplicateName("port:Bell"))
+      )
   )

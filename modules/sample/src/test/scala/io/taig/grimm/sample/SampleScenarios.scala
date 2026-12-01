@@ -7,7 +7,7 @@ object SampleScenarios:
   val commands: List[Scenario.Command] =
     RegistrationScenarios.commands ++ UserScenarios.commands ++ AdministratorScenarios.commands ++
       ConferenceScenarios.commands ++ VoucherScenarios.commands ++ ScheduleScenarios.commands ++
-      SessionScenarios.commands
+      SessionScenarios.commands ++ AbstractScenarios.commands
 
   val decodes: List[Scenario.Decode] = RegistrationScenarios.decodes ++ SessionScenarios.decodes
 

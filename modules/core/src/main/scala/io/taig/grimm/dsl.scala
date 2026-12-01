@@ -115,10 +115,21 @@ def command[N <: String & Singleton, I, M](name: N, input: Json[I])(using
   command(name, input, JsonComponent.RNil)
 
 /** An automation, a reaction to the events that trigger it, declared in order:
-  * `automation("TranslateAbstract").triggeredBy(…).reads(…).issues(…)(…).drops(…).metadata(…)`.
+  * `automation("TranslateAbstract").triggeredBy(…).reads(…).calls(…)(…).issues(…)(…).drops(…).metadata(…)`. It calls a
+  * port, issues a command, or both.
   */
-def automation[N <: String & Singleton, M](name: N)(using @unused metadata: Metadata[M]): Automation.Named[N, M] =
-  Automation.Named(name)
+def automation[N <: String & Singleton, M](name: N)(using metadata: Metadata[M]): Automation.Named[N, M] =
+  Automation.Named(name, metadata)
+
+/** An external system that automations call, by the shape of its requests and its responses:
+  * `port("Translator", request = translationRequest, response = translation)`.
+  */
+def port[N <: String & Singleton, Q, R](name: N, request: Json[Q], response: Json[R]): Port[N, Q, R] =
+  Port(name, request, response)
+
+/** A port whose response is `Unit`: it answers that it took the request, and nothing else. */
+def port[N <: String & Singleton, Q](name: N, request: Json[Q]): Port[N, Q, Unit] =
+  port(name, request, JsonComponent.RNil)
 
 /** A constraint that lets at most one holder, a value of `holder`, hold each of its values, made of `value`: a valued
   * tag type, or a tuple of them for a value scoped by another, `(VoucherCode, Conference)`. Its claims and releases
