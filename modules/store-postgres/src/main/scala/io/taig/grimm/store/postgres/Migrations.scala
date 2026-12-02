@@ -24,11 +24,11 @@ private[postgres] object Migrations:
       schema => s"CREATE INDEX event_type_position ON $schema.event (type, position)"
     ),
     List(
+      // What a read model version is. Its checkpoint is its registration in `checkpoint` (ADR 0031)
       schema => s"""CREATE TABLE $schema.read_model (
                    |  name text NOT NULL,
                    |  version integer NOT NULL,
                    |  fingerprint text NOT NULL,
-                   |  position bigint NOT NULL,
                    |  current boolean NOT NULL,
                    |  PRIMARY KEY (name, version)
                    |)""".stripMargin,
@@ -36,8 +36,6 @@ private[postgres] object Migrations:
       schema => s"CREATE UNIQUE INDEX read_model_current ON $schema.read_model (name) WHERE current"
     ),
     List(
-      // Why a version's runner failed last, if it hasn't advanced since: where, and the exception's class
-      schema => s"ALTER TABLE $schema.read_model ADD COLUMN failed_position bigint, ADD COLUMN failure text",
       // The lease of the one node that runs the store's runners, until it expires by the clock of the node that took it
       schema => s"""CREATE TABLE $schema.runner_lock (
                    |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),

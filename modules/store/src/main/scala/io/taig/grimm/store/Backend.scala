@@ -18,8 +18,8 @@ import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements: events as JSON, in one total order, the rows of the read models it is built
-  * with, every read model version stored with its checkpoint and its runner's failure, the registry of the other
-  * runners' checkpoints (ADR 0031), and the runner lock.
+  * with, every read model version stored with its fingerprint, the registry of every checkpoint, each read model
+  * version's among them (ADR 0031), and the runner lock.
   *
   * Every append takes one store-wide lock, so positions are commit order: once [[head]] returns `p`, no event at or
   * below `p` ever appears.
@@ -44,9 +44,9 @@ trait Backend[F[_]]:
     * occurs twice in `events`, is a [[Defect]] raised in `F`.
     *
     * Under the same lock and in the same commit, it folds the appended events, revealed by the reveal pass, into every
-    * inline read model that handles one of them, by [[Backend.ReadModel.fold]], and moves its checkpoint to the last of
-    * them. A fold that fails is a [[Defect.Unfoldable]] raised in `F`, and nothing is appended. Every inline read model
-    * was [[register]]ed before.
+    * inline read model that handles one of them, by [[Backend.ReadModel.fold]], and moves its version's checkpoint in
+    * the registry to the last of them, unless it is past it already. A fold that fails is a [[Defect.Unfoldable]]
+    * raised in `F`, and nothing is appended. Every inline read model was [[register]]ed before.
     */
   def append(
       events: NonEmptyList[NewEvent],
@@ -98,13 +98,10 @@ trait Backend[F[_]]:
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
 
-  /** Stores `readModel`'s version with its fingerprint, without rows, at the start and not current, unless it is stored
-    * already.
+  /** Stores `readModel`'s version with its fingerprint, without rows and not current, and inserts its registration in
+    * the [[registry]] at the start, in one step, unless the version is stored already.
     */
   def register(readModel: Backend.ReadModel): F[Unit]
-
-  /** The checkpoint of the read model version `id`, if it is [[register]]ed. */
-  def checkpoint(id: ReadModel.Id): F[Option[Position]]
 
   /** Folds the events `readModel` handles after its version's checkpoint `from`, up to `upTo`, but at most `maxBatch`
     * of them, into its rows, and moves the checkpoint in the same step: to the last event it folded if it folded
@@ -112,20 +109,12 @@ trait Backend[F[_]]:
     * wasn't `from`: then another catch-up moved it, and this one writes nothing. Its version is [[register]]ed, `upTo`
     * is at most the head, and `maxBatch` is at least one, or the catch-up fails as [[Backend.unbatched]] does.
     *
-    * Each batch is revealed by the reveal pass before it is folded. The fold-once rule holds, so a catch-up racing an
-    * append or a [[rebuild]] folds no event twice. Advancing the checkpoint clears a failure recorded by [[fail]].
+    * The checkpoint is the version's registration in the [[registry]], which it compares and moves as [[swap]] does,
+    * and catch-ups of one version take turns. Each batch is revealed by the reveal pass before it is folded. The
+    * fold-once rule holds, so a catch-up racing an append or a [[rebuild]] folds no event twice. Advancing the
+    * checkpoint clears the failure the registration records.
     */
   def catchUp(readModel: Backend.ReadModel, from: Position, upTo: Position, maxBatch: Int): F[Option[Position]]
-
-  /** Records why the runner of the read model version `id` failed, so that every node sees it in [[versions]] until the
-    * version's checkpoint next advances. Its version is [[register]]ed.
-    */
-  def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit]
-
-  /** Clears the failure recorded for the read model version `id` by [[fail]], if any, leaving its checkpoint where it
-    * is: its runner took a step again. Its version is [[register]]ed.
-    */
-  def recover(id: ReadModel.Id): F[Unit]
 
   /** Folds the rows of `readModel` at `keys` again, from the projection's initial state, from every event they route
     * to, and replaces them, leaving the checkpoint as it is. It folds outside the store-wide lock up to a head `h`,
@@ -167,8 +156,9 @@ trait Backend[F[_]]:
   def runnerLockHolder(at: Instant): F[Option[UUID]]
 
   /** Makes `readModel`'s version the current one of its name, so the read model's view shows it, and drops every other
-    * stored version of that name, all in one step. Its version is [[register]]ed. What the application's own objects
-    * depend on is never replaced or dropped, but refused as a [[Defect.InUse]], leaving everything as it was.
+    * stored version of that name with its registration, all in one step. Its version is [[register]]ed. What the
+    * application's own objects depend on is never replaced or dropped, but refused as a [[Defect.InUse]], leaving
+    * everything as it was.
     */
   def replace(readModel: Backend.ReadModel): F[Unit]
 
@@ -222,20 +212,13 @@ object Backend:
   private[grimm] def reached(events: Seq[StoredEvent], maxBatch: Int, upTo: Position): Position =
     events.lastOption.filter(_ => events.sizeIs == maxBatch).fold(upTo)(_.position)
 
-  /** A read model version as the registry stores it: its `fingerprint`, the `checkpoint` up to which every event is
-    * folded into its rows, whether it is the `current` one of its name, which at most one version is, and why its
-    * runner failed, if it hasn't advanced since.
+  /** A read model version as a backend stores it: its `fingerprint`, and whether it is the `current` one of its name,
+    * which at most one version is. Its checkpoint is its registration in the registry.
     */
-  final case class Version(
-      id: io.taig.grimm.ReadModel.Id,
-      fingerprint: Fingerprint,
-      checkpoint: Position,
-      current: Boolean,
-      failure: Option[Failure]
-  )
+  final case class Version(id: io.taig.grimm.ReadModel.Id, fingerprint: Fingerprint, current: Boolean)
 
-  /** A runner as the registry stores it: the `checkpoint` up to which it processed the event store, and why it failed,
-    * if it hasn't advanced since.
+  /** A runner as the registry stores it, or a read model version, inline ones included: the `checkpoint` up to which it
+    * processed the event store, and why its runner failed, if it hasn't advanced since.
     */
   final case class Registration(checkpoint: Position, failure: Option[Failure])
 

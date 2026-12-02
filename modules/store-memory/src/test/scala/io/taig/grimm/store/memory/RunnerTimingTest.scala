@@ -126,7 +126,8 @@ object RunnerTimingTest extends ZIOSpecDefault:
           .flatMap: database =>
             (database.store(fragility.model), database.factory.backend(Store.readModels(fragility.model))).tupled.use:
               (store, other) =>
-                def failure = other.versions.map(_.find(_.id == Fragile.id).flatMap(_.failure))
+                def registration = other.registry.map(_.get(RunnerId.ReadModel(Fragile.id)))
+                def failure = registration.map(_.flatMap(_.failure))
                 store.runners.surround:
                   for
                     _ <- ZIO.succeed(failing.set(true))
@@ -134,7 +135,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
                     mentioned <- waiting("The wait on Mentions ending")(store.await(Mentions, moved.position))
                     stopped <- waiting("The wait on Fragile giving up")(store.await(Fragile, moved.position))
                     recorded <- failure
-                    checkpoint <- other.checkpoint(Fragile.id)
+                    checkpoint <- registration.map(_.map(_.checkpoint))
                     _ <- ZIO.succeed(failing.set(false))
                     resumed <- waiting("The wait on Fragile ending")(store.await(Fragile, moved.position))
                     cleared <- failure

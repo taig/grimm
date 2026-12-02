@@ -54,26 +54,21 @@ object MemoryDatabase:
     )
       .mapN(new MemoryDatabase(_, _, _))
 
-  /** A read model version: its fingerprint, its checkpoint, whether it is current, its rows by key, and why its runner
-    * failed, if it hasn't advanced since.
+  /** A read model version: its fingerprint, whether it is current, and its rows by key. Its checkpoint is its
+    * registration in the registry.
     */
   final private[memory] case class Version(
       fingerprint: Fingerprint,
-      checkpoint: Position,
       current: Boolean,
-      rows: Map[List[String], Backend.Folded],
-      failure: Option[Backend.Failure]
+      rows: Map[List[String], Backend.Folded]
   ):
-    /** This version with `rows` replacing its old ones at their keys, folded up to `upTo`. */
-    def folded(rows: List[Backend.Folded], upTo: Position): Version =
-      copy(
-        checkpoint = if upTo > checkpoint then upTo else checkpoint,
-        rows = rows.foldLeft(this.rows)((table, folded) => table.updated(folded.row.key, folded))
-      )
+    /** This version with `rows` replacing its old ones at their keys. */
+    def folded(rows: List[Backend.Folded]): Version =
+      copy(rows = rows.foldLeft(this.rows)((table, folded) => table.updated(folded.row.key, folded)))
 
   /** Everything the database holds: the events in position order, their ids, the read model versions, the registry of
-    * the runners' checkpoints, and the node holding the runner lock with the time its lease expires, by the clock of
-    * the node that took it.
+    * every checkpoint, each read model version's among them, and the node holding the runner lock with the time its
+    * lease expires, by the clock of the node that took it.
     */
   final private[memory] case class State(
       events: Vector[StoredEvent],
@@ -92,3 +87,7 @@ object MemoryDatabase:
     /** This state with the version `id` changed by `f`, if it is stored. */
     def version(id: ReadModel.Id)(f: Version => Version): State =
       copy(versions = versions.updatedWith(id)(_.map(f)))
+
+    /** This state with the registration of the read model version `id` changed by `f`, if it is registered. */
+    def registration(id: ReadModel.Id)(f: Backend.Registration => Backend.Registration): State =
+      copy(registry = registry.updatedWith(RunnerId.ReadModel(id))(_.map(f)))

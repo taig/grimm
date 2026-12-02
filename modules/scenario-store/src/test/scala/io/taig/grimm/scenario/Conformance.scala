@@ -75,7 +75,7 @@ object Conformance:
 
   def apply(database: Database): Spec[Any, Throwable] =
     suite("Conformance")(
-      interleavings(Resource.eval(database).flatMap(_.backend)),
+      interleavings(database),
       scenarios(database),
       constraints(database),
       readModels(database),
@@ -108,8 +108,16 @@ object Conformance:
   val red: Tag = Tag("Colour", "red")
   val blue: Tag = Tag("Colour", "blue")
 
-  def interleavings(acquire: Resource[Task, Backend[Task]]): Spec[Any, Throwable] =
+  def interleavings(database: Database): Spec[Any, Throwable] =
+    val acquire = Resource.eval(database).flatMap(_.backend)
     def on(name: String)(f: Backend[Task] => Task[TestResult]) = test(name)(acquire.use(f))
+
+    val Seq(first, second) = Seq(Store.readModels(Inventory.model), Store.readModels(Inventory.Versions.bumped))
+      .map(_.find(_.id.name == "Mentions").get): @unchecked
+
+    /** A backend that keeps both versions of the inventory's inline mentions. */
+    def keeping(name: String)(f: Backend[Task] => Task[TestResult]) =
+      test(name)(Resource.eval(database).flatMap(_.backend(List(first, second))).use(f))
 
     suite("Backend")(
       on("an empty store's head is the start, and a read up to it returns nothing"): backend =>
@@ -270,6 +278,77 @@ object Conformance:
           moved <- backend.swap(version, Some(Position.start), Some(Backend.Registration(Position(1), None))).exit
         yield assertTrue(
           List(inserted, deleted, moved).forall(_ == Exit.fail(Defect.Unswappable(ReadModel.Id("Mentions", 1))))
+        )
+      ,
+      keeping(
+        "registering a read model version inserts its registration at the start, which registering it again keeps"
+      ): backend =>
+        val id = RunnerId.ReadModel(first.id)
+        for
+          _ <- backend.register(first)
+          registered <- backend.registry
+          _ <- backend.append(NonEmptyList.of(event(1, "Unhandled")), condition = None)
+          head <- backend.head
+          _ <- backend.catchUp(first, Position.start, head, maxBatch = 10)
+          _ <- backend.register(first)
+          again <- backend.registry
+          versions <- backend.versions
+        yield assertTrue(
+          registered == Map(id -> Backend.Registration(Position.start, failure = None)),
+          again == Map(id -> Backend.Registration(head, failure = None)),
+          versions == List(Backend.Version(first.id, first.fingerprint, current = false))
+        )
+      ,
+      test("an append moves the checkpoint of every inline read model version that folds it to where it ends"):
+        import io.taig.grimm.Fixture.*
+        import Inventory.*
+        deployed(database, Inventory.model): (store, backend) =>
+          for
+            _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)), shelfBuilt(ShelfBuilt(back, 4)))
+            head <- backend.head
+            registry <- backend.registry
+          yield assertTrue(
+            head.value > Position.start.value,
+            registry.get(RunnerId.ReadModel(ShelfMentions.id)) == Some(Backend.Registration(head, failure = None))
+          )
+      ,
+      keeping("replacing a read model version deletes the registrations of the versions it drops"): backend =>
+        for
+          _ <- backend.register(first)
+          _ <- backend.replace(first)
+          // A version bump: the new version is built beside the current one, then replaces it
+          _ <- backend.register(second)
+          both <- backend.registry
+          _ <- backend.replace(second)
+          registry <- backend.registry
+        yield assertTrue(
+          both.keySet == Set(RunnerId.ReadModel(first.id), RunnerId.ReadModel(second.id)),
+          registry == Map(RunnerId.ReadModel(second.id) -> Backend.Registration(Position.start, failure = None))
+        ),
+      keeping("a swap on a read model version records its failure and clears it, keeping its checkpoint"): backend =>
+        val id = RunnerId.ReadModel(first.id)
+        val failure = Backend.Failure(Position(3), "java.lang.ArithmeticException")
+        for
+          _ <- backend.register(first)
+          recorded <- backend.swap(id, Some(Position.start), Some(Backend.Registration(Position.start, Some(failure))))
+          failed <- backend.registry
+          cleared <- backend.swap(id, Some(Position.start), Some(Backend.Registration(Position.start, failure = None)))
+          recovered <- backend.registry
+          stale <- backend.swap(id, Some(Position(1)), Some(Backend.Registration(Position(1), Some(failure))))
+          unregistered <- backend.swap(
+            RunnerId.ReadModel(second.id),
+            Some(Position.start),
+            Some(Backend.Registration(Position.start, Some(failure)))
+          )
+          kept <- backend.registry
+        yield assertTrue(
+          recorded,
+          failed == Map(id -> Backend.Registration(Position.start, Some(failure))),
+          cleared,
+          recovered == Map(id -> Backend.Registration(Position.start, failure = None)),
+          !stale,
+          !unregistered,
+          kept == recovered
         )
     )
 
@@ -867,6 +946,10 @@ object Conformance:
   /** A store of `model` over a fresh database, and a backend of its read models over the same database, as another
     * node's: the store writes events as the application does, and the backend is what the test drives.
     */
+  /** The checkpoint of the read model version `id`, as `backend`'s registry holds it. */
+  def checkpointOf(backend: Backend[Task], id: ReadModel.Id): Task[Option[Position]] =
+    backend.registry.map(_.get(RunnerId.ReadModel(id)).map(_.checkpoint))
+
   def deployed[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](database: Database, model: X)(
       f: (Store[Task, X], Backend[Task]) => Task[TestResult]
   ): Task[TestResult] =
@@ -901,7 +984,7 @@ object Conformance:
             caughtUp <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
             atFront <- backend.get(Mentions.id, List("front"))
             atBack <- backend.get(Mentions.id, List("back"))
-            checkpoint <- backend.checkpoint(Mentions.id)
+            checkpoint <- checkpointOf(backend, Mentions.id)
           yield assertTrue(
             before.isEmpty,
             caughtUp.contains(head),
@@ -939,7 +1022,7 @@ object Conformance:
             _ <- store.seed(author)(joined(Joined(MemberId("ada"))))
             head <- backend.head
             caughtUp <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
-            checkpoint <- backend.checkpoint(Mentions.id)
+            checkpoint <- checkpointOf(backend, Mentions.id)
           yield assertTrue(head.value > Position.start.value, caughtUp.contains(head), checkpoint.contains(head))
       ,
       on("a catch-up from a checkpoint that moved since folds nothing and leaves the checkpoint where it is"):
@@ -953,7 +1036,7 @@ object Conformance:
             // A node that read the checkpoint before the first catch-up, and only now gets to fold
             stale <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
             atFront <- backend.get(Mentions.id, List("front"))
-            checkpoint <- backend.checkpoint(Mentions.id)
+            checkpoint <- checkpointOf(backend, Mentions.id)
           yield assertTrue(stale.isEmpty, atFront.contains(Json.fromInt(1)), checkpoint.contains(first))
       ,
       on("a catch-up past the head is a defect, and moves nothing"): (store, backend) =>
@@ -962,7 +1045,7 @@ object Conformance:
           head <- backend.head
           beyond = Position(head.value + 1000)
           refused <- backend.catchUp(mentions, Position.start, beyond, maxBatch = 10).exit
-          checkpoint <- backend.checkpoint(Mentions.id)
+          checkpoint <- checkpointOf(backend, Mentions.id)
         yield assertTrue(refused == Exit.fail(Defect.BeyondHead(beyond, head)), checkpoint.contains(Position.start)),
       on("settling catches every async read model up to the head"): (store, _) =>
         for
@@ -977,32 +1060,38 @@ object Conformance:
         database.flatMap: factory =>
           val node = factory.backend(Store.readModels(Deliveries.model))
           (Store[Task](Deliveries.model, factory), node, node).tupled.use: (store, failing, other) =>
-            def failure = other.versions.map(_.find(_.id == Mentions.id).flatMap(_.failure))
+            def failure = other.registry.map(_.get(RunnerId.ReadModel(Mentions.id)).flatMap(_.failure))
             for
               _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
               head <- failing.head
-              _ <- failing.fail(Mentions.id, Backend.Failure(head, "java.lang.ArithmeticException"))
+              failed = Backend.Failure(head, "java.lang.ArithmeticException")
+              _ <- failing.swap(
+                RunnerId.ReadModel(Mentions.id),
+                Some(Position.start),
+                Some(Backend.Registration(Position.start, Some(failed)))
+              )
               recorded <- failure
               _ <- failing.catchUp(mentions, Position.start, head, maxBatch = 10)
               cleared <- failure
-            yield assertTrue(
-              recorded == Some(Backend.Failure(head, "java.lang.ArithmeticException")),
-              cleared.isEmpty
-            )
+            yield assertTrue(recorded == Some(failed), cleared.isEmpty)
       ,
-      test("a recovered failure is cleared on every node, and the checkpoint stays where it was"):
-        database.flatMap: factory =>
-          val node = factory.backend(Store.readModels(Deliveries.model))
-          (Store[Task](Deliveries.model, factory), node, node).tupled.use: (store, failing, other) =>
-            def failure = other.versions.map(_.find(_.id == Mentions.id).flatMap(_.failure))
-            for
-              _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
-              before <- other.checkpoint(Mentions.id)
-              _ <- failing.fail(Mentions.id, Backend.Failure(Position.start, "java.lang.ArithmeticException"))
-              _ <- failing.recover(Mentions.id)
-              cleared <- failure
-              after <- other.checkpoint(Mentions.id)
-            yield assertTrue(cleared.isEmpty, before == Some(Position.start), after == before)
+      on("a failure recorded from a checkpoint a catch-up moved since is lost, and the checkpoint stays moved"):
+        (store, backend) =>
+          for
+            _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+            head <- backend.head
+            _ <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
+            // A runner that read the checkpoint before the catch-up, and only now records its failure
+            recorded <- backend.swap(
+              RunnerId.ReadModel(Mentions.id),
+              Some(Position.start),
+              Some(Backend.Registration(Position.start, Some(Backend.Failure(head, "java.lang.ArithmeticException"))))
+            )
+            registry <- backend.registry
+          yield assertTrue(
+            !recorded,
+            registry.get(RunnerId.ReadModel(Mentions.id)) == Some(Backend.Registration(head, failure = None))
+          )
       ,
       test("a rebuild folds its rows again from the start, and a lagging catch-up folds none of their events twice"):
         val weights = Weights()
@@ -1022,7 +1111,7 @@ object Conformance:
             _ <- lagging.traverse(backend.catchUp(weights.backend, _, head, maxBatch = 10))
             atFront <- backend.get(weights.Weighted.id, List("front"))
             atBack <- backend.get(weights.Weighted.id, List("back"))
-            checkpoint <- backend.checkpoint(weights.Weighted.id)
+            checkpoint <- checkpointOf(backend, weights.Weighted.id)
           yield assertTrue(
             rebuilt.contains(Json.fromInt(20)),
             atFront.contains(Json.fromInt(20)),

@@ -42,11 +42,11 @@ import scala.collection.immutable.SortedSet
 import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events in one Postgres schema, in `event`, each read model version in a `<name>_v<n>`
-  * table, the current one behind a `view_<name>` view, the registry of those versions in `read_model`, and the registry
-  * of the runners' checkpoints in `checkpoint` (ADR 0028, ADR 0031). A version's table has a column per path its
-  * lookups use, named after the path and written with the row: of the scalar its schema writes, a `cube` of a point's
-  * unit vector, a `tstzrange` of a span, or `jsonb`. It has an index per lookup and index method, created before the
-  * version is made current.
+  * table, the current one behind a `view_<name>` view, what those versions are in `read_model`, and the registry of
+  * every checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031). A version's table has
+  * a column per path its lookups use, named after the path and written with the row: of the scalar its schema writes, a
+  * `cube` of a point's unit vector, a `tstzrange` of a span, or `jsonb`. It has an index per lookup and index method,
+  * created before the version is made current.
   *
   * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
   * its read models' indexes or columns need.
@@ -214,17 +214,13 @@ final private class PostgresBackend[F[_]](
   private def advance(session: Session[F], readModel: Backend.ReadModel, upTo: Position): F[Unit] =
     session
       .execute(
-        sql"UPDATE #$versionTable SET position = greatest(position, $int8) WHERE (name, version) = ($id)".command
-      )((upTo.value, readModel.id))
+        sql"""UPDATE #$checkpoints SET position = greatest(position, $int8)
+              WHERE (kind, name, version) = ($runner)""".command
+      )((upTo.value, RunnerId.ReadModel(readModel.id)))
       .void
 
   override def versions: F[List[Backend.Version]] =
-    sessions.use(
-      _.execute(
-        sql"SELECT name, version, fingerprint, position, current, failed_position, failure FROM #$versionTable"
-          .query(version)
-      )
-    )
+    sessions.use(_.execute(sql"SELECT name, version, fingerprint, current FROM #$versionTable".query(version)))
 
   override def register(readModel: Backend.ReadModel): F[Unit] =
     sessions.use: session =>
@@ -232,25 +228,23 @@ final private class PostgresBackend[F[_]](
         for
           _ <- session.unique(lock)((Lock.Ddl, config.schema))
           _ <- tables(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command))
-          _ <- session.execute(
-            sql"""INSERT INTO #$versionTable (name, version, fingerprint, position, current)
-                  VALUES ($id, $text, 0, false) ON CONFLICT DO NOTHING""".command
+          inserted <- session.execute(
+            sql"""INSERT INTO #$versionTable (name, version, fingerprint, current)
+                  VALUES ($id, $text, false) ON CONFLICT DO NOTHING""".command
           )((readModel.id, readModel.fingerprint.value))
+          // Only with the version it registers, so a version stored already keeps its checkpoint
+          _ <- session
+            .execute(
+              sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure)
+                    VALUES ($runner, $registration)""".command
+            )((RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None)))
+            .whenA(inserted == Completion.Insert(1))
         yield ()
 
-  override def checkpoint(id: ReadModel.Id): F[Option[Position]] =
-    sessions
-      .use(
-        _.option(sql"SELECT position FROM #$versionTable WHERE (name, version) = (${PostgresBackend.id})".query(int8))(
-          id
-        )
-      )
-      .map(_.map(Position(_)))
-
   /** One transaction: reads at most `maxBatch` of the events `readModel` handles, moves the checkpoint from `from`,
-    * which takes the version's row in the registry, so catch-ups of one version take turns, then reveals the events and
-    * folds them into the rows they route to. Nothing holds the store-wide lock: the fold-once rule keeps an append or a
-    * rebuild racing it from folding an event twice.
+    * clearing its failure, which takes the version's row in `checkpoint`, so catch-ups of one version take turns, then
+    * reveals the events and folds them into the rows they route to. Nothing holds the store-wide lock: the fold-once
+    * rule keeps an append or a rebuild racing it from folding an event twice.
     */
   override def catchUp(
       readModel: Backend.ReadModel,
@@ -267,33 +261,13 @@ final private class PostgresBackend[F[_]](
           events <- handled.fold(F.pure(List.empty[StoredEvent]))(this.events(session, _, from, upTo, Some(maxBatch)))
           reached = Backend.reached(events, maxBatch, upTo)
           moved <- session.execute(
-            sql"""UPDATE #$versionTable SET position = $int8, failed_position = NULL, failure = NULL
-                  WHERE (name, version) = ($id) AND position = $int8""".command
-          )((reached.value, readModel.id, from.value))
+            sql"""UPDATE #$checkpoints SET position = $int8, failed_position = NULL, failure = NULL
+                  WHERE (kind, name, version) = ($runner) AND position = $int8""".command
+          )((reached.value, RunnerId.ReadModel(readModel.id), from.value))
           caughtUp = moved == Completion.Update(1)
           // The batch is revealed with the keys as they are now, through the key store's own pool
           _ <- reveal(Chunk.from(events)).flatMap(revealed => fold(session, readModel, revealed.toList)).whenA(caughtUp)
         yield Option.when(caughtUp)(reached)
-
-  override def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit] =
-    sessions
-      .use(
-        _.execute(
-          sql"""UPDATE #$versionTable SET failed_position = $int8, failure = $text
-                WHERE (name, version) = (${PostgresBackend.id})""".command
-        )((failure.position.value, failure.exception, id))
-      )
-      .void
-
-  override def recover(id: ReadModel.Id): F[Unit] =
-    sessions
-      .use(
-        _.execute(
-          sql"""UPDATE #$versionTable SET failed_position = NULL, failure = NULL
-                WHERE (name, version) = (${PostgresBackend.id})""".command
-        )(id)
-      )
-      .void
 
   /** Reads, reveals and folds the rows up to the head outside any transaction, then, in one that holds the store-wide
     * lock, reveals and folds the events appended since into them and overwrites them: each holds every event up to the
@@ -426,6 +400,9 @@ final private class PostgresBackend[F[_]](
               session.execute(sql"DROP TABLE #$replaced".command) *>
               session.execute(sql"DELETE FROM #$versionTable WHERE (name, version) = ($id)".command)(
                 ReadModel.Id(readModel.id.name, other)
+              ) *>
+              session.execute(sql"DELETE FROM #$checkpoints WHERE (kind, name, version) = ($runner)".command)(
+                RunnerId.ReadModel(ReadModel.Id(readModel.id.name, other))
               )
           // Only now that the version it replaces is gone, so the index of current versions never sees two
           _ <- session.execute(sql"UPDATE #$versionTable SET current = true WHERE (name, version) = ($id)".command)(
@@ -580,20 +557,13 @@ object PostgresBackend:
   /** A time, as the `timestamptz` that holds it to the microsecond. */
   private val instant: Encoder[Instant] = timestamptz.contramap(_.atOffset(ZoneOffset.UTC))
 
-  /** A read model version's identity, as the `name` and `version` columns of the registry. */
+  /** A read model version's identity, as the `name` and `version` columns of `read_model`. */
   private val id: Encoder[ReadModel.Id] = (text *: int4).contramap(id => (id.name, id.version))
 
-  /** A row of the registry. */
+  /** A row of `read_model`. */
   private val version: Decoder[Backend.Version] =
-    (text *: int4 *: text *: int8 *: bool *: int8.opt *: text.opt).map:
-      (name, version, fingerprint, position, current, failedAt, failure) =>
-        Backend.Version(
-          ReadModel.Id(name, version),
-          Fingerprint.stored(fingerprint),
-          Position(position),
-          current,
-          (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
-        )
+    (text *: int4 *: text *: bool).map: (name, version, fingerprint, current) =>
+      Backend.Version(ReadModel.Id(name, version), Fingerprint.stored(fingerprint), current)
 
   /** A runner's identity, as the `kind`, `name` and `version` columns of the registry: a read model version by its read
     * model's name and its version, the erasure runner by the fingerprint of its erasure event types, and an automation

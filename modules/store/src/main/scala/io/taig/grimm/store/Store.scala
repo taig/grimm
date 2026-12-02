@@ -198,7 +198,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       readModel: ReadModel[N, S, K, D, M, L],
       position: Position
   )(using Store.Reads[X, ReadModel[N, S, K, D, M, L]], Store.Awaits[D]): F[Either[Timeout, Unit]] =
-    passing(backend.checkpoint(readModel.id), position)
+    passing(Runners.checkpoint(backend, readModel.id), position)
 
   /** Waits until the erasure runner passed `position`, such as an [[Accepted]] erasure command's, so that every subject
     * an erasure event up to there names is erased: its key is destroyed, and every read model row that held its values
@@ -299,34 +299,25 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * are both judged at one time, read from this node's clock.
     */
   def status: F[Status] =
+    val ids = asynchronous.map(readModel => RunnerId.ReadModel(readModel.id)) ++
+      model.automations.map(automation => RunnerId.Automation(automation.name)) :+ erasure.id
     for
-      // The registries before the head, so that no checkpoint is past it
-      versions <- backend.versions.map(_.map(version => version.id -> version).toMap)
+      // The registry once, before the head, so that every runner is read at the same moment and none is past the head
       registry <- backend.registry
       head <- backend.head
       asked <- now
       runnerLock <- backend.runnerLockHolder(asked)
-      runners <- asynchronous.traverse: readModel =>
-        versions
-          .get(readModel.id)
-          .liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered"))
-          .flatMap(version =>
-            runner(RunnerId.ReadModel(readModel.id), version.checkpoint, version.failure, head, asked)
-          )
-      automations <- model.automations.traverse: automation =>
+      runners <- ids.traverse: id =>
         registry
-          .get(RunnerId.Automation(automation.name))
-          .liftTo[F](IllegalStateException(s"The automation ${automation.name} isn't registered"))
-          .flatMap: registration =>
-            runner(RunnerId.Automation(automation.name), registration.checkpoint, registration.failure, head, asked)
-              .map: status =>
-                if settings.automation(automation.name).enabled then status
-                else status.copy(state = Status.State.Disabled)
-      erasing <- registry
-        .get(erasure.id)
-        .liftTo[F](IllegalStateException("The erasure runner isn't registered"))
-        .flatMap(registration => runner(erasure.id, registration.checkpoint, registration.failure, head, asked))
-    yield Status(head, runnerLock, runners ++ automations :+ erasing)
+          .get(id)
+          .liftTo[F](IllegalStateException(s"The runner $id isn't registered"))
+          .flatMap(registration => runner(id, registration.checkpoint, registration.failure, head, asked))
+          .map: status =>
+            id match
+              case RunnerId.Automation(name) if !settings.automation(name).enabled =>
+                status.copy(state = Status.State.Disabled)
+              case _ => status
+    yield Status(head, runnerLock, runners)
 
   /** The status of the runner `id` at `checkpoint`, which failed as `failure` says, if it did, with the store at `head`
     * and its oldest pending event's wait measured up to `asked`.
@@ -377,9 +368,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         case Defect.Undecodable(position, _)  => F.pure(position)
         case Unanswered(_, _, position)       => F.pure(position)
         case _                                => checkpointOf(automation.name)
-      },
-      Runners.fail(backend, RunnerId.Automation(automation.name), _),
-      Runners.recover(backend, RunnerId.Automation(automation.name))
+      }
     )
 
   /** Takes one step of `automation`, which calls no port, as [[step(automation:*,ports:Ps)*]] does. */

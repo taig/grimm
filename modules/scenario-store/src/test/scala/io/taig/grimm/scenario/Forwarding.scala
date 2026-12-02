@@ -31,11 +31,8 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   ) = backend.lookup(id, lookup, arguments, after, limit)
   override def versions = backend.versions
   override def register(readModel: Backend.ReadModel) = backend.register(readModel)
-  override def checkpoint(id: ReadModel.Id) = backend.checkpoint(id)
   override def catchUp(readModel: Backend.ReadModel, from: Position, upTo: Position, maxBatch: Int) =
     backend.catchUp(readModel, from, upTo, maxBatch)
-  override def fail(id: ReadModel.Id, failure: Backend.Failure) = backend.fail(id, failure)
-  override def recover(id: ReadModel.Id) = backend.recover(id)
   override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]) =
     backend.rebuild(readModel, keys)
   override def registry = backend.registry
