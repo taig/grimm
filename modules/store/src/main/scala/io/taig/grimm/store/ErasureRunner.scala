@@ -29,7 +29,7 @@ final private[grimm] class ErasureRunner[F[_]](
     readModels: List[Backend.ReadModel]
 )(using F: Concurrent[F]):
 
-  /** The runner's identity: the fingerprint of the erasure event types it erases. */
+  /** The runner's identity: the fingerprint of what it erases. */
   val id: RunnerId.Erasure = ErasureRunner.id(erasing)
 
   /** The erasure events, if the event model has an erasure event type. */
@@ -108,10 +108,10 @@ final private[grimm] class ErasureRunner[F[_]](
     Query.Items(NonEmptyList.one(QueryItem(types, tags)))
 
 private[grimm] object ErasureRunner:
-  /** The identity of the erasure runner that erases with `erasing`: the fingerprint of its erasure event types, so
-    * declaring others makes another erasure runner (ADR 0031).
+  /** The identity of the erasure runner that erases with `erasing`: the fingerprint of every erasure event type with
+    * the tag types it erases, so declaring it to erase anything else makes another erasure runner (ADR 0031).
     */
-  def id(erasing: Map[String, Set[String]]): RunnerId.Erasure = RunnerId.Erasure(Fingerprint.erasure(erasing.keySet))
+  def id(erasing: Map[String, Set[String]]): RunnerId.Erasure = RunnerId.Erasure(Fingerprint.erasure(erasing))
 
   /** Erasing the erasure event at `position` failed with `cause`. */
   final case class Failed(position: Position, cause: Throwable) extends RuntimeException(cause)

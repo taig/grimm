@@ -568,11 +568,17 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       case error          => Defect.Unreactable(automation.name, position)(error)
 
   /** Puts `automation` back at the head, with one swap from its checkpoint, as a scenario does once its history is
-    * appended.
+    * appended. Raises an `IllegalStateException` if the swap loses, because something else moved the checkpoint.
     */
   private[grimm] def reregister(automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?]): F[Unit] =
     (checkpointOf(automation.name), backend.head).flatMapN: (checkpoint, head) =>
-      Registry.advance(RunnerId.Automation(automation.name), checkpoint, head).on(backend).void
+      Registry
+        .advance(RunnerId.Automation(automation.name), checkpoint, head)
+        .on(backend)
+        .flatMap: swapped =>
+          F.raiseError(
+            IllegalStateException(s"The automation ${automation.name}'s checkpoint moved while reregistering it")
+          ).unlessA(swapped)
 
   /** The checkpoint of the automation named `name`, which acquiring the store registered. */
   private def checkpointOf(name: String): F[Position] =
@@ -901,9 +907,9 @@ object Store:
     *      reporting each batch of a version that isn't current yet as a [[Signal.Startup.BuildProgress]]
     *   1. makes each declared version current and drops the version it replaces, reporting each one that wasn't current
     *      as a [[Signal.Startup.Built]]
-    *   1. registers the erasure runner for the event model's erasure event types at the start, unless it is registered,
-    *      and deletes the registration of the erasure runner for any other types, so declaring other types starts from
-    *      the start
+    *   1. registers the erasure runner for what the event model's erasure event types erase at the start, unless it is
+    *      registered, and deletes the registration of any other erasure runner, so declaring an erasure event type to
+    *      erase anything else starts from the start
     *   1. registers every declared automation that isn't registered at the head, so it ignores what came before, keeps
     *      the checkpoint of one that is, whatever changed in its declaration, and deletes the registration of every
     *      automation that isn't declared, so one added again later starts at the head
@@ -952,23 +958,26 @@ object Store:
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
       opened <- backend.open(declared, Encryption.reveal(keys))
       _ <- Resource.eval(acquire(opened, declared, settings, signal))
-      _ <- Resource.eval(register(opened, ErasureRunner.id(model.erasing), model.automations.map(_.name)))
+      _ <- Resource.eval(register(opened, ErasureRunner.id(model.erasing), model.automations.map(_.name), settings))
     yield new Store(model, opened, declared, keys, settings, signal, random)
 
   /** Registers the erasure runner `erasure` at the start unless it is registered, then deletes the registrations that
-    * aren't declared, the erasure runner's for other types and those of the automations that aren't among
-    * `automations`, so one added again later starts at the head, then reads the head and registers every one among them
-    * that isn't registered there, all as [[Registry]] decides. A lost insert means another node registered it. A lost
-    * delete reads the registry again and tries again while the registration exists.
+    * aren't declared, any other erasure runner's and those of the automations that aren't among `automations`, so one
+    * added again later starts at the head, then reads the head and registers every one among them that isn't registered
+    * there, all as [[Registry]] decides. A lost insert means another node registered it. A lost delete waits the
+    * `settings`' poll, reads the registry again and tries again while the registration exists.
     */
-  private def register[F[_]](backend: Backend[F], erasure: RunnerId.Erasure, automations: List[String])(using
-      F: Async[F]
-  ): F[Unit] =
+  private def register[F[_]](
+      backend: Backend[F],
+      erasure: RunnerId.Erasure,
+      automations: List[String],
+      settings: Settings
+  )(using F: Async[F]): F[Unit] =
     def deleting: F[Unit] =
       backend.registry
         .map(Registry.undeclared(_, erasure, automations))
         .flatMap(_.traverse(_.on(backend)))
-        .flatMap(deleted => deleting.unlessA(deleted.forall(identity)))
+        .flatMap(deleted => (F.sleep(settings.poll) *> deleting).unlessA(deleted.forall(identity)))
     for
       _ <- backend.registry.flatMap(Registry.erasure(_, erasure).traverse_(_.on(backend)))
       _ <- deleting

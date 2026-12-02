@@ -5,10 +5,11 @@ enum RunnerId:
   /** The read model version `id`, inline ones included, though only an async one has a runner (ADR 0031). */
   case ReadModel(id: io.taig.grimm.ReadModel.Id)
 
-  /** The erasure runner for the erasure event types whose [[Fingerprint.erasure]] is `types`: declaring other types
-    * makes another erasure runner, which starts from the start (ADR 0031).
+  /** The erasure runner whose [[Fingerprint.erasure]] of what it erases, each erasure event type with the tag types of
+    * the subjects it erases, is `erasing`: declaring it to erase anything else makes another erasure runner, which
+    * starts from the start (ADR 0031).
     */
-  case Erasure(types: Fingerprint)
+  case Erasure(erasing: Fingerprint)
 
   /** The runner of the automation named `name`. */
   case Automation(name: String)

@@ -566,12 +566,12 @@ object PostgresBackend:
       Backend.Version(ReadModel.Id(name, version), Fingerprint.stored(fingerprint), current)
 
   /** A runner's identity, as the `kind`, `name` and `version` columns of the registry: a read model version by its read
-    * model's name and its version, the erasure runner by the fingerprint of its erasure event types, and an automation
-    * by its name, both with version 0.
+    * model's name and its version, the erasure runner by the fingerprint of what it erases, and an automation by its
+    * name, both with version 0.
     */
   private val runner: Encoder[RunnerId] = (text *: text *: int4).contramap:
     case RunnerId.ReadModel(id)    => ("read_model", id.name, id.version)
-    case RunnerId.Erasure(types)   => ("erasure", types.value, 0)
+    case RunnerId.Erasure(erasing) => ("erasure", erasing.value, 0)
     case RunnerId.Automation(name) => ("automation", name, 0)
 
   /** A registration, as the `position`, `failed_position` and `failure` columns of the registry. */

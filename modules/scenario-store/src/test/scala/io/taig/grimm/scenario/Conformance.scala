@@ -267,8 +267,8 @@ object Conformance:
       swapping(
         on,
         "the erasure runner",
-        RunnerId.Erasure(Fingerprint.erasure(Set("MemberErased", "AccountClosed"))),
-        RunnerId.Erasure(Fingerprint.erasure(Set("MemberErased")))
+        RunnerId.Erasure(Fingerprint.erasure(Map("MemberErased" -> Set("Member"), "AccountClosed" -> Set("Member")))),
+        RunnerId.Erasure(Fingerprint.erasure(Map("MemberErased" -> Set("Member"))))
       ),
       on("a swap that would insert, delete or move a read model version's checkpoint is refused"): backend =>
         val version = RunnerId.ReadModel(ReadModel.Id("Mentions", 1))
@@ -943,13 +943,13 @@ object Conformance:
           .map(moves => assertTrue(moves == 0))
     )
 
-  /** A store of `model` over a fresh database, and a backend of its read models over the same database, as another
-    * node's: the store writes events as the application does, and the backend is what the test drives.
-    */
   /** The checkpoint of the read model version `id`, as `backend`'s registry holds it. */
   def checkpointOf(backend: Backend[Task], id: ReadModel.Id): Task[Option[Position]] =
     backend.registry.map(_.get(RunnerId.ReadModel(id)).map(_.checkpoint))
 
+  /** A store of `model` over a fresh database, and a backend of its read models over the same database, as another
+    * node's: the store writes events as the application does, and the backend is what the test drives.
+    */
   def deployed[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](database: Database, model: X)(
       f: (Store[Task, X], Backend[Task]) => Task[TestResult]
   ): Task[TestResult] =
