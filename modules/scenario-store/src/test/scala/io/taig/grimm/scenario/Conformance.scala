@@ -40,7 +40,9 @@ import io.taig.grimm.rejection
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
+import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.NewEvent
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import zio.Clock
@@ -73,7 +75,7 @@ object Conformance:
 
   def apply(database: Database): Spec[Any, Throwable] =
     suite("Conformance")(
-      interleavings(Resource.eval(database).flatMap(_.backend)),
+      interleavings(database),
       scenarios(database),
       constraints(database),
       readModels(database),
@@ -106,8 +108,16 @@ object Conformance:
   val red: Tag = Tag("Colour", "red")
   val blue: Tag = Tag("Colour", "blue")
 
-  def interleavings(acquire: Resource[Task, Backend[Task]]): Spec[Any, Throwable] =
+  def interleavings(database: Database): Spec[Any, Throwable] =
+    val acquire = Resource.eval(database).flatMap(_.backend)
     def on(name: String)(f: Backend[Task] => Task[TestResult]) = test(name)(acquire.use(f))
+
+    val Seq(first, second) = Seq(Store.readModels(Inventory.model), Store.readModels(Inventory.Versions.bumped))
+      .map(_.find(_.id.name == "Mentions").get): @unchecked
+
+    /** A backend that keeps both versions of the inventory's inline mentions. */
+    def keeping(name: String)(f: Backend[Task] => Task[TestResult]) =
+      test(name)(Resource.eval(database).flatMap(_.backend(List(first, second))).use(f))
 
     suite("Backend")(
       on("an empty store's head is the start, and a read up to it returns nothing"): backend =>
@@ -253,53 +263,178 @@ object Conformance:
           failed <- backend.append(NonEmptyList.of(event(1, "A"), event(1, "B")), condition = None).exit
           head <- backend.head
         yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), head == Position.start),
-      on("an automation registers at the head, and registering it again keeps its checkpoint"): backend =>
+      swapping(on, "an automation", RunnerId.Automation("Notify"), RunnerId.Automation("Translate")),
+      swapping(
+        on,
+        "the erasure runner",
+        RunnerId.Erasure(Fingerprint.erasure(Map("MemberErased" -> Set("Member"), "AccountClosed" -> Set("Member")))),
+        RunnerId.Erasure(Fingerprint.erasure(Map("MemberErased" -> Set("Member"))))
+      ),
+      on("a swap that would insert, delete or move a read model version's checkpoint is refused"): backend =>
+        val version = RunnerId.ReadModel(ReadModel.Id("Mentions", 1))
         for
-          _ <- backend.append(NonEmptyList.of(event(1, "A"), event(2, "A")), condition = None)
-          head <- backend.head
-          _ <- backend.registerAutomation("Notify")
-          _ <- backend.append(NonEmptyList.of(event(3, "A")), condition = None)
-          _ <- backend.registerAutomation("Notify")
-          registered <- backend.automations
-        yield assertTrue(registered == List(Backend.Registration("Notify", head, failure = None))),
-      on("an automation's checkpoint moves only from where it is expected, which clears its failure"): backend =>
-        for
-          appended <- backend.append(NonEmptyList.of(event(1, "A"), event(2, "A")), condition = None)
-          positions = appended.toOption.toList.flatMap(_.toList)
-          _ <- backend.registerAutomation("Notify")
-          head <- backend.head
-          failure = Backend.Failure(head, "java.lang.IllegalStateException")
-          _ <- backend.failAutomation("Notify", failure)
-          failed <- backend.automations
-          stale <- backend.advanceAutomation("Notify", positions(0), positions(1))
-          unknown <- backend.advanceAutomation("Other", Position.start, positions(1))
-          _ <- backend.append(NonEmptyList.of(event(3, "A")), condition = None)
-          moved <- backend.advanceAutomation("Notify", head, Position(head.value + 1))
-          registered <- backend.automations
+          inserted <- backend.swap(version, from = None, Some(Backend.Registration(Position.start, None))).exit
+          deleted <- backend.swap(version, Some(Position.start), next = None).exit
+          moved <- backend.swap(version, Some(Position.start), Some(Backend.Registration(Position(1), None))).exit
         yield assertTrue(
-          failed.flatMap(_.failure) == List(failure),
+          List(inserted, deleted, moved).forall(_ == Exit.fail(Defect.Unswappable(ReadModel.Id("Mentions", 1))))
+        )
+      ,
+      keeping(
+        "registering a read model version inserts its registration at the start, which registering it again keeps"
+      ): backend =>
+        val id = RunnerId.ReadModel(first.id)
+        for
+          _ <- backend.register(first)
+          registered <- backend.registry
+          _ <- backend.append(NonEmptyList.of(event(1, "Unhandled")), condition = None)
+          head <- backend.head
+          _ <- backend.catchUp(first, Position.start, head, maxBatch = 10)
+          _ <- backend.register(first)
+          again <- backend.registry
+          versions <- backend.versions
+        yield assertTrue(
+          registered == Map(id -> Backend.Registration(Position.start, failure = None)),
+          again == Map(id -> Backend.Registration(head, failure = None)),
+          versions == List(Backend.Version(first.id, first.fingerprint, current = false))
+        )
+      ,
+      test("an append moves the checkpoint of every inline read model version that folds it to where it ends"):
+        import io.taig.grimm.Fixture.*
+        import Inventory.*
+        deployed(database, Inventory.model): (store, backend) =>
+          for
+            _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)), shelfBuilt(ShelfBuilt(back, 4)))
+            head <- backend.head
+            registry <- backend.registry
+          yield assertTrue(
+            head.value > Position.start.value,
+            registry.get(RunnerId.ReadModel(ShelfMentions.id)) == Some(Backend.Registration(head, failure = None))
+          )
+      ,
+      keeping("replacing a read model version deletes the registrations of the versions it drops"): backend =>
+        for
+          _ <- backend.register(first)
+          _ <- backend.replace(first)
+          // A version bump: the new version is built beside the current one, then replaces it
+          _ <- backend.register(second)
+          both <- backend.registry
+          _ <- backend.replace(second)
+          registry <- backend.registry
+        yield assertTrue(
+          both.keySet == Set(RunnerId.ReadModel(first.id), RunnerId.ReadModel(second.id)),
+          registry == Map(RunnerId.ReadModel(second.id) -> Backend.Registration(Position.start, failure = None))
+        ),
+      keeping("a swap on a read model version records its failure and clears it, keeping its checkpoint"): backend =>
+        val id = RunnerId.ReadModel(first.id)
+        val failure = Backend.Failure(Position(3), "java.lang.ArithmeticException")
+        for
+          _ <- backend.register(first)
+          recorded <- backend.swap(id, Some(Position.start), Some(Backend.Registration(Position.start, Some(failure))))
+          failed <- backend.registry
+          cleared <- backend.swap(id, Some(Position.start), Some(Backend.Registration(Position.start, failure = None)))
+          recovered <- backend.registry
+          stale <- backend.swap(id, Some(Position(1)), Some(Backend.Registration(Position(1), Some(failure))))
+          unregistered <- backend.swap(
+            RunnerId.ReadModel(second.id),
+            Some(Position.start),
+            Some(Backend.Registration(Position.start, Some(failure)))
+          )
+          kept <- backend.registry
+        yield assertTrue(
+          recorded,
+          failed == Map(id -> Backend.Registration(Position.start, Some(failure))),
+          cleared,
+          recovered == Map(id -> Backend.Registration(Position.start, failure = None)),
+          !stale,
+          !unregistered,
+          kept == recovered
+        )
+    )
+
+  /** The swaps every runner that isn't a read model version takes alike, on the runner `notify`, beside the runner
+    * `translate` of the same kind.
+    */
+  def swapping(
+      on: String => (Backend[Task] => Task[TestResult]) => Spec[Any, Throwable],
+      kind: String,
+      notify: RunnerId,
+      translate: RunnerId
+  ): Spec[Any, Throwable] =
+    suite(s"A swap on $kind")(
+      on("a swap from no checkpoint inserts a registration only if there is none"): backend =>
+        for
+          inserted <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
+          again <- backend.swap(notify, from = None, Some(Backend.Registration(Position(5), failure = None)))
+          registry <- backend.registry
+        yield assertTrue(
+          inserted,
+          !again,
+          registry == Map(notify -> Backend.Registration(Position(2), failure = None))
+        ),
+      on("a swap from a stale checkpoint writes nothing, and one from the stored checkpoint moves it"): backend =>
+        for
+          _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
+          stale <- backend.swap(notify, Some(Position(1)), Some(Backend.Registration(Position(3), failure = None)))
+          unknown <- backend.swap(translate, Some(Position(2)), Some(Backend.Registration(Position(3), failure = None)))
+          kept <- backend.registry
+          moved <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(3), failure = None)))
+          registry <- backend.registry
+        yield assertTrue(
           !stale,
           !unknown,
+          kept == Map(notify -> Backend.Registration(Position(2), failure = None)),
           moved,
-          registered == List(Backend.Registration("Notify", Position(head.value + 1), failure = None))
+          registry == Map(notify -> Backend.Registration(Position(3), failure = None))
         ),
-      on("an automation registered again once it was unregistered starts at the head"): backend =>
+      on("a swap to no registration deletes it, only from the stored checkpoint"): backend =>
         for
-          _ <- backend.registerAutomation("Notify")
-          _ <- backend.registerAutomation("Translate")
-          _ <- backend.append(NonEmptyList.of(event(1, "A")), condition = None)
-          head <- backend.head
-          _ <- backend.unregisterAutomation("Notify")
-          unregistered <- backend.automations
-          _ <- backend.registerAutomation("Notify")
-          registered <- backend.automations
+          _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
+          _ <- backend.swap(translate, from = None, Some(Backend.Registration(Position.start, failure = None)))
+          stale <- backend.swap(notify, Some(Position(1)), next = None)
+          deleted <- backend.swap(notify, Some(Position(2)), next = None)
+          registry <- backend.registry
+          reinserted <- backend.swap(notify, from = None, Some(Backend.Registration(Position(4), failure = None)))
+          again <- backend.registry
         yield assertTrue(
-          unregistered.map(_.name) == List("Translate"),
-          registered.sortBy(_.name) == List(
-            Backend.Registration("Notify", head, failure = None),
-            Backend.Registration("Translate", Position.start, failure = None)
+          !stale,
+          deleted,
+          registry == Map(translate -> Backend.Registration(Position.start, failure = None)),
+          reinserted,
+          again.get(notify) == Some(Backend.Registration(Position(4), failure = None))
+        ),
+      on("a swap from no checkpoint to no registration holds only while there is none, and writes nothing"): backend =>
+        for
+          absent <- backend.swap(notify, from = None, next = None)
+          _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
+          present <- backend.swap(notify, from = None, next = None)
+          registry <- backend.registry
+        yield assertTrue(
+          absent,
+          !present,
+          registry == Map(notify -> Backend.Registration(Position(2), failure = None))
+        ),
+      on("a swap records a failure and clears it without moving the checkpoint, comparing the checkpoint alone"):
+        backend =>
+          val failure = Backend.Failure(Position(3), "java.lang.IllegalStateException")
+          for
+            _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
+            recorded <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(2), Some(failure))))
+            failed <- backend.registry
+            // The failure isn't compared, so a swap that clears it needn't know it
+            cleared <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(2), failure = None)))
+            recovered <- backend.registry
+            _ <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(2), Some(failure))))
+            advanced <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(5), failure = None)))
+            moved <- backend.registry
+          yield assertTrue(
+            recorded,
+            failed == Map(notify -> Backend.Registration(Position(2), Some(failure))),
+            cleared,
+            recovered == Map(notify -> Backend.Registration(Position(2), failure = None)),
+            advanced,
+            moved == Map(notify -> Backend.Registration(Position(5), failure = None))
           )
-        )
     )
 
   def scenarios(database: Database): Spec[Any, Throwable] =
@@ -808,6 +943,10 @@ object Conformance:
           .map(moves => assertTrue(moves == 0))
     )
 
+  /** The checkpoint of the read model version `id`, as `backend`'s registry holds it. */
+  def checkpointOf(backend: Backend[Task], id: ReadModel.Id): Task[Option[Position]] =
+    backend.registry.map(_.get(RunnerId.ReadModel(id)).map(_.checkpoint))
+
   /** A store of `model` over a fresh database, and a backend of its read models over the same database, as another
     * node's: the store writes events as the application does, and the backend is what the test drives.
     */
@@ -845,7 +984,7 @@ object Conformance:
             caughtUp <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
             atFront <- backend.get(Mentions.id, List("front"))
             atBack <- backend.get(Mentions.id, List("back"))
-            checkpoint <- backend.checkpoint(Mentions.id)
+            checkpoint <- checkpointOf(backend, Mentions.id)
           yield assertTrue(
             before.isEmpty,
             caughtUp.contains(head),
@@ -883,7 +1022,7 @@ object Conformance:
             _ <- store.seed(author)(joined(Joined(MemberId("ada"))))
             head <- backend.head
             caughtUp <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
-            checkpoint <- backend.checkpoint(Mentions.id)
+            checkpoint <- checkpointOf(backend, Mentions.id)
           yield assertTrue(head.value > Position.start.value, caughtUp.contains(head), checkpoint.contains(head))
       ,
       on("a catch-up from a checkpoint that moved since folds nothing and leaves the checkpoint where it is"):
@@ -897,7 +1036,7 @@ object Conformance:
             // A node that read the checkpoint before the first catch-up, and only now gets to fold
             stale <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
             atFront <- backend.get(Mentions.id, List("front"))
-            checkpoint <- backend.checkpoint(Mentions.id)
+            checkpoint <- checkpointOf(backend, Mentions.id)
           yield assertTrue(stale.isEmpty, atFront.contains(Json.fromInt(1)), checkpoint.contains(first))
       ,
       on("a catch-up past the head is a defect, and moves nothing"): (store, backend) =>
@@ -906,7 +1045,7 @@ object Conformance:
           head <- backend.head
           beyond = Position(head.value + 1000)
           refused <- backend.catchUp(mentions, Position.start, beyond, maxBatch = 10).exit
-          checkpoint <- backend.checkpoint(Mentions.id)
+          checkpoint <- checkpointOf(backend, Mentions.id)
         yield assertTrue(refused == Exit.fail(Defect.BeyondHead(beyond, head)), checkpoint.contains(Position.start)),
       on("settling catches every async read model up to the head"): (store, _) =>
         for
@@ -921,32 +1060,38 @@ object Conformance:
         database.flatMap: factory =>
           val node = factory.backend(Store.readModels(Deliveries.model))
           (Store[Task](Deliveries.model, factory), node, node).tupled.use: (store, failing, other) =>
-            def failure = other.versions.map(_.find(_.id == Mentions.id).flatMap(_.failure))
+            def failure = other.registry.map(_.get(RunnerId.ReadModel(Mentions.id)).flatMap(_.failure))
             for
               _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
               head <- failing.head
-              _ <- failing.fail(Mentions.id, Backend.Failure(head, "java.lang.ArithmeticException"))
+              failed = Backend.Failure(head, "java.lang.ArithmeticException")
+              _ <- failing.swap(
+                RunnerId.ReadModel(Mentions.id),
+                Some(Position.start),
+                Some(Backend.Registration(Position.start, Some(failed)))
+              )
               recorded <- failure
               _ <- failing.catchUp(mentions, Position.start, head, maxBatch = 10)
               cleared <- failure
-            yield assertTrue(
-              recorded == Some(Backend.Failure(head, "java.lang.ArithmeticException")),
-              cleared.isEmpty
-            )
+            yield assertTrue(recorded == Some(failed), cleared.isEmpty)
       ,
-      test("a recovered failure is cleared on every node, and the checkpoint stays where it was"):
-        database.flatMap: factory =>
-          val node = factory.backend(Store.readModels(Deliveries.model))
-          (Store[Task](Deliveries.model, factory), node, node).tupled.use: (store, failing, other) =>
-            def failure = other.versions.map(_.find(_.id == Mentions.id).flatMap(_.failure))
-            for
-              _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
-              before <- other.checkpoint(Mentions.id)
-              _ <- failing.fail(Mentions.id, Backend.Failure(Position.start, "java.lang.ArithmeticException"))
-              _ <- failing.recover(Mentions.id)
-              cleared <- failure
-              after <- other.checkpoint(Mentions.id)
-            yield assertTrue(cleared.isEmpty, before == Some(Position.start), after == before)
+      on("a failure recorded from a checkpoint a catch-up moved since is lost, and the checkpoint stays moved"):
+        (store, backend) =>
+          for
+            _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+            head <- backend.head
+            _ <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
+            // A runner that read the checkpoint before the catch-up, and only now records its failure
+            recorded <- backend.swap(
+              RunnerId.ReadModel(Mentions.id),
+              Some(Position.start),
+              Some(Backend.Registration(Position.start, Some(Backend.Failure(head, "java.lang.ArithmeticException"))))
+            )
+            registry <- backend.registry
+          yield assertTrue(
+            !recorded,
+            registry.get(RunnerId.ReadModel(Mentions.id)) == Some(Backend.Registration(head, failure = None))
+          )
       ,
       test("a rebuild folds its rows again from the start, and a lagging catch-up folds none of their events twice"):
         val weights = Weights()
@@ -966,7 +1111,7 @@ object Conformance:
             _ <- lagging.traverse(backend.catchUp(weights.backend, _, head, maxBatch = 10))
             atFront <- backend.get(weights.Weighted.id, List("front"))
             atBack <- backend.get(weights.Weighted.id, List("back"))
-            checkpoint <- backend.checkpoint(weights.Weighted.id)
+            checkpoint <- checkpointOf(backend, weights.Weighted.id)
           yield assertTrue(
             rebuilt.contains(Json.fromInt(20)),
             atFront.contains(Json.fromInt(20)),

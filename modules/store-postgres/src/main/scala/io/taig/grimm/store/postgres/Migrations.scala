@@ -24,11 +24,11 @@ private[postgres] object Migrations:
       schema => s"CREATE INDEX event_type_position ON $schema.event (type, position)"
     ),
     List(
+      // What a read model version is. Its checkpoint is its registration in `checkpoint` (ADR 0031)
       schema => s"""CREATE TABLE $schema.read_model (
                    |  name text NOT NULL,
                    |  version integer NOT NULL,
                    |  fingerprint text NOT NULL,
-                   |  position bigint NOT NULL,
                    |  current boolean NOT NULL,
                    |  PRIMARY KEY (name, version)
                    |)""".stripMargin,
@@ -36,8 +36,6 @@ private[postgres] object Migrations:
       schema => s"CREATE UNIQUE INDEX read_model_current ON $schema.read_model (name) WHERE current"
     ),
     List(
-      // Why a version's runner failed last, if it hasn't advanced since: where, and the exception's class
-      schema => s"ALTER TABLE $schema.read_model ADD COLUMN failed_position bigint, ADD COLUMN failure text",
       // The lease of the one node that runs the store's runners, until it expires by the clock of the node that took it
       schema => s"""CREATE TABLE $schema.runner_lock (
                    |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
@@ -53,23 +51,18 @@ private[postgres] object Migrations:
                    |)""".stripMargin
     ),
     List(
-      // The erasure runner: the erasure event types it is registered for, as a sorted JSON array of their names, its
-      // checkpoint, and why it failed last, if it hasn't advanced since
-      schema => s"""CREATE TABLE $schema.erasure (
-                   |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-                   |  types jsonb NOT NULL,
+      // The registry: every runner registered, by its kind and its name and version within it, with its checkpoint and
+      // why it failed last, if it hasn't advanced since (ADR 0031). A read model version is named by its read model's
+      // name and its version, so it joins `read_model`. The erasure runner is named by the fingerprint of its erasure
+      // event types and an automation by its name, both with version 0
+      schema => s"""CREATE TABLE $schema.checkpoint (
+                   |  kind text NOT NULL,
+                   |  name text NOT NULL,
+                   |  version integer NOT NULL,
                    |  position bigint NOT NULL,
                    |  failed_position bigint,
-                   |  failure text
-                   |)""".stripMargin
-    ),
-    List(
-      // Every automation registered, with its checkpoint and why its runner failed last, if it hasn't advanced since
-      schema => s"""CREATE TABLE $schema.automation (
-                   |  name text PRIMARY KEY,
-                   |  position bigint NOT NULL,
-                   |  failed_position bigint,
-                   |  failure text
+                   |  failure text,
+                   |  PRIMARY KEY (kind, name, version)
                    |)""".stripMargin
     )
   )

@@ -21,9 +21,12 @@ import io.taig.grimm.projection
 import io.taig.grimm.readModel
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
+import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Key
 import io.taig.grimm.store.KeyStore
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Store
+import io.taig.grimm.subject
 import zio.Ref
 import zio.Task
 import zio.ZIO
@@ -125,23 +128,55 @@ object Erased:
             _ <- store.settle
             refused <- store.execute(reintroduce)(Fixture.Profile(Revealed(ada, "Ada L."), None), author).exit
           yield assertTrue(refused.causeOption.flatMap(_.failureOption) == Some(Defect.Erased(Tag("Member", "ada")))),
-      on("the erasure runner starts over from the start when the erasure event types change, and only then"): factory =>
+      on(
+        "an erasure runner declared for other erasure event types starts from the start, and is the one registered"
+      ): factory =>
+        val erasures = factory.backend.use(_.registry).map(_.keySet.collect { case id: RunnerId.Erasure => id })
         for
           destroyed <- Ref.make(0)
           counted = Backend.Factory(factory.keys.map(recording(_, _ => destroyed.update(_ + 1))), factory.open)
           before <- Store[Task](unerasing, counted).use: store =>
             store.seed(author)(introduce(ada, "Ada"), memberErased(MemberErased(ada))) *> store.settle *>
               store.get(Directory, ada)
+          unerased <- erasures
           after <- Store[Task](model, counted).use(store => store.settle *> store.get(Directory, ada))
           once <- destroyed.get
+          erased <- erasures
           again <- Store[Task](model, counted).use(store => store.settle *> store.get(Directory, ada))
           twice <- destroyed.get
+          kept <- erasures
         yield assertTrue(
           before == Some(Fixture.Profile(Revealed(ada, "Ada"), None)),
+          unerased == Set(RunnerId.Erasure(Fingerprint.erasure(Map.empty))),
           after == Some(Fixture.Profile(Shredded(ada), None)),
+          erased == Set(RunnerId.Erasure(Fingerprint.erasure(Map("MemberErased" -> Set("Member"))))),
           again == after,
           once == 1,
-          twice == 1
+          twice == 1,
+          kept == erased
+        )
+      ,
+      on(
+        "an erasure event type declared to erase another tag type starts a new erasure runner from the start, which erases the newly covered subject of a past event"
+      ): factory =>
+        val erasures = factory.backend.use(_.registry).map(_.keySet.collect { case id: RunnerId.Erasure => id })
+        for
+          before <- Store[Task](departingMembers, factory).use: store =>
+            store.seed(author)(
+              introduce(ada, "Ada"),
+              moved(Moved(home, Revealed(home, "221B Baker Street"))),
+              departed(Departed(ada, home))
+            ) *> store.settle *> ZIO.foreach(List(store.get(Directory, ada), store.get(Addresses, home)))(identity)
+          after <- Store[Task](departingHouseholds, factory).use: store =>
+            store.settle *> store.get(Addresses, home)
+          registered <- erasures
+        yield assertTrue(
+          before == List(
+            Some(Fixture.Profile(Shredded(ada), None)),
+            Some(Revealed(home, "221B Baker Street"))
+          ),
+          after == Some(Shredded(home)),
+          registered == Set(RunnerId.Erasure(Fingerprint.erasure(Map("Departed" -> Set("Household", "Member")))))
         )
     )
 
@@ -201,6 +236,55 @@ object Erasing:
     constraints = EmptyTuple,
     commands = (eraseMember, reintroduce),
     readModels = (Directory, PhoneBook)
+  )
+
+  final case class HouseholdId(value: String)
+
+  val householdId: io.taig.otter.Json.Primitive.Text[HouseholdId] = string.to[HouseholdId]
+
+  /** A data subject besides the member: where a household lives is personal. */
+  val Household = subject("Household", householdId)
+
+  val home: HouseholdId = HouseholdId("home")
+
+  final case class Moved(household: HouseholdId, address: Personal[HouseholdId, String])
+
+  /** A household moved to the address given. */
+  val moved = event("Moved")(
+    (field("household", householdId) :* field("address", personal(Household, string))).to[Moved]
+  ).tags(e => Household.of(e.household))
+
+  final case class Departed(member: MemberId, household: HouseholdId)
+
+  val departure: io.taig.otter.Json.Record[Departed] =
+    (field("member", Fixture.memberId) :* field("household", householdId)).to[Departed]
+
+  /** A member left the library with their household: an erasure event of the member alone. */
+  val departed = event("Departed")(departure).tags(e => (Member.of(e.member), Household.of(e.household))).erases(Member)
+
+  /** The same event type, once it was declared to erase the household as well. */
+  val departedHousehold = departed.erases(Household)
+
+  /** Each household's address, if it gave one. */
+  val Addressed = projection("Addressed", by = Household)(Option.empty[Personal[HouseholdId, String]])
+    .on(moved)((_, event) => Some(event.data.address))
+
+  val Addresses = readModel(Addressed, personal(Household, string).nullable, version = 1, Inline)
+
+  /** Members and households, whose departure erases the member alone. */
+  val departingMembers = EventModel("Departing")(
+    Events(introduced, moved, departed),
+    constraints = EmptyTuple,
+    commands = EmptyTuple,
+    readModels = (Directory, Addresses)
+  )
+
+  /** The same model, once a departure erases the household as well. */
+  val departingHouseholds = EventModel("Departing")(
+    Events(introduced, moved, departedHousehold),
+    constraints = EmptyTuple,
+    commands = EmptyTuple,
+    readModels = (Directory, Addresses)
   )
 
   /** The same model, before its erasure event type was declared to erase anything. */

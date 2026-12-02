@@ -198,7 +198,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       readModel: ReadModel[N, S, K, D, M, L],
       position: Position
   )(using Store.Reads[X, ReadModel[N, S, K, D, M, L]], Store.Awaits[D]): F[Either[Timeout, Unit]] =
-    passing(backend.checkpoint(readModel.id), position)
+    passing(Runners.checkpoint(backend, readModel.id), position)
 
   /** Waits until the erasure runner passed `position`, such as an [[Accepted]] erasure command's, so that every subject
     * an erasure event up to there names is erased: its key is destroyed, and every read model row that held its values
@@ -206,7 +206,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * checkpoint every [[Store.Settings.poll]], so it ends on any position, and on any node, whichever runs the runners.
     */
   def awaitErasure(position: Position): F[Either[Timeout, Unit]] =
-    passing(backend.erasure.map(_.map(_.checkpoint)), position)
+    passing(backend.registry.map(_.get(erasure.id).map(_.checkpoint)), position)
 
   /** Waits until `checkpoint` is at or past `position`, looking every [[Store.Settings.poll]], or gives up as a
     * [[Timeout]] after [[Store.Settings.timeout]].
@@ -299,34 +299,25 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * are both judged at one time, read from this node's clock.
     */
   def status: F[Status] =
+    val ids = asynchronous.map(readModel => RunnerId.ReadModel(readModel.id)) ++
+      model.automations.map(automation => RunnerId.Automation(automation.name)) :+ erasure.id
     for
-      // The registries before the head, so that no checkpoint is past it
-      versions <- backend.versions.map(_.map(version => version.id -> version).toMap)
-      registered <- backend.erasure
-      registrations <- backend.automations.map(_.map(registration => registration.name -> registration).toMap)
+      // The registry once, before the head, so that every runner is read at the same moment and none is past the head
+      registry <- backend.registry
       head <- backend.head
       asked <- now
       runnerLock <- backend.runnerLockHolder(asked)
-      runners <- asynchronous.traverse: readModel =>
-        versions
-          .get(readModel.id)
-          .liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered"))
-          .flatMap(version =>
-            runner(RunnerId.ReadModel(readModel.id), version.checkpoint, version.failure, head, asked)
-          )
-      automations <- model.automations.traverse: automation =>
-        registrations
-          .get(automation.name)
-          .liftTo[F](IllegalStateException(s"The automation ${automation.name} isn't registered"))
-          .flatMap: registration =>
-            runner(RunnerId.Automation(automation.name), registration.checkpoint, registration.failure, head, asked)
-              .map: status =>
-                if settings.automation(automation.name).enabled then status
-                else status.copy(state = Status.State.Disabled)
-      erasure <- registered
-        .liftTo[F](IllegalStateException("The erasure runner isn't registered"))
-        .flatMap(erasure => runner(RunnerId.Erasure, erasure.checkpoint, erasure.failure, head, asked))
-    yield Status(head, runnerLock, runners ++ automations :+ erasure)
+      runners <- ids.traverse: id =>
+        registry
+          .get(id)
+          .liftTo[F](IllegalStateException(s"The runner $id isn't registered"))
+          .flatMap(registration => runner(id, registration.checkpoint, registration.failure, head, asked))
+          .map: status =>
+            id match
+              case RunnerId.Automation(name) if !settings.automation(name).enabled =>
+                status.copy(state = Status.State.Disabled)
+              case _ => status
+    yield Status(head, runnerLock, runners)
 
   /** The status of the runner `id` at `checkpoint`, which failed as `failure` says, if it did, with the store at `head`
     * and its oldest pending event's wait measured up to `asked`.
@@ -377,9 +368,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         case Defect.Undecodable(position, _)  => F.pure(position)
         case Unanswered(_, _, position)       => F.pure(position)
         case _                                => checkpointOf(automation.name)
-      },
-      backend.failAutomation(automation.name, _),
-      backend.recoverAutomation(automation.name)
+      }
     )
 
   /** Takes one step of `automation`, which calls no port, as [[step(automation:*,ports:Ps)*]] does. */
@@ -448,16 +437,17 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       handlers: Store.Handlers[F],
       pinned: Option[Sup]
   ): F[Either[(Position, Rejected[String] | Conflict), Step[M]]] =
+    val id = RunnerId.Automation(automation.name)
     for
       head <- backend.head
       checkpoint <- checkpointOf(automation.name)
       next <- triggering(automation, checkpoint, head).take(1).compile.last
       result <- next match
         case None =>
-          backend.advanceAutomation(automation.name, checkpoint, head).whenA(checkpoint < head).as(Right(Step.Idle))
+          Registry.advance(id, checkpoint, head).on(backend).whenA(checkpoint < head).as(Right(Step.Idle))
         case Some(stored) =>
           handle(automation, stored, handlers, pinned).flatTap: handled =>
-            backend.advanceAutomation(automation.name, checkpoint, stored.position).whenA(handled.isRight)
+            Registry.advance(id, checkpoint, stored.position).on(backend).whenA(handled.isRight)
     yield result
 
   /** Handles every event after `automation`'s checkpoint that triggers it, up to the head, up to `concurrency` of them
@@ -478,7 +468,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   ): F[Boolean] =
     val name = automation.name
     def advance(from: Option[Position], to: Position): F[Option[Position]] =
-      from.flatTraverse(from => backend.advanceAutomation(name, from, to).map(Option.when(_)(to)))
+      from.flatTraverse(from =>
+        Registry.advance(RunnerId.Automation(name), from, to).on(backend).map(Option.when(_)(to))
+      )
     for
       head <- backend.head
       checkpoint <- checkpointOf(name)
@@ -575,14 +567,23 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       case defect: Defect => defect
       case error          => Defect.Unreactable(automation.name, position)(error)
 
-  /** Registers `automation` again at the head, as a scenario does once its history is appended. */
+  /** Puts `automation` back at the head, with one swap from its checkpoint, as a scenario does once its history is
+    * appended. Raises an `IllegalStateException` if the swap loses, because something else moved the checkpoint.
+    */
   private[grimm] def reregister(automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?]): F[Unit] =
-    backend.unregisterAutomation(automation.name) *> backend.registerAutomation(automation.name)
+    (checkpointOf(automation.name), backend.head).flatMapN: (checkpoint, head) =>
+      Registry
+        .advance(RunnerId.Automation(automation.name), checkpoint, head)
+        .on(backend)
+        .flatMap: swapped =>
+          F.raiseError(
+            IllegalStateException(s"The automation ${automation.name}'s checkpoint moved while reregistering it")
+          ).unlessA(swapped)
 
   /** The checkpoint of the automation named `name`, which acquiring the store registered. */
   private def checkpointOf(name: String): F[Position] =
-    backend.automations
-      .map(_.find(_.name == name).map(_.checkpoint))
+    backend.registry
+      .map(_.get(RunnerId.Automation(name)).map(_.checkpoint))
       .flatMap(_.liftTo[F](IllegalStateException(s"The automation $name isn't registered")))
 
   /** Reads the events that any of `items` selects up to `head`, decoded with the metadata `schema`. */
@@ -906,7 +907,9 @@ object Store:
     *      reporting each batch of a version that isn't current yet as a [[Signal.Startup.BuildProgress]]
     *   1. makes each declared version current and drops the version it replaces, reporting each one that wasn't current
     *      as a [[Signal.Startup.Built]]
-    *   1. registers the erasure runner for the event model's erasure event types, from the start if they changed
+    *   1. registers the erasure runner for what the event model's erasure event types erase at the start, unless it is
+    *      registered, and deletes the registration of any other erasure runner, so declaring an erasure event type to
+    *      erase anything else starts from the start
     *   1. registers every declared automation that isn't registered at the head, so it ignores what came before, keeps
     *      the checkpoint of one that is, whatever changed in its declaration, and deletes the registration of every
     *      automation that isn't declared, so one added again later starts at the head
@@ -955,17 +958,33 @@ object Store:
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
       opened <- backend.open(declared, Encryption.reveal(keys))
       _ <- Resource.eval(acquire(opened, declared, settings, signal))
-      _ <- Resource.eval(opened.registerErasure(model.erasing.keySet))
-      _ <- Resource.eval(register(opened, model.automations.map(_.name)))
+      _ <- Resource.eval(register(opened, ErasureRunner.id(model.erasing), model.automations.map(_.name), settings))
     yield new Store(model, opened, declared, keys, settings, signal, random)
 
-  /** Registers every automation named in `declared` that isn't registered at the head, and deletes the registrations of
-    * the automations that aren't declared, so one added again later starts at the head.
+  /** Registers the erasure runner `erasure` at the start unless it is registered, then deletes the registrations that
+    * aren't declared, any other erasure runner's and those of the automations that aren't among `automations`, so one
+    * added again later starts at the head, then reads the head and registers every one among them that isn't registered
+    * there, all as [[Registry]] decides. A lost insert means another node registered it. A lost delete waits the
+    * `settings`' poll, reads the registry again and tries again while the registration exists.
     */
-  private def register[F[_]](backend: Backend[F], declared: List[String])(using F: Async[F]): F[Unit] =
-    backend.automations.flatMap: registered =>
-      registered.map(_.name).filterNot(declared.contains).traverse_(backend.unregisterAutomation) *>
-        declared.traverse_(backend.registerAutomation)
+  private def register[F[_]](
+      backend: Backend[F],
+      erasure: RunnerId.Erasure,
+      automations: List[String],
+      settings: Settings
+  )(using F: Async[F]): F[Unit] =
+    def deleting: F[Unit] =
+      backend.registry
+        .map(Registry.undeclared(_, erasure, automations))
+        .flatMap(_.traverse(_.on(backend)))
+        .flatMap(deleted => (F.sleep(settings.poll) *> deleting).unlessA(deleted.forall(identity)))
+    for
+      _ <- backend.registry.flatMap(Registry.erasure(_, erasure).traverse_(_.on(backend)))
+      _ <- deleting
+      head <- backend.head
+      registry <- backend.registry
+      _ <- Registry.missing(registry, automations, head).traverse_(_.on(backend))
+    yield ()
 
   /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */
   private def acquire[F[_]](

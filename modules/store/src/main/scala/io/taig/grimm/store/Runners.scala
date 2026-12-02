@@ -43,8 +43,8 @@ private[grimm] object Runners:
 
     val running: F[Unit] =
       Stream
-        .emits(erasing(backend, erasure) :: readModels.map(catchingUp(backend, _, settings.batch)) ++ automations)
-        .map(runner => Stream.eval(loop(runner, settings, signal)))
+        .emits(erasing(erasure) :: readModels.map(catchingUp(backend, _, settings.batch)) ++ automations)
+        .map(runner => Stream.eval(loop(backend, runner, settings, signal)))
         .parJoinUnbounded
         .compile
         .drain *> F.never[Unit]
@@ -57,46 +57,43 @@ private[grimm] object Runners:
 
     standby
 
-  /** What a loop runs: the runner it reports as, one `step` towards the head, true if it is there, where an `error` of
-    * a step failed it, and how its registry records a failure and clears it.
+  /** What a loop runs: the runner it reports as, whose registration records its failures, one `step` towards the head,
+    * true if it is there, and where an `error` of a step failed it.
     */
-  final private[grimm] case class Looped[F[_]](
-      runner: RunnerId,
-      step: F[Boolean],
-      failedAt: Throwable => F[Position],
-      fail: Backend.Failure => F[Unit],
-      recover: F[Unit]
-  )
+  final private[grimm] case class Looped[F[_]](runner: RunnerId, step: F[Boolean], failedAt: Throwable => F[Position])
 
   /** The runner of `readModel`, which catches it up in steps of at most `batch` events. */
   private def catchingUp[F[_]](backend: Backend[F], readModel: Backend.ReadModel, batch: Int)(using
       F: MonadThrow[F]
   ): Looped[F] =
-    Looped(
-      RunnerId.ReadModel(readModel.id),
-      step(backend, readModel, batch),
-      failedAt(backend, readModel, _),
-      backend.fail(readModel.id, _),
-      backend.recover(readModel.id)
-    )
+    Looped(RunnerId.ReadModel(readModel.id), step(backend, readModel, batch), failedAt(backend, readModel, _))
 
   /** The erasure runner, which erases one erasure event per step. */
-  private def erasing[F[_]](backend: Backend[F], erasure: ErasureRunner[F]): Looped[F] =
-    Looped(RunnerId.Erasure, erasure.step, erasure.failedAt, backend.failErasure, backend.recoverErasure)
+  private def erasing[F[_]](erasure: ErasureRunner[F]): Looped[F] = Looped(erasure.id, erasure.step, erasure.failedAt)
+
+  /** Records `failure` for the runner `id` in the registry, keeping its checkpoint: lost if the checkpoint moved
+    * meanwhile, as a stale failure never sticks to a checkpoint that moved on.
+    */
+  private def fail[F[_]](backend: Backend[F], id: RunnerId, failure: Backend.Failure)(using F: MonadThrow[F]): F[Unit] =
+    backend.registry.flatMap(Registry.fail(_, id, failure).traverse_(_.on(backend)))
+
+  /** Clears the failure recorded for the runner `id` in the registry, if any, keeping its checkpoint. */
+  private def recover[F[_]](backend: Backend[F], id: RunnerId)(using F: MonadThrow[F]): F[Unit] =
+    backend.registry.flatMap(Registry.recover(_, id).traverse_(_.on(backend)))
 
   /** Runs `runner`'s steps whenever events came after its checkpoint, and waits [[Store.Settings.poll]] once it is at
-    * the head. A failing step records its failure, reports that it backs off, and waits for its backoff before it tries
-    * again. The first step that succeeds after one failed clears the failure, even if it had nothing to do, and reports
-    * that the runner resumed.
+    * the head. A failing step records its failure with a swap on the runner's registration in `backend`, reports that
+    * it backs off, and waits for its backoff before it tries again. The first step that succeeds after one failed
+    * clears the failure with another, even if it had nothing to do, and reports that the runner resumed.
     */
-  private def loop[F[_]](runner: Looped[F], settings: Store.Settings, signal: Signal => F[Unit])(using
-      F: Temporal[F]
+  private def loop[F[_]](backend: Backend[F], runner: Looped[F], settings: Store.Settings, signal: Signal => F[Unit])(
+      using F: Temporal[F]
   ): F[Nothing] =
     def from(failures: Int): F[Nothing] =
       runner.step.attempt.flatMap:
         case Right(idle) =>
           // A failure that can't be cleared stays until the checkpoint next advances
-          (runner.recover.voidError *> signal(Signal.Runner.Resumed(runner.runner)))
+          (recover(backend, runner.runner).voidError *> signal(Signal.Runner.Resumed(runner.runner)))
             .whenA(failures > 0) *>
             F.sleep(settings.poll).whenA(idle) *> from(failures = 0)
         case Left(error) =>
@@ -109,7 +106,9 @@ private[grimm] object Runners:
             .attempt
             .map(_.toOption)
             .flatTap(position => signal(Signal.Runner.BackingOff(runner.runner, position, exception, retryIn)))
-            .flatMap(_.traverse_(position => runner.fail(Backend.Failure(position, exception)).voidError)) *>
+            .flatMap(
+              _.traverse_(position => fail(backend, runner.runner, Backend.Failure(position, exception)).voidError)
+            ) *>
             F.sleep(retryIn) *> from(failures + 1)
     from(failures = 0)
 
@@ -183,6 +182,11 @@ private[grimm] object Runners:
   private def checkpointOf[F[_]](backend: Backend[F], readModel: Backend.ReadModel)(using
       F: MonadThrow[F]
   ): F[Position] =
-    backend
-      .checkpoint(readModel.id)
+    checkpoint(backend, readModel.id)
       .flatMap(_.liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered")))
+
+  /** The checkpoint of the read model version `id` in the registry, if it is registered. */
+  def checkpoint[F[_]](backend: Backend[F], id: io.taig.grimm.ReadModel.Id)(using
+      F: MonadThrow[F]
+  ): F[Option[Position]] =
+    backend.registry.map(_.get(RunnerId.ReadModel(id)).map(_.checkpoint))

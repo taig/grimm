@@ -16,6 +16,7 @@ import io.taig.grimm.scenario.Conformance.*
 import io.taig.grimm.scenario.NoticingScenarios.*
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Step
 import io.taig.grimm.store.Store
@@ -140,9 +141,11 @@ object Automations:
           val crashing: Backend.Factory[Task] =
             factory.map: backend =>
               new Forwarding(backend):
-                override def advanceAutomation(name: String, from: Position, to: Position): Task[Boolean] =
-                  if failing.getAndSet(false) then ZIO.fail(IllegalStateException("crashed"))
-                  else backend.advanceAutomation(name, from, to)
+                // The first swap that moves a checkpoint crashes
+                override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
+                  if from.isDefined && next.map(_.checkpoint) != from && failing.getAndSet(false) then
+                    ZIO.fail(IllegalStateException("crashed"))
+                  else backend.swap(id, from, next)
           Store[Task](model, crashing).use: store =>
             for
               _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))
@@ -178,7 +181,7 @@ object Automations:
 
   /** The checkpoint of `NoticeLoans` in the database `factory` opens, if it is registered. */
   def checkpoint(factory: Backend.Factory[Task]): Task[Option[Position]] =
-    factory.backend.use(_.automations).map(_.find(_.name == "NoticeLoans").map(_.checkpoint))
+    factory.backend.use(_.registry).map(_.get(RunnerId.Automation("NoticeLoans")).map(_.checkpoint))
 
   /** How many notices the database `factory` opens holds. */
   def noticesIn(factory: Backend.Factory[Task]): Task[Int] =

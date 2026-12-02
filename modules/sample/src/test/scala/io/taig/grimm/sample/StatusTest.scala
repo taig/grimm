@@ -95,7 +95,8 @@ object StatusTest extends ZIOSpecDefault:
           byId(schedule).state == Status.State.BackingOff(scheduled, classOf[IllegalStateException].getName),
           byId(schedule).checkpoint.value < scheduled.value,
           byId(confirmations).state == Status.State.Running,
-          byId(RunnerId.Erasure).state == Status.State.Running,
+          status.runners.collect { case Status.Runner(RunnerId.Erasure(_), _, _, state) => state } ==
+            List(Status.State.Running),
           sent.map(_.to) == List("ada@example.com")
         )
 

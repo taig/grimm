@@ -29,6 +29,9 @@ final private[grimm] class ErasureRunner[F[_]](
     readModels: List[Backend.ReadModel]
 )(using F: Concurrent[F]):
 
+  /** The runner's identity: the fingerprint of what it erases. */
+  val id: RunnerId.Erasure = ErasureRunner.id(erasing)
+
   /** The erasure events, if the event model has an erasure event type. */
   private val erasures: Option[Query] =
     NonEmptySet.fromSet(erasing.keySet.to(scala.collection.immutable.SortedSet)).map(types => query(types, Set.empty))
@@ -39,7 +42,9 @@ final private[grimm] class ErasureRunner[F[_]](
 
   /** The runner's checkpoint, which acquiring the store registered. */
   def checkpoint: F[Position] =
-    backend.erasure.flatMap(_.map(_.checkpoint).liftTo[F](IllegalStateException("The erasure runner isn't registered")))
+    backend.registry.flatMap(
+      _.get(id).map(_.checkpoint).liftTo[F](IllegalStateException("The erasure runner isn't registered"))
+    )
 
   /** One step towards the head: erases the next erasure event after the checkpoint, or moves the checkpoint to the head
     * if there is none. True if the checkpoint is at the head, so there is nothing to do for now. A step that finds the
@@ -55,8 +60,8 @@ final private[grimm] class ErasureRunner[F[_]](
           next(from, head).flatMap:
             case Some(event) =>
               erase(event).adaptError(ErasureRunner.Failed(event.position, _)) *>
-                backend.advanceErasure(from, event.position).map(_ && event.position >= head)
-            case None => backend.advanceErasure(from, head)
+                Registry.advance(id, from, event.position).on(backend).map(_ && event.position >= head)
+            case None => Registry.advance(id, from, head).on(backend)
     yield idle
 
   /** Steps until the runner is at the head, as a test does before it observes what the store answers. */
@@ -103,5 +108,10 @@ final private[grimm] class ErasureRunner[F[_]](
     Query.Items(NonEmptyList.one(QueryItem(types, tags)))
 
 private[grimm] object ErasureRunner:
+  /** The identity of the erasure runner that erases with `erasing`: the fingerprint of every erasure event type with
+    * the tag types it erases, so declaring it to erase anything else makes another erasure runner (ADR 0031).
+    */
+  def id(erasing: Map[String, Set[String]]): RunnerId.Erasure = RunnerId.Erasure(Fingerprint.erasure(erasing))
+
   /** Erasing the erasure event at `position` failed with `cause`. */
   final case class Failed(position: Position, cause: Throwable) extends RuntimeException(cause)

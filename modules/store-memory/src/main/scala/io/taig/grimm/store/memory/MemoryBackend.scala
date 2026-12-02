@@ -14,6 +14,7 @@ import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Sphere
 import io.taig.grimm.store.StoredEvent
 
@@ -79,7 +80,13 @@ final class MemoryBackend[F[_]] private (
                     ids = current.ids ++ appended.map(_.id).toList
                   )
                   val updated = folded.foldLeft(stored):
-                    case (state, (id, rows)) => state.version(id)(_.folded(rows, last))
+                    case (state, (id, rows)) =>
+                      state
+                        .version(id)(_.folded(rows))
+                        // Unless a catch-up moved it past already
+                        .registration(id)(registration =>
+                          if registration.checkpoint >= last then registration else registration.copy(checkpoint = last)
+                        )
                   state.set(updated).as(Right(appended.map(_.position)))
 
   override def get(id: ReadModel.Id, key: List[String]): F[Option[Json]] =
@@ -114,19 +121,19 @@ final class MemoryBackend[F[_]] private (
           limit.fold(rows)(rows.take)
 
   override def versions: F[List[Backend.Version]] =
-    state.get.map(_.versions.toList.map: (id, version) =>
-      Backend.Version(id, version.fingerprint, version.checkpoint, version.current, version.failure))
+    state.get.map(_.versions.toList.map((id, version) => Backend.Version(id, version.fingerprint, version.current)))
 
   override def register(readModel: Backend.ReadModel): F[Unit] =
     database.lock.lock.surround:
       state.update: current =>
         if current.versions.contains(readModel.id) then current
         else
-          val version =
-            MemoryDatabase.Version(readModel.fingerprint, Position.start, current = false, Map.empty, failure = None)
-          current.copy(versions = current.versions.updated(readModel.id, version))
-
-  override def checkpoint(id: ReadModel.Id): F[Option[Position]] = state.get.map(_.versions.get(id).map(_.checkpoint))
+          current.copy(
+            versions = current.versions
+              .updated(readModel.id, MemoryDatabase.Version(readModel.fingerprint, current = false, Map.empty)),
+            registry = current.registry
+              .updated(RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None))
+          )
 
   override def catchUp(
       readModel: Backend.ReadModel,
@@ -136,14 +143,14 @@ final class MemoryBackend[F[_]] private (
   ): F[Option[Position]] =
     database.lock.lock.surround:
       state.get.flatMap: current =>
-        current.versions
-          .get(readModel.id)
+        current.registry
+          .get(RunnerId.ReadModel(readModel.id))
           .liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered"))
-          .flatMap: version =>
+          .flatMap: registration =>
             Backend.refusal(upTo, maxBatch, current.head) match
-              case Some(refusal)                      => F.raiseError(refusal)
-              case None if version.checkpoint != from => F.pure(None)
-              case None                               =>
+              case Some(refusal)                           => F.raiseError(refusal)
+              case None if registration.checkpoint != from => F.pure(None)
+              case None                                    =>
                 val events = current.events
                   .filter(event => event.position > from && event.position <= upTo && readModel.handled(event))
                   .take(maxBatch)
@@ -155,14 +162,12 @@ final class MemoryBackend[F[_]] private (
                     .fold(routed, revealed.toList)
                     .liftTo[F]
                     .flatMap: rows =>
-                      state.set(current.version(readModel.id)(_.folded(rows, reached).copy(failure = None)))
+                      state.set(
+                        current
+                          .version(readModel.id)(_.folded(rows))
+                          .registration(readModel.id)(_ => Backend.Registration(reached, failure = None))
+                      )
                     .as(Some(reached))
-
-  override def fail(id: ReadModel.Id, failure: Backend.Failure): F[Unit] =
-    database.lock.lock.surround(state.update(_.version(id)(_.copy(failure = Some(failure)))))
-
-  override def recover(id: ReadModel.Id): F[Unit] =
-    database.lock.lock.surround(state.update(_.version(id)(_.copy(failure = None))))
 
   /** Folds the rows from a snapshot of the database, without the lock, then takes it to fold the events appended since
     * and write the rows.
@@ -184,61 +189,16 @@ final class MemoryBackend[F[_]] private (
                   val rows = (built ++ folded).map(row => row.row.key -> row)
                   state.set(current.version(readModel.id)(version => version.copy(rows = version.rows ++ rows)))
 
-  override def erasure: F[Option[Backend.Erasure]] = state.get.map(_.erasure)
+  override def registry: F[Map[RunnerId, Backend.Registration]] = state.get.map(_.registry)
 
-  override def registerErasure(types: Set[String]): F[Unit] =
-    database.lock.lock.surround:
-      state.update: current =>
-        if current.erasure.exists(_.types == types) then current
-        else current.copy(erasure = Some(Backend.Erasure(types, Position.start, failure = None)))
-
-  override def advanceErasure(from: Position, to: Position): F[Boolean] =
-    database.lock.lock.surround:
-      state.modify: current =>
-        current.erasure match
-          case Some(erasure) if erasure.checkpoint == from =>
-            (current.copy(erasure = Some(erasure.copy(checkpoint = to, failure = None))), true)
-          case _ => (current, false)
-
-  override def recoverErasure: F[Unit] =
-    database.lock.lock.surround(
-      state.update(current => current.copy(erasure = current.erasure.map(_.copy(failure = None))))
-    )
-
-  override def failErasure(failure: Backend.Failure): F[Unit] =
-    database.lock.lock.surround(
-      state.update(current => current.copy(erasure = current.erasure.map(_.copy(failure = Some(failure)))))
-    )
-
-  override def automations: F[List[Backend.Registration]] = state.get.map(_.automations.values.toList)
-
-  override def registerAutomation(name: String): F[Unit] =
-    database.lock.lock.surround:
-      state.update: current =>
-        val registration = Backend.Registration(name, current.head, failure = None)
-        current.copy(automations = current.automations.updatedWith(name)(_.orElse(Some(registration))))
-
-  override def unregisterAutomation(name: String): F[Unit] =
-    database.lock.lock.surround(state.update(current => current.copy(automations = current.automations - name)))
-
-  override def advanceAutomation(name: String, from: Position, to: Position): F[Boolean] =
-    database.lock.lock.surround:
-      state.modify: current =>
-        current.automations.get(name).filter(_.checkpoint == from) match
-          case None               => (current, false)
-          case Some(registration) =>
-            val moved = registration.copy(checkpoint = to, failure = None)
-            (current.copy(automations = current.automations.updated(name, moved)), true)
-
-  override def failAutomation(name: String, failure: Backend.Failure): F[Unit] =
-    database.lock.lock.surround:
-      state.update: current =>
-        current.copy(automations = current.automations.updatedWith(name)(_.map(_.copy(failure = Some(failure)))))
-
-  override def recoverAutomation(name: String): F[Unit] =
-    database.lock.lock.surround:
-      state.update: current =>
-        current.copy(automations = current.automations.updatedWith(name)(_.map(_.copy(failure = None))))
+  override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
+    Backend.unswappable(id, from, next) match
+      case Some(refused) => F.raiseError(refused)
+      case None          =>
+        database.lock.lock.surround:
+          state.modify: current =>
+            if current.registry.get(id).map(_.checkpoint) != from then (current, false)
+            else (current.copy(registry = current.registry.updatedWith(id)(_ => next)), true)
 
   override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
     state.modify: current =>
@@ -254,8 +214,15 @@ final class MemoryBackend[F[_]] private (
   override def replace(readModel: Backend.ReadModel): F[Unit] =
     database.lock.lock.surround:
       state.update: current =>
-        val kept = current.versions.filter((id, _) => id.name != readModel.id.name || id == readModel.id)
-        current.copy(versions = kept).version(readModel.id)(_.copy(current = true))
+        val dropped = (id: ReadModel.Id) => id.name == readModel.id.name && id != readModel.id
+        current
+          .copy(
+            versions = current.versions.filterNot((id, _) => dropped(id)),
+            registry = current.registry.filterNot:
+              case (RunnerId.ReadModel(id), _) => dropped(id)
+              case _                           => false
+          )
+          .version(readModel.id)(_.copy(current = true))
 
 object MemoryBackend:
   /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument

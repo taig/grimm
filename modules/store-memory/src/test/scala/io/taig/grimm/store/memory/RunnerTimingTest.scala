@@ -15,6 +15,7 @@ import io.taig.grimm.scenario.Outage
 import io.taig.grimm.scenario.Ports
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
+import io.taig.grimm.store.ErasureRunner
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Runners
 import io.taig.grimm.store.Signal
@@ -125,7 +126,8 @@ object RunnerTimingTest extends ZIOSpecDefault:
           .flatMap: database =>
             (database.store(fragility.model), database.factory.backend(Store.readModels(fragility.model))).tupled.use:
               (store, other) =>
-                def failure = other.versions.map(_.find(_.id == Fragile.id).flatMap(_.failure))
+                def registration = other.registry.map(_.get(RunnerId.ReadModel(Fragile.id)))
+                def failure = registration.map(_.flatMap(_.failure))
                 store.runners.surround:
                   for
                     _ <- ZIO.succeed(failing.set(true))
@@ -133,7 +135,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
                     mentioned <- waiting("The wait on Mentions ending")(store.await(Mentions, moved.position))
                     stopped <- waiting("The wait on Fragile giving up")(store.await(Fragile, moved.position))
                     recorded <- failure
-                    checkpoint <- other.checkpoint(Fragile.id)
+                    checkpoint <- registration.map(_.map(_.checkpoint))
                     _ <- ZIO.succeed(failing.set(false))
                     resumed <- waiting("The wait on Fragile ending")(store.await(Fragile, moved.position))
                     cleared <- failure
@@ -327,6 +329,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
         yield
           val (moved, waited, status) = failed
           val (mentions, fragile) = (RunnerId.ReadModel(Deliveries.Mentions.id), RunnerId.ReadModel(Fragile.id))
+          val erasure = ErasureRunner.id(fragility.model.erasing)
           val byId = status.runners.map(runner => runner.runner -> runner).toMap
           assertTrue(
             idle == Status(
@@ -335,19 +338,19 @@ object RunnerTimingTest extends ZIOSpecDefault:
               runners = List(
                 Status.Runner(mentions, Position.start, oldestPending = None, Status.State.Running),
                 Status.Runner(fragile, Position.start, oldestPending = None, Status.State.Running),
-                Status.Runner(RunnerId.Erasure, Position.start, oldestPending = None, Status.State.Running)
+                Status.Runner(erasure, Position.start, oldestPending = None, Status.State.Running)
               )
             ),
             status.head == moved,
             node.isDefined,
             status.runnerLock == node,
-            status.runners.map(_.runner) == List(mentions, fragile, RunnerId.Erasure),
+            status.runners.map(_.runner) == List(mentions, fragile, erasure),
             byId(mentions) == Status.Runner(mentions, moved, oldestPending = None, Status.State.Running),
             byId(fragile).checkpoint == Position.start,
             waited >= settings.backoff.initial,
             byId(fragile).oldestPending == Some(waited),
             byId(fragile).state == Status.State.BackingOff(moved, classOf[IllegalStateException].getName),
-            byId(RunnerId.Erasure).state == Status.State.Running
+            byId(erasure).state == Status.State.Running
           )
       ,
       test("a runner that can't reach the store reports that it backs off, and runs again once it resumed"):
@@ -437,15 +440,16 @@ object RunnerTimingTest extends ZIOSpecDefault:
             factory.open
           )
           outcome <- (Store[Task](Erasing.model, fragile), factory.backend).tupled.use: (store, other) =>
+            val registration = other.registry.map(_.get(ErasureRunner.id(Erasing.model.erasing)))
             store.runners.surround:
               for
                 _ <- store.seed(author)(introduce(ada, "Ada"))
                 erasure <- store.execute(eraseMember)(MemberErased(ada), author).accepted
-                _ <- until("The erasure runner recording its failure")(other.erasure.map(_.exists(_.failure.isDefined)))
-                recorded <- other.erasure
+                _ <- until("The erasure runner recording its failure")(registration.map(_.exists(_.failure.isDefined)))
+                recorded <- registration
                 _ <- failing.set(false)
                 erased <- waiting("The erasure runner passing")(store.awaitErasure(erasure.position))
-                cleared <- other.erasure
+                cleared <- registration
                 profile <- store.get(Directory, ada)
               yield (erasure.position, recorded, erased, cleared, profile)
           (position, recorded, erased, cleared, profile) = outcome
@@ -494,7 +498,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
               yield (registered, stopped, notices, resumed)
           signals <- recorded
         yield assertTrue(
-          registered.runners.filterNot(_.runner == RunnerId.Erasure) == List(
+          registered.runners.filterNot(_.runner == ErasureRunner.id(Noticing.model.erasing)) == List(
             Status.Runner(runner, Position.start, oldestPending = None, Status.State.Running),
             Status.Runner(RunnerId.Automation("NoticeRareGifts"), Position.start, None, Status.State.Running)
           ),
@@ -605,7 +609,9 @@ object RunnerTimingTest extends ZIOSpecDefault:
                 .runners((Bell = recording(rung)))
                 .surround:
                   until("The erasure runner reaching the head")(store.status.map: status =>
-                    status.runners.find(_.runner == RunnerId.Erasure).exists(_.checkpoint == status.head)) *>
+                    status.runners
+                      .find(_.runner == ErasureRunner.id(ringing.erasing))
+                      .exists(_.checkpoint == status.head)) *>
                     advance(settings.timeout) *> store.status
               books <- rung.get
             yield (status, books)

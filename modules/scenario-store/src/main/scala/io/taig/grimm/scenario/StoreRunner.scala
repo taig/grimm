@@ -23,7 +23,7 @@ import io.taig.grimm.store.Unanswered
 import scala.NamedTuple.AnyNamedTuple
 
 /** The Store runner: runs a scenario through a whole store, each on a fresh one that `acquire` yields, so the codecs,
-  * the backend's reads and appends, the registry of automations and everything a store does on the way are part of what
+  * the backend's reads and appends, the registry of checkpoints and everything a store does on the way are part of what
   * it checks. Between the history and what a scenario observes, it catches every async read model up to the head, as
   * the runners would, so a scenario reads the same whatever the delivery.
   *

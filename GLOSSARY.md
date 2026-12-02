@@ -65,7 +65,7 @@ An event whose type is declared to erase the data subjects among its tags.
 _Avoid_: Forgotten event, deletion event, tombstone
 
 **Erasure Runner**:
-The runner that erases the data subjects that erasure events name, one event at a time and in order: it destroys each subject's key, then rebuilds every read model row that held one of their personal values. Until it passes an erasure event, the subjects it names still read revealed.
+The runner that erases the data subjects that erasure events name, one event at a time and in order: it destroys each subject's key, then rebuilds every read model row that held one of their personal values. Until it passes an erasure event, the subjects it names still read revealed. It is identified by what it erases, each erasure event type with the tag types of the subjects it erases, so declaring anything else makes a new erasure runner that starts from the start.
 _Avoid_: Shredder, eraser, erasure job
 
 **Revealed**:
@@ -149,7 +149,7 @@ How a read model is kept up to date: **inline**, in the same commit as the appen
 _Avoid_: Lifecycle, mode, consistency level
 
 **Checkpoint**:
-The sequence position up to which a read model, or any other consumer of the event store, has processed it. A catch-up moves it only from where it expects it, so of two catch-ups from the same checkpoint, one advances and the other writes nothing.
+The sequence position up to which a read model version, whatever its delivery, the erasure runner or an automation has processed the event store. Each has one, kept with why its runner last failed, and a changed declaration that makes a new version or erasure runner starts a new one. It moves only from where its writer expects it, so of two writers advancing it from the same checkpoint, one advances it and the other writes nothing.
 _Avoid_: Offset, cursor (where a page ended), bookmark, subscription position
 
 **Runner**:
