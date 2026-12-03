@@ -44,3 +44,18 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
   override def runnerLockHolder(at: Instant) = backend.runnerLockHolder(at)
   override def replace(readModel: Backend.ReadModel) = backend.replace(readModel)
+
+object Forwarding:
+  /** `transaction` with every operation forwarded to it, for a test to change the one it observes. */
+  open class Appending(transaction: Backend.Appending[Task]) extends Backend.Appending[Task]:
+    override def head: Task[Position] = transaction.head
+    override def events(query: Query, after: Position, upTo: Position, limit: Option[Int]) =
+      transaction.events(query, after, upTo, limit)
+    override def insert(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
+      transaction.insert(events, condition)
+    override def rows(readModel: Backend.ReadModel, keys: List[List[String]]) = transaction.rows(readModel, keys)
+    override def write(readModel: Backend.ReadModel, rows: List[Backend.Folded], overwrite: Boolean) =
+      transaction.write(readModel, rows, overwrite)
+    override def advance(readModel: Backend.ReadModel, to: Position) = transaction.advance(readModel, to)
+    override def move(readModel: Backend.ReadModel, from: Position, to: Position) =
+      transaction.move(readModel, from, to)

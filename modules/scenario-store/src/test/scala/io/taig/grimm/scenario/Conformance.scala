@@ -1223,6 +1223,18 @@ object Conformance:
     def positions(backend: Backend[Task]): Task[List[Position]] =
       backend.head.flatMap(head => backend.read(Query.All, Position.start, head).map(_.position).compile.toList)
 
+    /** A store of `weights`' model over a fresh database, and a backend of its read models over the same database,
+      * changed by `change`, with the commits a store makes through it, as another node's: the store writes events as
+      * the application does, and the commits are what the test drives.
+      */
+    def rebuilding(weights: Weights, change: Backend[Task] => Backend[Task] = identity)(
+        body: (Store[Task, weights.model.type], Backend[Task], Commits[Task]) => Task[TestResult]
+    ): Task[TestResult] =
+      database.flatMap: factory =>
+        (Store[Task](weights.model, factory), committing(factory.map(change), Store.readModels(weights.model))).tupled
+          .use:
+            case (store, (backend, commits)) => body(store, backend, commits)
+
     // Far from the live clock and the test clock alike, so a backend that reads either judges the runner lock at the
     // wrong time
     val start = Instant.parse("2000-01-01T00:00:00Z")
@@ -1349,9 +1361,24 @@ object Conformance:
             registry.get(RunnerId.ReadModel(Mentions.id)) == Some(Backend.Registration(head, failure = None))
           )
       ,
+      test("a rebuild folds the events appended while it folded its rows up to a head, holding the store-wide lock"):
+        val weights = Weights()
+        Ref
+          .make[Task[Unit]](ZIO.unit)
+          .flatMap: racing =>
+            rebuilding(weights, BeforeAppend(_, racing.getAndSet(ZIO.unit).flatten)): (store, backend, commits) =>
+              for
+                _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+                // Appended after the head the rebuild folds up to, right before it takes the lock for the rest
+                _ <- racing.set(store.seed(author)(bookMoved(BookMoved(BookId("1"), back, front))))
+                _ <- commits.rebuild(weights.backend, NonEmptyList.one(List("front")))
+                atFront <- backend.get(weights.Weighted.id, List("front"))
+                atBack <- backend.get(weights.Weighted.id, List("back"))
+              yield assertTrue(atFront.contains(Json.fromInt(2)), atBack.isEmpty)
+      ,
       test("a rebuild folds its rows again from the start, and a lagging catch-up folds none of their events twice"):
         val weights = Weights()
-        deployed(database, weights.model): (store, backend) =>
+        rebuilding(weights): (store, backend, commits) =>
           for
             _ <- store.seed(author)(
               shelfBuilt(ShelfBuilt(front, 4)),
@@ -1362,7 +1389,7 @@ object Conformance:
             // Lags behind after the first event, which it folded at the old weight
             lagging <- backend.catchUp(weights.backend, Position.start, head, maxBatch = 1)
             _ <- ZIO.succeed(weights.weight.set(10))
-            _ <- backend.rebuild(weights.backend, NonEmptyList.one(List("front")))
+            _ <- commits.rebuild(weights.backend, NonEmptyList.one(List("front")))
             rebuilt <- backend.get(weights.Weighted.id, List("front"))
             _ <- lagging.traverse(backend.catchUp(weights.backend, _, head, maxBatch = 10))
             atFront <- backend.get(weights.Weighted.id, List("front"))

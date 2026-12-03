@@ -66,7 +66,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   private val commits: Commits[F] = Commits(backend, readModels, reveal)
 
   /** The erasure runner over this store's keys and the read models it keeps. */
-  private val erasure: ErasureRunner[F] = ErasureRunner(backend, keys, model.erasing, readModels)
+  private val erasure: ErasureRunner[F] = ErasureRunner(backend, commits, keys, model.erasing, readModels)
 
   /** `events` with their personal values encrypted, as every append stores them. */
   private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] = Encryption.seal(keys, random)(events)

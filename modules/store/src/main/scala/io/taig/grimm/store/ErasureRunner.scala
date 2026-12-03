@@ -19,11 +19,14 @@ import io.taig.grimm.Tag
   * the row the event routes to. Destroying a key and rebuilding a row are both idempotent, so the runner is at least
   * once: a step that fails, or a node that loses the runner lock in the middle of one, erases the event again.
   *
+  * @param commits
+  *   what the store commits to `backend`, which rebuilds the rows and reads the committed head
   * @param erasing
   *   the subjects each erasure event type erases, by the event type's name
   */
 final private[grimm] class ErasureRunner[F[_]](
     backend: Backend[F],
+    commits: Commits[F],
     keys: KeyStore[F],
     erasing: Map[String, Set[String]],
     readModels: List[Backend.ReadModel]
@@ -89,7 +92,7 @@ final private[grimm] class ErasureRunner[F[_]](
       .fromList(subjects.distinct)
       .traverse_ : subjects =>
         subjects.traverse_(keys.destroy) *>
-          backend.committedHead.flatMap: head =>
+          commits.committedHead.flatMap: head =>
             handled.traverse_ : handled =>
               backend
                 .read(Query.Items(subjects.map(subject => QueryItem(handled, Set(subject)))), Position.start, head)
@@ -102,7 +105,7 @@ final private[grimm] class ErasureRunner[F[_]](
                     affected
                       .get(readModel.id)
                       .flatMap(keys => NonEmptyList.fromList(keys.toList))
-                      .traverse_(backend.rebuild(readModel, _))
+                      .traverse_(commits.rebuild(readModel, _))
 
   private def query(types: NonEmptySet[String], tags: Set[Tag]): Query =
     Query.Items(NonEmptyList.one(QueryItem(types, tags)))

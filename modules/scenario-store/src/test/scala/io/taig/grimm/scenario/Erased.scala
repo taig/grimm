@@ -1,6 +1,5 @@
 package io.taig.grimm.scenario
 
-import cats.data.NonEmptyList
 import io.taig.grimm.Accept
 import io.taig.grimm.Ascending
 import io.taig.grimm.Async
@@ -98,9 +97,19 @@ object Erased:
               factory
                 .open(readModels, reveal)
                 .map: backend =>
-                  new BeforeAppend(backend, ZIO.unit):
-                    override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]) =
-                      log.update(_ :+ s"rebuild ${readModel.id.show}") *> super.rebuild(readModel, keys)
+                  new Forwarding(backend):
+                    // A rebuild writes its rows over what is stored
+                    override def appending[A](body: Backend.Appending[Task] => Task[A]) =
+                      backend.appending: transaction =>
+                        body:
+                          new Forwarding.Appending(transaction):
+                            override def write(
+                                readModel: Backend.ReadModel,
+                                rows: List[Backend.Folded],
+                                overwrite: Boolean
+                            ) =
+                              log.update(_ :+ s"rebuild ${readModel.id.show}").when(overwrite) *>
+                                super.write(readModel, rows, overwrite)
           )
           _ <- Store[Task](model, logged).use: store =>
             store
