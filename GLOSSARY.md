@@ -160,6 +160,10 @@ _Avoid_: Worker, processor, subscription, consumer group
 A lease, one per store, that lets the node holding it run every runner. Its holder renews it, and each node judges its expiry by its own clock, never the store's; a node that stands by takes it once it is released or expired.
 _Avoid_: Leader election, mutex, runner lease
 
+**Store-Wide Lock**:
+The lock that every append holds while it writes its events and folds them into the inline read models, so positions are commit order. A rebuild holds it only to fold the events appended while it built. A catch-up needn't hold it: the fold-once rule keeps it from folding an event twice.
+_Avoid_: Append lock, global lock, table lock
+
 **Rebuild**:
 Computing a read model version, or some of its rows, again from the event store.
 _Avoid_: Replay, reprojection, reset
