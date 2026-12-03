@@ -1,5 +1,7 @@
 # A store keeps every checkpoint in one registry
 
+Amended by ADR 0033: a scenario no longer touches an automation's checkpoint, so it no longer puts one back at the head.
+
 Amends ADR 0024, which keeps a read model version's checkpoint and failure in `read_model` beside its fingerprint and plans a `grimm_checkpoint` for the runners that aren't read models, and ADR 0026, which gives the erasure runner a registry row of its own that records its erasure event types and starts it over when they change. Continues ADR 0030 in narrowing the `Backend` port to storage that decides nothing.
 
 Every checkpoint of a store, that of each read model version whatever its delivery, of the erasure runner and of each automation, is one registration in one registry, keyed by `RunnerId`: the checkpoint and why its runner failed, if it hasn't advanced since. The backend offers it through three operations. `registry` reads every registration. `swap(id, from, next)` writes `next`, or deletes the registration if `next` is none, only if the stored checkpoint is `from`, or, if `from` is none, only if there is no registration. `catchUp` stays as ADR 0024 has it, the one swap that folds rows in the same commit. Registering, advancing, failing, recovering and unregistering are all swaps, and which swap to make is decided in the store, by a pure `Registry` module, never behind the port.
