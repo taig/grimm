@@ -222,8 +222,8 @@ object Backend:
     ): F[Either[Conflict, NonEmptyList[StoredEvent]]]
 
   /** The reveal pass: a batch of stored events with every personal value in its plaintext form, decrypted or shredded,
-    * fetching the keys of the whole batch at once. A backend runs it on every batch it folds, inside an append and in a
-    * catch-up, never caching a key from one batch to the next, so a key destroyed in between shreds the next batch.
+    * fetching the keys of the whole batch at once. Every batch folded goes through it, in an append and in a catch-up,
+    * never caching a key from one batch to the next, so a key destroyed in between shreds the next batch.
     */
   type Reveal[F[_]] = Chunk[StoredEvent] => F[Chunk[StoredEvent]]
 

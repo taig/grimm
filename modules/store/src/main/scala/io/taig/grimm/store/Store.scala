@@ -62,6 +62,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** The reveal pass over this store's keys, which every read of events goes through before it decodes them. */
   private val reveal: Backend.Reveal[F] = Encryption.reveal(keys)
 
+  /** What this store commits to its backend, folding the read models it keeps with its reveal pass. */
+  private val commits: Commits[F] = Commits(backend, readModels, reveal)
+
   /** The erasure runner over this store's keys and the read models it keeps. */
   private val erasure: ErasureRunner[F] = ErasureRunner(backend, keys, model.erasing, readModels)
 
@@ -647,7 +650,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         batch
           .traverse((event, metadata) => stamp(schema, metadata, event))
           .flatMap(seal)
-          .flatMap(backend.append(_, condition = None))
+          .flatMap(commits.append(_, condition = None))
 
   /** Appends `events` as the releases that wrote them stored them, as one unconditional batch: a scenario's history,
     * possibly at older versions. Each is read through its event type and upcast to the current version only to derive
@@ -661,7 +664,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
           .find(event.eventType)
           .toRight(s"The event set has no event type ${event.eventType}")
           .flatMap(tagged(_, event))
-      .traverse(stored => NonEmptyList.fromList(stored).traverse_(seal(_).flatMap(backend.append(_, condition = None))))
+      .traverse(stored => NonEmptyList.fromList(stored).traverse_(seal(_).flatMap(commits.append(_, condition = None))))
 
   private def tagged[A](eventType: EventType[?, A, ?], event: Store.Stored): Either[String, NewEvent] =
     Store
@@ -690,7 +693,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .traverse(stamp(schema, metadata, _))
       .flatMap: stamped =>
         seal(stamped)
-          .flatMap(backend.append(_, condition))
+          .flatMap(commits.append(_, condition))
           .map(_.map: positions =>
             events.zip(stamped).zip(positions).map { case ((event, row), position) =>
               Event(row.id, row.eventType, event.data, row.tags, position, row.recorded, metadata)

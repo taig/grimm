@@ -99,6 +99,14 @@ object Encrypted:
           names == List(Some(Revealed(ada, "Ada")), Some(Revealed(grace, "Grace")), Some(Revealed(linus, "Linus"))),
           fetched == List(Set(ada, grace, linus).map(member => Tag("Member", member.value)))
         ),
+      on("an append that no inline read model folds reads no key"): factory =>
+        for
+          gets <- Ref.make(List.empty[Set[Tag]])
+          counted = Backend.Factory(factory.keys.map(counting(_, gets)), factory.open)
+          _ <- Store[Task](renaming, counted).use(_.seed(author)(introduce(ada, "Ada"), introduce(grace, "Grace")))
+          fetched <- gets.get
+          events <- stored(factory)
+        yield assertTrue(events.size == 2, fetched.isEmpty),
       on("a read model built after a key is destroyed folds the subject's values shredded"): factory =>
         for
           _ <- store(factory).use(_.seed(author)(introduce(ada, "Ada"), introduce(grace, "Grace")))
@@ -229,5 +237,16 @@ object Members:
     .decide((_, state, _, _) => Right(Accept(Nil, state.named)))
 
   val model = EventModel("Members")(events, constraints = EmptyTuple, commands = greet, readModels = Names)
+
+  /** Each member's name, as they last renamed themselves, which no introduction folds into. */
+  val Renames = readModel(
+    projection("Renames", by = Member)(Option.empty[Personal[MemberId, String]])
+      .on(renamed)((_, event) => Some(event.data.name)),
+    name,
+    version = 1,
+    Inline
+  )
+
+  val renaming = EventModel("Members")(events, constraints = EmptyTuple, commands = greet, readModels = Renames)
 
   val rebuilt = EventModel("Members")(events, constraints = EmptyTuple, commands = greet, readModels = Renamed)
