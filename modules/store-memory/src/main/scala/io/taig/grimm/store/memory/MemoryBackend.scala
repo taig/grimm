@@ -60,9 +60,7 @@ final class MemoryBackend[F[_]] private (
   override def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent] =
     Stream
       .eval(state.get)
-      .flatMap: state =>
-        Stream.emits(state.events.filter: event =>
-          event.position > after && event.position <= upTo && query.matches(event.eventType, event.tags))
+      .flatMap(state => Stream.emits(state.events(query, after, upTo)))
 
   override def get(id: ReadModel.Id, key: List[String]): F[Option[Json]] =
     state.get.map(_.versions.get(id).flatMap(_.rows.get(key)).map(_.row.state))
@@ -154,55 +152,62 @@ object MemoryBackend:
     def changed(change: MemoryDatabase.State => MemoryDatabase.State): Working =
       Working(change(state), changes.andThen(change))
 
+  /** What a transaction decided on its copy: the `result` it returns, and the `change` it makes, which applies to the
+    * copy and is committed.
+    */
+  final private case class Decision[+A](result: A, change: MemoryDatabase.State => MemoryDatabase.State)
+
+  private object Decision:
+    /** A decision that returns `result` and changes nothing. */
+    def unchanged[A](result: A): Decision[A] = Decision(result, identity)
+
+    /** A decision that makes `change` and returns nothing. */
+    def changing(change: MemoryDatabase.State => MemoryDatabase.State): Decision[Unit] = Decision((), change)
+
   /** A transaction on the copy in `working`, which can't insert events. */
   private class Transaction[F[_]](working: Ref[F, Working])(using MonadCancelThrow[F]) extends Backend.Transaction[F]:
-    /** The result `decide` reaches on the copy, and its change, which applies to the copy and is committed. */
-    protected def change[A](
-        decide: MemoryDatabase.State => Either[Throwable, (A, MemoryDatabase.State => MemoryDatabase.State)]
-    ): F[A] =
+    /** Returns the result of what `decision` decides on the copy and makes its change, or fails with what it fails
+      * with, leaving the copy as it is.
+      */
+    protected def decide[A](decision: MemoryDatabase.State => Either[Throwable, Decision[A]]): F[A] =
       working
         .modify: current =>
-          decide(current.state) match
-            case Right((result, change)) => (current.changed(change), Right(result))
-            case Left(throwable)         => (current, Left(throwable))
+          decision(current.state) match
+            case Right(decided)  => (current.changed(decided.change), Right(decided.result))
+            case Left(throwable) => (current, Left(throwable))
         .rethrow
 
-    private def read[A](query: MemoryDatabase.State => A): F[A] = working.get.map(current => query(current.state))
+    /** What `inspection` finds on the copy, changing nothing. */
+    private def inspect[A](inspection: MemoryDatabase.State => A): F[A] =
+      working.get.map(current => inspection(current.state))
 
-    override def head: F[Position] = read(_.head)
+    override def head: F[Position] = inspect(_.head)
 
     override def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]] =
-      read: state =>
-        val selected = state.events.filter: event =>
-          event.position > after && event.position <= upTo && query.matches(event.eventType, event.tags)
+      inspect: state =>
+        val selected = state.events(query, after, upTo)
         limit.fold(selected)(selected.take).toList
 
     override def rows(readModel: Backend.ReadModel, keys: List[List[String]]): F[List[Backend.Row]] =
-      read(_.rows(readModel.id, keys))
+      inspect(_.rows(readModel.id, keys))
 
     override def write(readModel: Backend.ReadModel, rows: List[Backend.Folded], overwrite: Boolean): F[Unit] =
-      change: state =>
+      decide: state =>
         val stored = state.rows(readModel.id, rows.map(_.row.key)).map(row => row.key -> row.position).toMap
         // The fold-once rule: a row is only written over one whose position is below its own
         val written = rows.filter(folded => overwrite || stored.get(folded.row.key).forall(_ < folded.row.position))
-        Right(((), _.version(readModel.id)(_.folded(written))))
+        Right(Decision.changing(_.version(readModel.id)(_.folded(written))))
 
     override def advance(readModel: Backend.ReadModel, to: Position): F[Unit] =
-      change: _ =>
-        Right(
-          (
-            (),
-            _.registration(readModel.id)(registration =>
-              if registration.checkpoint >= to then registration else registration.copy(checkpoint = to)
-            )
-          )
-        )
+      decide: _ =>
+        Right(Decision.changing(_.registration(readModel.id): registration =>
+          if registration.checkpoint >= to then registration else registration.copy(checkpoint = to)))
 
     override def move(readModel: Backend.ReadModel, from: Position, to: Position): F[Boolean] =
-      change: state =>
+      decide: state =>
         if !state.registry.get(RunnerId.ReadModel(readModel.id)).exists(_.checkpoint == from) then
-          Right((false, identity))
-        else Right((true, _.registration(readModel.id)(_ => Backend.Registration(to, failure = None))))
+          Right(Decision.unchanged(false))
+        else Right(Decision(true, _.registration(readModel.id)(_ => Backend.Registration(to, failure = None))))
 
   /** A transaction on the copy in `working` that holds the store-wide lock, so it can insert events. Every insert
     * leaves a gap before its first position, as a rolled back Postgres transaction does.
@@ -214,17 +219,17 @@ object MemoryBackend:
         events: NonEmptyList[NewEvent],
         condition: Option[AppendCondition]
     ): F[Either[Backend.Conflict, NonEmptyList[StoredEvent]]] =
-      change: state =>
+      decide: state =>
         Defect.DuplicateId.among(events.map(_.id), state.ids.contains) match
           case Some(duplicate) => Left(duplicate)
           case None            =>
             if condition.exists(condition => state.events.exists(condition.selects)) then
-              Right((Left(Backend.Conflict), identity))
+              Right(Decision.unchanged(Left(Backend.Conflict)))
             else
               val inserted =
                 events.zipWithIndex.map((event, index) => event.at(Position(state.head.value + index + 2)))
               Right(
-                (
+                Decision(
                   Right(inserted),
                   current =>
                     current.copy(

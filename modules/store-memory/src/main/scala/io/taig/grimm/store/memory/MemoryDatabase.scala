@@ -8,6 +8,7 @@ import cats.effect.std.Mutex
 import cats.syntax.all.*
 import io.taig.grimm.EventModel
 import io.taig.grimm.Position
+import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Fingerprint
@@ -79,6 +80,11 @@ object MemoryDatabase:
   ):
     /** The position of the last event, or the start while there is none. */
     def head: Position = events.lastOption.fold(Position.start)(_.position)
+
+    /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order. */
+    def events(query: Query, after: Position, upTo: Position): Vector[StoredEvent] =
+      events.filter: event =>
+        event.position > after && event.position <= upTo && query.matches(event.eventType, event.tags)
 
     /** The rows of the read model version `id` at `keys`, those that exist. */
     def rows(id: ReadModel.Id, keys: List[List[String]]): List[Backend.Row] =

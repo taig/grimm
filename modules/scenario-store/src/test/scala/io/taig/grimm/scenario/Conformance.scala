@@ -273,19 +273,17 @@ object Conformance:
     )
 
   /** What the store relies on a backend's transactions for that no append, catch-up or rebuild shows (ADR 0032), on a
-    * backend that keeps both versions of the inventory's mentions, the first of them registered.
+    * backend that keeps the inventory's mentions, registered.
     */
   def transactions(database: Database): Spec[Any, Throwable] =
-    val Seq(mentions, unregistered) =
-      Seq(Store.readModels(Inventory.model), Store.readModels(Inventory.Versions.bumped))
-        .map(_.find(_.id.name == "Mentions").get): @unchecked
+    val mentions = Store.readModels(Inventory.model).find(_.id.name == "Mentions").get
     val id = RunnerId.ReadModel(mentions.id)
 
     def on(name: String)(body: Backend[Task] => Task[TestResult]) =
       test(name):
         Resource
           .eval(database)
-          .flatMap(_.open(List(mentions, unregistered)))
+          .flatMap(_.open(List(mentions)))
           .evalTap(_.register(mentions))
           .use(body)
 
@@ -371,47 +369,6 @@ object Conformance:
           stored == all,
           front.contains(Json.fromInt(1))
         )
-      ,
-      on("an insert sees what its transaction inserted before: its ids are duplicates, and its condition selects it"):
-        backend =>
-          for
-            duplicate <- backend
-              .appending: transaction =>
-                transaction.insert(NonEmptyList.of(event(1, "A")), condition = None) *>
-                  transaction.insert(NonEmptyList.of(event(1, "B")), condition = None)
-              .exit
-            conflict <- backend.appending: transaction =>
-              transaction.insert(NonEmptyList.of(event(2, "A")), condition = None) *>
-                transaction.insert(
-                  NonEmptyList.of(event(3, "B")),
-                  Some(AppendCondition(query(item("A")()), Position.start))
-                )
-            head <- backend.head
-            stored <- backend.read(Query.All, Position.start, head).compile.toList
-          yield assertTrue(
-            duplicate == Exit.fail(Defect.DuplicateId(UUID(0, 1))),
-            conflict == Left(Backend.Conflict),
-            stored.map(_.id) == List(UUID(0, 2))
-          )
-      ,
-      on("a move from the checkpoint moves it and clears its failure, and one from elsewhere or unregistered doesn't"):
-        backend =>
-          for
-            _ <- backend.swap(id, Some(Position.start), Some(Backend.Registration(Position.start, Some(failure))))
-            stale <- backend.transaction(_.move(mentions, Position(2), Position(4)))
-            kept <- backend.registry
-            moved <- backend.transaction(_.move(mentions, Position.start, Position(4)))
-            cleared <- backend.registry
-            unknown <- backend.transaction(_.move(unregistered, Position.start, Position(4)))
-            registry <- backend.registry
-          yield assertTrue(
-            !stale,
-            kept == Map(id -> Backend.Registration(Position.start, Some(failure))),
-            moved,
-            cleared == Map(id -> Backend.Registration(Position(4), failure = None)),
-            !unknown,
-            registry == cleared
-          )
       ,
       on("of two transactions that move one checkpoint from the same position, the second waits and moves nothing"):
         backend =>

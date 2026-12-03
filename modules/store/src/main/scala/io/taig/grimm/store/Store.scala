@@ -53,17 +53,13 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     backend: Backend[F],
     readModels: List[Backend.ReadModel],
     keys: KeyStore[F],
+    reveal: Encryption.Reveal[F],
+    commits: Commits[F],
     settings: Store.Settings,
     signal: Signal => F[Unit],
     random: SecureRandom[F]
 )(using F: Async[F]):
   private val ids: Ids[F] = Ids(random)
-
-  /** The reveal pass over this store's keys, which every read of events goes through before it decodes them. */
-  private val reveal: Encryption.Reveal[F] = Encryption.reveal(keys)
-
-  /** What this store commits to its backend, folding the read models it keeps with its reveal pass. */
-  private val commits: Commits[F] = Commits(backend, readModels, reveal)
 
   /** The erasure runner over this store's keys and the read models it keeps. */
   private val erasure: ErasureRunner[F] = ErasureRunner(backend, commits, keys, model.erasing, readModels)
@@ -607,7 +603,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     */
   private[grimm] def settleReadModels: F[Unit] =
     erasure.settle *> backend.head.flatMap: head =>
-      asynchronous.traverse_(Runners.catchUp(backend, commits, _, head, settings.batch, _ => F.unit))
+      asynchronous.traverse_(commits.catchUpTo(_, head, settings.batch, _ => F.unit))
 
   /** Executes `command` with the `supplied` values pinned, as a scenario does. */
   private[grimm] def run[I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
@@ -961,11 +957,14 @@ object Store:
     for
       keys <- backend.keys
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
+      // The reveal pass over the store's keys, which every read of events goes through before it decodes them
       reveal = Encryption.reveal(keys)
       opened <- backend.open(declared)
-      _ <- Resource.eval(acquire(opened, Commits(opened, declared, reveal), declared, settings, signal))
+      // What the store commits to its backend, folding the read models it keeps with its reveal pass
+      commits = Commits(opened, declared, reveal)
+      _ <- Resource.eval(acquire(opened, commits, declared, settings, signal))
       _ <- Resource.eval(register(opened, ErasureRunner.id(model.erasing), model.automations.map(_.name), settings))
-    yield new Store(model, opened, declared, keys, settings, signal, random)
+    yield new Store(model, opened, declared, keys, reveal, commits, settings, signal, random)
 
   /** Registers the erasure runner `erasure` at the start unless it is registered, then deletes the registrations that
     * aren't declared, any other erasure runner's and those of the automations that aren't among `automations`, so one
@@ -1017,7 +1016,7 @@ object Store:
         val progress = (reached: Position) =>
           signal(Signal.Startup.BuildProgress(readModel.id, reached, head)).unlessA(current(readModel))
         backend.register(readModel).unlessA(stored.contains(readModel.id)) *>
-          Runners.catchUp(backend, commits, readModel, head, settings.batch, progress)
+          commits.catchUpTo(readModel, head, settings.batch, progress)
       // Only once every version is built, so a failing build replaces nothing. A failing replacement leaves the read
       // models replaced before it current: each one's replacement is atomic, acquire as a whole isn't
       _ <- declared.traverse_ : readModel =>

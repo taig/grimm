@@ -73,8 +73,10 @@ final private class PostgresBackend[F[_]](
   /** The registry of the runners' checkpoints. */
   private val checkpoints: String = s"${quote(config.schema)}.checkpoint"
 
-  override def head: F[Position] =
-    sessions.use(_.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))).map(Position(_))
+  /** The position of the last event, or 0 while there is none. */
+  private val last: skunk.Query[Void, Long] = sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8)
+
+  override def head: F[Position] = sessions.use(_.unique(last)).map(Position(_))
 
   /** One database transaction, which takes no store-wide lock. */
   override def transaction[A](body: Backend.Transaction[F] => F[A]): F[A] =
@@ -95,7 +97,7 @@ final private class PostgresBackend[F[_]](
   /** A transaction on `session`, inside its database transaction, which can't insert events. */
   private class Transaction(session: Session[F]) extends Backend.Transaction[F]:
     override def head: F[Position] =
-      session.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8)).map(Position(_))
+      session.unique(last).map(Position(_))
 
     override def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]] =
       PostgresBackend.this.events(session, query, after, upTo, limit)

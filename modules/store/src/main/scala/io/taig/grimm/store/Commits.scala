@@ -14,7 +14,8 @@ import scala.collection.immutable.SortedSet
 
 /** What a store commits to `backend` that folds the read models it keeps, `readModels`: written once, over the
   * backend's transactions, for every backend (ADR 0032). Every batch it folds is revealed by the store's own reveal
-  * pass, `reveal`, inside the transaction, never caching a key from one batch to the next.
+  * pass, `reveal`, as it is read, never caching a key from one batch to the next: inside the transaction that writes
+  * its rows, but for a rebuild's batches up to its head, which it reveals as it reads them, before any transaction.
   */
 final private[grimm] class Commits[F[_]](
     backend: Backend[F],
@@ -59,14 +60,14 @@ final private[grimm] class Commits[F[_]](
     * fold-once rule and folds none of them twice.
     */
   def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): F[Unit] =
-    val within = keys.toList.toSet
+    val rebuilt = keys.toList.toSet
     Commits
-      .handled(readModel, keys)
+      .handledAt(readModel, keys)
       .traverse_ : query =>
         // Folds a batch of revealed events onto the rows folded so far
         def foldOnto(rows: Map[List[String], Backend.Folded], events: Chunk[StoredEvent]) =
           readModel
-            .fold(rows.values.map(_.row).toList, events.toList, within)
+            .fold(rows.values.map(_.row).toList, events.toList, rebuilt)
             .map(changed => rows ++ changed.map(folded => folded.row.key -> folded))
             .liftTo[F]
         for
@@ -113,6 +114,37 @@ final private[grimm] class Commits[F[_]](
           .whenA(moved && events.nonEmpty)
       yield Option.when(moved)(reached)
 
+  /** Catches `readModel` up to `upTo` in [[catchUp]]s of at most `batch` events, from its checkpoint, handing
+    * `progress` where each one moved the checkpoint to. A catch-up that finds the checkpoint moved by another goes on
+    * from where that one left it.
+    */
+  def catchUpTo(readModel: Backend.ReadModel, upTo: Position, batch: Int, progress: Position => F[Unit]): F[Unit] =
+    def from(checkpoint: Position): F[Unit] =
+      if checkpoint >= upTo then F.unit
+      else
+        catchUp(readModel, checkpoint, upTo, batch).flatMap:
+          case Some(reached) => progress(reached) *> from(reached)
+          case None          => catchUpTo(readModel, upTo, batch, progress)
+
+    checkpoint(readModel).flatMap(from)
+
+  /** One [[catchUp]] of `readModel` of at most `batch` events, from its checkpoint towards the head: true if it is
+    * there, so there is nothing to do for now. A step that finds the checkpoint moved by another catch-up isn't idle:
+    * the next one goes on from there.
+    */
+  def stepTowardsHead(readModel: Backend.ReadModel, batch: Int): F[Boolean] =
+    for
+      head <- backend.head
+      checkpoint <- checkpoint(readModel)
+      reached <- if checkpoint >= head then F.pure(Some(head)) else catchUp(readModel, checkpoint, head, batch)
+    yield reached.contains(head)
+
+  /** The checkpoint of `readModel`'s version, which acquiring the store registered. */
+  def checkpoint(readModel: Backend.ReadModel): F[Position] =
+    Runners
+      .checkpoint(backend, readModel.id)
+      .flatMap(_.liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered")))
+
   /** Folds `appended` into every inline read model that handles one of them, inside `transaction`. */
   private def deliver(transaction: Backend.Transaction[F], appended: NonEmptyList[StoredEvent]): F[Unit] =
     val folding = inlineReadModels.filter(readModel => appended.exists(readModel.handled))
@@ -154,16 +186,19 @@ private[grimm] object Commits:
   def reached(events: Seq[StoredEvent], maxBatch: Int, upTo: Position): Position =
     events.lastOption.filter(_ => events.sizeIs == maxBatch).fold(upTo)(_.position)
 
+  /** The query for every event `readModel` handles, unless it handles none. */
+  private def handled(readModel: Backend.ReadModel): Option[Query] =
+    handledTypes(readModel).map(types => Query.Items(NonEmptyList.one(QueryItem(types, Set.empty))))
+
   /** The query for every event `readModel` handles that carries, for one of `keys`, its value of every kept-by tag
-    * type, unless it handles none. The one key without values, the default, selects every event it handles.
+    * type, unless it handles none.
     */
-  private def handled(
-      readModel: Backend.ReadModel,
-      keys: NonEmptyList[List[String]] = NonEmptyList.one(Nil)
-  ): Option[Query] =
-    NonEmptySet
-      .fromSet(SortedSet.from(readModel.handles))
-      .map: types =>
-        Query.Items(
-          keys.map(key => QueryItem(types, readModel.keys.zip(key).map((tagType, value) => Tag(tagType, value)).toSet))
-        )
+  private def handledAt(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): Option[Query] =
+    handledTypes(readModel).map: types =>
+      Query.Items(
+        keys.map(key => QueryItem(types, readModel.keys.zip(key).map((tagType, value) => Tag(tagType, value)).toSet))
+      )
+
+  /** The event types `readModel` handles, unless it handles none. */
+  private def handledTypes(readModel: Backend.ReadModel): Option[NonEmptySet[String]] =
+    NonEmptySet.fromSet(SortedSet.from(readModel.handles))

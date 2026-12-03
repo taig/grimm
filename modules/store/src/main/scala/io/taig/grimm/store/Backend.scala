@@ -28,8 +28,8 @@ trait Backend[F[_]]:
   def head: F[Position]
 
   /** Runs `body` against a transaction and commits everything it did, or nothing if it fails: all of it is seen by
-    * others at once, or none of it. It holds no store-wide lock, so it can't insert events, but two transactions that
-    * [[Backend.Transaction.move]] one checkpoint take turns.
+    * others at once, or none of it. It needn't hold the store-wide lock, as a catch-up needn't, and it can't insert
+    * events, but two transactions that [[Backend.Transaction.move]] one checkpoint take turns.
     */
   def transaction[A](body: Backend.Transaction[F] => F[A]): F[A]
 
@@ -131,7 +131,9 @@ trait Backend[F[_]]:
   def replace(readModel: Backend.ReadModel): F[Unit]
 
 object Backend:
-  /** An insert's condition selected an event, so nothing was inserted. */
+  /** The failure of an append because its append condition matched events appended after the decision model was read:
+    * [[Appending.insert]] found an event its condition selects, so it inserted nothing.
+    */
   case object Conflict
 
   type Conflict = Conflict.type
