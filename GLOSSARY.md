@@ -173,8 +173,12 @@ A hash of the part of the event model a read model's rows depend on: its name, t
 _Avoid_: Checksum, signature, schema hash
 
 **Automation**:
-A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model at the head without guarding it, and issues the command, skips the event, or drops what the command ended in, a listed rejection or a conflict. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.
+A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model at the head without guarding it, and issues the command, skips the event, or drops what the command ended in, a listed rejection or a conflict. Each step leads to a reaction. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.
 _Avoid_: Process step, processor, policy, saga, process manager
+
+**Reaction**:
+What one step of an automation led to for one event: nothing triggered it, it skipped the event, it called its port, its port didn't answer, or it issued its command, which was accepted, or ended in a rejection or conflict that it drops or doesn't. Every reaction after the port was called holds the request it made. Both the scenario runners and the store take this step the same way. A declared function that throws is a defect, not a reaction.
+_Avoid_: Step result, outcome (what a scenario expects), result
 
 **Concurrency Window**:
 How many of the events that trigger an automation it handles at once. Its checkpoint moves past an event only once that event and every one before it are handled, so a slow event holds it, and whatever came after it is handled again after a crash. A window of one handles them strictly in order.
@@ -217,5 +221,5 @@ One example of the domain's behaviour, written as data and tied to exactly one c
 _Avoid_: Test case, specification, fixture
 
 **Port Table**:
-What answers the port an automation calls in a reaction scenario: each request it may make, with the response to answer it with, matched as JSON. A request it doesn't answer stops the automation, as a port that fails to answer does.
+What answers the port an automation calls in a reaction scenario: each request it may make, with the response to answer it with, matched as JSON. A request it doesn't answer is an unanswered reaction, as a port that raises is, which stops the automation.
 _Avoid_: Stub, mock, fake
