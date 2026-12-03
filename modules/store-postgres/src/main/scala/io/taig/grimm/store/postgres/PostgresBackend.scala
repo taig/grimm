@@ -90,6 +90,79 @@ final private class PostgresBackend[F[_]](
       .map(Position(_))
       .adaptError { case SqlState.LockNotAvailable(_) => Defect.LockTimeout(config.lockTimeout) }
 
+  /** One database transaction, which takes no store-wide lock. */
+  override def transaction[A](body: Backend.Transaction[F] => F[A]): F[A] =
+    sessions.use(session => session.transaction.use(_ => body(Transaction(session))))
+
+  /** One database transaction that first takes the store-wide advisory lock, waiting for it no longer than the lock
+    * timeout.
+    */
+  override def appending[A](body: Backend.Appending[F] => F[A]): F[A] =
+    sessions
+      .use: session =>
+        session.transaction.use: _ =>
+          session.unique(configure)(s"${config.lockTimeout.toMillis}ms") *>
+            session.unique(lock)((Lock.Append, config.schema)) *>
+            body(Appending(session))
+      .adaptError { case SqlState.LockNotAvailable(_) => Defect.LockTimeout(config.lockTimeout) }
+
+  /** A transaction on `session`, inside its database transaction, which can't insert events. */
+  private class Transaction(session: Session[F]) extends Backend.Transaction[F]:
+    override def head: F[Position] =
+      session.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8)).map(Position(_))
+
+    override def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]] =
+      PostgresBackend.this.events(session, query, after, upTo, limit)
+
+    override def rows(readModel: Backend.ReadModel, keys: List[List[String]]): F[List[Backend.Row]] =
+      NonEmptyList.fromList(keys.distinct).fold(F.pure(Nil))(select(session, readModel, _))
+
+    override def write(readModel: Backend.ReadModel, rows: List[Backend.Folded], overwrite: Boolean): F[Unit] =
+      NonEmptyList.fromList(rows).traverse_(upsert(session, readModel, _, overwrite))
+
+    override def advance(readModel: Backend.ReadModel, to: Position): F[Unit] =
+      PostgresBackend.this.advance(session, readModel, to)
+
+    /** Updating the version's row in `checkpoint` locks it, so a second move waits for the first one's commit, and then
+      * compares the checkpoint it committed.
+      */
+    override def move(readModel: Backend.ReadModel, from: Position, to: Position): F[Boolean] =
+      session
+        .execute(
+          sql"""UPDATE #$checkpoints SET position = $int8, failed_position = NULL, failure = NULL
+                WHERE (kind, name, version) = ($runner) AND position = $int8""".command
+        )((to.value, RunnerId.ReadModel(readModel.id), from.value))
+        .map(_ == Completion.Update(1))
+
+  /** A transaction on `session` that holds the store-wide lock, so it can insert events. */
+  private class Appending(session: Session[F]) extends Transaction(session) with Backend.Appending[F]:
+    /** One statement, which finds the ids stored already as it inserts, and inserts nothing if it finds any, so the
+      * database transaction is never aborted by the unique id, and sees what this one inserted before.
+      */
+    override def insert(
+        events: NonEmptyList[NewEvent],
+        condition: Option[AppendCondition]
+    ): F[Either[Backend.Conflict, NonEmptyList[StoredEvent]]] =
+      val ids = events.map(_.id)
+      // A repeated id would only fail the insert, so it never reaches the database
+      Defect.DuplicateId.among(ids, _ => false) match
+        case Some(repeated) => F.raiseError(repeated)
+        case None           =>
+          val statement = inserting(events, condition)
+          session
+            .execute(statement.fragment.query(uuid *: int8.opt))(statement.argument)
+            .flatMap: found =>
+              val stored = found.collect { case (id, None) => id }.toSet
+              Defect.DuplicateId.among(ids, stored.contains) match
+                case Some(duplicate) => F.raiseError(duplicate)
+                case None            =>
+                  val positions = found.collect { case (id, Some(position)) => id -> Position(position) }.toMap
+                  F.pure(
+                    NonEmptyList
+                      .fromList(events.toList.flatMap(event => positions.get(event.id).map(event.at)))
+                      .toRight(Backend.Conflict)
+                  )
+
   override def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent] =
     Stream.unfoldChunkEval(Option(after)):
       case None         => F.pure(None)
@@ -513,7 +586,38 @@ final private class PostgresBackend[F[_]](
     * already lets the insert go ahead whatever the condition, so that it fails on the unique id as a defect.
     */
   private def insert(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]): AppliedFragment =
-    val rows = Json.arr(
+    val guard = condition.fold(AppliedFragment.empty): condition =>
+      sql" WHERE NOT EXISTS (".apply(Void) |+| conflicting(table, condition) |+|
+        sql") OR EXISTS (SELECT FROM #$table WHERE id = ANY(${_uuid}))".apply(Arr(events.toList.map(_.id)*))
+    sql"""INSERT INTO #$table (id, type, version, tags, data, metadata, recorded)
+          SELECT appended.id, appended.type, appended.version, appended.tags, appended.data, appended.metadata, appended.recorded
+          FROM jsonb_to_recordset($jsonb) AS appended(
+            ordinal integer, id uuid, type text, version integer, tags text[], data jsonb, metadata jsonb, recorded timestamptz
+          )""".apply(records(events)) |+| guard |+|
+      sql" ORDER BY appended.ordinal RETURNING id, position".apply(Void)
+
+  /** The events as one `jsonb` array, inserted in order unless one of their ids is stored already or `condition`
+    * selects a stored event. It returns each inserted id with its position, and each id stored already without one.
+    */
+  private def inserting(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]): AppliedFragment =
+    val guard = condition.foldMap: condition =>
+      sql" AND NOT EXISTS (".apply(Void) |+| conflicting(table, condition) |+| sql")".apply(Void)
+    sql"""WITH duplicate AS (SELECT id FROM #$table WHERE id = ANY(${_uuid})),
+          inserted AS (
+            INSERT INTO #$table (id, type, version, tags, data, metadata, recorded)
+            SELECT appended.id, appended.type, appended.version, appended.tags, appended.data, appended.metadata, appended.recorded
+            FROM jsonb_to_recordset($jsonb) AS appended(
+              ordinal integer, id uuid, type text, version integer, tags text[], data jsonb, metadata jsonb, recorded timestamptz
+            )
+            WHERE NOT EXISTS (SELECT FROM duplicate)""".apply((Arr(events.toList.map(_.id)*), records(events))) |+|
+      guard |+|
+      sql""" ORDER BY appended.ordinal RETURNING id, position
+          )
+          SELECT id, position FROM inserted UNION ALL SELECT id, NULL FROM duplicate""".apply(Void)
+
+  /** The events as one `jsonb` array of records, each with its `ordinal` among them. */
+  private def records(events: NonEmptyList[NewEvent]): Json =
+    Json.arr(
       events.toList.zipWithIndex.map((event, index) =>
         Json.obj(
           "ordinal" := index,
@@ -527,14 +631,6 @@ final private class PostgresBackend[F[_]](
         )
       )*
     )
-    val guard = condition.fold(AppliedFragment.empty): condition =>
-      sql" WHERE NOT EXISTS (".apply(Void) |+| conflicting(table, condition) |+|
-        sql") OR EXISTS (SELECT FROM #$table WHERE id = ANY(${_uuid}))".apply(Arr(events.toList.map(_.id)*))
-    sql"""INSERT INTO #$table (id, type, version, tags, data, metadata, recorded)
-          SELECT appended.id, appended.type, appended.version, appended.tags, appended.data, appended.metadata, appended.recorded
-          FROM jsonb_to_recordset($jsonb) AS appended(
-            ordinal integer, id uuid, type text, version integer, tags text[], data jsonb, metadata jsonb, recorded timestamptz
-          )""".apply(rows) |+| guard |+| sql" ORDER BY appended.ordinal RETURNING id, position".apply(Void)
 
   /** The first of `ids` that is stored already or repeated among them. Asked on a connection of its own, after the
     * append rolled back or before it began.

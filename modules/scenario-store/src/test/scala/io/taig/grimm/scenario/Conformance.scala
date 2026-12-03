@@ -47,6 +47,7 @@ import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import zio.Clock
 import zio.Exit
+import zio.Promise
 import zio.Ref
 import zio.Task
 import zio.ZIO
@@ -76,6 +77,7 @@ object Conformance:
   def apply(database: Database): Spec[Any, Throwable] =
     suite("Conformance")(
       interleavings(database),
+      transactions(database),
       scenarios(database),
       constraints(database),
       readModels(database),
@@ -125,18 +127,6 @@ object Conformance:
           head <- backend.head
           events <- backend.read(Query.All, Position.start, head).compile.toList
         yield assertTrue(head == Position.start, events.isEmpty),
-      on("an append returns increasing positions in order, the last of them the new head"): backend =>
-        for
-          first <- backend.append(NonEmptyList.of(event(1, "A"), event(2, "B")), condition = None)
-          second <- backend.append(NonEmptyList.of(event(3, "A")), condition = None)
-          head <- backend.head
-          positions = first.toOption.toList.flatMap(_.toList) ++ second.toOption.toList.flatMap(_.toList)
-        yield assertTrue(
-          positions.size == 3,
-          positions.map(_.value) == positions.map(_.value).sorted.distinct,
-          positions.headOption.forall(_.value > Position.start.value),
-          positions.lastOption.contains(head)
-        ),
       on("a read is bounded by `after` exclusively and by `upTo` inclusively"): backend =>
         for
           appended <- backend.append(NonEmptyList.of(event(1, "A"), event(2, "A"), event(3, "A")), condition = None)
@@ -178,64 +168,6 @@ object Conformance:
             )
         )
       ,
-      on("an unconditional append always appends"): backend =>
-        for
-          _ <- backend.append(NonEmptyList.of(event(1, "A")), condition = None)
-          appended <- backend.append(NonEmptyList.of(event(2, "A")), condition = None)
-        yield assertTrue(appended.isRight),
-      on("a conditional append appends when nothing it selects came after its position"): backend =>
-        for
-          _ <- backend.append(NonEmptyList.of(event(1, "A", red)), condition = None)
-          head <- backend.head
-          // Selected, but not after the head; after the head, but not selected
-          _ <- backend.append(NonEmptyList.of(event(2, "B", red), event(3, "A", blue)), condition = None)
-          appended <- backend.append(NonEmptyList.of(event(4, "A")), Some(AppendCondition(query(item("A")(red)), head)))
-        yield assertTrue(appended.isRight),
-      on("read, then a foreign append, then a conditional append: the conditional one conflicts and appends nothing"):
-        backend =>
-          val selected = query(item("A")(red))
-          for
-            head <- backend.head
-            _ <- backend.read(selected, Position.start, head).compile.toList
-            _ <- backend.append(NonEmptyList.of(event(1, "A", red)), condition = None)
-            before <- backend.head
-            appended <- backend.append(NonEmptyList.of(event(2, "B")), Some(AppendCondition(selected, head)))
-            after <- backend.head
-          yield assertTrue(appended == Left(Backend.Conflict), before == after)
-      ,
-      test("of a decision on A and one on A + B, appended at once, exactly one succeeds"):
-        // Overlapping, unequal boundaries: each appends an event the other's condition selects
-        val onA = AppendCondition(query(item("A")()), Position.start)
-        val onAB = AppendCondition(query(item("A")(), item("B")()), Position.start)
-        val race = acquire.use: backend =>
-          for
-            results <- backend
-              .append(NonEmptyList.of(event(1, "A")), Some(onA))
-              .zipPar(backend.append(NonEmptyList.of(event(2, "A"), event(3, "B")), Some(onAB)))
-            head <- backend.head
-            stored <- backend.read(Query.All, Position.start, head).compile.toList
-          yield (List(results._1, results._2).count(_.isRight), stored.size)
-        ZIO
-          .foreach(List.range(0, 100))(_ => race)
-          .map(runs => assertTrue(runs.forall((succeeded, stored) => succeeded == 1 && (stored == 1 || stored == 2))))
-      ,
-      on("each event keeps the version it was appended at, and a query selects every version"): backend =>
-        val events = NonEmptyList.of(event(1, "A", red).copy(version = 1), event(2, "A", red).copy(version = 3))
-        for
-          appended <- backend.append(events, condition = None)
-          head <- backend.head
-          selected <- backend.read(query(item("A")(red)), Position.start, head).compile.toList
-          // After the event at version 1, the one at version 3 is what a condition selects
-          first = appended.toOption.fold(Position.start)(_.head)
-          conflicting <- backend.append(
-            NonEmptyList.of(event(3, "B")),
-            Some(AppendCondition(query(item("A")(red)), first))
-          )
-        yield assertTrue(
-          selected.map(event => (event.id, event.version)) == List(UUID(0, 1) -> 1, UUID(0, 2) -> 3),
-          conflicting == Left(Backend.Conflict)
-        )
-      ,
       on("a bare tag is stored and matched like a valued one"): backend =>
         val rare = Tag("Rare", None)
         for
@@ -244,25 +176,8 @@ object Conformance:
           marked <- backend.read(query(item("A")(rare)), Position.start, head).compile.toList
         yield assertTrue(marked.map(event => (event.id, event.tags)) == List(UUID(0, 1) -> List(rare, red)))
       ,
-      on("an id that is stored already is a defect, and nothing is appended"): backend =>
-        for
-          _ <- backend.append(NonEmptyList.of(event(1, "A")), condition = None)
-          failed <- backend.append(NonEmptyList.of(event(2, "A"), event(1, "A")), condition = None).exit
-          head <- backend.head
-          stored <- backend.read(Query.All, Position.start, head).compile.toList
-        yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), stored.size == 1),
-      on("an id that is stored already is a defect even when the condition selects an event"): backend =>
-        for
-          _ <- backend.append(NonEmptyList.of(event(1, "A")), condition = None)
-          failed <- backend
-            .append(NonEmptyList.of(event(1, "A")), Some(AppendCondition(query(item("A")()), Position.start)))
-            .exit
-        yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1)))),
-      on("an id repeated within one append is a defect, and nothing is appended"): backend =>
-        for
-          failed <- backend.append(NonEmptyList.of(event(1, "A"), event(1, "B")), condition = None).exit
-          head <- backend.head
-        yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), head == Position.start),
+      appends(database, "the append", Append.operation),
+      appends(database, "an appending transaction's insert", Append.inserting),
       swapping(on, "an automation", RunnerId.Automation("Notify"), RunnerId.Automation("Translate")),
       swapping(
         on,
@@ -350,6 +265,329 @@ object Conformance:
           !unregistered,
           kept == recovered
         )
+    )
+
+  /** What the store relies on a backend's transactions for that no append, catch-up or rebuild shows (ADR 0032), on a
+    * backend that keeps both versions of the inventory's mentions, the first of them registered.
+    */
+  def transactions(database: Database): Spec[Any, Throwable] =
+    val Seq(mentions, unregistered) =
+      Seq(Store.readModels(Inventory.model), Store.readModels(Inventory.Versions.bumped))
+        .map(_.find(_.id.name == "Mentions").get): @unchecked
+    val id = RunnerId.ReadModel(mentions.id)
+
+    def on(name: String)(body: Backend[Task] => Task[TestResult]) =
+      test(name):
+        Resource
+          .eval(database)
+          .flatMap(_.backend(List(mentions, unregistered)))
+          .evalTap(_.register(mentions))
+          .use(body)
+
+    /** A row of mentions at `shelf`, counting `count`, folded up to `position`. */
+    def row(shelf: String, count: Int, position: Long): Backend.Folded =
+      Backend.Folded(Backend.Row(List(shelf), Json.fromInt(count), Position(position)), Map.empty)
+
+    /** The rows of mentions at the front, at the back and in the attic, those that exist, by their keys. */
+    def shelves(transaction: Backend.Transaction[Task]): Task[Map[List[String], Backend.Row]] =
+      transaction
+        .rows(mentions, List(List("front"), List("back"), List("attic")))
+        .map(_.map(row => row.key -> row).toMap)
+
+    val failing = ZIO.fail(IllegalStateException("Failing on purpose"))
+    val failure = Backend.Failure(Position(3), "java.lang.ArithmeticException")
+
+    suite("Transactions")(
+      on("a transaction that fails leaves nothing it wrote, moved or advanced"): backend =>
+        for
+          _ <- backend.swap(id, Some(Position.start), Some(Backend.Registration(Position.start, Some(failure))))
+          failed <- backend
+            .transaction: transaction =>
+              transaction.write(mentions, List(row("front", 1, 2)), overwrite = false) *>
+                transaction.move(mentions, Position.start, Position(4)) *>
+                transaction.advance(mentions, Position(6)) *>
+                failing
+            .exit
+          front <- backend.get(mentions.id, List("front"))
+          registry <- backend.registry
+        yield assertTrue(
+          failed.isFailure,
+          front.isEmpty,
+          registry == Map(id -> Backend.Registration(Position.start, Some(failure)))
+        ),
+      on("an appending transaction that fails leaves nothing it inserted, wrote or advanced"): backend =>
+        for
+          failed <- backend
+            .appending: transaction =>
+              transaction.insert(NonEmptyList.of(event(1, "A")), condition = None) *>
+                transaction.write(mentions, List(row("front", 1, 2)), overwrite = false) *>
+                transaction.advance(mentions, Position(6)) *>
+                failing
+            .exit
+          head <- backend.head
+          front <- backend.get(mentions.id, List("front"))
+          checkpoint <- checkpointOf(backend, mentions.id)
+          // Its id was never stored
+          again <- Append.inserting(backend, NonEmptyList.of(event(1, "A")), condition = None)
+        yield assertTrue(
+          failed.isFailure,
+          head == Position.start,
+          front.isEmpty,
+          checkpoint.contains(Position.start),
+          again.isRight
+        ),
+      on("a transaction reads what it wrote, which others see only once it commits"): backend =>
+        val events = NonEmptyList.of(event(1, "A", red), event(2, "B"), event(3, "A"))
+        for
+          (inside, outside) <- backend.appending: transaction =>
+            for
+              inserted <- transaction.insert(events, condition = None)
+              _ <- transaction.write(mentions, List(row("front", 1, 2)), overwrite = false)
+              head <- transaction.head
+              all <- transaction.events(Query.All, Position.start, head, limit = None)
+              first <- transaction.events(query(item("A")()), Position.start, head, limit = Some(1))
+              rows <- shelves(transaction)
+              // Through the backend, as another node reads
+              headOutside <- backend.head
+              frontOutside <- backend.get(mentions.id, List("front"))
+            yield ((inserted, head, all, first, rows), (headOutside, frontOutside))
+          (inserted, head, all, first, rows) = inside
+          committed <- backend.head
+          stored <- backend.read(Query.All, Position.start, committed).compile.toList
+          front <- backend.get(mentions.id, List("front"))
+        yield assertTrue(
+          inserted.map(_.toList) == Right(all),
+          all.map(_.id) == events.toList.map(_.id),
+          all.lastOption.map(_.position).contains(head),
+          first.map(_.id) == List(UUID(0, 1)),
+          rows == Map(List("front") -> Backend.Row(List("front"), Json.fromInt(1), Position(2))),
+          outside == (Position.start, None),
+          committed == head,
+          stored == all,
+          front.contains(Json.fromInt(1))
+        )
+      ,
+      on("an insert sees what its transaction inserted before: its ids are duplicates, and its condition selects it"):
+        backend =>
+          for
+            duplicate <- backend
+              .appending: transaction =>
+                transaction.insert(NonEmptyList.of(event(1, "A")), condition = None) *>
+                  transaction.insert(NonEmptyList.of(event(1, "B")), condition = None)
+              .exit
+            conflict <- backend.appending: transaction =>
+              transaction.insert(NonEmptyList.of(event(2, "A")), condition = None) *>
+                transaction.insert(
+                  NonEmptyList.of(event(3, "B")),
+                  Some(AppendCondition(query(item("A")()), Position.start))
+                )
+            head <- backend.head
+            stored <- backend.read(Query.All, Position.start, head).compile.toList
+          yield assertTrue(
+            duplicate == Exit.fail(Defect.DuplicateId(UUID(0, 1))),
+            conflict == Left(Backend.Conflict),
+            stored.map(_.id) == List(UUID(0, 2))
+          )
+      ,
+      on("a move from the checkpoint moves it and clears its failure, and one from elsewhere or unregistered doesn't"):
+        backend =>
+          for
+            _ <- backend.swap(id, Some(Position.start), Some(Backend.Registration(Position.start, Some(failure))))
+            stale <- backend.transaction(_.move(mentions, Position(2), Position(4)))
+            kept <- backend.registry
+            moved <- backend.transaction(_.move(mentions, Position.start, Position(4)))
+            cleared <- backend.registry
+            unknown <- backend.transaction(_.move(unregistered, Position.start, Position(4)))
+            registry <- backend.registry
+          yield assertTrue(
+            !stale,
+            kept == Map(id -> Backend.Registration(Position.start, Some(failure))),
+            moved,
+            cleared == Map(id -> Backend.Registration(Position(4), failure = None)),
+            !unknown,
+            registry == cleared
+          )
+      ,
+      on("of two transactions that move one checkpoint from the same position, the second waits and moves nothing"):
+        backend =>
+          def moving(to: Long)(transaction: Backend.Transaction[Task]): Task[Boolean] =
+            transaction
+              .move(mentions, Position.start, Position(to))
+              .flatTap(transaction.write(mentions, List(row("front", to.toInt, to)), overwrite = true).whenA)
+          for
+            moved <- Promise.make[Nothing, Unit]
+            first = backend.transaction: transaction =>
+              // Holds on to its move, so the second one tries to move the checkpoint before this one commits
+              moving(4)(transaction) <* moved.succeed(()) <* ZIO.withClock(Clock.ClockLive)(
+                ZIO.sleep(zio.Duration.fromMillis(250))
+              )
+            second = moved.await *> backend.transaction(moving(6))
+            results <- first.zipPar(second)
+            front <- backend.get(mentions.id, List("front"))
+            checkpoint <- checkpointOf(backend, mentions.id)
+          yield assertTrue(
+            results == (true, false),
+            front.contains(Json.fromInt(4)),
+            checkpoint.contains(Position(4))
+          )
+      ,
+      on("a write keeps a stored row at or above its position, and one that overwrites replaces it"): backend =>
+        for
+          _ <- backend.transaction(_.write(mentions, List(row("front", 1, 4), row("back", 1, 4)), overwrite = false))
+          _ <- backend.transaction(_.write(mentions, List(row("front", 2, 4), row("back", 2, 2)), overwrite = false))
+          kept <- backend.transaction(shelves)
+          _ <- backend.transaction(_.write(mentions, List(row("front", 3, 6)), overwrite = false))
+          _ <- backend.transaction(_.write(mentions, List(row("back", 4, 2)), overwrite = true))
+          written <- backend.transaction(shelves)
+        yield assertTrue(
+          kept.view.mapValues(_.state).toMap == Map(List("front") -> Json.fromInt(1), List("back") -> Json.fromInt(1)),
+          written == Map(
+            List("front") -> Backend.Row(List("front"), Json.fromInt(3), Position(6)),
+            List("back") -> Backend.Row(List("back"), Json.fromInt(4), Position(2))
+          )
+        ),
+      on("an advance moves a checkpoint forward, and never back"): backend =>
+        for
+          _ <- backend.transaction(_.advance(mentions, Position(6)))
+          forward <- checkpointOf(backend, mentions.id)
+          _ <- backend.transaction(_.advance(mentions, Position(4)))
+          back <- checkpointOf(backend, mentions.id)
+        yield assertTrue(forward.contains(Position(6)), back.contains(Position(6))),
+      on("a runner lock taken while a transaction of either kind runs survives its commit"): backend =>
+        val (ada, bob) = (UUID(1, 1), UUID(1, 2))
+        val at = Instant.parse("2000-01-01T00:00:00Z")
+        for
+          _ <- backend.transaction: transaction =>
+            backend.takeRunnerLock(ada, at, 1.minute) *>
+              transaction.write(mentions, List(row("front", 1, 2)), overwrite = false)
+          afterTransaction <- backend.runnerLockHolder(at)
+          _ <- backend.releaseRunnerLock(ada)
+          _ <- backend.appending: transaction =>
+            backend.takeRunnerLock(bob, at, 1.minute) *>
+              transaction.insert(NonEmptyList.of(event(1, "A")), condition = None)
+          afterAppending <- backend.runnerLockHolder(at)
+        yield assertTrue(afterTransaction.contains(ada), afterAppending.contains(bob))
+    )
+
+  /** How a test appends `events` to `backend` unless `condition` selects an event: by the append, or by an insert in an
+    * appending transaction. Either keeps the guarantees [[appends]] states.
+    */
+  trait Append:
+    def apply(
+        backend: Backend[Task],
+        events: NonEmptyList[NewEvent],
+        condition: Option[AppendCondition]
+    ): Task[Either[Backend.Conflict, NonEmptyList[Position]]]
+
+  object Append:
+    /** By the backend's append. */
+    val operation: Append = (backend, events, condition) => backend.append(events, condition)
+
+    /** By an insert in an appending transaction of its own. */
+    val inserting: Append = (backend, events, condition) =>
+      backend.appending(_.insert(events, condition)).map(_.map(_.map(_.position)))
+
+  /** What every append keeps, through `append`: positions in commit order, its condition and unique ids. */
+  def appends(database: Database, through: String, append: Append): Spec[Any, Throwable] =
+    val acquire = Resource.eval(database).flatMap(_.backend)
+    def on(name: String)(body: Backend[Task] => Task[TestResult]) = test(name)(acquire.use(body))
+
+    suite(s"Appending through $through")(
+      on("an append returns increasing positions in order, the last of them the new head"): backend =>
+        for
+          first <- append(backend, NonEmptyList.of(event(1, "A"), event(2, "B")), condition = None)
+          second <- append(backend, NonEmptyList.of(event(3, "A")), condition = None)
+          head <- backend.head
+          positions = first.toOption.toList.flatMap(_.toList) ++ second.toOption.toList.flatMap(_.toList)
+        yield assertTrue(
+          positions.size == 3,
+          positions.map(_.value) == positions.map(_.value).sorted.distinct,
+          positions.headOption.forall(_.value > Position.start.value),
+          positions.lastOption.contains(head)
+        ),
+      on("an unconditional append always appends"): backend =>
+        for
+          _ <- append(backend, NonEmptyList.of(event(1, "A")), condition = None)
+          appended <- append(backend, NonEmptyList.of(event(2, "A")), condition = None)
+        yield assertTrue(appended.isRight),
+      on("a conditional append appends when nothing it selects came after its position"): backend =>
+        for
+          _ <- append(backend, NonEmptyList.of(event(1, "A", red)), condition = None)
+          head <- backend.head
+          // Selected, but not after the head; after the head, but not selected
+          _ <- append(backend, NonEmptyList.of(event(2, "B", red), event(3, "A", blue)), condition = None)
+          appended <- append(
+            backend,
+            NonEmptyList.of(event(4, "A")),
+            Some(AppendCondition(query(item("A")(red)), head))
+          )
+        yield assertTrue(appended.isRight),
+      on("read, then a foreign append, then a conditional append: the conditional one conflicts and appends nothing"):
+        backend =>
+          val selected = query(item("A")(red))
+          for
+            head <- backend.head
+            _ <- backend.read(selected, Position.start, head).compile.toList
+            _ <- append(backend, NonEmptyList.of(event(1, "A", red)), condition = None)
+            before <- backend.head
+            appended <- append(backend, NonEmptyList.of(event(2, "B")), Some(AppendCondition(selected, head)))
+            after <- backend.head
+          yield assertTrue(appended == Left(Backend.Conflict), before == after)
+      ,
+      test("of a decision on A and one on A + B, appended at once, exactly one succeeds"):
+        // Overlapping, unequal boundaries: each appends an event the other's condition selects
+        val onA = AppendCondition(query(item("A")()), Position.start)
+        val onAB = AppendCondition(query(item("A")(), item("B")()), Position.start)
+        val race = acquire.use: backend =>
+          for
+            results <- append(backend, NonEmptyList.of(event(1, "A")), Some(onA))
+              .zipPar(append(backend, NonEmptyList.of(event(2, "A"), event(3, "B")), Some(onAB)))
+            head <- backend.head
+            stored <- backend.read(Query.All, Position.start, head).compile.toList
+          yield (List(results._1, results._2).count(_.isRight), stored.size)
+        ZIO
+          .foreach(List.range(0, 100))(_ => race)
+          .map(runs => assertTrue(runs.forall((succeeded, stored) => succeeded == 1 && (stored == 1 || stored == 2))))
+      ,
+      on("each event keeps the version it was appended at, and a query selects every version"): backend =>
+        val events = NonEmptyList.of(event(1, "A", red).copy(version = 1), event(2, "A", red).copy(version = 3))
+        for
+          appended <- append(backend, events, condition = None)
+          head <- backend.head
+          selected <- backend.read(query(item("A")(red)), Position.start, head).compile.toList
+          // After the event at version 1, the one at version 3 is what a condition selects
+          first = appended.toOption.fold(Position.start)(_.head)
+          conflicting <- append(
+            backend,
+            NonEmptyList.of(event(3, "B")),
+            Some(AppendCondition(query(item("A")(red)), first))
+          )
+        yield assertTrue(
+          selected.map(event => (event.id, event.version)) == List(UUID(0, 1) -> 1, UUID(0, 2) -> 3),
+          conflicting == Left(Backend.Conflict)
+        )
+      ,
+      on("an id that is stored already is a defect, and nothing is appended"): backend =>
+        for
+          _ <- append(backend, NonEmptyList.of(event(1, "A")), condition = None)
+          failed <- append(backend, NonEmptyList.of(event(2, "A"), event(1, "A")), condition = None).exit
+          head <- backend.head
+          stored <- backend.read(Query.All, Position.start, head).compile.toList
+        yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), stored.size == 1),
+      on("an id that is stored already is a defect even when the condition selects an event"): backend =>
+        for
+          _ <- append(backend, NonEmptyList.of(event(1, "A")), condition = None)
+          failed <- append(
+            backend,
+            NonEmptyList.of(event(1, "A")),
+            Some(AppendCondition(query(item("A")()), Position.start))
+          ).exit
+        yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1)))),
+      on("an id repeated within one append is a defect, and nothing is appended"): backend =>
+        for
+          failed <- append(backend, NonEmptyList.of(event(1, "A"), event(1, "B")), condition = None).exit
+          head <- backend.head
+        yield assertTrue(failed == Exit.fail(Defect.DuplicateId(UUID(0, 1))), head == Position.start)
     )
 
   /** The swaps every runner that isn't a read model version takes alike, on the runner `notify`, beside the runner

@@ -18,6 +18,8 @@ import scala.concurrent.duration.FiniteDuration
 open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def head: Task[Position] = backend.head
   override def committedHead: Task[Position] = backend.committedHead
+  override def transaction[A](body: Backend.Transaction[Task] => Task[A]) = backend.transaction(body)
+  override def appending[A](body: Backend.Appending[Task] => Task[A]) = backend.appending(body)
   override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
   override def append(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
     backend.append(events, condition)

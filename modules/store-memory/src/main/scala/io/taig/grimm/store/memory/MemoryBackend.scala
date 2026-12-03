@@ -1,7 +1,9 @@
 package io.taig.grimm.store.memory
 
 import cats.data.NonEmptyList
+import cats.effect.Concurrent
 import cats.effect.MonadCancelThrow
+import cats.effect.Ref
 import cats.syntax.all.*
 import fs2.Chunk
 import fs2.Stream
@@ -34,13 +36,29 @@ final class MemoryBackend[F[_]] private (
     readModels: List[Backend.ReadModel],
     reveal: Backend.Reveal[F],
     database: MemoryDatabase[F]
-)(using F: MonadCancelThrow[F])
+)(using F: Concurrent[F])
     extends Backend[F]:
   private val state = database.state
 
   override def head: F[Position] = state.get.map(_.head)
 
   override def committedHead: F[Position] = database.lock.lock.surround(head)
+
+  override def transaction[A](body: Backend.Transaction[F] => F[A]): F[A] =
+    transact(working => body(MemoryBackend.Transaction(working)))
+
+  override def appending[A](body: Backend.Appending[F] => F[A]): F[A] =
+    transact(working => body(MemoryBackend.Appending(working)))
+
+  /** Runs `body` under the store-wide lock on a copy of the state, and at commit applies only the changes it made to
+    * the current state, never the copy, so a runner lock taken meanwhile, which doesn't wait for the lock, survives.
+    */
+  private def transact[A](body: Ref[F, MemoryBackend.Working] => F[A]): F[A] =
+    database.lock.lock.surround:
+      state.get
+        .flatMap(current => Ref.of[F, MemoryBackend.Working](MemoryBackend.Working(current, identity)))
+        .flatMap: working =>
+          body(working).flatTap(_ => working.get.flatMap(finished => state.update(finished.changes)))
 
   override def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent] =
     Stream
@@ -225,6 +243,94 @@ final class MemoryBackend[F[_]] private (
           .version(readModel.id)(_.copy(current = true))
 
 object MemoryBackend:
+  /** What a transaction sees, its own copy of the state with its changes applied, and the `changes` themselves, which
+    * its commit applies to the current state.
+    */
+  final private case class Working(state: MemoryDatabase.State, changes: MemoryDatabase.State => MemoryDatabase.State):
+    /** This with `change` applied to the copy, and among the changes to commit. */
+    def changed(change: MemoryDatabase.State => MemoryDatabase.State): Working =
+      Working(change(state), changes.andThen(change))
+
+  /** A transaction on the copy in `working`, which can't insert events. */
+  private class Transaction[F[_]](working: Ref[F, Working])(using MonadCancelThrow[F]) extends Backend.Transaction[F]:
+    /** The result `decide` reaches on the copy, and its change, which applies to the copy and is committed. */
+    protected def change[A](
+        decide: MemoryDatabase.State => Either[Throwable, (A, MemoryDatabase.State => MemoryDatabase.State)]
+    ): F[A] =
+      working
+        .modify: current =>
+          decide(current.state) match
+            case Right((result, change)) => (current.changed(change), Right(result))
+            case Left(throwable)         => (current, Left(throwable))
+        .rethrow
+
+    private def read[A](query: MemoryDatabase.State => A): F[A] = working.get.map(current => query(current.state))
+
+    override def head: F[Position] = read(_.head)
+
+    override def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]] =
+      read: state =>
+        val selected = state.events.filter: event =>
+          event.position > after && event.position <= upTo && query.matches(event.eventType, event.tags)
+        limit.fold(selected)(selected.take).toList
+
+    override def rows(readModel: Backend.ReadModel, keys: List[List[String]]): F[List[Backend.Row]] =
+      read(_.rows(readModel.id, keys))
+
+    override def write(readModel: Backend.ReadModel, rows: List[Backend.Folded], overwrite: Boolean): F[Unit] =
+      change: state =>
+        val stored = state.rows(readModel.id, rows.map(_.row.key)).map(row => row.key -> row.position).toMap
+        // The fold-once rule: a row is only written over one whose position is below its own
+        val written = rows.filter(folded => overwrite || stored.get(folded.row.key).forall(_ < folded.row.position))
+        Right(((), _.version(readModel.id)(_.folded(written))))
+
+    override def advance(readModel: Backend.ReadModel, to: Position): F[Unit] =
+      change: _ =>
+        Right(
+          (
+            (),
+            _.registration(readModel.id)(registration =>
+              if registration.checkpoint >= to then registration else registration.copy(checkpoint = to)
+            )
+          )
+        )
+
+    override def move(readModel: Backend.ReadModel, from: Position, to: Position): F[Boolean] =
+      change: state =>
+        if !state.registry.get(RunnerId.ReadModel(readModel.id)).exists(_.checkpoint == from) then
+          Right((false, identity))
+        else Right((true, _.registration(readModel.id)(_ => Backend.Registration(to, failure = None))))
+
+  /** A transaction on the copy in `working` that holds the store-wide lock, so it can insert events. Every insert
+    * leaves a gap before its first position, as a rolled back Postgres transaction does.
+    */
+  final private class Appending[F[_]](working: Ref[F, Working])(using MonadCancelThrow[F])
+      extends Transaction[F](working)
+      with Backend.Appending[F]:
+    override def insert(
+        events: NonEmptyList[NewEvent],
+        condition: Option[AppendCondition]
+    ): F[Either[Backend.Conflict, NonEmptyList[StoredEvent]]] =
+      change: state =>
+        Defect.DuplicateId.among(events.map(_.id), state.ids.contains) match
+          case Some(duplicate) => Left(duplicate)
+          case None            =>
+            if condition.exists(condition => state.events.exists(condition.selects)) then
+              Right((Left(Backend.Conflict), identity))
+            else
+              val inserted =
+                events.zipWithIndex.map((event, index) => event.at(Position(state.head.value + index + 2)))
+              Right(
+                (
+                  Right(inserted),
+                  current =>
+                    current.copy(
+                      events = current.events ++ inserted.toList,
+                      ids = current.ids ++ inserted.map(_.id).toList
+                    )
+                )
+              )
+
   /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument
     * with. A row without a value in a filter's column matches no argument.
     */
@@ -316,5 +422,5 @@ object MemoryBackend:
 
   /** A backend over `database`, keeping the rows of `readModels`, which folds what `reveal` reveals. */
   def apply[F[_]](readModels: List[Backend.ReadModel], reveal: Backend.Reveal[F], database: MemoryDatabase[F])(using
-      MonadCancelThrow[F]
+      Concurrent[F]
   ): Backend[F] = new MemoryBackend(readModels, reveal, database)

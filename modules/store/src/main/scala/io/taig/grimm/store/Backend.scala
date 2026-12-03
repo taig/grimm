@@ -21,8 +21,8 @@ import scala.concurrent.duration.FiniteDuration
   * with, every read model version stored with its fingerprint, the registry of every checkpoint, each read model
   * version's among them (ADR 0031), and the runner lock.
   *
-  * Every append takes one store-wide lock, so positions are commit order: once [[head]] returns `p`, no event at or
-  * below `p` ever appears.
+  * Every append, and every transaction that can insert events, takes one store-wide lock, so positions are commit
+  * order: once [[head]] returns `p`, no event at or below `p` ever appears.
   */
 trait Backend[F[_]]:
   /** The position of the last event appended, or [[Position.start]] while there is none. */
@@ -33,6 +33,18 @@ trait Backend[F[_]]:
     * called is at or below it.
     */
   def committedHead: F[Position]
+
+  /** Runs `body` against a transaction and commits everything it did, or nothing if it fails: all of it is seen by
+    * others at once, or none of it. It holds no store-wide lock, so it can't insert events, but two transactions that
+    * [[Backend.Transaction.move]] one checkpoint take turns.
+    */
+  def transaction[A](body: Backend.Transaction[F] => F[A]): F[A]
+
+  /** Runs `body` against a transaction, as [[transaction]] does, while it holds the store-wide lock, so its transaction
+    * alone can insert events, and positions are commit order. A lock that isn't free in time is a
+    * [[Defect.LockTimeout]] raised in `F`.
+    */
+  def appending[A](body: Backend.Appending[F] => F[A]): F[A]
 
   /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order, as they are
     * stored: their personal values encrypted. Read up to a head, it returns the same events every time.
@@ -167,6 +179,47 @@ object Backend:
   case object Conflict
 
   type Conflict = Conflict.type
+
+  /** What a transaction offers: storage, and nothing that decides (ADR 0032). Everything it reads includes what it
+    * wrote before, and nothing it does is seen by others until it commits.
+    */
+  trait Transaction[F[_]]:
+    /** The position of the last event, or [[Position.start]] while there is none. */
+    def head: F[Position]
+
+    /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order, at most
+      * `limit` of them, as they are stored: their personal values encrypted.
+      */
+    def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]]
+
+    /** The rows of `readModel`'s version at `keys`, those that exist. */
+    def rows(readModel: ReadModel, keys: List[List[String]]): F[List[Row]]
+
+    /** Upserts `rows` of `readModel`'s version, each only over a stored row whose position is below its own (the
+      * fold-once rule), unless they `overwrite` what is stored, as a rebuild's rows do.
+      */
+    def write(readModel: ReadModel, rows: List[Folded], overwrite: Boolean): F[Unit]
+
+    /** Moves the checkpoint of `readModel`'s version to `to`, unless it is past it already. */
+    def advance(readModel: ReadModel, to: Position): F[Unit]
+
+    /** Moves the checkpoint of `readModel`'s version from `from` to `to` and clears its failure: true if it moved.
+      * False, writing nothing, if the checkpoint isn't `from` or the version isn't registered. Two transactions that
+      * move one version's checkpoint take turns: the second waits for the first to commit, and then finds it moved.
+      */
+    def move(readModel: ReadModel, from: Position, to: Position): F[Boolean]
+
+  /** A transaction that holds the store-wide lock, which alone can insert events. */
+  trait Appending[F[_]] extends Transaction[F]:
+    /** Inserts `events` in order, after every event stored, and returns them at their positions, unless `condition`
+      * selects an event: then it inserts nothing and returns [[Backend.Conflict]]. Without a condition, it always
+      * inserts. Both see the events this transaction inserted before. An id that is stored already, or that occurs
+      * twice in `events`, is a [[Defect.DuplicateId]] raised in `F`, and nothing is inserted.
+      */
+    def insert(
+        events: NonEmptyList[NewEvent],
+        condition: Option[AppendCondition]
+    ): F[Either[Conflict, NonEmptyList[StoredEvent]]]
 
   /** The reveal pass: a batch of stored events with every personal value in its plaintext form, decrypted or shredded,
     * fetching the keys of the whole batch at once. A backend runs it on every batch it folds, inside an append and in a
