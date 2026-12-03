@@ -183,9 +183,9 @@ object Backend:
       val keys: Resource[F, KeyStore[F]],
       val open: (List[ReadModel], Reveal[F]) => Resource[F, Backend[F]]
   ):
-    /** This factory, its backends changed by `f`. */
-    def map(f: Backend[F] => Backend[F]): Factory[F] =
-      Factory(keys, (readModels, reveal) => open(readModels, reveal).map(f))
+    /** This factory, its backends changed by `change`. */
+    def map(change: Backend[F] => Backend[F]): Factory[F] =
+      Factory(keys, (readModels, reveal) => open(readModels, reveal).map(change))
 
     /** The backend alone, keeping `readModels`, revealing with this factory's keys, as another node opens it. */
     def backend(readModels: List[ReadModel])(using Sync[F]): Resource[F, Backend[F]] =
@@ -322,11 +322,13 @@ object Backend:
   /** Text compared code point by code point, as Postgres compares it in the `C` collation. */
   private val text: Ordering[String] = (left, right) =>
     @tailrec
-    def compare(l: Int, r: Int): Int =
-      if l >= left.length || r >= right.length then java.lang.Boolean.compare(l < left.length, r < right.length)
+    def compare(leftIndex: Int, rightIndex: Int): Int =
+      if leftIndex >= left.length || rightIndex >= right.length then
+        java.lang.Boolean.compare(leftIndex < left.length, rightIndex < right.length)
       else
-        val (a, b) = (left.codePointAt(l), right.codePointAt(r))
-        if a != b then Integer.compare(a, b) else compare(l + Character.charCount(a), r + Character.charCount(b))
+        val (leftCodePoint, rightCodePoint) = (left.codePointAt(leftIndex), right.codePointAt(rightIndex))
+        if leftCodePoint != rightCodePoint then Integer.compare(leftCodePoint, rightCodePoint)
+        else compare(leftIndex + Character.charCount(leftCodePoint), rightIndex + Character.charCount(rightCodePoint))
     compare(0, 0)
 
   /** The order of rows by their keys: value by value, each code point by code point, as Postgres compares text in the

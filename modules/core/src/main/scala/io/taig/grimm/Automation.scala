@@ -181,7 +181,7 @@ object Automation:
       model: Option[DecisionModel.Bound[A, ?, S, M]]
   ):
     /** The one decision model this automation reads, at the head and unguarded, with every parameter bound to a path
-      * into the triggering event's data: `.reads(Registration)(e => (session = e.session, user = e.user))`.
+      * into the triggering event's data: `.reads(Registration)(event => (session = event.session, user = event.user))`.
       */
     def reads[P <: AnyNamedTuple, R <: AnyNamedTuple](model: DecisionModel[?, P, R, M])(
         bindings: Path[A, A] => NamedTuple.Map[DecisionModel.Values[P], [x] =>> Path[A, x]]
@@ -189,7 +189,7 @@ object Automation:
       Triggered(name, schema, triggers, narrowedBy, Some(model.bind(bindings)))
 
     /** The one decision model this automation reads, declared inline and named after the automation, each read keyed by
-      * a path into the triggering event's data: `.reads(e => (abstract = AbstractStatus.of(e.session)))`.
+      * a path into the triggering event's data: `.reads(event => (abstract = AbstractStatus.of(event.session)))`.
       */
     inline def reads[Ns <: Tuple, Vs <: Tuple](declare: Path[A, A] => NamedTuple.NamedTuple[Ns, Vs])(using
         read: Tuple.Union[Vs] <:< (Read.OfKey[A, ?, M] | GlobalProjection[?, ?, ?, M])

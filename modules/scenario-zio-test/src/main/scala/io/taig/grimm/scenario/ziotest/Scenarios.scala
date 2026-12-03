@@ -39,7 +39,9 @@ object Scenarios:
         .groupBy(_.element)
         .toList
         .sortBy(_._1)
-        .map((element, scenarios) => suite(element)(scenarios.map(s => test(s.title)(run(s).map(assertion)))*))*
+        .map((element, scenarios) =>
+          suite(element)(scenarios.map(scenario => test(scenario.title)(run(scenario).map(assertion)))*)
+        )*
     )
 
   def assertion(result: Result): TestResult = result match

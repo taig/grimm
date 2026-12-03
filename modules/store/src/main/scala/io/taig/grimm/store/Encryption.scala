@@ -179,12 +179,12 @@ private[grimm] object Encryption:
     node => node(Personal.Field).flatMap(_.asObject).fold(node.values.toList.flatMap(nodes))(List(_))
   )
 
-  /** `json` with every personal value replaced by what `f` makes of its inner object. */
-  private def rewrite[F[_]: Monad](json: Json)(f: JsonObject => F[Json]): F[Json] = json.arrayOrObject(
+  /** `json` with every personal value replaced by what `replacement` makes of its inner object. */
+  private def rewrite[F[_]: Monad](json: Json)(replacement: JsonObject => F[Json]): F[Json] = json.arrayOrObject(
     json.pure[F],
-    _.traverse(rewrite(_)(f)).map(Json.fromValues),
+    _.traverse(rewrite(_)(replacement)).map(Json.fromValues),
     node =>
       node(Personal.Field)
         .flatMap(_.asObject)
-        .fold(node.traverse(rewrite(_)(f)).map(Json.fromJsonObject))(f)
+        .fold(node.traverse(rewrite(_)(replacement)).map(Json.fromJsonObject))(replacement)
   )

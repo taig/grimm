@@ -19,23 +19,24 @@ object Staff:
 
   val hiring: Json.Record[LibrarianHired] = field("member", memberId).toRecord.to[LibrarianHired]
 
-  val librarianHired = event("LibrarianHired")(hiring).tags(e => (Member.of(e.member), Librarian.always))
+  val librarianHired = event("LibrarianHired")(hiring).tags(event => (Member.of(event.member), Librarian.always))
 
   val librarianDismissed = event("LibrarianDismissed")(field("member", memberId).toRecord.to[LibrarianDismissed])
-    .tags(e => (Member.of(e.member), Librarian.always))
+    .tags(event => (Member.of(event.member), Librarian.always))
 
   val assigning: Json.Record[CuratorAssigned] =
     (field("shelf", shelfId) :* field("member", memberId)).to[CuratorAssigned]
 
-  val curatorAssigned = event("CuratorAssigned")(assigning).tags(e => (Shelf.of(e.shelf), Member.of(e.member)))
+  val curatorAssigned =
+    event("CuratorAssigned")(assigning).tags(event => (Shelf.of(event.shelf), Member.of(event.member)))
 
   val curatorRemoved = event("CuratorRemoved")(
     (field("shelf", shelfId) :* field("member", memberId)).to[CuratorRemoved]
-  ).tags(e => (Shelf.of(e.shelf), Member.of(e.member)))
+  ).tags(event => (Shelf.of(event.shelf), Member.of(event.member)))
 
   /** Names only the member, and gives up everything they hold. */
   val memberResigned = event("MemberResigned")(field("member", memberId).toRecord.to[MemberResigned])
-    .tags(e => Member.of(e.member))
+    .tags(event => Member.of(event.member))
 
   val events = Events(librarianHired, librarianDismissed, curatorAssigned, curatorRemoved, memberResigned)
 

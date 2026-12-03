@@ -2,13 +2,13 @@ package io.taig.grimm
 
 import scala.annotation.targetName
 
-/** A field path from an `R` down to an `A`, written as plain field selection: `e => e.location.shelf`.
+/** A field path from an `R` down to an `A`, written as plain field selection: `event => event.location.shelf`.
   *
   * Selecting a field is the only thing a path can do. Its members are exactly the fields of `A`, each again a path, so
   * anything but field access fails to compile and a tag or binding can never disagree with the data it reads. The names
   * it selected are kept, because a path is a declared edge that the event model exports, not an opaque function.
   *
-  * A path to an `Option[A]` selects through it with `present`: `s => s.slot.present.start` is a path to an
+  * A path to an `Option[A]` selects through it with `present`: `session => session.slot.present.start` is a path to an
   * `Option[Instant]` if `slot` is optional, absent wherever `slot` is.
   */
 final class Path[R, A] private (private[grimm] val names: List[String], private[grimm] val read: R => A)

@@ -29,13 +29,13 @@ object PureTest extends ZIOSpecDefault:
     .when(Borrow(alice, BookId("1"), front), librarian, supplied)
     .thenRejected(ShelfFull)
 
-  def expecting(scenario: Scenario.Command)(f: Outcome.Accepted => Outcome.Accepted): Scenario.Command =
+  def expecting(scenario: Scenario.Command)(change: Outcome.Accepted => Outcome.Accepted): Scenario.Command =
     scenario.expected match
-      case outcome: Outcome.Accepted => scenario.copy(expected = f(outcome))
+      case outcome: Outcome.Accepted => scenario.copy(expected = change(outcome))
       case _: Outcome.Rejected       => scenario
 
-  def eachEvent(f: Outcome.Event => Outcome.Event)(outcome: Outcome.Accepted): Outcome.Accepted =
-    outcome.copy(events = outcome.events.map(f))
+  def eachEvent(change: Outcome.Event => Outcome.Event)(outcome: Outcome.Accepted): Outcome.Accepted =
+    outcome.copy(events = outcome.events.map(change))
 
   def failed(result: Result): Boolean = result match
     case _: Result.Failed => true
@@ -245,7 +245,7 @@ object PureTest extends ZIOSpecDefault:
       // Reads `Stock`, which consumes `BookMoved`, an event type the event set doesn't contain
       val count = io.taig.grimm
         .command("Count", input = borrowInput)
-        .reads(i => (stock = Stock.of(i.shelf)))
+        .reads(input => (stock = Stock.of(input.shelf)))
         .decide((_, _, _, _) => Right(io.taig.grimm.Accept(Nil, ())))
       val invalid = Pure(EventModel("Library")(Events(shelfBuilt, borrowed, returned), commands = (borrow, count)))
       assertTrue(

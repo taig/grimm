@@ -46,7 +46,7 @@ object StoreTest extends ZIOSpecDefault:
   val supplied: scala.collection.mutable.ListBuffer[UUID] = scala.collection.mutable.ListBuffer.empty
 
   val recording = command("Recording", input = borrowInput, reply = uuid)
-    .reads(i => (shelf = Shelves.of(i.shelf)))
+    .reads(input => (shelf = Shelves.of(input.shelf)))
     .emits(borrowed)
     .rejects(ShelfFull)
     .supplies((loan = fresh(uuid)))
@@ -63,7 +63,7 @@ object StoreTest extends ZIOSpecDefault:
     count + 1
 
   val inspect = command("Inspect", input = borrowInput)
-    .reads(i => (seen = Seen.of(i.shelf)))
+    .reads(input => (seen = Seen.of(input.shelf)))
     .decide: (_, _, _, metadata) =>
       seen += metadata
       Right(Accept(Nil, ()))
@@ -135,9 +135,9 @@ object StoreTest extends ZIOSpecDefault:
             _ <- seeded(store, capacity = 1)
             _ <- store.execute(borrow)(borrowing(bob, "2"), author)
             rejected <- store.execute(borrow)(borrowing(alice, "1"), author)
-            noop <- store.execute(peek)(borrowing(alice, "1"), author)
+            peeked <- store.execute(peek)(borrowing(alice, "1"), author)
             accepted <- store.execute(peek)(borrowing(alice, "1"), author)
-          yield assertTrue(rejected == Left(ShelfFull), noop.map(_.position) == accepted.map(_.position))
+          yield assertTrue(rejected == Left(ShelfFull), peeked.map(_.position) == accepted.map(_.position))
     ,
     test("a lost race is decided again on the new state, with the same supplied values"):
       for
@@ -203,7 +203,7 @@ object StoreTest extends ZIOSpecDefault:
     test("acquiring a store refuses an invalid event model"):
       // Reads `Stock`, which consumes `BookMoved`, an event type the event set doesn't contain
       val count = command("Count", input = borrowInput)
-        .reads(i => (stock = Stock.of(i.shelf)))
+        .reads(input => (stock = Stock.of(input.shelf)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val invalid = EventModel("Library")(Events(shelfBuilt, borrowed), commands = count)
       for exit <- Store.memory[Task](invalid).use(_ => ZIO.unit).exit

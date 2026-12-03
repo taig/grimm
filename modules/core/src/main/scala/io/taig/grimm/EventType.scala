@@ -29,8 +29,8 @@ final class EventType[N <: String, A, T] private[grimm] (
     val erasing: List[String]
 ):
   /** Declares the tags every event of this type carries, each derived from its data by a field path:
-    * `.tags(e => (Session.of(e.session), Voucher.optional(e.voucher), Administrator.always))`. They are derived from
-    * the current version, so they are the same for every version.
+    * `.tags(event => (Session.of(event.session), Voucher.optional(event.voucher), Administrator.always))`. They are
+    * derived from the current version, so they are the same for every version.
     */
   def tags[X](selectors: Path[A, A] => X)(using
       several: Several[X, TagSelector[A, ?]]
@@ -98,7 +98,8 @@ object EventType:
     case _ => Evolving[N, A, T, V, B]
 
   /** An event type at version `V` and above, whose data is `B` at version `V`: declared, but not usable until older
-    * versions down to 1 are declared too, newest first: `.upcastFrom(2, readerV2)(v2 => …).upcastFrom(1, readerV1)(…)`.
+    * versions down to 1 are declared too, newest first:
+    * `.upcastFrom(2, readerV2)(version2 => …).upcastFrom(1, readerV1)(…)`.
     */
   final class Evolving[N <: String, A, T, V <: Int, B] private[grimm] (
       val name: N,
@@ -117,19 +118,19 @@ object EventType:
     def description(text: String): Evolving[N, A, T, V, B] =
       Evolving(name, version, schema, upcasts, selectors, Some(text))
 
-    /** Declares version `k`, the one before the oldest declared so far, read by `reader`. Its upcaster to the next
-      * version follows: `.upcastFrom(1, readerV1)(v1 => …)`, or `((v1, recorded) => …)` to read the envelope with the
-      * bounded context's metadata `M`.
+    /** Declares version `olderVersion`, the one before the oldest declared so far, read by `reader`. Its upcaster to
+      * the next version follows: `.upcastFrom(1, readerV1)(version1 => …)`, or `((version1, recorded) => …)` to read
+      * the envelope with the bounded context's metadata `M`.
       */
-    def upcastFrom[K <: Int & Singleton, P, M](k: K, reader: Json.Reader[P])(using
+    def upcastFrom[K <: Int & Singleton, P, M](olderVersion: K, reader: Json.Reader[P])(using
         @unused precedes: Precedes[K, V],
         metadata: Metadata[M]
-    ): Upcaster[N, A, T, K, P, B, M] = Upcaster(this, k, reader, metadata)
+    ): Upcaster[N, A, T, K, P, B, M] = Upcaster(this, olderVersion, reader, metadata)
 
   /** The version `K` of an event type being declared, whose data `P` its upcaster turns into the next version's `B`. */
   final class Upcaster[N <: String, A, T, K <: Int, P, B, M] private[EventType] (
       evolving: Evolving[N, A, T, ?, B],
-      k: K,
+      olderVersion: K,
       reader: Json.Reader[P],
       metadata: Metadata[M]
   ):
@@ -145,10 +146,10 @@ object EventType:
       import evolving.*
       // A reading only ever hands this upcaster what `reader` decoded, and the envelope with the metadata decoded
       // through the event set's schema, which `EventModel#validate` holds to be the `Metadata[M]` it reads
-      val all = upcasts :+ Upcast(k, reader, upcaster.asInstanceOf[(Any, Recorded[Any]) => Any], reads)
-      // `Upcasting` is an `EventType` exactly when `k` is 1, which is the case the condition picks
+      val all = upcasts :+ Upcast(olderVersion, reader, upcaster.asInstanceOf[(Any, Recorded[Any]) => Any], reads)
+      // `Upcasting` is an `EventType` exactly when `olderVersion` is 1, which is the case the condition picks
       val declared =
-        if k == 1 then EventType(name, version, schema, all, selectors, description, erasing = Nil)
+        if olderVersion == 1 then EventType(name, version, schema, all, selectors, description, erasing = Nil)
         else Evolving[N, A, T, K, P](name, version, schema, all, selectors, description)
       declared.asInstanceOf[Upcasting[N, A, T, K, P]]
 
@@ -224,7 +225,7 @@ sealed abstract class Emitted[+N <: String]:
   def tags: List[Tag] = eventType.tagsOf(data)
 
 object Emitted:
-  def apply[N <: String, A](tpe: EventType[N, A, ?], value: A): Emitted[N] = new Emitted[N]:
+  def apply[N <: String, A](emittedType: EventType[N, A, ?], value: A): Emitted[N] = new Emitted[N]:
     override type Data = A
-    override val eventType: EventType[N, A, ?] = tpe
+    override val eventType: EventType[N, A, ?] = emittedType
     override val data: A = value

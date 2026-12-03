@@ -24,10 +24,11 @@ enum Personal[+Id, +A]:
   /** The data subject the value belongs to. */
   def subject: Id
 
-  /** The value changed by `f` if it is revealed, so a shredded one stays shredded: what an upcaster reshapes it with.
+  /** The value changed by `function` if it is revealed, so a shredded one stays shredded: what an upcaster reshapes it
+    * with.
     */
-  def map[B](f: A => B): Personal[Id, B] = this match
-    case Revealed(subject, value) => Revealed(subject, f(value))
+  def map[B](function: A => B): Personal[Id, B] = this match
+    case Revealed(subject, value) => Revealed(subject, function(value))
     case Shredded(subject)        => Shredded(subject)
 
   /** The value if it is revealed. */

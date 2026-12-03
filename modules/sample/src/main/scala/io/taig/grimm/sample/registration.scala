@@ -110,10 +110,17 @@ val sessionScheduled = event("SessionScheduled", version = 2)(
     field("slot", timeSlot) :*
     field("capacity", int) :*
     field("speaker", sessionSpeaker).nullable).to[SessionScheduled]
-).tags(e => (Session.of(e.session), Conference.of(e.conference), Speaker.optional(e.speaker.present.speaker)))
+).tags(event =>
+  (Session.of(event.session), Conference.of(event.conference), Speaker.optional(event.speaker.present.speaker))
+)
   // Old events stay as they were written; they are only read differently. Version 1 knew no speakers
-  .upcastFrom(1, sessionScheduledV1): v1 =>
-    SessionScheduled(v1.session, v1.conference, TimeSlot(v1.start, v1.start.plusSeconds(v1.minutes * 60L)), v1.capacity)
+  .upcastFrom(1, sessionScheduledV1): version1 =>
+    SessionScheduled(
+      version1.session,
+      version1.conference,
+      TimeSlot(version1.start, version1.start.plusSeconds(version1.minutes * 60L)),
+      version1.capacity
+    )
 
 val registeredV1: Json.Reader[RegisteredV1] =
   (field("registration", RegistrationId.schema) :*
@@ -129,34 +136,34 @@ val registered = event("Registered", version = 2)(
     field("conference", ConferenceId.schema) :*
     field("slot", timeSlot) :*
     field("voucher", VoucherId.schema).nullable).to[Registered]
-).tags(e =>
+).tags(event =>
   (
-    Registration.of(e.registration),
-    User.of(e.user),
-    Session.of(e.session),
-    Conference.of(e.conference),
-    Voucher.optional(e.voucher)
+    Registration.of(event.registration),
+    User.of(event.user),
+    Session.of(event.session),
+    Conference.of(event.conference),
+    Voucher.optional(event.voucher)
   )
 )
   // Version 1 knew no vouchers, and was stored with the tags it had then: no registration and no voucher
-  .upcastFrom(1, registeredV1): v1 =>
-    Registered(v1.registration, v1.user, v1.session, v1.conference, v1.slot)
+  .upcastFrom(1, registeredV1): version1 =>
+    Registered(version1.registration, version1.user, version1.session, version1.conference, version1.slot)
 
 val sessionCancelled = event("SessionCancelled")(
   (field("session", SessionId.schema) :* field("conference", ConferenceId.schema) :* field("cancelled", instant))
     .to[SessionCancelled]
-).tags(e => (Session.of(e.session), Conference.of(e.conference)))
+).tags(event => (Session.of(event.session), Conference.of(event.conference)))
 
 val registrationEnded = event("RegistrationEnded")(
   (field("registration", RegistrationId.schema) :* field("user", UserId.schema) :* field("session", SessionId.schema))
     .to[RegistrationEnded]
-).tags(e => (Registration.of(e.registration), User.of(e.user), Session.of(e.session)))
+).tags(event => (Registration.of(event.registration), User.of(event.user), Session.of(event.session)))
 
 final case class SpeakerErased(speaker: SpeakerId)
 
 /** Erases the speaker: their details read shredded from then on, while the sessions they spoke at stay. */
 val speakerErased = event("SpeakerErased")(field("speaker", SpeakerId.schema).toRecord.to[SpeakerErased])
-  .tags(e => Speaker.of(e.speaker))
+  .tags(event => Speaker.of(event.speaker))
   .erases(Speaker)
 
 /** Erases the speaker, at their request. */
@@ -189,7 +196,7 @@ val scheduleSession = command(
     field("speaker", invitedSpeaker).nullable).to[ScheduleSession],
   reply = SessionId.schema
 )
-  .reads(Organizing)(i => (conference = i.conference))
+  .reads(Organizing)(input => (conference = input.conference))
   .emits(sessionScheduled)
   .rejects(ConferenceNotFound, NotChair)
   .supplies((session = fresh(SessionId.schema)))
@@ -280,12 +287,12 @@ val PublicSchedule = readModel(Schedule, scheduleEntry, version = 2, Async)
 val Registering = decisionModel(
   "Registering",
   (session = Session, user = User, conference = Conference, voucher = Voucher.optional)
-).reads(p =>
+).reads(parameters =>
   (
-    seats = Seats.of(p.session),
-    agenda = Agenda.of(p.user),
-    conference = ConferenceStatus.of(p.conference),
-    voucher = VoucherTerms.of(p.voucher)
+    seats = Seats.of(parameters.session),
+    agenda = Agenda.of(parameters.user),
+    conference = ConferenceStatus.of(parameters.conference),
+    voucher = VoucherTerms.of(parameters.voucher)
   )
 )
 
@@ -317,7 +324,9 @@ val registerForSession = command(
     field("voucher", VoucherId.schema).nullable).to[RegisterForSession],
   reply = RegistrationId.schema
 )
-  .reads(Registering)(i => (session = i.session, user = i.user, conference = i.conference, voucher = i.voucher))
+  .reads(Registering)(input =>
+    (session = input.session, user = input.user, conference = input.conference, voucher = input.voucher)
+  )
   .emits(registered)
   .rejects(SessionNotFound, ConferenceNotPublished, SessionFull, ScheduleOverlap, VoucherInvalid)
   .supplies((registration = fresh(RegistrationId.schema)))
@@ -338,7 +347,9 @@ val registerForSession = command(
 
 /** What planning a session of a conference needs: the organizer's view of the conference, and the session's seats. */
 val SessionPlanning = decisionModel("SessionPlanning", (conference = Conference, session = Session))
-  .reads(p => (organizing = Organizing((conference = p.conference)), seats = Seats.of(p.session)))
+  .reads(parameters =>
+    (organizing = Organizing((conference = parameters.conference)), seats = Seats.of(parameters.session))
+  )
 
 /** The chair cancels `session` of `conference`. */
 final case class CancelSession(conference: ConferenceId, session: SessionId)
@@ -350,7 +361,7 @@ val cancelSession = command(
   "CancelSession",
   input = (field("conference", ConferenceId.schema) :* field("session", SessionId.schema)).to[CancelSession]
 )
-  .reads(SessionPlanning)(i => (conference = i.conference, session = i.session))
+  .reads(SessionPlanning)(input => (conference = input.conference, session = input.session))
   .emits(sessionCancelled, registrationEnded)
   .rejects(ConferenceNotFound, NotChair, SessionNotFound)
   .supplies((now = now))

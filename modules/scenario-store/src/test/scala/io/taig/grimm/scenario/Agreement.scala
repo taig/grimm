@@ -107,7 +107,7 @@ object Agreement:
       field("start", instant).nullable :*
       field("place", Point.schema).nullable :*
       field("slot", slot).nullable).to[Label]
-  ).tags(e => Item.of(e.item))
+  ).tags(event => Item.of(event.item))
 
   val labels: Json.Record[Labels] =
     (field("label", string).nullable :*
@@ -127,44 +127,44 @@ object Agreement:
     .on(labelled)((_, event) => labelsOf(event.data))
 
   val Labelled = readModel(Labelling, labels, version = 1, Inline)
-    .lookup("byLabel")(s => Equal(s.label, string))
+    .lookup("byLabel")(state => Equal(state.label, string))
     .list
-    .lookup("bySize")(s => Equal(s.size, int))
+    .lookup("bySize")(state => Equal(state.size, int))
     .list
-    .lookup("byBoth")(s => (Equal(s.label, string), Equal(s.size, int)))
+    .lookup("byBoth")(state => (Equal(state.label, string), Equal(state.size, int)))
     .list
-    .lookup("theOne")(s => (Equal(s.label, string), Equal(s.size, int)))
+    .lookup("theOne")(state => (Equal(state.label, string), Equal(state.size, int)))
     .single
-    .lookup("sized")(s => Range(s.size, int))
+    .lookup("sized")(state => Range(state.size, int))
     .list
-    .lookup("labelWithin")(s => Range(s.label, string))
+    .lookup("labelWithin")(state => Range(state.label, string))
     .list
-    .lookup("tagged")(s => Contains(s.tags, string))
+    .lookup("tagged")(state => Contains(state.tags, string))
     .list
-    .lookup("taggedSized")(s => (Equal(s.size, int), Contains(s.tags, string)))
+    .lookup("taggedSized")(state => (Equal(state.size, int), Contains(state.tags, string)))
     .list
     // An element that merely contains the argument doesn't hold it
-    .lookup("grouped")(s => Contains(s.groups, collection.list(string)))
+    .lookup("grouped")(state => Contains(state.groups, collection.list(string)))
     .list
     .lookup("everyone")(_ => EmptyTuple)
     .paged
-    .lookup("labelAscending")(s => Ascending(s.label, string))
+    .lookup("labelAscending")(state => Ascending(state.label, string))
     .paged
-    .lookup("labelDescending")(s => Descending(s.label, string))
+    .lookup("labelDescending")(state => Descending(state.label, string))
     .paged
-    .lookup("sizedAscending")(s => (Range(s.size, int), Ascending(s.size, int)))
+    .lookup("sizedAscending")(state => (Range(state.size, int), Ascending(state.size, int)))
     .paged
-    .lookup("flaggedDescending")(s => (Descending(s.flagged, boolean), Contains(s.tags, string)))
+    .lookup("flaggedDescending")(state => (Descending(state.flagged, boolean), Contains(state.tags, string)))
     .paged
-    .lookup("startsAt")(s => Equal(s.start, instant))
+    .lookup("startsAt")(state => Equal(state.start, instant))
     .list
-    .lookup("startWithin")(s => Range(s.start, instant))
+    .lookup("startWithin")(state => Range(state.start, instant))
     .list
-    .lookup("startAscending")(s => Ascending(s.start, instant))
+    .lookup("startAscending")(state => Ascending(state.start, instant))
     .paged
-    .lookup("startDescending")(s => Descending(s.start, instant))
+    .lookup("startDescending")(state => Descending(state.start, instant))
     .paged
-    .lookup("sizedByStart")(s => (Range(s.size, int), Descending(s.start, instant)))
+    .lookup("sizedByStart")(state => (Range(state.size, int), Descending(state.start, instant)))
     .paged
 
   /** The labels again, under another name, for the nearness and overlap lookups: each lookup lengthens the type of the
@@ -174,15 +174,17 @@ object Agreement:
     .on(labelled)((_, event) => labelsOf(event.data))
 
   val Placed = readModel(Placing, labels, version = 1, Inline)
-    .lookup("nearby")(s => Near(s.place))
+    .lookup("nearby")(state => Near(state.place))
     .list
-    .lookup("nearbySized")(s => (Equal(s.size, int), Near(s.place)))
+    .lookup("nearbySized")(state => (Equal(state.size, int), Near(state.place)))
     .paged
-    .lookup("nearbyWithin")(s => (Near(s.place), Range(s.size, int)))
+    .lookup("nearbyWithin")(state => (Near(state.place), Range(state.size, int)))
     .paged
-    .lookup("during")(s => Overlaps(s.slot)(_.from, _.until))
+    .lookup("during")(state => Overlaps(state.slot)(_.from, _.until))
     .list
-    .lookup("duringByStart")(s => (Equal(s.size, int), Overlaps(s.slot)(_.from, _.until), Ascending(s.start, instant)))
+    .lookup("duringByStart")(state =>
+      (Equal(state.size, int), Overlaps(state.slot)(_.from, _.until), Ascending(state.start, instant))
+    )
     .paged
 
   val label = command("Label", input = labelled.schema)
@@ -343,7 +345,8 @@ object Agreement:
       def starts(rows: List[Row]): List[Option[Instant]] = rows.map(_.state.start.map(_.truncatedTo(ChronoUnit.MICROS)))
       def ordered(starts: List[Option[Instant]], before: (Instant, Instant) => Boolean): Boolean =
         val (present, absent) = starts.span(_.isDefined)
-        absent.forall(_.isEmpty) && present.flatten.zip(present.flatten.drop(1)).forall((a, b) => !before(b, a))
+        absent.forall(_.isEmpty) &&
+        present.flatten.zip(present.flatten.drop(1)).forall((earlier, later) => !before(later, earlier))
       def answer(store: Of) =
         store.lookup(Labelled.startAscending)((), Page(rows.size + 1)) <*>
           store.lookup(Labelled.startDescending)((), Page(rows.size + 1))
@@ -358,11 +361,11 @@ object Agreement:
       */
     def haversine(rows: List[Label]): Task[TestResult] =
       def distance(from: Point, to: Point): Double =
-        val (from1, to1) = (math.toRadians(from.latitude), math.toRadians(to.latitude))
-        val (latitudes, longitudes) = (to1 - from1, math.toRadians(to.longitude - from.longitude))
-        val a = math.pow(math.sin(latitudes / 2), 2) +
-          math.cos(from1) * math.cos(to1) * math.pow(math.sin(longitudes / 2), 2)
-        2 * 6371008.8 * math.asin(math.min(1, math.sqrt(a)))
+        val (fromLatitude, toLatitude) = (math.toRadians(from.latitude), math.toRadians(to.latitude))
+        val (latitudes, longitudes) = (toLatitude - fromLatitude, math.toRadians(to.longitude - from.longitude))
+        val halfChordSquared = math.pow(math.sin(latitudes / 2), 2) +
+          math.cos(fromLatitude) * math.cos(toLatitude) * math.pow(math.sin(longitudes / 2), 2)
+        2 * 6371008.8 * math.asin(math.min(1, math.sqrt(halfChordSquared)))
       def answer(store: Of) = ZIO.foreach(circles)(circle => store.lookup(Placed.nearby)(circle).map(circle -> _))
       ZIO
         .foreach(List(left, right))(seeded(rows)(answer))
@@ -372,7 +375,7 @@ object Agreement:
             // A later label of an item replaces the row of its earlier ones
             val near =
               rows.groupMapReduce(_.item)(_.place)((_, last) => last).values.flatten.map(distance(circle.center, _))
-            distances.zip(distances.drop(1)).forall((a, b) => a <= b + 1e-3) &&
+            distances.zip(distances.drop(1)).forall((nearer, farther) => nearer <= farther + 1e-3) &&
             near.count(_ <= circle.meters - 1e-3) <= found.size &&
             found.size <= near.count(_ <= circle.meters + 1e-3)))
 

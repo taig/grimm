@@ -772,9 +772,9 @@ object Store:
     val decode: [S] => io.taig.otter.Json.Reader[S] => Either[String, S] =
       [S] => (reader: io.taig.otter.Json.Reader[S]) => JsonCirce.decoder(reader).decodeJson(data).leftMap(_.getMessage)
     for
-      meta <- JsonCirce.decoder(schema.schema).decodeJson(metadata).leftMap(_.getMessage)
-      current <- eventType.read(version, Recorded(id, recorded, meta))(decode)
-    yield (current, meta)
+      decodedMetadata <- JsonCirce.decoder(schema.schema).decodeJson(metadata).leftMap(_.getMessage)
+      current <- eventType.read(version, Recorded(id, recorded, decodedMetadata))(decode)
+    yield (current, decodedMetadata)
 
   /** The read models of `model` as a backend keeps them: each routes an event to every combination of its values of the
     * projection's kept-by tag types, or to the one row of a global projection, and steps a row by decoding the event
@@ -805,14 +805,14 @@ object Store:
           event <- decode(events, metadata)(stored).leftMap(defect => Backend.Unstepped(defect.getMessage))
           typed <- projection.key(key).leftMap(Backend.Unstepped(_))
           state <- row.fold(Right(projection.initial))(
-            Store.row(readModel, _).leftMap(f => Backend.Unstepped(s"The row doesn't decode: $f"))
+            Store.row(readModel, _).leftMap(reason => Backend.Unstepped(s"The row doesn't decode: $reason"))
           )
           folded <- Either
             .catchNonFatal(projection.fold(state, event, typed))
-            .leftMap(e => Backend.Unstepped(s"The handler failed: $e", Some(e)))
+            .leftMap(error => Backend.Unstepped(s"The handler failed: $error", Some(error)))
           written <- Either
             .catchNonFatal(Columns.write(columns, folded))
-            .leftMap(e => Backend.Unstepped(s"A column failed: $e", Some(e)))
+            .leftMap(error => Backend.Unstepped(s"A column failed: $error", Some(error)))
             .flatMap(_.leftMap(reason => Backend.Unstepped(s"A column failed: $reason")))
         yield (JsonCirce.encoder(readModel.schema)(folded), written)
     )

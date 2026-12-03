@@ -15,12 +15,13 @@ object Noticing:
 
   val noticed = event("Noticed")(
     (field("id", uuid) :* field("member", memberId) :* field("book", bookId)).to[Noticed]
-  ).tags(e => Member.of(e.member))
+  ).tags(event => Member.of(event.member))
 
   val events = Fixture.events ++ Events(noticed)
 
   /** The books each member was noticed of. */
-  val Notices = projection("Notices", by = Member)(Set.empty[BookId]).on(noticed)((books, e) => books + e.data.book)
+  val Notices =
+    projection("Notices", by = Member)(Set.empty[BookId]).on(noticed)((books, event) => books + event.data.book)
 
   /** Whether each member joined. */
   val Membership = projection("Membership", by = Member)(false).on(joined)((_, _) => true)
@@ -33,7 +34,7 @@ object Noticing:
   val NoMember = rejection("NoMember", memberId)
 
   val noticing = command("Notice", input = notice)
-    .reads(i => (notices = Notices.of(i.member), joined = Membership.of(i.member)))
+    .reads(input => (notices = Notices.of(input.member), joined = Membership.of(input.member)))
     .emits(noticed)
     .rejects(AlreadyNoticed, NoMember)
     .supplies((id = fresh(uuid), now = now))
@@ -48,18 +49,18 @@ object Noticing:
   /** Notices a member who has more than one book out, the one just borrowed among them, of each book they borrow. */
   val noticeLoans = automation("NoticeLoans")
     .triggeredBy(borrowed)
-    .reads(e => (loans = Loans.of(e.member)))
+    .reads(event => (loans = Loans.of(event.member)))
     .issues(noticing)((event, state, _) => Option.when(state.loans > 1)(Notice(event.data.member, event.data.book)))
     .drops(AlreadyNoticed, Conflict)
     .metadata(_ => automaton)
 
   /** The shelf a gift went to. */
-  val Giving = decisionModel("Giving", (shelf = Shelf)).reads(p => (shelf = Shelves.of(p.shelf)))
+  val Giving = decisionModel("Giving", (shelf = Shelf)).reads(parameters => (shelf = Shelves.of(parameters.shelf)))
 
   /** Notices the first donor of a rare gift to a built shelf of the book they gave, as whoever recorded the gift. */
   val noticeRareGifts = automation("NoticeRareGifts")
     .triggeredBy(donated, Rare)
-    .reads(Giving)(e => (shelf = e.shelf))
+    .reads(Giving)(event => (shelf = event.shelf))
     .issues(noticing): (event, state, _) =>
       Option
         .when(state.shelf.capacity > 0)(event.data.donors.minByOption(_.value))
@@ -76,7 +77,7 @@ object Noticing:
   /** Rings the bell for a book lent to a member not noticed of it yet, then notices them of it. */
   val ringUnnoticed = automation("RingUnnoticed")
     .triggeredBy(borrowed)
-    .reads(e => (notices = Notices.of(e.member)))
+    .reads(event => (notices = Notices.of(event.member)))
     .calls(Bell)((event, state) => Option.unless(state.notices.contains(event.data.book))(event.data.book))
     .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
     .drops(AlreadyNoticed, Conflict)

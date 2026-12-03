@@ -55,7 +55,7 @@ object Ports:
     Store.Settings(automations = Map("RingLoans" -> Store.Settings.Automation(concurrency, enabled)))
 
   def apply(database: Database): Spec[Any, Throwable] =
-    def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
+    def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
     suite("Ports")(
       on("a port whose handler raises stops its automation at the event, keeping its checkpoint, and is called again"):

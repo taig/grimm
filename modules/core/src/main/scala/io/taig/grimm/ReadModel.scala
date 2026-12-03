@@ -37,8 +37,8 @@ final class ReadModel[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple] p
     lookups.find(_.name == name).getOrElse(throw new NoSuchElementException(s"${this.name} has no lookup $name"))
 
   /** Declares the lookup `name`, unique among this read model's lookups and none of its other members:
-    * `.lookup("bySlug")(s => Equal(s.slug, Slug.schema)).single`, or `.lookup("byTitle")(s => (Equal(s.published,
-    * boolean), Ascending(s.title, string))).paged`.
+    * `.lookup("bySlug")(state => Equal(state.slug, Slug.schema)).single`, or `.lookup("byTitle")(state =>
+    * (Equal(state.published, boolean), Ascending(state.title, string))).paged`.
     */
   inline def lookup[LN <: String & Singleton](name: LN): ReadModel.Declaring[N, S, K, D, M, L, LN] =
     inline if constValue[Tuple.Contains[NamedTuple.Names[L], LN]] then

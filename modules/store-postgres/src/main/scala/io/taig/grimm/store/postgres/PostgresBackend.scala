@@ -124,7 +124,7 @@ final private class PostgresBackend[F[_]](
         .map(_.toRight(Backend.Conflict))
         .recoverWith:
           case SqlState.LockNotAvailable(_) => F.raiseError(Defect.LockTimeout(config.lockTimeout))
-          case SqlState.UniqueViolation(e) if e.constraintName.contains("event_id_key") =>
+          case SqlState.UniqueViolation(violation) if violation.constraintName.contains("event_id_key") =>
             duplicate(ids).flatMap(F.raiseError)
 
   override def get(id: ReadModel.Id, key: List[String]): F[Option[Json]] =
@@ -153,13 +153,13 @@ final private class PostgresBackend[F[_]](
       .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
       .flatMap: (readModel, lookup) =>
         val conditions = lookup.filters.zipWithIndex.map: (filter, index) =>
-          matches(readModel, filter, s"(a.arguments -> $index)")
+          matches(readModel, filter, s"(request.arguments -> $index)")
         val seek = after.map(PostgresBackend.seek(readModel, lookup, _))
         // A global read model's one row has no key to order by
         val ordered = order(readModel, lookup)
         val statement =
-          sql"""SELECT #${key(readModel)}, t.state, t.position
-                FROM #${table(readModel)} t, (SELECT $jsonb AS arguments, $jsonb AS seek) a
+          sql"""SELECT #${key(readModel)}, stored.state, stored.position
+                FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments, $jsonb AS seek) request
                 WHERE #${("TRUE" :: conditions ++ seek.toList).mkString(" AND ")}
                 #${if ordered.isEmpty then "" else ordered.mkString("ORDER BY ", ", ", "")}
                 #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(
@@ -354,10 +354,10 @@ final private class PostgresBackend[F[_]](
     sessions
       .use(
         _.option(
-          sql"""INSERT INTO #$runnerLock AS l (holder, expires)
+          sql"""INSERT INTO #$runnerLock AS held (holder, expires)
                 VALUES ($uuid, $instant)
                 ON CONFLICT (singleton) DO UPDATE SET holder = excluded.holder, expires = excluded.expires
-                WHERE l.holder = excluded.holder OR l.expires < $instant
+                WHERE held.holder = excluded.holder OR held.expires < $instant
                 RETURNING true""".query(bool)
         )((node, at.plusNanos(lease.toNanos), at))
       )
@@ -422,15 +422,16 @@ final private class PostgresBackend[F[_]](
       readModel: Backend.ReadModel,
       keys: NonEmptyList[List[String]]
   ): F[List[Backend.Row]] =
-    val columns = readModel.keys.map(column => s"t.${quote(snake(column))}")
+    val columns = readModel.keys.map(column => s"stored.${quote(snake(column))}")
     val key = PostgresBackend.key(readModel)
     val statement =
-      if columns.isEmpty then sql"SELECT #$key, t.state, t.position FROM #${table(readModel)} t".apply(Void)
+      if columns.isEmpty then
+        sql"SELECT #$key, stored.state, stored.position FROM #${table(readModel)} stored".apply(Void)
       else
-        val records = columns.indices.map(index => s"r.k$index").mkString(", ")
-        sql"""SELECT #$key, t.state, t.position FROM #${table(readModel)} t
+        val records = columns.indices.map(index => s"incoming.key$index").mkString(", ")
+        sql"""SELECT #$key, stored.state, stored.position FROM #${table(readModel)} stored
               WHERE (#${columns.mkString(", ")}) IN (
-                SELECT #$records FROM jsonb_to_recordset($jsonb) AS r(#${recordset(readModel.keys.size)})
+                SELECT #$records FROM jsonb_to_recordset($jsonb) AS incoming(#${recordset(readModel.keys.size)})
               )""".apply(keyed(keys.toList))
     session.execute(statement.fragment.query(rowOf))(statement.argument)
 
@@ -446,59 +447,61 @@ final private class PostgresBackend[F[_]](
   ): F[Unit] =
     val columns = readModel.keys.map(column => quote(snake(column)))
     val derived = readModel.columns.map(derived => quote(column(derived.path)))
-    val selected = columns.indices.map(index => s"r.k$index") ++
-      readModel.columns.zipWithIndex.map((derived, index) => cast(derived.holds, s"r.c$index"))
+    val selected = columns.indices.map(index => s"incoming.key$index") ++
+      readModel.columns.zipWithIndex.map((derived, index) => cast(derived.holds, s"incoming.column$index"))
     val target = if columns.isEmpty then "((true))" else columns.mkString("(", ", ", ")")
     val records = rows.toList.map:
       case Backend.Folded(row, written) =>
         Json.fromFields(
-          row.key.zipWithIndex.map((value, index) => s"k$index" -> Json.fromString(value)) ++
+          row.key.zipWithIndex.map((value, index) => s"key$index" -> Json.fromString(value)) ++
             readModel.columns.zipWithIndex.flatMap((derived, index) =>
-              written.get(derived.path).map(s"c$index" -> _)
+              written.get(derived.path).map(s"column$index" -> _)
             ) ++
             List("state" -> row.state, "position" -> Json.fromLong(row.position.value))
         )
     val json = Json.arr(records*)
-    val types = (recordset(columns.size) :: derived.indices.map(index => s"c$index jsonb").toList :::
+    val types = (recordset(columns.size) :: derived.indices.map(index => s"column$index jsonb").toList :::
       "state jsonb" :: "position bigint" :: Nil).filter(_.nonEmpty)
     val updated = ("state" :: "position" :: derived).map(column => s"$column = excluded.$column")
     val statement =
-      sql"""INSERT INTO #${table(readModel)} AS t (#${(columns ++ derived :+ "state" :+ "position").mkString(", ")})
-          SELECT #${(selected :+ "coalesce(r.state, 'null')" :+ "r.position").mkString(", ")}
-          FROM jsonb_to_recordset($jsonb) AS r(#${types.mkString(", ")})
+      sql"""INSERT INTO #${table(readModel)} AS stored (#${(columns ++ derived :+ "state" :+ "position").mkString(
+          ", "
+        )})
+          SELECT #${(selected :+ "coalesce(incoming.state, 'null')" :+ "incoming.position").mkString(", ")}
+          FROM jsonb_to_recordset($jsonb) AS incoming(#${types.mkString(", ")})
           ON CONFLICT #$target DO UPDATE SET #${updated.mkString(", ")}
-          #${if overwrite then "" else "WHERE t.position < excluded.position"}""".apply(json)
+          #${if overwrite then "" else "WHERE stored.position < excluded.position"}""".apply(json)
     session.execute(statement.fragment.command)(statement.argument).void
 
   private def table(readModel: Backend.ReadModel): String = PostgresBackend.table(config.schema, readModel)
 
-  /** The condition under which a row of `readModel`, aliased `t`, matches `filter` with the `jsonb` `argument`. */
+  /** The condition under which a row of `readModel`, aliased `stored`, matches `filter` with the `jsonb` `argument`. */
   private def matches(readModel: Backend.ReadModel, filter: Backend.Part, argument: String): String =
     val (name, holds) = derived(readModel, filter.column)
     filter.kind match
-      case io.taig.grimm.Lookup.Kind.Equal => s"t.$name = ${cast(holds, argument)}"
+      case io.taig.grimm.Lookup.Kind.Equal => s"stored.$name = ${cast(holds, argument)}"
       case io.taig.grimm.Lookup.Kind.Range =>
         // `x >= v AND (inclusive OR x <> v)` rather than a `CASE`, so the index serves the comparison
         def bound(side: String, operator: String) =
           val value = cast(holds, s"($argument -> '$side' -> 'value')")
           s"(coalesce(jsonb_typeof($argument -> '$side'), 'null') = 'null' OR " +
-            s"(t.$name $operator= $value AND (($argument -> '$side' ->> 'inclusive')::boolean OR t.$name <> $value)))"
+            s"(stored.$name $operator= $value AND (($argument -> '$side' ->> 'inclusive')::boolean OR stored.$name <> $value)))"
         // Unbounded on both sides, a row without a value still matches nothing
-        s"t.$name IS NOT NULL AND ${bound("lower", ">")} AND ${bound("upper", "<")}"
+        s"stored.$name IS NOT NULL AND ${bound("lower", ">")} AND ${bound("upper", "<")}"
       case io.taig.grimm.Lookup.Kind.Contains =>
         // The GIN index serves `@>`, which also holds for an element that merely contains the argument
-        s"(t.$name @> jsonb_build_array($argument) AND " +
-          s"EXISTS (SELECT FROM jsonb_array_elements(t.$name) e WHERE e = $argument))"
+        s"(stored.$name @> jsonb_build_array($argument) AND " +
+          s"EXISTS (SELECT FROM jsonb_array_elements(stored.$name) element WHERE element = $argument))"
       case io.taig.grimm.Lookup.Kind.Near =>
         // The GiST index serves the box around the center, the chord decides
         val box = s"cube_enlarge(${cast(Backend.Holds.Point, s"($argument -> 'center')")}, " +
           s"($argument ->> 'margin')::float8, 3)"
-        s"(t.$name <@ $box AND ${chord(s"t.$name", argument)} <= ($argument ->> 'within')::float8)"
+        s"(stored.$name <@ $box AND ${chord(s"stored.$name", argument)} <= ($argument ->> 'within')::float8)"
       case io.taig.grimm.Lookup.Kind.Overlaps =>
         def bound(side: String) = s"($argument -> '$side' ->> 'value')::timestamptz"
         def inclusive(side: String, inclusive: String, exclusive: String) =
           s"(CASE WHEN ($argument -> '$side' ->> 'inclusive')::boolean THEN '$inclusive' ELSE '$exclusive' END)"
-        s"t.$name && tstzrange(${bound("lower")}, ${bound("upper")}, " +
+        s"stored.$name && tstzrange(${bound("lower")}, ${bound("upper")}, " +
           s"${inclusive("lower", "[", "(")} || ${inclusive("upper", "]", ")")})"
       // An ordering is never among the filters
       case io.taig.grimm.Lookup.Kind.Ascending | io.taig.grimm.Lookup.Kind.Descending => "TRUE"
@@ -513,7 +516,7 @@ final private class PostgresBackend[F[_]](
     val rows = Json.arr(
       events.toList.zipWithIndex.map((event, index) =>
         Json.obj(
-          "n" := index,
+          "ordinal" := index,
           "id" := event.id,
           "type" := event.eventType,
           "version" := event.version,
@@ -528,10 +531,10 @@ final private class PostgresBackend[F[_]](
       sql" WHERE NOT EXISTS (".apply(Void) |+| conflicting(table, condition) |+|
         sql") OR EXISTS (SELECT FROM #$table WHERE id = ANY(${_uuid}))".apply(Arr(events.toList.map(_.id)*))
     sql"""INSERT INTO #$table (id, type, version, tags, data, metadata, recorded)
-          SELECT e.id, e.type, e.version, e.tags, e.data, e.metadata, e.recorded
-          FROM jsonb_to_recordset($jsonb) AS e(
-            n integer, id uuid, type text, version integer, tags text[], data jsonb, metadata jsonb, recorded timestamptz
-          )""".apply(rows) |+| guard |+| sql" ORDER BY e.n RETURNING id, position".apply(Void)
+          SELECT appended.id, appended.type, appended.version, appended.tags, appended.data, appended.metadata, appended.recorded
+          FROM jsonb_to_recordset($jsonb) AS appended(
+            ordinal integer, id uuid, type text, version integer, tags text[], data jsonb, metadata jsonb, recorded timestamptz
+          )""".apply(rows) |+| guard |+| sql" ORDER BY appended.ordinal RETURNING id, position".apply(Void)
 
   /** The first of `ids` that is stored already or repeated among them. Asked on a connection of its own, after the
     * append rolled back or before it began.
@@ -603,14 +606,14 @@ object PostgresBackend:
     */
   private val dependents: skunk.Query[String, String] =
     sql"""WITH target AS (SELECT oid, reltype FROM pg_class WHERE oid = to_regclass($text))
-          SELECT DISTINCT coalesce(r.ev_class::regclass::text, pg_describe_object(d.classid, d.objid, d.objsubid))
+          SELECT DISTINCT coalesce(rewrite.ev_class::regclass::text, pg_describe_object(dependency.classid, dependency.objid, dependency.objsubid))
           FROM target
-          JOIN pg_depend d ON d.deptype = 'n' AND (
-            (d.refclassid = 'pg_class'::regclass AND d.refobjid = target.oid) OR
-            (d.refclassid = 'pg_type'::regclass AND d.refobjid = target.reltype)
+          JOIN pg_depend dependency ON dependency.deptype = 'n' AND (
+            (dependency.refclassid = 'pg_class'::regclass AND dependency.refobjid = target.oid) OR
+            (dependency.refclassid = 'pg_type'::regclass AND dependency.refobjid = target.reltype)
           )
-          LEFT JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
-          WHERE r.ev_class IS DISTINCT FROM target.oid
+          LEFT JOIN pg_rewrite rewrite ON dependency.classid = 'pg_rewrite'::regclass AND rewrite.oid = dependency.objid
+          WHERE rewrite.ev_class IS DISTINCT FROM target.oid
           ORDER BY 1""".query(text)
 
   private val row: Decoder[StoredEvent] =
@@ -731,23 +734,23 @@ object PostgresBackend:
   private def descending(ordering: Option[Backend.Part]): Boolean =
     ordering.exists(_.kind == io.taig.grimm.Lookup.Kind.Descending)
 
-  /** What a row of `readModel`, aliased `t`, is ordered by for `lookup`'s ordering, if it has one: its column, or the
-    * chord between its point and the circle a nearness ordering takes as its argument.
+  /** What a row of `readModel`, aliased `stored`, is ordered by for `lookup`'s ordering, if it has one: its column, or
+    * the chord between its point and the circle a nearness ordering takes as its argument.
     */
   private def orderedBy(readModel: Backend.ReadModel, lookup: Backend.Lookup): Option[String] =
     lookup.ordering.map: ordering =>
-      val column = s"t.${derived(readModel, ordering.column)._1}"
-      lookup.measuredFrom.fold(column)(index => chord(column, s"(a.arguments -> $index)"))
+      val column = s"stored.${derived(readModel, ordering.column)._1}"
+      lookup.measuredFrom.fold(column)(index => chord(column, s"(request.arguments -> $index)"))
 
-  /** The order of `readModel`'s rows, aliased `t`, for `lookup`'s ordering: what it orders by, nulls last, then the
-    * keys, all in its direction. Without an ordering, the keys ascending.
+  /** The order of `readModel`'s rows, aliased `stored`, for `lookup`'s ordering: what it orders by, nulls last, then
+    * the keys, all in its direction. Without an ordering, the keys ascending.
     */
   private def order(readModel: Backend.ReadModel, lookup: Backend.Lookup): List[String] =
     val direction = if descending(lookup.ordering) then "DESC" else "ASC"
     orderedBy(readModel, lookup).toList.map(by => s"$by $direction NULLS LAST") ++
-      readModel.keys.map(key => s"t.${quote(snake(key))} COLLATE \"C\" $direction")
+      readModel.keys.map(key => s"stored.${quote(snake(key))} COLLATE \"C\" $direction")
 
-  /** The condition under which a row of `readModel`, aliased `t`, comes past `after` in `lookup`'s order, with the
+  /** The condition under which a row of `readModel`, aliased `stored`, comes past `after` in `lookup`'s order, with the
     * cursor as the `jsonb` `a.seek`. A nearness ordering's cursor is a point, `[x, y, z]`, whose chord from the center
     * the row's is compared with.
     */
@@ -756,16 +759,16 @@ object PostgresBackend:
     val keys =
       if readModel.keys.isEmpty then "FALSE"
       else
-        val columns = readModel.keys.map(key => s"t.${quote(snake(key))} COLLATE \"C\"")
-        val values = readModel.keys.indices.map(index => s"(a.seek -> 'key' ->> $index)")
+        val columns = readModel.keys.map(key => s"stored.${quote(snake(key))} COLLATE \"C\"")
+        val values = readModel.keys.indices.map(index => s"(request.seek -> 'key' ->> $index)")
         s"(${columns.mkString(", ")}) $operator (${values.mkString(", ")})"
     (lookup.ordering, orderedBy(readModel, lookup)) match
       case (Some(ordering), Some(by)) =>
         val (name, holds) = derived(readModel, ordering.column)
-        val value = lookup.measuredFrom.fold(cast(holds, "(a.seek -> 'ordering')")): index =>
-          chord(coordinate => s"(a.seek -> 'ordering' ->> $coordinate)::float8", s"(a.arguments -> $index)")
-        if after.ordering.isEmpty then s"(t.$name IS NULL AND $keys)"
-        else s"($by $operator $value OR ($by = $value AND $keys) OR t.$name IS NULL)"
+        val value = lookup.measuredFrom.fold(cast(holds, "(request.seek -> 'ordering')")): index =>
+          chord(coordinate => s"(request.seek -> 'ordering' ->> $coordinate)::float8", s"(request.arguments -> $index)")
+        if after.ordering.isEmpty then s"(stored.$name IS NULL AND $keys)"
+        else s"($by $operator $value OR ($by = $value AND $keys) OR stored.$name IS NULL)"
       case _ => keys
 
   /** The index method that serves `part`. */
@@ -797,16 +800,18 @@ object PostgresBackend:
       Option.when(points)("cube")
     ).flatten
 
-  /** The key of a row of `readModel`, aliased `t`, as one `text[]`. */
+  /** The key of a row of `readModel`, aliased `stored`, as one `text[]`. */
   private def key(readModel: Backend.ReadModel): String =
-    readModel.keys.map(column => s"t.${quote(snake(column))}").mkString("ARRAY[", ", ", "]::text[]")
+    readModel.keys.map(column => s"stored.${quote(snake(column))}").mkString("ARRAY[", ", ", "]::text[]")
 
-  /** The column list of a `jsonb_to_recordset` of `n` keys, `k0 text, k1 text, …`. */
-  private def recordset(n: Int): String = List.tabulate(n)(index => s"k$index text").mkString(", ")
+  /** The column list of a `jsonb_to_recordset` of `size` keys, `key0 text, key1 text, …`. */
+  private def recordset(size: Int): String = List.tabulate(size)(index => s"key$index text").mkString(", ")
 
-  /** `keys` as one `jsonb` array of records, each value under `k0`, `k1`, …. */
+  /** `keys` as one `jsonb` array of records, each value under `key0`, `key1`, …. */
   private def keyed(keys: List[List[String]]): Json =
-    Json.arr(keys.map(key => Json.fromFields(key.zipWithIndex.map((v, index) => s"k$index" -> Json.fromString(v))))*)
+    Json.arr(
+      keys.map(key => Json.fromFields(key.zipWithIndex.map((value, index) => s"key$index" -> Json.fromString(value))))*
+    )
 
   /** How a store opens the schema `config` names: over a [[PostgresKeyStore]] on a pool of its own, and as a backend.
     */
@@ -861,10 +866,10 @@ object PostgresBackend:
   /** A console that prints nothing, for skunk's debug output: Grimm never logs (ADR 0009). */
   private def silent[F[_]](using F: Async[F]): Console[F] = new Console[F]:
     override def readLineWithCharset(charset: Charset): F[String] = F.pure("")
-    override def print[A](a: A)(using Show[A]): F[Unit] = F.unit
-    override def println[A](a: A)(using Show[A]): F[Unit] = F.unit
-    override def error[A](a: A)(using Show[A]): F[Unit] = F.unit
-    override def errorln[A](a: A)(using Show[A]): F[Unit] = F.unit
+    override def print[A](value: A)(using Show[A]): F[Unit] = F.unit
+    override def println[A](value: A)(using Show[A]): F[Unit] = F.unit
+    override def error[A](value: A)(using Show[A]): F[Unit] = F.unit
+    override def errorln[A](value: A)(using Show[A]): F[Unit] = F.unit
 
   /** Creates the schema `name` and applies every migration it lacks, under the DDL lock, so stores that start together
     * on one schema migrate it once. Refuses a schema that a newer release migrated, leaving it as it is.
@@ -873,23 +878,24 @@ object PostgresBackend:
       F: Async[F]
   ): F[Unit] =
     val schema = quote(name)
-    val meta = s"$schema.meta"
+    val metaTable = s"$schema.meta"
     session.transaction.use: _ =>
       for
         _ <- session.unique(lock)((Lock.Ddl, name))
         _ <- session.execute(sql"CREATE SCHEMA IF NOT EXISTS #$schema".command)
-        _ <- session.execute(sql"""CREATE TABLE IF NOT EXISTS #$meta (
+        _ <- session.execute(sql"""CREATE TABLE IF NOT EXISTS #$metaTable (
                                      singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
                                      version integer NOT NULL
                                    )""".command)
-        current <- session.option(sql"SELECT version FROM #$meta".query(int4)).map(_.getOrElse(0))
+        current <- session.option(sql"SELECT version FROM #$metaTable".query(int4)).map(_.getOrElse(0))
         _ <- F.raiseWhen(current > Migrations.version)(Defect.UnknownSchemaVersion(current, Migrations.version))
         _ <- Migrations.all
           .drop(current)
           .flatten
           .traverse_(statement => session.execute(sql"#${statement(schema)}".command))
         _ <- session.execute(
-          sql"INSERT INTO #$meta (version) VALUES ($int4) ON CONFLICT (singleton) DO UPDATE SET version = excluded.version".command
+          sql"""INSERT INTO #$metaTable (version) VALUES ($int4)
+                ON CONFLICT (singleton) DO UPDATE SET version = excluded.version""".command
         )(Migrations.version)
       yield ()
 

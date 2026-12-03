@@ -99,21 +99,21 @@ object CommandScenario:
     /** Executes the command with `input`, the caller's `metadata` and the pinned `supplied` values. */
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     def when(input: I, metadata: M, supplied: Sup): Expectation[N, I, Rep, S, E, Rej, Sup, M] =
-      val meta = Encode(command.metadata.schema, metadata)
+      val encodedMetadata = Encode(command.metadata.schema, metadata)
       // A named tuple is a tuple at run time, its values in the order `supplies` declared them
       val values = supplied.asInstanceOf[Product].productIterator.toList
       Expectation(
         command,
         title,
-        history.zipWithIndex.map((event, index) => past(event, meta, index)),
+        history.zipWithIndex.map((event, index) => past(event, encodedMetadata, index)),
         When(
           input = Encode(command.input, input),
-          metadata = meta,
+          metadata = encodedMetadata,
           supplied = SortedMap.from(command.supplies.zip(values).map { case ((name, supply), value) =>
             name -> encode(supply, value)
           })
         ),
-        meta
+        encodedMetadata
       )
 
     /** Executes a command that is supplied nothing. */
@@ -198,9 +198,13 @@ object ReadScenario:
       * stamped with `metadata`.
       */
     def givenEvents(metadata: M)(events: Emitted[String]*)(using schema: Metadata[M]): Setup[N, S, K, D, M] =
-      val meta = Encode(schema.schema, metadata)
+      val encodedMetadata = Encode(schema.schema, metadata)
       val stamped = events.toList.zipWithIndex.map: (event, index) =>
-        past(Past(event.eventType.name, event.eventType.version, Encode.data(event)), meta, history.size + index)
+        past(
+          Past(event.eventType.name, event.eventType.version, Encode.data(event)),
+          encodedMetadata,
+          history.size + index
+        )
       Setup(readModel, title, history ++ stamped)
 
     /** Fetched by `key`, a value of the tag type its projection is kept by, the row holds `state`. */
@@ -277,12 +281,12 @@ object ReactionScenario:
       */
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     def when(trigger: Emitted[T], metadata: M, supplied: Sup): Expectation[N, T, A, S, P, I, E, Sup, M] =
-      val meta = Encode(automation.metadata.schema, metadata)
+      val encodedMetadata = Encode(automation.metadata.schema, metadata)
       val supplies = automation.command.fold(Nil)(_.supplies)
       // A named tuple is a tuple at run time, its values in the order `supplies` declared them
       val values = supplied.asInstanceOf[Product].productIterator.toList
       val events = history :+ Past(trigger.eventType.name, trigger.eventType.version, Encode.data(trigger))
-      val stamped = events.zipWithIndex.map((event, index) => past(event, meta, index))
+      val stamped = events.zipWithIndex.map((event, index) => past(event, encodedMetadata, index))
       Expectation(
         automation,
         title,
@@ -387,8 +391,8 @@ object ReactionScenario:
     def thenIdle: Scenario.Reaction = outcome(Outcome.Idle)
 
     private def issued(events: List[Emitted[E]], metadata: M): List[Outcome.Event] =
-      val meta = Encode(automation.metadata.schema, metadata)
-      events.map(Encode.event(_, meta))
+      val encodedMetadata = Encode(automation.metadata.schema, metadata)
+      events.map(Encode.event(_, encodedMetadata))
 
     // A request or a response is only ever given for the port that the type `P` names, the one the automation calls
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf", "scalafix:DisableSyntax.throw"))

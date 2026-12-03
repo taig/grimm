@@ -63,8 +63,8 @@ object Command:
       supplies: List[(String, Supply[?])]
   ):
     /** The one decision model this command reads, with every parameter bound to a path into the input, with exactly the
-      * parameter's shape: `.reads(Registration)(i => (session = i.session, user = i.user))`. Its query becomes the
-      * append condition.
+      * parameter's shape: `.reads(Registration)(input => (session = input.session, user = input.user))`. Its query
+      * becomes the append condition.
       */
     def reads[P <: AnyNamedTuple, R <: AnyNamedTuple](model: DecisionModel[?, P, R, M])(
         bindings: Path[I, I] => NamedTuple.Map[DecisionModel.Values[P], [x] =>> Path[I, x]]
@@ -72,8 +72,8 @@ object Command:
       Builder(name, input, reply, metadata, Some(model.bind(bindings)), emits, rejects, supplies)
 
     /** The one decision model this command reads, declared inline and named after the command, each read keyed by a
-      * path into the input, or a global projection read as it is:
-      * `.reads(i => (seats = Seats.of(i.session), owner = UserIdentity.holder.of(i.identity), totals = Totals))`.
+      * path into the input, or a global projection read as it is: `.reads(input => (seats = Seats.of(input.session),
+      * owner = UserIdentity.holder.of(input.identity), totals = Totals))`.
       */
     inline def reads[Ns <: Tuple, Vs <: Tuple](declare: Path[I, I] => NamedTuple.NamedTuple[Ns, Vs])(using
         read: Tuple.Union[Vs] <:< (Read.OfKey[I, ?, M] | GlobalProjection[?, ?, ?, M])

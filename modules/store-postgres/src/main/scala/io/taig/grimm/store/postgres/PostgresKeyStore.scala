@@ -50,7 +50,8 @@ final private class PostgresKeyStore[F[_]] private (
           found <- sessions.use: session =>
             session.execute(
               sql"""INSERT INTO #$table (subject, key)
-                  SELECT k.subject, decode(k.key, 'base64') FROM jsonb_to_recordset($jsonb) AS k(subject text, key text)
+                  SELECT supplied.subject, decode(supplied.key, 'base64')
+                  FROM jsonb_to_recordset($jsonb) AS supplied(subject text, key text)
                   ON CONFLICT (subject) DO NOTHING""".command
             )(rows) *> select(session, subjects)
           keys <- found.toList.traverse:

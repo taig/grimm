@@ -39,14 +39,15 @@ private[grimm] object Sphere:
       math.sin(latitude) + 0.0
     )
 
-  /** The square of the chord between `point` and `center`, `dx * dx + dy * dy + dz * dz` with
-    * `dx = point.x - center.x`, summed from the left: every backend computes it in exactly this order.
+  /** The square of the chord between `point` and `center`,
+    * `xDifference * xDifference + yDifference * yDifference + zDifference * zDifference` with
+    * `xDifference = point.x - center.x`, summed from the left: every backend computes it in exactly this order.
     */
   def chord(point: Vector, center: Vector): Double =
-    val dx = point.x - center.x
-    val dy = point.y - center.y
-    val dz = point.z - center.z
-    dx * dx + dy * dy + dz * dz
+    val xDifference = point.x - center.x
+    val yDifference = point.y - center.y
+    val zDifference = point.z - center.z
+    xDifference * xDifference + yDifference * yDifference + zDifference * zDifference
 
   /** The greatest chord of a point within `meters` of a center: none for a negative radius, and more than any chord for
     * half the circumference or more.

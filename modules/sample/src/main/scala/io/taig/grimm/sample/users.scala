@@ -25,7 +25,7 @@ val userSignedUp = event("UserSignedUp")(
     field("identity", IdentityId.schema) :*
     field("name", personal(User, string)) :*
     field("email", personal(User, string))).to[UserSignedUp]
-).tags(e => (User.of(e.user), Identity.of(e.identity)))
+).tags(event => (User.of(event.user), Identity.of(event.identity)))
 
 /** One user per identity, which is what lets signing in find the user an identity created. */
 val UserIdentity = unique("UserIdentity", value = Identity, holder = User)
@@ -43,7 +43,7 @@ val signIn = command(
   input = (field("identity", IdentityId.schema) :* field("name", string) :* field("email", string)).to[SignIn],
   reply = UserId.schema
 )
-  .reads(i => (existing = UserIdentity.holder.of(i.identity)))
+  .reads(input => (existing = UserIdentity.holder.of(input.identity)))
   .emits(userSignedUp)
   .supplies((user = fresh(UserId.schema)))
   .decide: (input, state, supplied, _) =>
@@ -68,15 +68,15 @@ final case class UserErased(user: UserId)
 val administering: Json.Record[UserId] = field("user", UserId.schema).toRecord
 
 val administratorGranted = event("AdministratorGranted")(administering.to[AdministratorGranted])
-  .tags(e => (User.of(e.user), Administrator.always))
+  .tags(event => (User.of(event.user), Administrator.always))
 
 val administratorRevoked = event("AdministratorRevoked")(administering.to[AdministratorRevoked])
-  .tags(e => (User.of(e.user), Administrator.always))
+  .tags(event => (User.of(event.user), Administrator.always))
 
 /** Names only the user, so it releases whatever the user holds through release by holder. It erases the user: their
   * name and email address read shredded from then on, everywhere, read models included.
   */
-val userErased = event("UserErased")(administering.to[UserErased]).tags(e => User.of(e.user)).erases(User)
+val userErased = event("UserErased")(administering.to[UserErased]).tags(event => User.of(event.user)).erases(User)
 
 /** The last administrator can't be revoked or erased. `Administrator` is bare, so this is one global group, and an
   * erasure releases it by holder: erasing a user who isn't an administrator releases nothing.

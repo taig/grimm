@@ -41,40 +41,40 @@ final case class ChairHandedOver(conference: ConferenceId, from: UserId, to: Use
 val conferenceCreated = event("ConferenceCreated")(
   (field("conference", ConferenceId.schema) :* field("slug", Slug.schema) :* field("title", string))
     .to[ConferenceCreated]
-).tags(e => (Conference.of(e.conference), SlugTag.of(e.slug), SlugBase.of(e.slug.base)))
+).tags(event => (Conference.of(event.conference), SlugTag.of(event.slug), SlugBase.of(event.slug.base)))
 
 /** One event both releases the old slug and claims the new one, so a rename is atomic. */
 val conferenceRenamed = event("ConferenceRenamed")(
   (field("conference", ConferenceId.schema) :* field("from", Slug.schema) :* field("to", Slug.schema))
     .to[ConferenceRenamed]
-).tags(e =>
+).tags(event =>
   (
-    Conference.of(e.conference),
-    SlugTag.of(e.from),
-    SlugTag.of(e.to),
-    SlugBase.of(e.from.base),
-    SlugBase.of(e.to.base)
+    Conference.of(event.conference),
+    SlugTag.of(event.from),
+    SlugTag.of(event.to),
+    SlugBase.of(event.from.base),
+    SlugBase.of(event.to.base)
   )
 )
 
 val conferencePublished = event("ConferencePublished")(
   field("conference", ConferenceId.schema).toRecord.to[ConferencePublished]
-).tags(e => Conference.of(e.conference))
+).tags(event => Conference.of(event.conference))
 
 /** Where a conference takes place, which the chair may set and change at any time. */
 val conferenceLocated = event("ConferenceLocated")(
   (field("conference", ConferenceId.schema) :* field("venue", Point.schema)).to[ConferenceLocated]
-).tags(e => Conference.of(e.conference))
+).tags(event => Conference.of(event.conference))
 
 val chairAppointed = event("ChairAppointed")(
   (field("conference", ConferenceId.schema) :* field("user", UserId.schema)).to[ChairAppointed]
-).tags(e => (Conference.of(e.conference), User.of(e.user)))
+).tags(event => (Conference.of(event.conference), User.of(event.user)))
 
 /** One event both releases the chair from one user and claims it for the other, so a handover is atomic. */
 val chairHandedOver = event("ChairHandedOver")(
   (field("conference", ConferenceId.schema) :* field("from", UserId.schema) :* field("to", UserId.schema))
     .to[ChairHandedOver]
-).tags(e => (Conference.of(e.conference), User.of(e.from), User.of(e.to)))
+).tags(event => (Conference.of(event.conference), User.of(event.from), User.of(event.to)))
 
 /** A slug names one conference at a time. Renaming releases the old slug, so another conference can take it. */
 val ConferenceSlug = unique("ConferenceSlug", value = SlugTag, holder = Conference)
@@ -137,7 +137,9 @@ val ConferenceDirectory = readModel(Directory, directoryEntry, version = 1, Inli
 
 /** What every organizer's command needs about a conference: its status and who chairs it. */
 val Organizing = decisionModel("Organizing", (conference = Conference))
-  .reads(p => (status = ConferenceStatus.of(p.conference), chair = Chair.holder.of(p.conference)))
+  .reads(parameters =>
+    (status = ConferenceStatus.of(parameters.conference), chair = Chair.holder.of(parameters.conference))
+  )
 
 val NotSignedIn = rejection("NotSignedIn")
 val ConferenceNotFound = rejection("ConferenceNotFound")
@@ -161,7 +163,7 @@ val createConference = command(
   input = (field("title", string) :* field("base", BaseSlug.schema)).to[CreateConference],
   reply = ConferenceId.schema
 )
-  .reads(i => (ordinals = TakenOrdinals.of(i.base)))
+  .reads(input => (ordinals = TakenOrdinals.of(input.base)))
   .emits(conferenceCreated, chairAppointed)
   .rejects(NotSignedIn)
   .supplies((conference = fresh(ConferenceId.schema)))
@@ -186,7 +188,7 @@ val renameConference = command(
   "RenameConference",
   input = (field("conference", ConferenceId.schema) :* field("to", Slug.schema)).to[RenameConference]
 )
-  .reads(Organizing)(i => (conference = i.conference))
+  .reads(Organizing)(input => (conference = input.conference))
   .emits(conferenceRenamed)
   .rejects(ConferenceNotFound, NotChair)
   .decide: (input, state, _, author) =>
@@ -200,7 +202,7 @@ val handOverChair = command(
   "HandOverChair",
   input = (field("conference", ConferenceId.schema) :* field("to", UserId.schema)).to[HandOverChair]
 )
-  .reads(Organizing)(i => (conference = i.conference))
+  .reads(Organizing)(input => (conference = input.conference))
   .emits(chairHandedOver)
   .rejects(ConferenceNotFound, NotChair)
   .decide: (input, state, _, author) =>

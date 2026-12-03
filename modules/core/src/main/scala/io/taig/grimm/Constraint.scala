@@ -31,7 +31,7 @@ final class Constraint[N <: String, X, H, C <: Tuple, R <: String, M] private[gr
     private[grimm] val releases: List[Constraint.Edge],
     val rejection: Rejection.Of[R, Held[Constraint.Value[X], H]]
 ):
-  /** The holder of a value, as a decision model reads it: `UserIdentity.holder.of(i.identity)` gives an
+  /** The holder of a value, as a decision model reads it: `UserIdentity.holder.of(input.identity)` gives an
     * `Option[UserId]`, which is how a command finds what it would otherwise create. A value that history holds twice
     * gives the holder that claimed it first. Only for a value of a single valued tag type.
     */

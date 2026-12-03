@@ -39,12 +39,12 @@ object Fixture:
 
   /** Version 3, renamed from version 2's places. */
   val shelfBuilt = event("ShelfBuilt", version = 3)((field("shelf", shelfId) :* field("capacity", int)).to[ShelfBuilt])
-    .tags(e => Shelf.of(e.shelf))
-    .upcastFrom(2, (field("shelf", shelfId) :* field("places", int)).to[ShelfBuiltV2])(v2 =>
-      ShelfBuilt(v2.shelf, v2.places)
+    .tags(event => Shelf.of(event.shelf))
+    .upcastFrom(2, (field("shelf", shelfId) :* field("places", int)).to[ShelfBuiltV2])(version2 =>
+      ShelfBuilt(version2.shelf, version2.places)
     )
-    .upcastFrom(1, (field("shelf", shelfId) :* field("rows", int) :* field("perRow", int)).to[ShelfBuiltV1]): v1 =>
-      ShelfBuiltV2(v1.shelf, v1.rows * v1.perRow)
+    .upcastFrom(1, (field("shelf", shelfId) :* field("rows", int) :* field("perRow", int)).to[ShelfBuiltV1]):
+      version1 => ShelfBuiltV2(version1.shelf, version1.rows * version1.perRow)
 
   val location: Json.Record[Location] = field("shelf", shelfId).toRecord.to[Location]
 
@@ -53,18 +53,18 @@ object Fixture:
 
   val borrowed = event("Borrowed", version = 2)(
     (field("member", memberId) :* field("book", bookId) :* field("location", location)).to[Borrowed]
-  ).tags(e => (Member.of(e.member), Shelf.of(e.location.shelf)))
+  ).tags(event => (Member.of(event.member), Shelf.of(event.location.shelf)))
     .upcastFrom(1, (field("member", memberId) :* field("book", bookId) :* field("shelf", shelfId)).to[BorrowedV1]):
-      v1 => Borrowed(v1.member, v1.book, Location(v1.shelf))
+      version1 => Borrowed(version1.member, version1.book, Location(version1.shelf))
 
-  val joined = event("Joined")(field("member", memberId).toRecord.to[Joined]).tags(e => Member.of(e.member))
+  val joined = event("Joined")(field("member", memberId).toRecord.to[Joined]).tags(event => Member.of(event.member))
 
   final case class BookMoved(book: BookId, from: ShelfId, to: ShelfId)
 
   /** Carries two values of the tag type `Shelf`. */
   val bookMoved = event("BookMoved")(
     (field("book", bookId) :* field("from", shelfId) :* field("to", shelfId)).to[BookMoved]
-  ).tags(e => (Shelf.of(e.from), Shelf.of(e.to)))
+  ).tags(event => (Shelf.of(event.from), Shelf.of(event.to)))
 
   /** Bare: a book worth more than the others. */
   val Rare = tagType("Rare")
@@ -86,7 +86,7 @@ object Fixture:
       .to[Donated]
 
   val donated = event("Donated")(donation)
-    .tags(e => (Shelf.of(e.shelf), Member.each(e.donors), Rare.when(e.rare), Gift.always))
+    .tags(event => (Shelf.of(event.shelf), Member.each(event.donors), Rare.when(event.rare), Gift.always))
 
   /** A book brought back to a shelf, by a member or, through the drop box, by nobody known. */
   final case class Returned(book: BookId, shelf: ShelfId, member: Option[MemberId])
@@ -98,9 +98,9 @@ object Fixture:
   final case class ReturnedV1(book: BookId, shelf: ShelfId)
 
   val returned = event("Returned", version = 2)(returning)
-    .tags(e => (Shelf.of(e.shelf), Member.optional(e.member)))
-    .upcastFrom(1, (field("book", bookId) :* field("shelf", shelfId)).to[ReturnedV1]): (v1, recorded) =>
-      Returned(v1.book, v1.shelf, recorded.metadata.member)
+    .tags(event => (Shelf.of(event.shelf), Member.optional(event.member)))
+    .upcastFrom(1, (field("book", bookId) :* field("shelf", shelfId)).to[ReturnedV1]): (version1, recorded) =>
+      Returned(version1.book, version1.shelf, recorded.metadata.member)
 
   /** What a member tells the library about themself, all of it personal: their name, and a phone number if they gave
     * one.
@@ -115,7 +115,7 @@ object Fixture:
   val introduction: Json.Record[Introduced] = (field("member", memberId) :* field("profile", profile)).to[Introduced]
 
   /** Holds personal values nested in its data. */
-  val introduced = event("Introduced")(introduction).tags(e => Member.of(e.member))
+  val introduced = event("Introduced")(introduction).tags(event => Member.of(event.member))
 
   val events = Events(shelfBuilt, borrowed, joined, bookMoved, donated, returned, introduced)
 
@@ -132,7 +132,7 @@ object Fixture:
     .on(returned)((count, _) => count - 1)
 
   val Lending = decisionModel("Lending", (member = Member, shelf = Shelf))
-    .reads(p => (shelf = Shelves.of(p.shelf), loans = Loans.of(p.member)))
+    .reads(parameters => (shelf = Shelves.of(parameters.shelf), loans = Loans.of(parameters.member)))
 
   /** How many books a shelf gained or lost by moves. A move folds once for each shelf it names, with that shelf as key.
     */
@@ -140,7 +140,7 @@ object Fixture:
     .on(bookMoved)((stock, event, shelf) => if shelf == event.data.to then stock + 1 else stock - 1)
 
   val Restocking = decisionModel("Restocking", (from = Shelf, to = Shelf))
-    .reads(p => (from = Stock.of(p.from), to = Stock.of(p.to)))
+    .reads(parameters => (from = Stock.of(parameters.from), to = Stock.of(parameters.to)))
 
   /** How many books a member ever borrowed, and where they last brought one back, if they ever did. */
   final case class Visits(loans: Int, last: Option[Location])
@@ -157,7 +157,7 @@ object Fixture:
     "Move",
     input = (field("book", bookId) :* field("from", shelfId) :* field("to", shelfId)).to[Move]
   )
-    .reads(Restocking)(i => (from = i.from, to = i.to))
+    .reads(Restocking)(input => (from = input.from, to = input.to))
     .emits(bookMoved)
     .decide((input, _, _, _) => Right(Accept(List(bookMoved(BookMoved(input.book, input.from, input.to))), ())))
 
@@ -171,7 +171,7 @@ object Fixture:
   val Banned = rejection("Banned")
 
   val borrow = command("Borrow", input = borrowInput, reply = uuid)
-    .reads(Lending)(i => (member = i.member, shelf = i.shelf))
+    .reads(Lending)(input => (member = input.member, shelf = input.shelf))
     .emits(borrowed)
     .rejects(ShelfFull, TooManyLoans)
     .supplies((now = now, loan = fresh(uuid)))
@@ -182,17 +182,17 @@ object Fixture:
 
   /** Reads what `borrow` reads, but declares its model inline. */
   val peek = command("Peek", input = borrowInput)
-    .reads(i => (shelf = Shelves.of(i.shelf), loans = Loans.of(i.member)))
+    .reads(input => (shelf = Shelves.of(input.shelf), loans = Loans.of(input.member)))
     .decide((_, _, _, _) => Right(Accept(Nil, ())))
 
   /** Reads the member's loans only if a member brings the book back. */
   val Returning = decisionModel("Returning", (shelf = Shelf, member = Member.optional))
-    .reads(p => (shelf = Shelves.of(p.shelf), loans = Loans.of(p.member)))
+    .reads(parameters => (shelf = Shelves.of(parameters.shelf), loans = Loans.of(parameters.member)))
 
   val NothingToReturn = rejection("NothingToReturn")
 
   val giveBack = command("Return", input = returning)
-    .reads(Returning)(i => (shelf = i.shelf, member = i.member))
+    .reads(Returning)(input => (shelf = input.shelf, member = input.member))
     .emits(returned)
     .rejects(NothingToReturn)
     .decide: (input, state, _, _) =>
@@ -200,7 +200,7 @@ object Fixture:
 
   /** Reads the loans of every donor. */
   val Donating = decisionModel("Donating", (shelf = Shelf, donors = Member.each))
-    .reads(p => (shelf = Shelves.of(p.shelf), loans = Loans.of(p.donors)))
+    .reads(parameters => (shelf = Shelves.of(parameters.shelf), loans = Loans.of(parameters.donors)))
 
   /** A donor who still has books out, the first by id. */
   val Owing = rejection("Owing", memberId)
@@ -209,7 +209,7 @@ object Fixture:
   val Unaccepted = rejection("Unaccepted")
 
   val donate = command("Donate", input = donation)
-    .reads(Donating)(i => (shelf = i.shelf, donors = i.donors))
+    .reads(Donating)(input => (shelf = input.shelf, donors = input.donors))
     .emits(donated)
     .rejects(Owing, Unaccepted)
     .decide: (input, state, _, author) =>
@@ -220,7 +220,12 @@ object Fixture:
 
   /** Lending at two shelves: the same model, nested twice under different names. */
   val Exchanging = decisionModel("Exchanging", (member = Member, from = Shelf, to = Shelf))
-    .reads(p => (from = Lending(member = p.member, shelf = p.from), to = Lending(member = p.member, shelf = p.to)))
+    .reads(parameters =>
+      (
+        from = Lending(member = parameters.member, shelf = parameters.from),
+        to = Lending(member = parameters.member, shelf = parameters.to)
+      )
+    )
 
   /** A member brings `back` to the shelf `from` and takes `take` from the shelf `to`. */
   final case class Exchange(member: MemberId, back: BookId, take: BookId, from: ShelfId, to: ShelfId)
@@ -233,7 +238,7 @@ object Fixture:
       field("to", shelfId)).to[Exchange]
 
   val exchange = command("Exchange", input = exchanging)
-    .reads(Exchanging)(i => (member = i.member, from = i.from, to = i.to))
+    .reads(Exchanging)(input => (member = input.member, from = input.from, to = input.to))
     .emits(returned, borrowed)
     .rejects(NothingToReturn, ShelfFull)
     .decide: (input, state, _, _) =>

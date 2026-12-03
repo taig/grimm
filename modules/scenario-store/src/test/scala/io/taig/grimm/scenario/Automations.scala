@@ -57,7 +57,7 @@ object Automations:
     val runner = StoreRunner(model, store(database, model))
     val ringer = StoreRunner(bells, store(database, bells))
 
-    def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
+    def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
     suite("Automations")(
       suite("The fixture's reactions on a store")(

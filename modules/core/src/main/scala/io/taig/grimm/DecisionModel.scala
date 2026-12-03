@@ -17,7 +17,7 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
     val reads: List[(String, Read[DecisionModel.Arguments[P], ?, M])]
 ):
   /** Declares what the model reads, each read keyed by a path into the parameters:
-    * `.reads(p => (seats = Seats.of(p.session), agenda = Agenda.of(p.user)))`.
+    * `.reads(parameters => (seats = Seats.of(parameters.session), agenda = Agenda.of(parameters.user)))`.
     */
   inline def reads[Ns <: Tuple, Vs <: Tuple](
       declare: Path[DecisionModel.Arguments[P], DecisionModel.Arguments[P]] => NamedTuple.NamedTuple[Ns, Vs]
@@ -27,10 +27,10 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
     DecisionModel(name, parameters, Several.named(declare(Path.root)))
 
   /** This model nested in another one, whose state it joins under the entry it is read as. Every parameter is bound to
-    * a parameter of the other model with the same tag type and cardinality:
-    * `.reads(p => (planning = SessionPlanning(conference = p.conference, session = p.session)))`. Scala tuples two or
-    * more named arguments into one named tuple, but not a single one, which needs the tuple's own parentheses:
-    * `Organizing((conference = p.conference))`.
+    * a parameter of the other model with the same tag type and cardinality: `.reads(parameters => (planning =
+    * SessionPlanning(conference = parameters.conference, session = parameters.session)))`. Scala tuples two or more
+    * named arguments into one named tuple, but not a single one, which needs the tuple's own parentheses:
+    * `Organizing((conference = parameters.conference))`.
     */
   def apply[X <: AnyNamedTuple](bindings: X)(using
       DecisionModel.Binds[X, P]
@@ -89,9 +89,9 @@ object DecisionModel:
       => (X <:< NamedTuple.Map[Arguments[P], [x] =>> Path[Root[X], x]])
       => Binds[X, P] = new Binds[X, P] {}
 
-  /** The model a command declares inline, `.reads(i => (seats = Seats.of(i.session)))`, named `name` after it: one
-    * parameter per keyed read, under the read's name, of the tag type its read is keyed by and with its cardinality,
-    * bound to the read's path into the input. A global projection is read as it is, with no parameter.
+  /** The model a command declares inline, `.reads(input => (seats = Seats.of(input.session)))`, named `name` after it:
+    * one parameter per keyed read, under the read's name, of the tag type its read is keyed by and with its
+    * cardinality, bound to the read's path into the input. A global projection is read as it is, with no parameter.
     */
   private[grimm] def inline[I, S, M](
       name: String,
@@ -136,8 +136,8 @@ object DecisionModel:
   final private class Parameters(values: List[(String, Any)]) extends Product:
     override def productArity: Int = values.length
 
-    override def productElement(n: Int): Any = values(n)._2
+    override def productElement(index: Int): Any = values(index)._2
 
-    override def productElementName(n: Int): String = values(n)._1
+    override def productElementName(index: Int): String = values(index)._1
 
     override def canEqual(that: Any): Boolean = false

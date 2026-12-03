@@ -304,7 +304,7 @@ final class Overlaps[S] private (val path: List[String], private[grimm] val colu
 
 object Overlaps:
   /** Rows whose value at `path`, spanning from its `start` up to its `end`, overlaps the argument's bounds:
-    * `Overlaps(s.slot)(_.start, _.end)`.
+    * `Overlaps(state.slot)(_.start, _.end)`.
     */
   def apply[S, A](
       path: Path[S, A]

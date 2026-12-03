@@ -21,7 +21,7 @@ object Greetings:
 
   /** Erases the member: an erasure event of the member's values. */
   val memberErased = event("MemberErased")(field("member", memberId).toRecord.to[MemberErased])
-    .tags(e => Member.of(e.member))
+    .tags(event => Member.of(event.member))
     .erases(Member)
 
   val Named = projection("Named", by = Member)(Option.empty[Personal[MemberId, String]])

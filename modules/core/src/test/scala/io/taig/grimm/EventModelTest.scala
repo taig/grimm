@@ -30,17 +30,17 @@ object EventModelTest extends ZIOSpecDefault:
       )
     ,
     test("two different decision models reached only through nesting can't share a name"):
-      val first = decisionModel("Inner", (member = Member)).reads(p => (loans = Loans.of(p.member)))
-      val second = decisionModel("Inner", (shelf = Shelf)).reads(p => (shelf = Shelves.of(p.shelf)))
+      val first = decisionModel("Inner", (member = Member)).reads(parameters => (loans = Loans.of(parameters.member)))
+      val second = decisionModel("Inner", (shelf = Shelf)).reads(parameters => (shelf = Shelves.of(parameters.shelf)))
       val left = command("Left", input = borrowInput)
-        .reads(decisionModel("Left", (member = Member)).reads(p => (inner = first((member = p.member)))))(i =>
-          (member = i.member)
-        )
+        .reads(
+          decisionModel("Left", (member = Member)).reads(parameters => (inner = first((member = parameters.member))))
+        )(input => (member = input.member))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val right = command("Right", input = borrowInput)
-        .reads(decisionModel("Right", (shelf = Shelf)).reads(p => (inner = second((shelf = p.shelf)))))(i =>
-          (shelf = i.shelf)
-        )
+        .reads(
+          decisionModel("Right", (shelf = Shelf)).reads(parameters => (inner = second((shelf = parameters.shelf))))
+        )(input => (shelf = input.shelf))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(events, commands = (left, right))
       assertTrue(model.validate == List(Violation.DuplicateName("decisionModel:Inner")))
@@ -54,7 +54,7 @@ object EventModelTest extends ZIOSpecDefault:
     test("two different decision models can't share a name"):
       // Declares its model inline, which is named after the command and so clashes with the named model `Lending`
       val lending = command("Lending", input = borrowInput)
-        .reads(i => (loans = Loans.of(i.member)))
+        .reads(input => (loans = Loans.of(input.member)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(events, commands = (borrow, lending))
       assertTrue(model.validate == List(Violation.DuplicateName("decisionModel:Lending")))
@@ -62,7 +62,7 @@ object EventModelTest extends ZIOSpecDefault:
     test("two different projections can't share a name"):
       val other = projection("Loans", by = Member)(0).on(joined)((count, _) => count + 1)
       val inspect = command("Inspect", input = borrowInput)
-        .reads(i => (loans = other.of(i.member)))
+        .reads(input => (loans = other.of(input.member)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(events, commands = (borrow, inspect))
       assertTrue(model.validate == List(Violation.DuplicateName("projection:Loans")))
@@ -70,12 +70,12 @@ object EventModelTest extends ZIOSpecDefault:
     test("an upcaster that reads the envelope reads the event set's metadata"):
       val foreign =
         given Metadata[String] = metadata(JsonComponent.string)
-        event("Shelved", version = 2)(location).upcastFrom(1, location)((v1, recorded) =>
-          v1.copy(ShelfId(recorded.metadata))
+        event("Shelved", version = 2)(location).upcastFrom(1, location)((version1, recorded) =>
+          version1.copy(ShelfId(recorded.metadata))
         )
       val plain =
         given Metadata[String] = metadata(JsonComponent.string)
-        event("Placed", version = 2)(location).upcastFrom(1, location)(v1 => v1)
+        event("Placed", version = 2)(location).upcastFrom(1, location)(version1 => version1)
       val model = EventModel("Library")(events ++ Events((foreign, plain)), commands = borrow)
       assertTrue(model.validate == List(Violation.ForeignMetadata("eventType:Shelved")))
     ,
@@ -83,11 +83,11 @@ object EventModelTest extends ZIOSpecDefault:
       import JsonComponent.*
       // Holds the member's name, but is tagged only by the shelf
       val untagged = event("Signed")((field("shelf", shelfId) :* field("by", personal(Member, string))).to[Signed])
-        .tags(e => Shelf.of(e.shelf))
+        .tags(event => Shelf.of(event.shelf))
       // Held the member's name in its first version only
       val older = event("Placed", version = 2)(field("shelf", shelfId).toRecord.to[Placed])
-        .tags(e => Shelf.of(e.shelf))
-        .upcastFrom(1, introduction)(v1 => Placed(ShelfId(v1.member.value)))
+        .tags(event => Shelf.of(event.shelf))
+        .upcastFrom(1, introduction)(version1 => Placed(ShelfId(version1.member.value)))
       val model = EventModel("Library")(events ++ Events((untagged, older)), commands = borrow)
       assertTrue(
         library.validate.isEmpty,
@@ -102,12 +102,12 @@ object EventModelTest extends ZIOSpecDefault:
       val reserved = event("Reserved")(field("$personal", string).toRecord)
       val personalMetadata =
         given Metadata[Personal[MemberId, String]] = metadata(personal(Member, string))
-        val noop = command("Noop", input = borrowInput).decide((_, _, _, _) => Right(Accept(Nil, ())))
-        EventModel("Library")(Events(joined), commands = noop)
+        val doNothing = command("Noop", input = borrowInput).decide((_, _, _, _) => Right(Accept(Nil, ())))
+        EventModel("Library")(Events(joined), commands = doNothing)
       val reservedMetadata =
         given Metadata[String] = metadata(field("$personal", string).toRecord)
-        val noop = command("Noop", input = borrowInput).decide((_, _, _, _) => Right(Accept(Nil, ())))
-        EventModel("Library")(Events(joined), commands = noop)
+        val doNothing = command("Noop", input = borrowInput).decide((_, _, _, _) => Right(Accept(Nil, ())))
+        EventModel("Library")(Events(joined), commands = doNothing)
       assertTrue(
         EventModel("Library")(events ++ Events(reserved), commands = borrow).validate ==
           List(Violation.ReservedField("eventType:Reserved")),
@@ -119,7 +119,7 @@ object EventModelTest extends ZIOSpecDefault:
       import JsonComponent.*
       val nested = event("Vouched")(
         (field("member", memberId) :* field("note", personal(Member, personal(Member, string)))).to[Vouched]
-      ).tags(e => Member.of(e.member))
+      ).tags(event => Member.of(event.member))
       val model = EventModel("Library")(events ++ Events(nested), commands = borrow)
       assertTrue(model.validate == List(Violation.NestedPersonal("eventType:Vouched", "Member")))
     ,
@@ -127,9 +127,9 @@ object EventModelTest extends ZIOSpecDefault:
       import JsonComponent.*
       // Erases the member, then is retagged by the shelf alone, which leaves the member out of its tags
       val departed = event("Departed")((field("member", memberId) :* field("shelf", shelfId)).to[Departed])
-        .tags(e => Member.of(e.member))
+        .tags(event => Member.of(event.member))
         .erases(Member)
-        .tags(e => Shelf.of(e.shelf))
+        .tags(event => Shelf.of(event.shelf))
       val model = EventModel("Library")(events ++ Events(departed), commands = borrow)
       assertTrue(model.validate == List(Violation.UncarriedErasure("eventType:Departed", "Member")))
     ,
@@ -138,8 +138,9 @@ object EventModelTest extends ZIOSpecDefault:
       val Names = projection("Names", by = Member)(Option.empty[Personal[MemberId, String]])
         .on(introduced)((_, event) => Some(event.data.profile.name))
       val names = personal(Member, string).nullable
-      val revealed = readModel(Names, names, version = 1, Inline).lookup("byName")(s => Equal(s.revealed, string)).list
-      val kept = readModel(Names, names, version = 1, Inline).lookup("byName")(s => Equal(s, names)).list
+      val revealed =
+        readModel(Names, names, version = 1, Inline).lookup("byName")(state => Equal(state.revealed, string)).list
+      val kept = readModel(Names, names, version = 1, Inline).lookup("byName")(state => Equal(state, names)).list
       val reading = EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = revealed)
       val keeping = EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = kept)
       assertTrue(
@@ -150,7 +151,7 @@ object EventModelTest extends ZIOSpecDefault:
     test("a projection only consumes event types of the event set"):
       // Reads `Stock`, which consumes `BookMoved`, without emitting it
       val count = command("Count", input = borrowInput)
-        .reads(i => (stock = Stock.of(i.shelf)))
+        .reads(input => (stock = Stock.of(input.shelf)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(Events(shelfBuilt, borrowed, joined, returned), commands = (borrow, count))
       assertTrue(model.validate == List(Violation.UnknownEventType("projection:Stock", "BookMoved")))
@@ -159,7 +160,7 @@ object EventModelTest extends ZIOSpecDefault:
       import Lockers.*
       // Tags only the locker, so the member's path selects no tag
       val rented = event("LockerRented")(taking)
-        .tags(e => Locker.of(e.locker))
+        .tags(event => Locker.of(event.locker))
       val renting = unique("Renting", value = Locker, holder = Member)
         .claimedBy(rented)(value = _.locker, holder = _.member)
         .claimedBy(lockerTaken)(value = _.locker, holder = _.member)
@@ -173,7 +174,7 @@ object EventModelTest extends ZIOSpecDefault:
     test("a bare value is claimed only through an event type that declares its bare tag type"):
       import Staff.*
       // Concerns a librarian, but doesn't carry the tag that says so
-      val appointed = event("LibrarianAppointed")(hiring).tags(e => Member.of(e.member))
+      val appointed = event("LibrarianAppointed")(hiring).tags(event => Member.of(event.member))
       val appointing = atLeastOne("Appointed", value = Librarian, holder = Member)
         .claimedBy(appointed)(holder = _.member)
         .claimedBy(librarianHired)(holder = _.member)
@@ -260,7 +261,7 @@ object EventModelTest extends ZIOSpecDefault:
       import Noticing.*
       val giving = automation("Giving")
         .triggeredBy(borrowed)
-        .reads(e => (loans = Loans.of(e.member)))
+        .reads(event => (loans = Loans.of(event.member)))
         .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
         .metadata(_ => automaton)
       val model = EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple, (noticeRareGifts, giving))

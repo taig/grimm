@@ -29,13 +29,13 @@ import scala.concurrent.duration.MILLISECONDS
 object PostgresBackendTest extends ZIOSpecDefault:
   import LibraryScenarios.*
 
-  /** Runs `f` while another transaction holds the store-wide lock of `config`'s schema. */
-  def holdingTheLock[A](config: PostgresConfig)(f: Task[A]): Task[A] =
+  /** Runs `task` while another transaction holds the store-wide lock of `config`'s schema. */
+  def holdingTheLock[A](config: PostgresConfig)(task: Task[A]): Task[A] =
     PostgresBackend
       .pool[Task](config, config.poolSize)
       .use(_.use: session =>
         session.transaction
-          .use(_ => session.unique(PostgresBackend.lock)((PostgresBackend.Lock.Append, config.schema)) *> f))
+          .use(_ => session.unique(PostgresBackend.lock)((PostgresBackend.Lock.Append, config.schema)) *> task))
 
   /** `backend`, counting its appends in `appends`. */
   def counting(backend: Backend.Factory[Task], appends: Ref[Int]): Backend.Factory[Task] =
@@ -309,12 +309,12 @@ object PostgresBackendTest extends ZIOSpecDefault:
     test("stores that start together on one new schema all start, and share its events"):
       for
         config <- TestPostgres.fresh
-        heads <- ZIO.foreachPar(List.range(0, 8)): n =>
+        heads <- ZIO.foreachPar(List.range(0, 8)): index =>
           PostgresBackend
             .factory[Task](config)
             .backend
             .use: backend =>
-              backend.append(NonEmptyList.of(event(n.toLong, "A")), condition = None) *> backend.head
+              backend.append(NonEmptyList.of(event(index.toLong, "A")), condition = None) *> backend.head
         events <- PostgresBackend
           .factory[Task](config)
           .backend

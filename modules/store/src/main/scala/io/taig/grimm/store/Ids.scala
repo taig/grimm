@@ -10,10 +10,10 @@ import scala.util.hashing.MurmurHash3
 
 /** Mints UUIDv7 identifiers: the Unix time in milliseconds, then random bits, so ids sort roughly by creation. */
 final private class Ids[F[_]: Monad](random: SecureRandom[F])(using clock: Clock[F]):
-  def next: F[UUID] = (clock.realTime, random.nextLong, random.nextLong).mapN: (time, a, b) =>
+  def next: F[UUID] = (clock.realTime, random.nextLong, random.nextLong).mapN: (time, high, low) =>
     val milliseconds = time.toMillis & 0xffffffffffffL
     // 48 bits of time, the version 7 and 12 random bits, then the variant 10 and 62 random bits
-    UUID((milliseconds << 16) | 0x7000L | (a & 0xfffL), (b & 0x3fffffffffffffffL) | Long.MinValue)
+    UUID((milliseconds << 16) | 0x7000L | (high & 0xfffL), (low & 0x3fffffffffffffffL) | Long.MinValue)
 
 private object Ids:
   /** The identifier the `supply` of the command the automation `automation` issues for the event `trigger` is minted

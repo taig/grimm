@@ -23,14 +23,14 @@ val abstractSubmitted = event("AbstractSubmitted")(
     field("conference", ConferenceId.schema) :*
     field("text", string) :*
     field("hash", string)).to[AbstractSubmitted]
-).tags(e => (Session.of(e.session), Conference.of(e.conference)))
+).tags(event => (Session.of(event.session), Conference.of(event.conference)))
 
 val abstractTranslated = event("AbstractTranslated")(
   (field("session", SessionId.schema) :*
     field("hash", string) :*
     field("language", string) :*
     field("text", string)).to[AbstractTranslated]
-).tags(e => Session.of(e.session))
+).tags(event => Session.of(event.session))
 
 /** The hash of an abstract's text, which tells two versions of it apart. */
 def hashOf(text: String): String =
@@ -59,7 +59,7 @@ val submitAbstract = command(
   input = (field("conference", ConferenceId.schema) :* field("session", SessionId.schema) :* field("text", string))
     .to[SubmitAbstract]
 )
-  .reads(Organizing)(i => (conference = i.conference))
+  .reads(Organizing)(input => (conference = input.conference))
   .emits(abstractSubmitted)
   .rejects(ConferenceNotFound, NotChair)
   .decide: (input, state, _, author) =>
@@ -82,7 +82,7 @@ val recordTranslation = command(
     field("language", string) :*
     field("text", string)).to[RecordTranslation]
 )
-  .reads(i => (current = AbstractStatus.of(i.session)))
+  .reads(input => (current = AbstractStatus.of(input.session)))
   .emits(abstractTranslated)
   .rejects(AbstractChanged)
   .decide: (input, state, _, _) =>
@@ -109,7 +109,7 @@ val Translator = port(
   */
 val translateAbstract = automation("TranslateAbstract")
   .triggeredBy(abstractSubmitted)
-  .reads(e => (current = AbstractStatus.of(e.session)))
+  .reads(event => (current = AbstractStatus.of(event.session)))
   .calls(Translator): (event, state) =>
     Option.when(state.current.hash.contains(event.data.hash))(TranslationRequest(event.data.text, language = "de"))
   .issues(recordTranslation): (event, _, translation) =>
@@ -134,6 +134,6 @@ val Contact = projection("Contact", by = User)(Option.empty[Personal[UserId, Str
   */
 val confirmRegistration = automation("ConfirmRegistration")
   .triggeredBy(registered)
-  .reads(e => (email = Contact.of(e.user)))
+  .reads(event => (email = Contact.of(event.user)))
   .calls(Mailer): (event, state) =>
     state.email.flatMap(_.revealed).map(Mail(_, "You're registered", s"Your seat: ${event.data.registration}"))

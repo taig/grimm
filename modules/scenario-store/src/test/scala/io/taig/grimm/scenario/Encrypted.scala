@@ -46,7 +46,7 @@ object Encrypted:
   import Members.*
 
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
-    def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
+    def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
     /** A store of the members' model over `factory`. */
     def store(factory: Backend.Factory[Task]): Resource[Task, Store[Task, model.type]] = Store[Task](model, factory)
@@ -106,13 +106,13 @@ object Encrypted:
           names <- Store[Task](rebuilt, factory).use(store => ZIO.foreach(List(ada, grace))(store.get(Renamed, _)))
         yield assertTrue(names == List(Some(Shredded(ada)), Some(Revealed(grace, "Grace")))),
       on("an upcaster sees a personal value revealed, or shredded once the key is destroyed"): factory =>
-        val v1 = Json.obj(
+        val version1 = Json.obj(
           "member" -> Json.fromString("ada"),
           "name" -> Json.obj(
             "$personal" -> Json.obj("subject" -> Json.fromString("Member:ada"), "value" -> Json.fromString("Lovelace"))
           )
         )
-        val old = Store.Stored("Renamed", 1, v1, Json.obj("member" -> Json.Null), UUID(0, 1), Instant.EPOCH)
+        val old = Store.Stored("Renamed", 1, version1, Json.obj("member" -> Json.Null), UUID(0, 1), Instant.EPOCH)
         store(factory).use: store =>
           for
             seeded <- store.seed(List(old))
@@ -203,9 +203,9 @@ object Members:
   /** A rename as it was first written: the surname alone, which the upcaster titles. */
   val renamed = event("Renamed", version = 2)(
     (field("member", Fixture.memberId) :* field("name", personal(Member, string))).to[Rename]
-  ).tags(e => Member.of(e.member))
-    .upcastFrom(1, (field("member", Fixture.memberId) :* field("name", personal(Member, string))).to[Rename]): v1 =>
-      v1.copy(name = v1.name.map(surname => s"Ms. $surname"))
+  ).tags(event => Member.of(event.member))
+    .upcastFrom(1, (field("member", Fixture.memberId) :* field("name", personal(Member, string))).to[Rename]):
+      version1 => version1.copy(name = version1.name.map(surname => s"Ms. $surname"))
 
   val events = Events(introduced, renamed)
 
@@ -225,7 +225,7 @@ object Members:
 
   /** Replies with the member's name, as a decision reads it. */
   val greet = command("Greet", input = field("member", Fixture.memberId).toRecord.to[Greet], reply = name)
-    .reads(i => (named = Named.of(i.member)))
+    .reads(input => (named = Named.of(input.member)))
     .decide((_, state, _, _) => Right(Accept(Nil, state.named)))
 
   val model = EventModel("Members")(events, constraints = EmptyTuple, commands = greet, readModels = Names)

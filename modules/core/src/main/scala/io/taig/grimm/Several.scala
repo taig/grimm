@@ -6,7 +6,7 @@ import scala.compiletime.constValueTuple
   * `emits(registered, ended)` and still keep the precise type of every element.
   */
 trait Several[-X, +B]:
-  def toList(x: X): List[B]
+  def toList(value: X): List[B]
 
 object Several:
   /** `X` as a tuple, whether it was one value or several. */

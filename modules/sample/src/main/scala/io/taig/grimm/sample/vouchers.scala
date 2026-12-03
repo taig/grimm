@@ -16,13 +16,13 @@ val voucherIssued = event("VoucherIssued")(
     RedemptionCode.schema
   ))
     .to[VoucherIssued]
-).tags(e => (Voucher.of(e.voucher), Conference.of(e.conference), VoucherCode.of(e.code)))
+).tags(event => (Voucher.of(event.voucher), Conference.of(event.conference), VoucherCode.of(event.code)))
 
 /** A code is issued at most once per conference, ever: nothing releases it. Another conference may issue the same code.
   * The holder is the voucher, so a second voucher with the code is a second holder.
   */
 val VoucherCodes = unique("VoucherCodes", value = (VoucherCode, Conference), holder = Voucher)
-  .claimedBy(voucherIssued)(value = e => (e.code, e.conference), holder = _.voucher)
+  .claimedBy(voucherIssued)(value = event => (event.code, event.conference), holder = _.voucher)
   .rejects("VoucherCodeTaken")
 
 final case class IssueVoucher(conference: ConferenceId, code: RedemptionCode)
@@ -33,7 +33,7 @@ val issueVoucher = command(
   input = (field("conference", ConferenceId.schema) :* field("code", RedemptionCode.schema)).to[IssueVoucher],
   reply = VoucherId.schema
 )
-  .reads(Organizing)(i => (conference = i.conference))
+  .reads(Organizing)(input => (conference = input.conference))
   .emits(voucherIssued)
   .rejects(ConferenceNotFound, NotChair)
   .supplies((voucher = fresh(VoucherId.schema)))

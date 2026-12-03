@@ -25,9 +25,9 @@ private object Decode:
   def event[M](events: Events[?, ?], metadata: Metadata[M], event: Given): Either[String, (Emitted[String], M)] =
     for
       eventType <- eventType(events, event.eventType, event.version)
-      meta <- Decode(metadata.schema, event.metadata, s"metadata of ${event.eventType}")
-      emitted <- current(eventType, event, meta)
-    yield (emitted, meta)
+      decodedMetadata <- Decode(metadata.schema, event.metadata, s"metadata of ${event.eventType}")
+      emitted <- current(eventType, event, decodedMetadata)
+    yield (emitted, decodedMetadata)
 
   /** The event type named `name` in `events`, if it has a version `version`. */
   def eventType(events: Events[?, ?], name: String, version: Int): Either[String, EventType[?, ?, ?]] =

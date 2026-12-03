@@ -25,22 +25,23 @@ object Lockers:
   final case class BookLabelled(book: BookId, shelf: ShelfId, label: LabelText)
 
   val lockerTaken = event("LockerTaken")((field("locker", lockerId) :* field("member", memberId)).to[LockerTaken])
-    .tags(e => (Locker.of(e.locker), Member.of(e.member)))
+    .tags(event => (Locker.of(event.locker), Member.of(event.member)))
 
   val lockerFreed = event("LockerFreed")((field("locker", lockerId) :* field("member", memberId)).to[LockerFreed])
-    .tags(e => (Locker.of(e.locker), Member.of(e.member)))
+    .tags(event => (Locker.of(event.locker), Member.of(event.member)))
 
   /** Releases the locker from one member and claims it for another, in one event. */
   val lockerHandedOver = event("LockerHandedOver")(
     (field("locker", lockerId) :* field("from", memberId) :* field("to", memberId)).to[LockerHandedOver]
-  ).tags(e => (Locker.of(e.locker), Member.of(e.from), Member.of(e.to)))
+  ).tags(event => (Locker.of(event.locker), Member.of(event.from), Member.of(event.to)))
 
   /** Names only the member, and frees every locker they hold. */
-  val memberLeft = event("MemberLeft")(field("member", memberId).toRecord.to[MemberLeft]).tags(e => Member.of(e.member))
+  val memberLeft =
+    event("MemberLeft")(field("member", memberId).toRecord.to[MemberLeft]).tags(event => Member.of(event.member))
 
   val bookLabelled = event("BookLabelled")(
     (field("book", bookId) :* field("shelf", shelfId) :* field("label", labelText)).to[BookLabelled]
-  ).tags(e => (Book.of(e.book), Shelf.of(e.shelf), Label.of(e.label)))
+  ).tags(event => (Book.of(event.book), Shelf.of(event.shelf), Label.of(event.label)))
 
   val events = Events(lockerTaken, lockerFreed, lockerHandedOver, memberLeft, bookLabelled)
 
@@ -54,7 +55,7 @@ object Lockers:
 
   /** Scoped by the shelf: the same label may name a book on every shelf. Never released. */
   val Labels = atMostOne("Labels", value = (Label, Shelf), holder = Book)
-    .claimedBy(bookLabelled)(value = e => (e.label, e.shelf), holder = _.book)
+    .claimedBy(bookLabelled)(value = event => (event.label, event.shelf), holder = _.book)
     .rejects("LabelTaken")
 
   final case class Take(locker: LockerId, member: MemberId)
@@ -68,7 +69,7 @@ object Lockers:
 
   /** Finds the member holding the locker, and claims it only if nobody does. Replies with the holder. */
   val claim = command("Claim", input = taking, reply = memberId)
-    .reads(i => (holder = Occupancy.holder.of(i.locker)))
+    .reads(input => (holder = Occupancy.holder.of(input.locker)))
     .emits(lockerTaken)
     .decide: (input, state, _, _) =>
       state.holder match

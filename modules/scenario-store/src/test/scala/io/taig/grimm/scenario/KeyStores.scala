@@ -26,7 +26,7 @@ object KeyStores:
   def bytes(key: Key): Seq[Byte] = key.bytes.toSeq
 
   def apply(acquire: Resource[Task, KeyStore[Task]]): Spec[Any, Throwable] =
-    def on(name: String)(f: KeyStore[Task] => Task[TestResult]) = test(name)(acquire.use(f))
+    def on(name: String)(body: KeyStore[Task] => Task[TestResult]) = test(name)(acquire.use(body))
 
     suite("KeyStore")(
       on("create-or-get creates a key of 256 bits per subject once, and gets the same one after"): keys =>

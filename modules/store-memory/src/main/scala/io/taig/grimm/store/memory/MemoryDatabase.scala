@@ -84,10 +84,10 @@ object MemoryDatabase:
     def rows(id: ReadModel.Id, keys: List[List[String]]): List[Backend.Row] =
       versions.get(id).toList.flatMap(version => keys.distinct.flatMap(version.rows.get).map(_.row))
 
-    /** This state with the version `id` changed by `f`, if it is stored. */
-    def version(id: ReadModel.Id)(f: Version => Version): State =
-      copy(versions = versions.updatedWith(id)(_.map(f)))
+    /** This state with the version `id` changed by `change`, if it is stored. */
+    def version(id: ReadModel.Id)(change: Version => Version): State =
+      copy(versions = versions.updatedWith(id)(_.map(change)))
 
-    /** This state with the registration of the read model version `id` changed by `f`, if it is registered. */
-    def registration(id: ReadModel.Id)(f: Backend.Registration => Backend.Registration): State =
-      copy(registry = registry.updatedWith(RunnerId.ReadModel(id))(_.map(f)))
+    /** This state with the registration of the read model version `id` changed by `change`, if it is registered. */
+    def registration(id: ReadModel.Id)(change: Backend.Registration => Backend.Registration): State =
+      copy(registry = registry.updatedWith(RunnerId.ReadModel(id))(_.map(change)))

@@ -45,7 +45,7 @@ object Erased:
   import Erasing.*
 
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
-    def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
+    def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
     suite("Erasure")(
       on("a lookup through a personal value never finds a shredded one by what it was, and orders it last"): factory =>
@@ -199,10 +199,10 @@ object Erasing:
     field("member", Fixture.memberId).toRecord.to[MemberErased]
 
   /** Erases the member: an erasure event of the member's values. */
-  val memberErased = event("MemberErased")(erasingMember).tags(e => Member.of(e.member)).erases(Member)
+  val memberErased = event("MemberErased")(erasingMember).tags(event => Member.of(event.member)).erases(Member)
 
   /** The same event type, before it was declared to erase anything. */
-  val unerasedMember = event("MemberErased")(erasingMember).tags(e => Member.of(e.member))
+  val unerasedMember = event("MemberErased")(erasingMember).tags(event => Member.of(event.member))
 
   /** What each member told the library about themself. */
   val Profiles = projection("Profiles", by = Member)(Option.empty[Profile])
@@ -252,7 +252,7 @@ object Erasing:
   /** A household moved to the address given. */
   val moved = event("Moved")(
     (field("household", householdId) :* field("address", personal(Household, string))).to[Moved]
-  ).tags(e => Household.of(e.household))
+  ).tags(event => Household.of(event.household))
 
   final case class Departed(member: MemberId, household: HouseholdId)
 
@@ -260,7 +260,9 @@ object Erasing:
     (field("member", Fixture.memberId) :* field("household", householdId)).to[Departed]
 
   /** A member left the library with their household: an erasure event of the member alone. */
-  val departed = event("Departed")(departure).tags(e => (Member.of(e.member), Household.of(e.household))).erases(Member)
+  val departed = event("Departed")(departure)
+    .tags(event => (Member.of(event.member), Household.of(event.household)))
+    .erases(Member)
 
   /** The same event type, once it was declared to erase the household as well. */
   val departedHousehold = departed.erases(Household)

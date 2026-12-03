@@ -90,7 +90,7 @@ object PostgresLoadTest extends ZIOSpecDefault:
         // Each append of 1 to 3 events, numbered apart across every fiber
         batches = List.tabulate(fibers, appends): (fiber, append) =>
           val first = (fiber * appends + append) * 3L
-          NonEmptyList.fromListUnsafe(List.tabulate((fiber + append) % 3 + 1)(n => event(first + n, "A")))
+          NonEmptyList.fromListUnsafe(List.tabulate((fiber + append) % 3 + 1)(offset => event(first + offset, "A")))
         total = batches.flatten.map(_.size).sum
         (returned, followed, stored) <- PostgresBackend
           .factory[Task](config)
@@ -174,7 +174,7 @@ object PostgresLoadTest extends ZIOSpecDefault:
       )
     ,
     test("appends that exhaust the store's pool, one holding the lock, still fetch their keys through the key store's"):
-      val members = List.tabulate(8)(n => MemberId(s"member$n"))
+      val members = List.tabulate(8)(index => MemberId(s"member$index"))
       for
         config <- TestPostgres.fresh.map(_.copy(poolSize = 2, keyPoolSize = 1))
         names <- Store

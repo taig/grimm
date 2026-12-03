@@ -136,7 +136,8 @@ final class KeyedProjection[N <: String, S, K <: String, V, E <: String, M] priv
   override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = Nil
 
 /** A projection kept by no tag type: one state, folded from every event of the event types it consumes. A decision
-  * model reads it as it is, without a key: `.reads(p => (totals = Totals, seats = Seats.of(p.session)))`.
+  * model reads it as it is, without a key:
+  * `.reads(parameters => (totals = Totals, seats = Seats.of(parameters.session)))`.
   */
 final class GlobalProjection[N <: String, S, E <: String, M] private[grimm] (
     val name: N,

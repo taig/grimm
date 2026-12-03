@@ -44,80 +44,80 @@ object DeclarationTest extends ZIOSpecDefault:
     test("a tag is selected by a field path"):
       val path = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Moved")(location).tags(e => Shelf.of(e.shelf))
+        event("Moved")(location).tags(event => Shelf.of(event.shelf))
       """)
       val computed = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Moved")(location).tags(e => Shelf.of(ShelfId("a")))
+        event("Moved")(location).tags(event => Shelf.of(ShelfId("a")))
       """)
       val method = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Moved")(location).tags(e => Shelf.of(e.shelf.copy()))
+        event("Moved")(location).tags(event => Shelf.of(event.shelf.copy()))
       """)
       assertTrue(path.isEmpty, computed.nonEmpty, method.nonEmpty)
     ,
     test("a tag's field has the tag type's value type"):
       val matching = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        borrowed.tags(e => Member.of(e.member))
+        borrowed.tags(event => Member.of(event.member))
       """)
       val mismatching = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        borrowed.tags(e => Member.of(e.location.shelf))
+        borrowed.tags(event => Member.of(event.location.shelf))
       """)
       assertTrue(matching.isEmpty, mismatching.nonEmpty)
     ,
     test("a bare tag type tags every event of a type, or those whose field is true, and selects no value"):
       val always = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Shelved")(location).tags(e => (Shelf.of(e.shelf), Rare.always))
+        event("Shelved")(location).tags(event => (Shelf.of(event.shelf), Rare.always))
       """)
       val when = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Given")(donation).tags(e => Rare.when(e.rare))
+        event("Given")(donation).tags(event => Rare.when(event.rare))
       """)
       val notBoolean = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Given")(donation).tags(e => Rare.when(e.shelf))
+        event("Given")(donation).tags(event => Rare.when(event.shelf))
       """)
       val valued = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Given")(donation).tags(e => Rare.of(e.shelf))
+        event("Given")(donation).tags(event => Rare.of(event.shelf))
       """)
       val bare = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Given")(donation).tags(e => Shelf.always)
+        event("Given")(donation).tags(event => Shelf.always)
       """)
       assertTrue(always.isEmpty, when.isEmpty, notBoolean.nonEmpty, valued.nonEmpty, bare.nonEmpty)
     ,
     test("a valued tag type selects one value, at most one, or each of a collection, as the field's type allows"):
       val one = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Given")(donation).tags(e => Shelf.of(e.shelf))
+        event("Given")(donation).tags(event => Shelf.of(event.shelf))
       """)
       val optional = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Back")(returning).tags(e => Member.optional(e.member))
+        event("Back")(returning).tags(event => Member.optional(event.member))
       """)
       val each = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Given")(donation).tags(e => Member.each(e.donors))
+        event("Given")(donation).tags(event => Member.each(event.donors))
       """)
       val oneOfOptional = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Back")(returning).tags(e => Member.of(e.member))
+        event("Back")(returning).tags(event => Member.of(event.member))
       """)
       val optionalOfOne = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Back")(returning).tags(e => Shelf.optional(e.shelf))
+        event("Back")(returning).tags(event => Shelf.optional(event.shelf))
       """)
       val eachOfOne = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Given")(donation).tags(e => Shelf.each(e.shelf))
+        event("Given")(donation).tags(event => Shelf.each(event.shelf))
       """)
       val oneOfEach = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Given")(donation).tags(e => Member.of(e.donors))
+        event("Given")(donation).tags(event => Member.of(event.donors))
       """)
       assertTrue(
         one.isEmpty,
@@ -132,19 +132,19 @@ object DeclarationTest extends ZIOSpecDefault:
     test("a tag selector can't reach into a personal value, which a tag would hold in clear"):
       val beside = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Introduced")(introduction).tags(e => Member.of(e.member))
+        event("Introduced")(introduction).tags(event => Member.of(event.member))
       """)
       val into = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Introduced")(introduction).tags(e => Member.of(e.profile.name.subject))
+        event("Introduced")(introduction).tags(event => Member.of(event.profile.name.subject))
       """)
       val whole = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Introduced")(introduction).tags(e => Member.of(e.profile.name))
+        event("Introduced")(introduction).tags(event => Member.of(event.profile.name))
       """)
       val through = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
-        event("Introduced")(introduction).tags(e => Member.optional(e.profile.phone.present.subject))
+        event("Introduced")(introduction).tags(event => Member.optional(event.profile.phone.present.subject))
       """)
       assertTrue(beside.isEmpty, into.nonEmpty, whole.nonEmpty, through.nonEmpty)
     ,
@@ -152,13 +152,13 @@ object DeclarationTest extends ZIOSpecDefault:
       val carried = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
         import io.taig.otter.component.JsonComponent.*
-        event("Left")(field("member", memberId).toRecord).tags(e => Member.of(e)).erases(Member)
+        event("Left")(field("member", memberId).toRecord).tags(event => Member.of(event)).erases(Member)
       """)
       val uncarried = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
         import io.taig.otter.component.JsonComponent.*
         val Reader = subject("Reader", memberId)
-        event("Left")(field("member", memberId).toRecord).tags(e => Member.of(e)).erases(Reader)
+        event("Left")(field("member", memberId).toRecord).tags(event => Member.of(event)).erases(Reader)
       """)
       val untagged = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
@@ -168,7 +168,7 @@ object DeclarationTest extends ZIOSpecDefault:
       val tagType = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
         import io.taig.otter.component.JsonComponent.*
-        event("Emptied")(field("shelf", shelfId).toRecord).tags(e => Shelf.of(e)).erases(Shelf)
+        event("Emptied")(field("shelf", shelfId).toRecord).tags(event => Shelf.of(event)).erases(Shelf)
       """)
       assertTrue(carried.isEmpty, uncarried.nonEmpty, untagged.nonEmpty, tagType.nonEmpty)
     ,
@@ -176,7 +176,7 @@ object DeclarationTest extends ZIOSpecDefault:
       val valued = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
         val Reader = subject("Reader", memberId)
-        event("Introduced")(introduction).tags(e => Reader.of(e.member))
+        event("Introduced")(introduction).tags(event => Reader.of(event.member))
       """)
       val colon = typeCheckErrors("""
         import io.taig.grimm.Fixture.*
@@ -223,42 +223,45 @@ object DeclarationTest extends ZIOSpecDefault:
       val same = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         val Lender = tagType("Lender", memberId)
-        decisionModel("Lending", (member = Member, lender = Lender)).reads(p => (loans = Loans.of(p.member)))
+        decisionModel("Lending", (member = Member, lender = Lender))
+          .reads(parameters => (loans = Loans.of(parameters.member)))
       """)
       // Same value type, different tag type: the read would query `Member:<lender>`
       val other = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         val Lender = tagType("Lender", memberId)
-        decisionModel("Lending", (member = Member, lender = Lender)).reads(p => (loans = Loans.of(p.lender)))
+        decisionModel("Lending", (member = Member, lender = Lender))
+          .reads(parameters => (loans = Loans.of(parameters.lender)))
       """)
       // Reaching through the parameter to its value would read it for any tag type that shares the value type
       val through = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         val Lender = tagType("Lender", memberId)
-        decisionModel("Lending", (member = Member, lender = Lender)).reads(p => (loans = Loans.of(p.lender.value)))
+        decisionModel("Lending", (member = Member, lender = Lender))
+          .reads(parameters => (loans = Loans.of(parameters.lender.value)))
       """)
       assertTrue(same.isEmpty, other.nonEmpty, through.nonEmpty)
     ,
     test("a parameter is bound with exactly its shape: a value, an optional value or a set of values"):
       val optional = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Return", input = returning).reads(Returning)(i => (shelf = i.shelf, member = i.member))
+        command("Return", input = returning).reads(Returning)(input => (shelf = input.shelf, member = input.member))
       """)
       val each = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Donate", input = donation).reads(Donating)(i => (shelf = i.shelf, donors = i.donors))
+        command("Donate", input = donation).reads(Donating)(input => (shelf = input.shelf, donors = input.donors))
       """)
       val optionalByValue = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Borrow", input = borrowInput).reads(Returning)(i => (shelf = i.shelf, member = i.member))
+        command("Borrow", input = borrowInput).reads(Returning)(input => (shelf = input.shelf, member = input.member))
       """)
       val eachByValue = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Borrow", input = borrowInput).reads(Donating)(i => (shelf = i.shelf, donors = i.member))
+        command("Borrow", input = borrowInput).reads(Donating)(input => (shelf = input.shelf, donors = input.member))
       """)
       val valueByOptional = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Return", input = returning).reads(Lending)(i => (member = i.member, shelf = i.shelf))
+        command("Return", input = returning).reads(Lending)(input => (member = input.member, shelf = input.shelf))
       """)
       assertTrue(
         optional.isEmpty,
@@ -272,49 +275,53 @@ object DeclarationTest extends ZIOSpecDefault:
       val optional = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         command("Return", input = returning)
-          .reads(Returning)(i => (shelf = i.shelf, member = i.member))
+          .reads(Returning)(input => (shelf = input.shelf, member = input.member))
           .decide((_, state, _, _) => Right(Accept(Nil, state.loans: Option[Int])))
       """)
       val each = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         command("Donate", input = donation)
-          .reads(Donating)(i => (shelf = i.shelf, donors = i.donors))
+          .reads(Donating)(input => (shelf = input.shelf, donors = input.donors))
           .decide((_, state, _, _) => Right(Accept(Nil, state.loans: Map[MemberId, Int])))
       """)
       val optionalOfAnotherTagType = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        decisionModel("Returning", (member = Member.optional)).reads(p => (shelf = Shelves.of(p.member)))
+        decisionModel("Returning", (member = Member.optional))
+          .reads(parameters => (shelf = Shelves.of(parameters.member)))
       """)
       assertTrue(optional.isEmpty, each.isEmpty, optionalOfAnotherTagType.nonEmpty)
     ,
     test("a nested model binds each parameter to a parameter of the same tag type and cardinality"):
       val same = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        decisionModel("Outer", (who = Member, where = Shelf)).reads(p => (inner = Lending(member = p.who, shelf = p.where)))
+        decisionModel("Outer", (who = Member, where = Shelf))
+          .reads(parameters => (inner = Lending(member = parameters.who, shelf = parameters.where)))
       """)
       val tagType = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        decisionModel("Outer", (who = Member, where = Shelf)).reads(p => (inner = Lending(member = p.who, shelf = p.who)))
+        decisionModel("Outer", (who = Member, where = Shelf))
+          .reads(parameters => (inner = Lending(member = parameters.who, shelf = parameters.who)))
       """)
       val cardinality = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         decisionModel("Outer", (who = Member.optional, where = Shelf))
-          .reads(p => (inner = Lending(member = p.who, shelf = p.where)))
+          .reads(parameters => (inner = Lending(member = parameters.who, shelf = parameters.where)))
       """)
       val missing = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        decisionModel("Outer", (who = Member, where = Shelf)).reads(p => (inner = Lending(member = p.who)))
+        decisionModel("Outer", (who = Member, where = Shelf))
+          .reads(parameters => (inner = Lending(member = parameters.who)))
       """)
       assertTrue(same.isEmpty, tagType.nonEmpty, cardinality.nonEmpty, missing.nonEmpty)
     ,
     test("an inline model reads a projection for a field of the input with the value type of its tag type"):
       val matching = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Peek", input = borrowInput).reads(i => (loans = Loans.of(i.member)))
+        command("Peek", input = borrowInput).reads(input => (loans = Loans.of(input.member)))
       """)
       val mismatching = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Peek", input = borrowInput).reads(i => (loans = Loans.of(i.shelf)))
+        command("Peek", input = borrowInput).reads(input => (loans = Loans.of(input.shelf)))
       """)
       assertTrue(matching.isEmpty, mismatching.nonEmpty)
     ,
@@ -366,7 +373,7 @@ object DeclarationTest extends ZIOSpecDefault:
     test("an event type whose versions don't reach down to 1 can't be used"):
       val complete = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        val moved = event("Moved", version = 2)(location).tags(e => Shelf.of(e.shelf)).upcastFrom(1, location)(data => data)
+        val moved = event("Moved", version = 2)(location).tags(event => Shelf.of(event.shelf)).upcastFrom(1, location)(data => data)
         Events(moved)
         Shelves.on(moved)((state, _) => state)
         moved(Location(ShelfId("a")))
@@ -377,7 +384,7 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       val projection = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        Shelves.on(event("Moved", version = 2)(location).tags(e => Shelf.of(e.shelf)))((state, _) => state)
+        Shelves.on(event("Moved", version = 2)(location).tags(event => Shelf.of(event.shelf)))((state, _) => state)
       """)
       val emitted = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
@@ -410,7 +417,7 @@ object DeclarationTest extends ZIOSpecDefault:
       val recorded = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         event("Moved", version = 2)(location)
-          .upcastFrom(1, location)((v1, recorded) => recorded.metadata.member.fold(v1)(_ => v1))
+          .upcastFrom(1, location)((version1, recorded) => recorded.metadata.member.fold(version1)(_ => version1))
       """)
       val mistyped = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
@@ -465,12 +472,12 @@ object DeclarationTest extends ZIOSpecDefault:
       val scoped = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.grimm.Lockers.*
-        unique("Labels", value = (Label, Shelf), holder = Book).claimedBy(bookLabelled)(value = e => (e.label, e.shelf), holder = _.book)
+        unique("Labels", value = (Label, Shelf), holder = Book).claimedBy(bookLabelled)(value = event => (event.label, event.shelf), holder = _.book)
       """)
       val swapped = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.grimm.Lockers.*
-        unique("Labels", value = (Label, Shelf), holder = Book).claimedBy(bookLabelled)(value = e => (e.shelf, e.label), holder = _.book)
+        unique("Labels", value = (Label, Shelf), holder = Book).claimedBy(bookLabelled)(value = event => (event.shelf, event.label), holder = _.book)
       """)
       val byHolder = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
@@ -596,27 +603,27 @@ object DeclarationTest extends ZIOSpecDefault:
       val matching = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
-        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(s => Equal(s.loans, int)).list
+        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(state => Equal(state.loans, int)).list
       """)
       val mismatching = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(s => Equal(s.loans, shelfId)).list
+        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(state => Equal(state.loans, shelfId)).list
       """)
       val computed = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
-        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(s => Equal(s.loans + 1, int)).list
+        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(state => Equal(state.loans + 1, int)).list
       """)
       assertTrue(matching.isEmpty, mismatching.nonEmpty, computed.nonEmpty)
     ,
     test("a lookup path through an Option compares with an argument of the type inside it"):
       val leaf = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(s => Equal(s.last, location)).list
+        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(state => Equal(state.last, location)).list
       """)
       val through = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId)).list
+        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId)).list
       """)
       val optional = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
@@ -629,14 +636,14 @@ object DeclarationTest extends ZIOSpecDefault:
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
         val Visited = readModel(Visiting, visits, version = 1, Inline)
-          .lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId)).single
-          .lookup("byBoth")(s => (Equal(s.last.present.shelf, shelfId), Equal(s.loans, int))).list
+          .lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId)).single
+          .lookup("byBoth")(state => (Equal(state.last.present.shelf, shelfId), Equal(state.loans, int))).list
         val one: Lookup["Visiting", MemberId, Visits, ShelfId, Option] = Visited.lastAt
         val both: Lookup["Visiting", MemberId, Visits, (ShelfId, Int), List] = Visited.byBoth
       """)
       val unknown = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId)).single.byLoans
+        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId)).single.byLoans
       """)
       assertTrue(single.isEmpty, unknown.nonEmpty)
     ,
@@ -646,10 +653,10 @@ object DeclarationTest extends ZIOSpecDefault:
         import io.taig.otter.component.JsonComponent.*
         val Shelved = projection("Shelved", by = Shelf)(Set.empty[MemberId]).on(borrowed)((members, event) => members + event.data.member)
         val Visited = readModel(Visiting, visits, version = 1, Inline)
-          .lookup("loansWithin")(s => Range(s.loans, int)).list
-          .lookup("shelvedWithin")(s => Range(s.last.present.shelf, shelfId)).list
+          .lookup("loansWithin")(state => Range(state.loans, int)).list
+          .lookup("shelvedWithin")(state => Range(state.last.present.shelf, shelfId)).list
         val Members = readModel(Shelved, memberIds, version = 1, Inline)
-          .lookup("holding")(s => Contains(s, memberId)).list
+          .lookup("holding")(state => Contains(state, memberId)).list
         val within: Lookup["Visiting", MemberId, Visits, Bounds[Int], List] = Visited.loansWithin
         val shelved: Lookup["Visiting", MemberId, Visits, Bounds[ShelfId], List] = Visited.shelvedWithin
         val holding: Lookup["Shelved", ShelfId, Set[MemberId], MemberId, List] = Members.holding
@@ -657,7 +664,7 @@ object DeclarationTest extends ZIOSpecDefault:
       val element = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         val Shelved = projection("Shelved", by = Shelf)(Set.empty[MemberId]).on(borrowed)((members, event) => members + event.data.member)
-        readModel(Shelved, memberIds, version = 1, Inline).lookup("holding")(s => Contains(s, shelfId)).list
+        readModel(Shelved, memberIds, version = 1, Inline).lookup("holding")(state => Contains(state, shelfId)).list
       """)
       assertTrue(typed.isEmpty, element.nonEmpty)
     ,
@@ -666,9 +673,9 @@ object DeclarationTest extends ZIOSpecDefault:
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
         val Visited = readModel(Visiting, visits, version = 1, Inline)
-          .lookup("mostLoans")(s => Descending(s.loans, int)).paged
-          .lookup("atByLoans")(s => (Equal(s.last.present.shelf, shelfId), Ascending(s.loans, int))).list
-          .lookup("byShelf")(s => (Ascending(s.last.present.shelf, shelfId), Range(s.loans, int))).paged
+          .lookup("mostLoans")(state => Descending(state.loans, int)).paged
+          .lookup("atByLoans")(state => (Equal(state.last.present.shelf, shelfId), Ascending(state.loans, int))).list
+          .lookup("byShelf")(state => (Ascending(state.last.present.shelf, shelfId), Range(state.loans, int))).paged
         val most: Lookup["Visiting", MemberId, Visits, Unit, Paged] = Visited.mostLoans
         val at: Lookup["Visiting", MemberId, Visits, ShelfId, List] = Visited.atByLoans
         val shelf: Lookup["Visiting", MemberId, Visits, Bounds[Int], Paged] = Visited.byShelf
@@ -677,7 +684,7 @@ object DeclarationTest extends ZIOSpecDefault:
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
         readModel(Visiting, visits, version = 1, Inline)
-          .lookup("twice")(s => (Ascending(s.loans, int), Descending(s.last.present.shelf, shelfId))).list
+          .lookup("twice")(state => (Ascending(state.loans, int), Descending(state.last.present.shelf, shelfId))).list
       """)
       assertTrue(ordered.isEmpty, messages(twice) == "The lookup twice orders its rows more than once")
     ,
@@ -689,7 +696,7 @@ object DeclarationTest extends ZIOSpecDefault:
         val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
         val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
         val Spotted = readModel(Spots, spot, version = 1, Inline)
-          .lookup("near")(s => (Equal(s.loans, int), Near(s.place))).paged
+          .lookup("near")(state => (Equal(state.loans, int), Near(state.place))).paged
         val arguments: Lookup.Arguments[(Equal[Spot, Int], Near[Spot])] = (1, Circle(Point(52.5, 13.4), 1000))
       """)
       val twice = typeCheckErrors("""
@@ -698,7 +705,8 @@ object DeclarationTest extends ZIOSpecDefault:
         final case class Spot(loans: Int, place: Option[Point])
         val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
         val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
-        readModel(Spots, spot, version = 1, Inline).lookup("twice")(s => (Near(s.place), Ascending(s.loans, int))).list
+        readModel(Spots, spot, version = 1, Inline)
+          .lookup("twice")(state => (Near(state.place), Ascending(state.loans, int))).list
       """)
       assertTrue(near.isEmpty, messages(twice) == "The lookup twice orders its rows more than once")
     ,
@@ -707,24 +715,24 @@ object DeclarationTest extends ZIOSpecDefault:
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
         readModel(Visiting, visits, version = 1, Inline)
-          .lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId)).list
-          .lookup("byLoans")(s => Equal(s.loans, int)).list
+          .lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId)).list
+          .lookup("byLoans")(state => Equal(state.loans, int)).list
       """)
       val duplicate = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
         readModel(Visiting, visits, version = 1, Inline)
-          .lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId)).list
-          .lookup("lastAt")(s => Equal(s.loans, int)).list
+          .lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId)).list
+          .lookup("lastAt")(state => Equal(state.loans, int)).list
       """)
       val member = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        readModel(Visiting, visits, version = 1, Inline).lookup("version")(s => Equal(s.last.present.shelf, shelfId)).list
+        readModel(Visiting, visits, version = 1, Inline).lookup("version")(state => Equal(state.last.present.shelf, shelfId)).list
       """)
       val inherited = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
-        readModel(Visiting, visits, version = 1, Inline).lookup("toString")(s => Equal(s.loans, int)).list
+        readModel(Visiting, visits, version = 1, Inline).lookup("toString")(state => Equal(state.loans, int)).list
       """)
       assertTrue(
         distinct.isEmpty,
@@ -756,14 +764,14 @@ object DeclarationTest extends ZIOSpecDefault:
         import io.taig.grimm.Noticing.*
         automation("Notice")
           .triggeredBy(borrowed)
-          .reads(Giving)(e => (shelf = e.location.shelf))
+          .reads(Giving)(event => (shelf = event.location.shelf))
           .issues(noticing)((event, state, _) => Option.when(state.shelf.capacity > 0)(Notice(event.data.member, event.data.book)))
           .metadata(_ => automaton)
       """)
       val unbound = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.grimm.Noticing.*
-        automation("Notice").triggeredBy(borrowed).reads(Giving)(e => (shelf = e.member))
+        automation("Notice").triggeredBy(borrowed).reads(Giving)(event => (shelf = event.member))
       """)
       val mistyped = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}

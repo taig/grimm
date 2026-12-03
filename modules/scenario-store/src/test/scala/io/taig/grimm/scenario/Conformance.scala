@@ -97,9 +97,9 @@ object Conformance:
   ): Resource[Task, Store[Task, X]] =
     Resource.eval(database).flatMap(Store[Task](model, _, settings))
 
-  /** An event of `eventType` with `tags` and the id `n`, so ids are unique unless a test repeats one on purpose. */
-  def event(n: Long, eventType: String, tags: Tag*): NewEvent =
-    NewEvent(UUID(0, n), eventType, version = 1, tags.toList, Json.obj(), Json.obj(), Instant.EPOCH)
+  /** An event of `eventType` with `tags` and the id `id`, so ids are unique unless a test repeats one on purpose. */
+  def event(id: Long, eventType: String, tags: Tag*): NewEvent =
+    NewEvent(UUID(0, id), eventType, version = 1, tags.toList, Json.obj(), Json.obj(), Instant.EPOCH)
 
   def item(types: String*)(tags: Tag*): QueryItem = QueryItem(NonEmptySet.of(types.head, types.tail*), tags.toSet)
 
@@ -110,14 +110,14 @@ object Conformance:
 
   def interleavings(database: Database): Spec[Any, Throwable] =
     val acquire = Resource.eval(database).flatMap(_.backend)
-    def on(name: String)(f: Backend[Task] => Task[TestResult]) = test(name)(acquire.use(f))
+    def on(name: String)(body: Backend[Task] => Task[TestResult]) = test(name)(acquire.use(body))
 
     val Seq(first, second) = Seq(Store.readModels(Inventory.model), Store.readModels(Inventory.Versions.bumped))
       .map(_.find(_.id.name == "Mentions").get): @unchecked
 
     /** A backend that keeps both versions of the inventory's inline mentions. */
-    def keeping(name: String)(f: Backend[Task] => Task[TestResult]) =
-      test(name)(Resource.eval(database).flatMap(_.backend(List(first, second))).use(f))
+    def keeping(name: String)(body: Backend[Task] => Task[TestResult]) =
+      test(name)(Resource.eval(database).flatMap(_.backend(List(first, second))).use(body))
 
     suite("Backend")(
       on("an empty store's head is the start, and a read up to it returns nothing"): backend =>
@@ -463,8 +463,8 @@ object Conformance:
   def readModels(database: Database): Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
     import Inventory.*
-    def on(name: String)(f: Store[Task, Inventory.model.type] => Task[TestResult]) =
-      test(name)(store(database, Inventory.model).use(f))
+    def on(name: String)(body: Store[Task, Inventory.model.type] => Task[TestResult]) =
+      test(name)(store(database, Inventory.model).use(body))
 
     suite("Inline read models")(
       on("a command's events are in the rows of every inline read model when execute returns"): store =>
@@ -537,8 +537,8 @@ object Conformance:
   def lookups(database: Database): Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
     import Visitors.*
-    def on(name: String)(f: Store[Task, Visitors.model.type] => Task[TestResult]) =
-      test(name)(store(database, Visitors.model).use(f))
+    def on(name: String)(body: Store[Task, Visitors.model.type] => Task[TestResult]) =
+      test(name)(store(database, Visitors.model).use(body))
 
     suite("Lookups")(
       on("a list answers every row whose value equals the argument, in the order of their keys"): store =>
@@ -870,7 +870,7 @@ object Conformance:
     def stored(factory: Backend.Factory[Task], name: String): Task[List[(ReadModel.Id, Boolean)]] =
       factory.backend.use(_.versions).map(_.filter(_.id.name == name).map(version => version.id -> version.current))
 
-    def on(name: String)(f: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(f))
+    def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
     suite("Read model versions")(
       on("a read model whose declaration changed without a version bump refuses to start, and its rows stay"):
@@ -951,17 +951,17 @@ object Conformance:
     * node's: the store writes events as the application does, and the backend is what the test drives.
     */
   def deployed[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](database: Database, model: X)(
-      f: (Store[Task, X], Backend[Task]) => Task[TestResult]
+      body: (Store[Task, X], Backend[Task]) => Task[TestResult]
   ): Task[TestResult] =
     database.flatMap: factory =>
-      (Store[Task](model, factory), factory.backend(Store.readModels(model))).tupled.use(f.tupled)
+      (Store[Task](model, factory), factory.backend(Store.readModels(model))).tupled.use(body.tupled)
 
   def catchUps(database: Database): Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
     import Deliveries.*
 
-    def on(name: String)(f: (Store[Task, Deliveries.model.type], Backend[Task]) => Task[TestResult]) =
-      test(name)(deployed(database, Deliveries.model)(f))
+    def on(name: String)(body: (Store[Task, Deliveries.model.type], Backend[Task]) => Task[TestResult]) =
+      test(name)(deployed(database, Deliveries.model)(body))
 
     /** The position of every event stored, in order. */
     def positions(backend: Backend[Task]): Task[List[Position]] =
@@ -1170,7 +1170,8 @@ object Conformance:
 
   extension [E, A](result: Task[Either[E, A]])
     /** The accepted outcome of a command, or a failure naming what it was instead. */
-    def accepted: Task[A] = result.flatMap(result => ZIO.fromEither(result.left.map(e => IllegalStateException(s"$e"))))
+    def accepted: Task[A] =
+      result.flatMap(result => ZIO.fromEither(result.left.map(rejection => IllegalStateException(s"$rejection"))))
 
   /** A handler that records every signal it receives, and what it recorded so far, in order. */
   val recording: Task[(Signal => Task[Unit], Task[List[Signal]])] =
@@ -1286,9 +1287,9 @@ object Kinds:
     constraints = EmptyTuple,
     commands = label,
     readModels = readModel(Labelling, labels, version = 1, Inline)
-      .lookup("at")(s => Equal(s.place, Point.schema))
+      .lookup("at")(state => Equal(state.place, Point.schema))
       .list
-      .lookup("nearby")(s => Near(s.place))
+      .lookup("nearby")(state => Near(state.place))
       .list
   )
 
@@ -1298,9 +1299,9 @@ object Kinds:
     constraints = EmptyTuple,
     commands = label,
     readModels = readModel(Labelling, labels, version = 1, Inline)
-      .lookup("during")(s => Overlaps(s.slot)(_.from, _.until))
+      .lookup("during")(state => Overlaps(state.slot)(_.from, _.until))
       .list
-      .lookup("backwards")(s => Overlaps(s.slot)(_.until, _.from))
+      .lookup("backwards")(state => Overlaps(state.slot)(_.until, _.from))
       .list
   )
 
@@ -1320,19 +1321,19 @@ object Visitors:
   val eve: MemberId = MemberId("eve")
 
   val Visited = readModel(Visiting, visits, version = 1, Inline)
-    .lookup("lastAt")(s => Equal(s.last.present.shelf, shelfId))
+    .lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId))
     .list
-    .lookup("byLoans")(s => Equal(s.loans, int))
+    .lookup("byLoans")(state => Equal(state.loans, int))
     .list
-    .lookup("onlyAt")(s => (Equal(s.last.present.shelf, shelfId), Equal(s.loans, int)))
+    .lookup("onlyAt")(state => (Equal(state.last.present.shelf, shelfId), Equal(state.loans, int)))
     .single
-    .lookup("loansWithin")(s => Range(s.loans, int))
+    .lookup("loansWithin")(state => Range(state.loans, int))
     .list
-    .lookup("mostLoans")(s => Descending(s.loans, int))
+    .lookup("mostLoans")(state => Descending(state.loans, int))
     .paged
-    .lookup("byShelf")(s => Ascending(s.last.present.shelf, shelfId))
+    .lookup("byShelf")(state => Ascending(state.last.present.shelf, shelfId))
     .list
-    .lookup("byShelfDescending")(s => Descending(s.last.present.shelf, shelfId))
+    .lookup("byShelfDescending")(state => Descending(state.last.present.shelf, shelfId))
     .list
 
   /** Every member who ever donated a book to a shelf. */
@@ -1344,7 +1345,7 @@ object Visitors:
     .on(donated)((donors, event) => Donors(donors.members ++ event.data.donors))
 
   val Donations = readModel(Donating, donors, version = 1, Inline)
-    .lookup("donatedBy")(s => Contains(s.members, memberId))
+    .lookup("donatedBy")(state => Contains(state.members, memberId))
     .list
 
   /** How many books were ever borrowed, from any shelf. */
@@ -1352,7 +1353,7 @@ object Visitors:
     projection("Tally", global)(Visits(0, None)).on(borrowed)((tally, _) => tally.copy(loans = tally.loans + 1))
 
   val Tally = readModel(Tallying, visits, version = 1, Inline)
-    .lookup("lent")(s => Range(s.loans, int))
+    .lookup("lent")(state => Range(state.loans, int))
     .paged
 
   /** `members` donate a book to `shelf` together. */
@@ -1386,7 +1387,9 @@ object Visitors:
       events,
       constraints = EmptyTuple,
       commands = giveBack,
-      readModels = readModel(Places, location, version = 1, Inline).lookup("byShelf")(s => Equal(s.shelf, shelfId)).list
+      readModels = readModel(Places, location, version = 1, Inline)
+        .lookup("byShelf")(state => Equal(state.shelf, shelfId))
+        .list
     )
 
     val long = EventModel("Visitors")(
@@ -1394,7 +1397,7 @@ object Visitors:
       constraints = EmptyTuple,
       commands = giveBack,
       readModels = readModel(Visiting, visits, version = 1, Inline)
-        .lookup("byLoansbyLoansbyLoansbyLoansbyLoansbyLoans")(s => Equal(s.loans, int))
+        .lookup("byLoansbyLoansbyLoansbyLoansbyLoansbyLoans")(state => Equal(state.loans, int))
         .list
     )
 
@@ -1403,7 +1406,7 @@ object Visitors:
       events,
       constraints = EmptyTuple,
       commands = giveBack,
-      readModels = readModel(Loans, int, version = 1, Inline).lookup("having")(s => Equal(s, int)).list
+      readModels = readModel(Loans, int, version = 1, Inline).lookup("having")(state => Equal(state, int)).list
     )
 
     /** Loans, under a name whose first version's table is `view_visiting_v1`. */
@@ -1428,9 +1431,9 @@ object Visitors:
       constraints = EmptyTuple,
       commands = giveBack,
       readModels = readModel(Visiting, visits, version = 1, Inline)
-        .lookup("byShelf")(s => Equal(s.last.present.shelf, shelfId))
+        .lookup("byShelf")(state => Equal(state.last.present.shelf, shelfId))
         .list
-        .lookup("by_shelf")(s => Equal(s.loans, int))
+        .lookup("by_shelf")(state => Equal(state.loans, int))
         .list
     )
 
@@ -1472,9 +1475,9 @@ object Visitors:
       constraints = EmptyTuple,
       commands = giveBack,
       readModels = readModel(Visiting, visits, version = 1, Inline)
-        .lookup("lastAt")(s => Equal(s.last, location))
+        .lookup("lastAt")(state => Equal(state.last, location))
         .list
-        .lookup("lastPlace")(s => Equal(s.last, place))
+        .lookup("lastPlace")(state => Equal(state.last, place))
         .list
     )
 
@@ -1484,7 +1487,7 @@ object Visitors:
     constraints = EmptyTuple,
     commands = giveBack,
     readModels =
-      readModel(Visiting, visits, version = 1, Inline).lookup("byPlace")(s => Ascending(s.last, location)).list
+      readModel(Visiting, visits, version = 1, Inline).lookup("byPlace")(state => Ascending(state.last, location)).list
   )
 
   /** The model with the visitors' lookups changed, at the same version. */
@@ -1492,7 +1495,9 @@ object Visitors:
     events,
     constraints = EmptyTuple,
     commands = giveBack,
-    readModels = readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(s => Equal(s.loans, int)).list
+    readModels = readModel(Visiting, visits, version = 1, Inline)
+      .lookup("byLoans")(state => Equal(state.loans, int))
+      .list
   )
 
 /** Inline read models over the fixture library: one kept by shelf, one global, and one whose fold fails on a shelf
