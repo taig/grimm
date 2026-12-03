@@ -206,7 +206,7 @@ object Conformance:
           registered <- backend.registry
           _ <- backend.append(NonEmptyList.of(event(1, "Unhandled")), condition = None)
           head <- backend.head
-          _ <- backend.catchUp(first, Position.start, head, maxBatch = 10)
+          _ <- backend.transaction(_.move(first, Position.start, head))
           _ <- backend.register(first)
           again <- backend.registry
           versions <- backend.versions
@@ -219,7 +219,7 @@ object Conformance:
       test("an append moves the checkpoint of every inline read model version that folds it to where it ends"):
         import io.taig.grimm.Fixture.*
         import Inventory.*
-        deployed(database, Inventory.model): (store, backend) =>
+        deployed(database, Inventory.model): (store, backend, _) =>
           for
             _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)), shelfBuilt(ShelfBuilt(back, 4)))
             head <- backend.head
@@ -1203,20 +1203,25 @@ object Conformance:
   def checkpointOf(backend: Backend[Task], id: ReadModel.Id): Task[Option[Position]] =
     backend.registry.map(_.get(RunnerId.ReadModel(id)).map(_.checkpoint))
 
-  /** A store of `model` over a fresh database, and a backend of its read models over the same database, as another
-    * node's: the store writes events as the application does, and the backend is what the test drives.
+  /** A store of `model` over a fresh database, and a backend of its read models over the same database with the commits
+    * a store makes through it, as another node's: the store writes events as the application does, and the backend and
+    * its commits are what the test drives.
     */
   def deployed[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](database: Database, model: X)(
-      body: (Store[Task, X], Backend[Task]) => Task[TestResult]
+      body: (Store[Task, X], Backend[Task], Commits[Task]) => Task[TestResult]
   ): Task[TestResult] =
     database.flatMap: factory =>
-      (Store[Task](model, factory), factory.backend(Store.readModels(model))).tupled.use(body.tupled)
+      val store: Resource[Task, Store[Task, X]] = Store[Task](model, factory)
+      (store, committing(factory, Store.readModels(model))).tupled.use:
+        case (store, (backend, commits)) => body(store, backend, commits)
 
   def catchUps(database: Database): Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
     import Deliveries.*
 
-    def on(name: String)(body: (Store[Task, Deliveries.model.type], Backend[Task]) => Task[TestResult]) =
+    def on(name: String)(
+        body: (Store[Task, Deliveries.model.type], Backend[Task], Commits[Task]) => Task[TestResult]
+    ) =
       test(name)(deployed(database, Deliveries.model)(body))
 
     /** The position of every event stored, in order. */
@@ -1232,12 +1237,12 @@ object Conformance:
 
     suite("Async read models")(
       on("an append leaves an async read model as it was, and a catch-up folds it and moves its checkpoint along"):
-        (store, backend) =>
+        (store, backend, commits) =>
           for
             _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)), bookMoved(BookMoved(BookId("1"), front, back)))
             head <- backend.head
             before <- backend.get(Mentions.id, List("front"))
-            caughtUp <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
+            caughtUp <- commits.catchUp(mentions, Position.start, head, maxBatch = 10)
             atFront <- backend.get(Mentions.id, List("front"))
             atBack <- backend.get(Mentions.id, List("back"))
             checkpoint <- checkpointOf(backend, Mentions.id)
@@ -1250,7 +1255,7 @@ object Conformance:
           )
       ,
       on("a catch-up folds at most its batch of events, and moves its checkpoint to the last of them"):
-        (store, backend) =>
+        (store, backend, commits) =>
           for
             _ <- store.seed(author)(
               shelfBuilt(ShelfBuilt(front, 4)),
@@ -1259,9 +1264,9 @@ object Conformance:
             )
             stored <- positions(backend)
             head <- backend.head
-            first <- backend.catchUp(mentions, Position.start, head, maxBatch = 2)
+            first <- commits.catchUp(mentions, Position.start, head, maxBatch = 2)
             halfway <- backend.get(Mentions.id, List("front"))
-            second <- first.traverse(backend.catchUp(mentions, _, head, maxBatch = 2))
+            second <- first.traverse(commits.catchUp(mentions, _, head, maxBatch = 2))
             atFront <- backend.get(Mentions.id, List("front"))
             atBack <- backend.get(Mentions.id, List("back"))
           yield assertTrue(
@@ -1273,37 +1278,65 @@ object Conformance:
           )
       ,
       on("a catch-up moves its checkpoint to where it was asked to, even if it handles nothing up to there"):
-        (store, backend) =>
+        (store, backend, commits) =>
           for
             _ <- store.seed(author)(joined(Joined(MemberId("ada"))))
             head <- backend.head
-            caughtUp <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
+            caughtUp <- commits.catchUp(mentions, Position.start, head, maxBatch = 10)
             checkpoint <- checkpointOf(backend, Mentions.id)
           yield assertTrue(head.value > Position.start.value, caughtUp.contains(head), checkpoint.contains(head))
       ,
       on("a catch-up from a checkpoint that moved since folds nothing and leaves the checkpoint where it is"):
-        (store, backend) =>
+        (store, backend, commits) =>
           for
             _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
             first <- backend.head
-            _ <- backend.catchUp(mentions, Position.start, first, maxBatch = 10)
+            _ <- commits.catchUp(mentions, Position.start, first, maxBatch = 10)
             _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
             head <- backend.head
             // A node that read the checkpoint before the first catch-up, and only now gets to fold
-            stale <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
+            stale <- commits.catchUp(mentions, Position.start, head, maxBatch = 10)
             atFront <- backend.get(Mentions.id, List("front"))
             checkpoint <- checkpointOf(backend, Mentions.id)
           yield assertTrue(stale.isEmpty, atFront.contains(Json.fromInt(1)), checkpoint.contains(first))
       ,
-      on("a catch-up past the head is a defect, and moves nothing"): (store, backend) =>
+      on("a catch-up past the head is a defect, and moves nothing"): (store, backend, commits) =>
         for
           _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
           head <- backend.head
           beyond = Position(head.value + 1000)
-          refused <- backend.catchUp(mentions, Position.start, beyond, maxBatch = 10).exit
+          refused <- commits.catchUp(mentions, Position.start, beyond, maxBatch = 10).exit
           checkpoint <- checkpointOf(backend, Mentions.id)
         yield assertTrue(refused == Exit.fail(Defect.BeyondHead(beyond, head)), checkpoint.contains(Position.start)),
-      on("settling catches every async read model up to the head"): (store, _) =>
+      on("a catch-up of a batch below one event is refused, and moves nothing"): (store, backend, commits) =>
+        for
+          _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+          head <- backend.head
+          refused <- commits.catchUp(mentions, Position.start, head, maxBatch = 0).either
+          checkpoint <- checkpointOf(backend, Mentions.id)
+        yield assertTrue(
+          refused.left.exists { case _: IllegalArgumentException => true; case _ => false },
+          checkpoint.contains(Position.start)
+        ),
+      on("a catch-up of a version that isn't registered writes nothing and returns nothing"):
+        (store, backend, commits) =>
+          // Weighted handles the shelves Deliveries' store writes, but no store of it registered its version
+          val weights = Weights()
+          for
+            _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+            head <- backend.head
+            caughtUp <- commits.catchUp(weights.backend, Position.start, head, maxBatch = 10)
+            atFront <- backend.get(weights.Weighted.id, List("front"))
+            registry <- backend.registry
+            versions <- backend.versions
+          yield assertTrue(
+            caughtUp.isEmpty,
+            atFront.isEmpty,
+            !registry.contains(RunnerId.ReadModel(weights.Weighted.id)),
+            !versions.exists(_.id == weights.Weighted.id)
+          )
+      ,
+      on("settling catches every async read model up to the head"): (store, _, _) =>
         for
           _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
           _ <- store.execute(Inventory.limitedMove)(Move(BookId("1"), front, back), author).accepted
@@ -1314,29 +1347,30 @@ object Conformance:
         yield assertTrue(before == 0, atFront == 2, moves == 1),
       test("a failure recorded for a version is visible from every node, and its next advance clears it"):
         database.flatMap: factory =>
-          val node = factory.backend(Store.readModels(Deliveries.model))
-          (Store[Task](Deliveries.model, factory), node, node).tupled.use: (store, failing, other) =>
-            def failure = other.registry.map(_.get(RunnerId.ReadModel(Mentions.id)).flatMap(_.failure))
-            for
-              _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
-              head <- failing.head
-              failed = Backend.Failure(head, "java.lang.ArithmeticException")
-              _ <- failing.swap(
-                RunnerId.ReadModel(Mentions.id),
-                Some(Position.start),
-                Some(Backend.Registration(Position.start, Some(failed)))
-              )
-              recorded <- failure
-              _ <- failing.catchUp(mentions, Position.start, head, maxBatch = 10)
-              cleared <- failure
-            yield assertTrue(recorded == Some(failed), cleared.isEmpty)
+          val node = committing(factory, Store.readModels(Deliveries.model))
+          (Store[Task](Deliveries.model, factory), node, node).tupled.use:
+            case (store, (failing, commits), (other, _)) =>
+              def failure = other.registry.map(_.get(RunnerId.ReadModel(Mentions.id)).flatMap(_.failure))
+              for
+                _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
+                head <- failing.head
+                failed = Backend.Failure(head, "java.lang.ArithmeticException")
+                _ <- failing.swap(
+                  RunnerId.ReadModel(Mentions.id),
+                  Some(Position.start),
+                  Some(Backend.Registration(Position.start, Some(failed)))
+                )
+                recorded <- failure
+                _ <- commits.catchUp(mentions, Position.start, head, maxBatch = 10)
+                cleared <- failure
+              yield assertTrue(recorded == Some(failed), cleared.isEmpty)
       ,
       on("a failure recorded from a checkpoint a catch-up moved since is lost, and the checkpoint stays moved"):
-        (store, backend) =>
+        (store, backend, commits) =>
           for
             _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
             head <- backend.head
-            _ <- backend.catchUp(mentions, Position.start, head, maxBatch = 10)
+            _ <- commits.catchUp(mentions, Position.start, head, maxBatch = 10)
             // A runner that read the checkpoint before the catch-up, and only now records its failure
             recorded <- backend.swap(
               RunnerId.ReadModel(Mentions.id),
@@ -1351,7 +1385,7 @@ object Conformance:
       ,
       test("a rebuild folds its rows again from the start, and a lagging catch-up folds none of their events twice"):
         val weights = Weights()
-        deployed(database, weights.model): (store, backend) =>
+        deployed(database, weights.model): (store, backend, commits) =>
           for
             _ <- store.seed(author)(
               shelfBuilt(ShelfBuilt(front, 4)),
@@ -1360,11 +1394,11 @@ object Conformance:
             )
             head <- backend.head
             // Lags behind after the first event, which it folded at the old weight
-            lagging <- backend.catchUp(weights.backend, Position.start, head, maxBatch = 1)
+            lagging <- commits.catchUp(weights.backend, Position.start, head, maxBatch = 1)
             _ <- ZIO.succeed(weights.weight.set(10))
             _ <- backend.rebuild(weights.backend, NonEmptyList.one(List("front")))
             rebuilt <- backend.get(weights.Weighted.id, List("front"))
-            _ <- lagging.traverse(backend.catchUp(weights.backend, _, head, maxBatch = 10))
+            _ <- lagging.traverse(commits.catchUp(weights.backend, _, head, maxBatch = 10))
             atFront <- backend.get(weights.Weighted.id, List("front"))
             atBack <- backend.get(weights.Weighted.id, List("back"))
             checkpoint <- checkpointOf(backend, weights.Weighted.id)

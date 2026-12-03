@@ -257,8 +257,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .eval(ids.next)
       .flatMap: node =>
         Resource
-          .make(F.start(Runners.run(backend, asynchronous, erasure, automations, settings, node, now, signal))):
-            fiber => fiber.cancel *> backend.releaseRunnerLock(node).voidError
+          .make(
+            F.start(Runners.run(backend, commits, asynchronous, erasure, automations, settings, node, now, signal))
+          ): fiber =>
+            fiber.cancel *> backend.releaseRunnerLock(node).voidError
           .void
 
   /** Runs every async read model, the erasure runner and every automation that the settings don't switch off until all
@@ -605,7 +607,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     */
   private[grimm] def settleReadModels: F[Unit] =
     erasure.settle *> backend.head.flatMap: head =>
-      asynchronous.traverse_(Runners.catchUp(backend, _, head, settings.batch, _ => F.unit))
+      asynchronous.traverse_(Runners.catchUp(backend, commits, _, head, settings.batch, _ => F.unit))
 
   /** Executes `command` with the `supplied` values pinned, as a scenario does. */
   private[grimm] def run[I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
@@ -959,8 +961,9 @@ object Store:
     for
       keys <- backend.keys
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
-      opened <- backend.open(declared, Encryption.reveal(keys))
-      _ <- Resource.eval(acquire(opened, declared, settings, signal))
+      reveal = Encryption.reveal(keys)
+      opened <- backend.open(declared, reveal)
+      _ <- Resource.eval(acquire(opened, Commits(opened, declared, reveal), declared, settings, signal))
       _ <- Resource.eval(register(opened, ErasureRunner.id(model.erasing), model.automations.map(_.name), settings))
     yield new Store(model, opened, declared, keys, settings, signal, random)
 
@@ -989,9 +992,12 @@ object Store:
       _ <- Registry.missing(registry, automations, head).traverse_(_.on(backend))
     yield ()
 
-  /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */
+  /** Brings the `declared` read models' versions to the head, catching them up through `commits`, and makes them
+    * current, all before the store serves.
+    */
   private def acquire[F[_]](
       backend: Backend[F],
+      commits: Commits[F],
       declared: List[Backend.ReadModel],
       settings: Settings,
       signal: Signal => F[Unit]
@@ -1011,7 +1017,7 @@ object Store:
         val progress = (reached: Position) =>
           signal(Signal.Startup.BuildProgress(readModel.id, reached, head)).unlessA(current(readModel))
         backend.register(readModel).unlessA(stored.contains(readModel.id)) *>
-          Runners.catchUp(backend, readModel, head, settings.batch, progress)
+          Runners.catchUp(backend, commits, readModel, head, settings.batch, progress)
       // Only once every version is built, so a failing build replaces nothing. A failing replacement leaves the read
       // models replaced before it current: each one's replacement is atomic, acquire as a whole isn't
       _ <- declared.traverse_ : readModel =>

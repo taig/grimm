@@ -119,7 +119,7 @@ trait Backend[F[_]]:
     * of them, into its rows, and moves the checkpoint in the same step: to the last event it folded if it folded
     * `maxBatch`, else to `upTo`, even if nothing matched. Returns the new checkpoint, or nothing if the checkpoint
     * wasn't `from`: then another catch-up moved it, and this one writes nothing. Its version is [[register]]ed, `upTo`
-    * is at most the head, and `maxBatch` is at least one, or the catch-up fails as [[Backend.unbatched]] does.
+    * is at most the head, and `maxBatch` is at least one, or the catch-up fails as `Commits.refusal` says.
     *
     * The checkpoint is the version's registration in the [[registry]], which it compares and moves as [[swap]] does,
     * and catch-ups of one version take turns. Each batch is revealed by the reveal pass before it is folded. The
@@ -249,21 +249,6 @@ object Backend:
 
   /** Why stepping a row with an event failed, as `reason` says, and what was thrown, if anything was. */
   final case class Unstepped(reason: String, cause: Option[Throwable] = None)
-
-  /** Why a catch-up from `from` up to `upTo` with batches of `maxBatch` can't run, with the store's head at `head`, if
-    * it can't: a batch of fewer than one event, which would move the checkpoint past events it never folded, or an
-    * `upTo` past the head, which would move it past events appended later.
-    */
-  private[grimm] def refusal(upTo: Position, maxBatch: Int, head: Position): Option[Throwable] =
-    if maxBatch < 1 then
-      Some(IllegalArgumentException(s"A catch-up folds a batch of at least one event, not $maxBatch"))
-    else Option.when(upTo > head)(Defect.BeyondHead(upTo, head))
-
-  /** Where a catch-up up to `upTo` that folded `events`, a batch of at most `maxBatch`, moves its checkpoint: to the
-    * last of them if the batch is full, since more events may follow, else to `upTo`.
-    */
-  private[grimm] def reached(events: Seq[StoredEvent], maxBatch: Int, upTo: Position): Position =
-    events.lastOption.filter(_ => events.sizeIs == maxBatch).fold(upTo)(_.position)
 
   /** A read model version as a backend stores it: its `fingerprint`, and whether it is the `current` one of its name,
     * which at most one version is. Its checkpoint is its registration in the registry.
