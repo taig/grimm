@@ -15,7 +15,6 @@ final class Outage(backend: Backend[Task], down: AtomicReference[Set[Outage.Read
     ZIO.suspendSucceed(if down.get.contains(read) then ZIO.fail(IllegalStateException(s"$read is down")) else task)
 
   override def head: Task[Position] = unless(Outage.Read.Head)(backend.head)
-  override def committedHead: Task[Position] = unless(Outage.Read.Head)(backend.committedHead)
   override def registry = unless(Outage.Read.Checkpoint)(backend.registry)
 
 object Outage:

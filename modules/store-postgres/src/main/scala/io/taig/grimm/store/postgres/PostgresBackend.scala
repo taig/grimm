@@ -2,7 +2,6 @@ package io.taig.grimm.store.postgres
 
 import cats.Show
 import cats.data.NonEmptyList
-import cats.data.NonEmptySet
 import cats.effect.Async
 import cats.effect.Resource
 import cats.effect.std.Console
@@ -19,7 +18,6 @@ import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
-import io.taig.grimm.store.Commits
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Names
@@ -39,7 +37,6 @@ import java.nio.charset.Charset
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.UUID
-import scala.collection.immutable.SortedSet
 import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events in one Postgres schema, in `event`, each read model version in a `<name>_v<n>`
@@ -52,16 +49,15 @@ import scala.concurrent.duration.FiniteDuration
   * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
   * its read models' indexes or columns need.
   *
-  * An append is one transaction: it takes the store-wide advisory lock, then inserts its events with a single statement
-  * that inserts nothing when its condition selects an event, then folds them into the inline read models' rows. A read
-  * is a series of keyset batches, each one statement on a connection of its own, so no transaction stays open while a
-  * stream is consumed.
+  * A transaction is one database transaction, and an appending one first takes the store-wide advisory lock, under
+  * which an insert is a single statement that inserts nothing when its condition selects an event. A read is a series
+  * of keyset batches, each one statement on a connection of its own, so no transaction stays open while a stream is
+  * consumed.
   */
 final private class PostgresBackend[F[_]](
     sessions: Resource[F, Session[F]],
     config: PostgresConfig,
-    readModels: List[Backend.ReadModel],
-    reveal: Backend.Reveal[F]
+    readModels: List[Backend.ReadModel]
 )(using F: Async[F])
     extends Backend[F]:
   import PostgresBackend.*
@@ -79,17 +75,6 @@ final private class PostgresBackend[F[_]](
 
   override def head: F[Position] =
     sessions.use(_.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))).map(Position(_))
-
-  /** One transaction that takes the store-wide lock, which waits for every append that holds it, and reads the head. */
-  override def committedHead: F[Position] =
-    sessions
-      .use: session =>
-        session.transaction.use: _ =>
-          session.unique(configure)(s"${config.lockTimeout.toMillis}ms") *>
-            session.unique(lock)((Lock.Append, config.schema)) *>
-            session.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))
-      .map(Position(_))
-      .adaptError { case SqlState.LockNotAvailable(_) => Defect.LockTimeout(config.lockTimeout) }
 
   /** One database transaction, which takes no store-wide lock. */
   override def transaction[A](body: Backend.Transaction[F] => F[A]): F[A] =
@@ -175,32 +160,6 @@ final private class PostgresBackend[F[_]](
             val next = if events.size < config.batchSize then None else events.lastOption.map(_.position)
             Some(Chunk.from(events) -> next)
 
-  override def append(
-      events: NonEmptyList[NewEvent],
-      condition: Option[AppendCondition]
-  ): F[Either[Backend.Conflict, NonEmptyList[Position]]] =
-    val ids = events.map(_.id)
-    // A repeated id would only fail the insert, so it never reaches the database
-    if ids.distinct.length < ids.length then duplicate(ids).flatMap(F.raiseError)
-    else
-      sessions
-        .use: session =>
-          session.transaction.use: _ =>
-            for
-              _ <- session.unique(configure)(s"${config.lockTimeout.toMillis}ms")
-              _ <- session.unique(lock)((Lock.Append, config.schema))
-              statement = insert(events, condition)
-              inserted <- session.execute(statement.fragment.query(uuid *: int8))(statement.argument)
-              positions = inserted.toMap
-              appended = NonEmptyList.fromList(ids.toList.flatMap(positions.get)).map(_.map(Position(_)))
-              _ <- appended.traverse_(appended => fold(session, events.zipWith(appended)(_.at(_))))
-            yield appended
-        .map(_.toRight(Backend.Conflict))
-        .recoverWith:
-          case SqlState.LockNotAvailable(_) => F.raiseError(Defect.LockTimeout(config.lockTimeout))
-          case SqlState.UniqueViolation(violation) if violation.constraintName.contains("event_id_key") =>
-            duplicate(ids).flatMap(F.raiseError)
-
   override def get(id: ReadModel.Id, key: List[String]): F[Option[Json]] =
     readModels
       .find(_.id == id)
@@ -247,30 +206,6 @@ final private class PostgresBackend[F[_]](
           )
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
 
-  /** Folds `appended` into the rows of every inline read model that handles them, inside the append's transaction:
-    * reveals them, reads the rows they route to, folds, and upserts the rows that changed. A failing fold raises its
-    * defect, which rolls the append back. The reveal pass reads keys through the key store's own pool, so the lock this
-    * transaction holds never keeps it from them (ADR 0005), and an append that folds nothing reads no key.
-    */
-  private def fold(session: Session[F], appended: NonEmptyList[StoredEvent]): F[Unit] =
-    val folding = readModels.filter(readModel => readModel.inline && appended.exists(readModel.handled))
-    if folding.isEmpty then F.unit
-    else
-      reveal(Chunk.from(appended.toList)).flatMap: revealed =>
-        folding.traverse_ : readModel =>
-          fold(session, readModel, revealed.toList) *> advance(session, readModel, appended.last.position)
-
-  /** Folds `events` into the rows of `readModel` they route to, and upserts the rows that changed. */
-  private def fold(session: Session[F], readModel: Backend.ReadModel, events: List[StoredEvent]): F[Unit] =
-    NonEmptyList
-      .fromList(events.flatMap(readModel.routes).distinct)
-      .traverse_ : keys =>
-        for
-          rows <- select(session, readModel, keys)
-          changed <- F.fromEither(readModel.fold(rows, events))
-          _ <- NonEmptyList.fromList(changed).traverse_(upsert(session, readModel, _))
-        yield ()
-
   /** The events `query` selects after `after` and up to `upTo`, in position order, at most `limit` of them: one
     * statement on `session`.
     */
@@ -314,68 +249,6 @@ final private class PostgresBackend[F[_]](
             )((RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None)))
             .whenA(inserted == Completion.Insert(1))
         yield ()
-
-  /** One transaction: reads at most `maxBatch` of the events `readModel` handles, moves the checkpoint from `from`,
-    * clearing its failure, which takes the version's row in `checkpoint`, so catch-ups of one version take turns, then
-    * reveals the events and folds them into the rows they route to. Nothing holds the store-wide lock: the fold-once
-    * rule keeps an append or a rebuild racing it from folding an event twice.
-    */
-  override def catchUp(
-      readModel: Backend.ReadModel,
-      from: Position,
-      upTo: Position,
-      maxBatch: Int
-  ): F[Option[Position]] =
-    val handled = handles(readModel).map(types => Query.Items(NonEmptyList.one(QueryItem(types, Set.empty))))
-    sessions.use: session =>
-      session.transaction.use: _ =>
-        for
-          head <- session.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))
-          _ <- Commits.refusal(upTo, maxBatch, Position(head)).fold(F.unit)(F.raiseError)
-          events <- handled.fold(F.pure(List.empty[StoredEvent]))(this.events(session, _, from, upTo, Some(maxBatch)))
-          reached = Commits.reached(events, maxBatch, upTo)
-          moved <- session.execute(
-            sql"""UPDATE #$checkpoints SET position = $int8, failed_position = NULL, failure = NULL
-                  WHERE (kind, name, version) = ($runner) AND position = $int8""".command
-          )((reached.value, RunnerId.ReadModel(readModel.id), from.value))
-          caughtUp = moved == Completion.Update(1)
-          // The batch is revealed with the keys as they are now, through the key store's own pool
-          _ <- reveal(Chunk.from(events)).flatMap(revealed => fold(session, readModel, revealed.toList)).whenA(caughtUp)
-        yield Option.when(caughtUp)(reached)
-
-  /** Reads, reveals and folds the rows up to the head outside any transaction, then, in one that holds the store-wide
-    * lock, reveals and folds the events appended since into them and overwrites them: each holds every event up to the
-    * head, so no catch-up's write may keep it.
-    */
-  override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): F[Unit] =
-    val within = keys.toList.toSet
-    handles(readModel).traverse_ : types =>
-      val query = Query.Items(
-        keys.map(key => QueryItem(types, readModel.keys.zip(key).map((tagType, value) => Tag(tagType, value)).toSet))
-      )
-      for
-        head <- this.head
-        built <- read(query, Position.start, head).chunks
-          .evalMap(reveal)
-          .unchunks
-          .compile
-          .toList
-          .map(readModel.fold(Nil, _, within))
-          .rethrow
-        _ <- sessions
-          .use: session =>
-            session.transaction.use: _ =>
-              for
-                _ <- session.unique(configure)(s"${config.lockTimeout.toMillis}ms")
-                _ <- session.unique(lock)((Lock.Append, config.schema))
-                tail <- events(session, query, head, Position(Long.MaxValue), limit = None)
-                revealed <- reveal(Chunk.from(tail))
-                folded <- F.fromEither(readModel.fold(built.map(_.row), revealed.toList, within))
-                rows = (built ++ folded).map(row => row.row.key -> row).toMap.values.toList
-                _ <- NonEmptyList.fromList(rows).traverse_(upsert(session, readModel, _, overwrite = true))
-              yield ()
-          .adaptError { case SqlState.LockNotAvailable(_) => Defect.LockTimeout(config.lockTimeout) }
-      yield ()
 
   override def registry: F[Map[RunnerId, Backend.Registration]] =
     sessions
@@ -510,14 +383,14 @@ final private class PostgresBackend[F[_]](
     session.execute(statement.fragment.query(rowOf))(statement.argument)
 
   /** Writes `rows` of `readModel`, each only over a row whose position is below its own, the fold-once rule, unless
-    * they `overwrite` what is there, as a rebuild's do. A state written as JSON `null`, such as an empty `Option`, is
-    * stored as that, where `jsonb_to_recordset` would read it as SQL `NULL`.
+    * they `overwrite` what is there. A state written as JSON `null`, such as an empty `Option`, is stored as that,
+    * where `jsonb_to_recordset` would read it as SQL `NULL`.
     */
   private def upsert(
       session: Session[F],
       readModel: Backend.ReadModel,
       rows: NonEmptyList[Backend.Folded],
-      overwrite: Boolean = false
+      overwrite: Boolean
   ): F[Unit] =
     val columns = readModel.keys.map(column => quote(snake(column)))
     val derived = readModel.columns.map(derived => quote(column(derived.path)))
@@ -583,20 +456,6 @@ final private class PostgresBackend[F[_]](
   private val rowOf: Decoder[Backend.Row] =
     (_text *: jsonb *: int8).map((key, state, position) => Backend.Row(key.flattenTo(List), state, Position(position)))
 
-  /** The events as one `jsonb` array, inserted in order unless `condition` selects a stored event. An id that is stored
-    * already lets the insert go ahead whatever the condition, so that it fails on the unique id as a defect.
-    */
-  private def insert(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]): AppliedFragment =
-    val guard = condition.fold(AppliedFragment.empty): condition =>
-      sql" WHERE NOT EXISTS (".apply(Void) |+| conflicting(table, condition) |+|
-        sql") OR EXISTS (SELECT FROM #$table WHERE id = ANY(${_uuid}))".apply(Arr(events.toList.map(_.id)*))
-    sql"""INSERT INTO #$table (id, type, version, tags, data, metadata, recorded)
-          SELECT appended.id, appended.type, appended.version, appended.tags, appended.data, appended.metadata, appended.recorded
-          FROM jsonb_to_recordset($jsonb) AS appended(
-            ordinal integer, id uuid, type text, version integer, tags text[], data jsonb, metadata jsonb, recorded timestamptz
-          )""".apply(records(events)) |+| guard |+|
-      sql" ORDER BY appended.ordinal RETURNING id, position".apply(Void)
-
   /** The events as one `jsonb` array, inserted in order unless one of their ids is stored already or `condition`
     * selects a stored event. It returns each inserted id with its position, and each id stored already without one.
     */
@@ -632,14 +491,6 @@ final private class PostgresBackend[F[_]](
         )
       )*
     )
-
-  /** The first of `ids` that is stored already or repeated among them. Asked on a connection of its own, after the
-    * append rolled back or before it began.
-    */
-  private def duplicate(ids: NonEmptyList[UUID]): F[Defect.DuplicateId] =
-    sessions
-      .use(_.execute(sql"SELECT id FROM #$table WHERE id = ANY(${_uuid})".query(uuid))(Arr(ids.toList*)))
-      .map(stored => Defect.DuplicateId.among(ids, stored.toSet).getOrElse(Defect.DuplicateId(ids.head)))
 
 object PostgresBackend:
   /** The first keys of the two-int advisory locks a store takes, each with `hashtext` of its schema as the second. */
@@ -759,10 +610,6 @@ object PostgresBackend:
     // Every event carries the empty set of tags, so there is nothing to ask the index
     if item.tags.isEmpty then types |+| sql")".apply(Void)
     else types |+| sql" AND tags @> ${_text})".apply(Arr(item.tags.toList.map(_.show).sorted*))
-
-  /** The event types `readModel` handles, if it handles any. */
-  private def handles(readModel: Backend.ReadModel): Option[NonEmptySet[String]] =
-    NonEmptySet.fromSet(SortedSet.from(readModel.handles))
 
   /** `name` as a quoted identifier. */
   private[postgres] def quote(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""
@@ -913,19 +760,19 @@ object PostgresBackend:
   /** How a store opens the schema `config` names: over a [[PostgresKeyStore]] on a pool of its own, and as a backend.
     */
   def factory[F[_]](config: PostgresConfig)(using Async[F]): Backend.Factory[F] =
-    Backend.Factory(PostgresKeyStore(config), PostgresBackend(config, _, _))
+    Backend.Factory(PostgresKeyStore(config), PostgresBackend(config, _))
 
-  /** A backend on its own pool of `config.poolSize` connections, keeping the rows of `readModels`, which folds what
-    * `reveal` reveals, once its schema is created and migrated. Refuses a database that lacks an extension the read
-    * models need, before it creates or migrates anything.
+  /** A backend on its own pool of `config.poolSize` connections, keeping the rows of `readModels`, once its schema is
+    * created and migrated. Refuses a database that lacks an extension the read models need, before it creates or
+    * migrates anything.
     */
-  def apply[F[_]](config: PostgresConfig, readModels: List[Backend.ReadModel], reveal: Backend.Reveal[F])(using
+  def apply[F[_]](config: PostgresConfig, readModels: List[Backend.ReadModel])(using
       Async[F]
   ): Resource[F, Backend[F]] =
     pool(config, config.poolSize)
       .evalTap(_.use(missing(_, readModels)))
       .evalTap(_.use(migrate(_, config.schema)))
-      .map(new PostgresBackend(_, config, readModels, reveal))
+      .map(new PostgresBackend(_, config, readModels))
 
   /** Raises [[Defect.MissingExtensions]] with a statement per extension `readModels` need that the database lacks. */
   private def missing[F[_]](session: Session[F], readModels: List[Backend.ReadModel])(using F: Async[F]): F[Unit] =

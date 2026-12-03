@@ -5,7 +5,6 @@ import cats.effect.Concurrent
 import cats.effect.MonadCancelThrow
 import cats.effect.Ref
 import cats.syntax.all.*
-import fs2.Chunk
 import fs2.Stream
 import io.circe.Json
 import io.taig.grimm.Lookup
@@ -14,7 +13,6 @@ import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
-import io.taig.grimm.store.Commits
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
@@ -26,24 +24,22 @@ import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events and read model versions in a [[MemoryDatabase]], as the same JSON a Postgres
-  * backend stores, under the same guarantees: one store-wide lock per append, positions in commit order, conditions
-  * checked under the lock, unique ids, and inline read models folded in the same commit as the append, or not at all.
+  * backend stores, under the same guarantees: positions in commit order, conditions checked under the store-wide lock,
+  * unique ids, and transactions that commit everything they did, or nothing.
   *
-  * Every append leaves a gap before its first position, as a rolled back Postgres transaction does, so code that counts
-  * positions instead of comparing them fails here too. Every change to the database takes the lock, so a catch-up is
-  * never lost to an append that read the database before it.
+  * Both kinds of transaction take the store-wide lock, the database's mutex, and work on their own copy of the state,
+  * so a transaction that fails leaves nothing behind, and two moves of one checkpoint take turns. Every insert leaves a
+  * gap before its first position, as a rolled back Postgres transaction does, so code that counts positions instead of
+  * comparing them fails here too.
   */
 final class MemoryBackend[F[_]] private (
     readModels: List[Backend.ReadModel],
-    reveal: Backend.Reveal[F],
     database: MemoryDatabase[F]
 )(using F: Concurrent[F])
     extends Backend[F]:
   private val state = database.state
 
   override def head: F[Position] = state.get.map(_.head)
-
-  override def committedHead: F[Position] = database.lock.lock.surround(head)
 
   override def transaction[A](body: Backend.Transaction[F] => F[A]): F[A] =
     transact(working => body(MemoryBackend.Transaction(working)))
@@ -67,46 +63,6 @@ final class MemoryBackend[F[_]] private (
       .flatMap: state =>
         Stream.emits(state.events.filter: event =>
           event.position > after && event.position <= upTo && query.matches(event.eventType, event.tags))
-
-  override def append(
-      events: NonEmptyList[NewEvent],
-      condition: Option[AppendCondition]
-  ): F[Either[Backend.Conflict, NonEmptyList[Position]]] =
-    database.lock.lock.surround:
-      state.get.flatMap: current =>
-        Defect.DuplicateId.among(events.map(_.id), current.ids.contains) match
-          case Some(duplicate) => F.raiseError(duplicate)
-          case None            =>
-            if condition.exists(condition => current.events.exists(condition.selects)) then
-              F.pure(Left(Backend.Conflict))
-            else
-              val appended =
-                events.zipWithIndex.map((event, index) => event.at(Position(current.head.value + index + 2)))
-              val last = appended.last.position
-              val folding = readModels.filter(readModel => readModel.inline && appended.exists(readModel.handled))
-              // Only what an inline read model folds is revealed, so an append that folds nothing reads no key
-              (if folding.isEmpty then F.pure(Chunk.empty) else reveal(Chunk.from(appended.toList)))
-                .flatMap: revealed =>
-                  // Every fold succeeds before anything is set, so a failing one leaves the store as it was
-                  folding
-                    .traverse: readModel =>
-                      val routed = current.rows(readModel.id, revealed.toList.flatMap(readModel.routes))
-                      readModel.fold(routed, revealed.toList).tupleLeft(readModel.id)
-                    .liftTo[F]
-                .flatMap: folded =>
-                  val stored = current.copy(
-                    events = current.events ++ appended.toList,
-                    ids = current.ids ++ appended.map(_.id).toList
-                  )
-                  val updated = folded.foldLeft(stored):
-                    case (state, (id, rows)) =>
-                      state
-                        .version(id)(_.folded(rows))
-                        // Unless a catch-up moved it past already
-                        .registration(id)(registration =>
-                          if registration.checkpoint >= last then registration else registration.copy(checkpoint = last)
-                        )
-                  state.set(updated).as(Right(appended.map(_.position)))
 
   override def get(id: ReadModel.Id, key: List[String]): F[Option[Json]] =
     state.get.map(_.versions.get(id).flatMap(_.rows.get(key)).map(_.row.state))
@@ -153,60 +109,6 @@ final class MemoryBackend[F[_]] private (
             registry = current.registry
               .updated(RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None))
           )
-
-  override def catchUp(
-      readModel: Backend.ReadModel,
-      from: Position,
-      upTo: Position,
-      maxBatch: Int
-  ): F[Option[Position]] =
-    database.lock.lock.surround:
-      state.get.flatMap: current =>
-        current.registry
-          .get(RunnerId.ReadModel(readModel.id))
-          .liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered"))
-          .flatMap: registration =>
-            Commits.refusal(upTo, maxBatch, current.head) match
-              case Some(refusal)                           => F.raiseError(refusal)
-              case None if registration.checkpoint != from => F.pure(None)
-              case None                                    =>
-                val events = current.events
-                  .filter(event => event.position > from && event.position <= upTo && readModel.handled(event))
-                  .take(maxBatch)
-                val reached = Commits.reached(events, maxBatch, upTo)
-                // One batch, revealed with the keys as they are now
-                reveal(Chunk.from(events)).flatMap: revealed =>
-                  val routed = current.rows(readModel.id, revealed.toList.flatMap(readModel.routes))
-                  readModel
-                    .fold(routed, revealed.toList)
-                    .liftTo[F]
-                    .flatMap: rows =>
-                      state.set(
-                        current
-                          .version(readModel.id)(_.folded(rows))
-                          .registration(readModel.id)(_ => Backend.Registration(reached, failure = None))
-                      )
-                    .as(Some(reached))
-
-  /** Folds the rows from a snapshot of the database, without the lock, then takes it to fold the events appended since
-    * and write the rows.
-    */
-  override def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): F[Unit] =
-    val within = keys.toList.toSet
-    // Only the events that fold into the rows rebuilt are revealed
-    def revealed(events: Vector[StoredEvent]) =
-      reveal(Chunk.from(events.filter(readModel.routes(_).exists(within.contains)))).map(_.toList)
-    state.get.flatMap: snapshot =>
-      revealed(snapshot.events)
-        .flatMap(readModel.fold(Nil, _, within).liftTo[F])
-        .flatMap: built =>
-          database.lock.lock.surround:
-            state.get.flatMap: current =>
-              revealed(current.events.filter(_.position > snapshot.head))
-                .flatMap(readModel.fold(built.map(_.row), _, within).liftTo[F])
-                .flatMap: folded =>
-                  val rows = (built ++ folded).map(row => row.row.key -> row)
-                  state.set(current.version(readModel.id)(version => version.copy(rows = version.rows ++ rows)))
 
   override def registry: F[Map[RunnerId, Backend.Registration]] = state.get.map(_.registry)
 
@@ -421,7 +323,7 @@ object MemoryBackend:
         case (None, None)              => 0
       if byValue != 0 then byValue else direction * Backend.keys.compare(left._2, right._2)
 
-  /** A backend over `database`, keeping the rows of `readModels`, which folds what `reveal` reveals. */
-  def apply[F[_]](readModels: List[Backend.ReadModel], reveal: Backend.Reveal[F], database: MemoryDatabase[F])(using
+  /** A backend over `database`, keeping the rows of `readModels`. */
+  def apply[F[_]](readModels: List[Backend.ReadModel], database: MemoryDatabase[F])(using
       Concurrent[F]
-  ): Backend[F] = new MemoryBackend(readModels, reveal, database)
+  ): Backend[F] = new MemoryBackend(readModels, database)

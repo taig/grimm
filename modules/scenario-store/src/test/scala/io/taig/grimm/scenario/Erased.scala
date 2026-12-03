@@ -93,9 +93,9 @@ object Erased:
           log <- Ref.make(List.empty[String])
           logged = Backend.Factory(
             factory.keys.map(keys => recording(keys, subject => log.update(_ :+ s"destroy ${subject.show}"))),
-            (readModels, reveal) =>
+            readModels =>
               factory
-                .open(readModels, reveal)
+                .open(readModels)
                 .map: backend =>
                   new Forwarding(backend):
                     // A rebuild writes its rows over what is stored

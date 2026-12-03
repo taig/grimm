@@ -60,7 +60,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   private val ids: Ids[F] = Ids(random)
 
   /** The reveal pass over this store's keys, which every read of events goes through before it decodes them. */
-  private val reveal: Backend.Reveal[F] = Encryption.reveal(keys)
+  private val reveal: Encryption.Reveal[F] = Encryption.reveal(keys)
 
   /** What this store commits to its backend, folding the read models it keeps with its reveal pass. */
   private val commits: Commits[F] = Commits(backend, readModels, reveal)
@@ -897,12 +897,12 @@ object Store:
         Iterator.iterate(initial.min(limit))(wait => (wait * 2).min(limit)).drop((failures - 1).max(0).min(64)).next()
 
   /** The store of `model` over the key store and the backend `backend` builds, the backend opened for the model's read
-    * models with the reveal pass over those keys, ready to serve. Refuses an event model that [[EventModel#validate]]
-    * finds violations in, a read model with two parts that would write one column in two ways, as a
-    * [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as a [[Defect.Unorderable]],
-    * or read models whose columns, tables, views or indexes can't be named apart, as a [[Defect.Unnameable]], and
-    * settings that give an automation a concurrency window of no event, as a [[Defect.Windowless]], all before it
-    * acquires the backend. Then:
+    * models, which the store folds with the reveal pass over those keys, ready to serve. Refuses an event model that
+    * [[EventModel#validate]] finds violations in, a read model with two parts that would write one column in two ways,
+    * as a [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as a
+    * [[Defect.Unorderable]], or read models whose columns, tables, views or indexes can't be named apart, as a
+    * [[Defect.Unnameable]], and settings that give an automation a concurrency window of no event, as a
+    * [[Defect.Windowless]], all before it acquires the backend. Then:
     *
     *   1. refuses to start if a declared read model's stored version has another fingerprint, as a
     *      [[Defect.Unversioned]]
@@ -962,7 +962,7 @@ object Store:
       keys <- backend.keys
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
       reveal = Encryption.reveal(keys)
-      opened <- backend.open(declared, reveal)
+      opened <- backend.open(declared)
       _ <- Resource.eval(acquire(opened, Commits(opened, declared, reveal), declared, settings, signal))
       _ <- Resource.eval(register(opened, ErasureRunner.id(model.erasing), model.automations.map(_.name), settings))
     yield new Store(model, opened, declared, keys, settings, signal, random)

@@ -19,7 +19,7 @@ import scala.collection.immutable.SortedSet
 final private[grimm] class Commits[F[_]](
     backend: Backend[F],
     readModels: List[Backend.ReadModel],
-    reveal: Backend.Reveal[F]
+    reveal: Encryption.Reveal[F]
 )(using F: Concurrent[F]):
   private val inlineReadModels: List[Backend.ReadModel] = readModels.filter(_.inline)
 

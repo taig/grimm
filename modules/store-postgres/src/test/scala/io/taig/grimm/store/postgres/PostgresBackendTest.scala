@@ -314,7 +314,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
             .factory[Task](config)
             .backend
             .use: backend =>
-              backend.append(NonEmptyList.of(event(index.toLong, "A")), condition = None) *> backend.head
+              backend.appending(_.insert(NonEmptyList.of(event(index.toLong, "A")), condition = None)) *> backend.head
         events <- PostgresBackend
           .factory[Task](config)
           .backend
@@ -328,7 +328,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         _ <- PostgresBackend
           .factory[Task](config)
           .backend
-          .use(_.append(NonEmptyList.of(event(1, "A")), condition = None))
+          .use(_.appending(_.insert(NonEmptyList.of(event(1, "A")), condition = None)))
         events <- PostgresBackend
           .factory[Task](config)
           .backend

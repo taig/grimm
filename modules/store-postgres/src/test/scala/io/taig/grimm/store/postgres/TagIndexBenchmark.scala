@@ -109,9 +109,11 @@ object TagIndexBenchmark extends ZIOSpecDefault:
               appending <- measure: number =>
                 val tag = member(members + number)
                 backend.head.flatMap: head =>
-                  backend.append(
-                    NonEmptyList.one(event(number.toLong, "Joined", tag)),
-                    Some(AppendCondition(carrying(tag), head))
+                  backend.appending(
+                    _.insert(
+                      NonEmptyList.one(event(number.toLong, "Joined", tag)),
+                      Some(AppendCondition(carrying(tag), head))
+                    )
                   )
               sizes <- ZIO.foreach(List(carrying(member(1)), carrying(member(1), shelf(1)), carrying(shelf(1))))(
                 read(_).map(_.size)

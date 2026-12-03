@@ -40,7 +40,7 @@ final class MemoryDatabase[F[_]] private (
 
   /** How a store opens this database: over its key store, and as a backend over its events and rows. */
   def factory(using Temporal[F]): Backend.Factory[F] =
-    Backend.Factory(Resource.pure(keys), (readModels, reveal) => Resource.pure(MemoryBackend(readModels, reveal, this)))
+    Backend.Factory(Resource.pure(keys), readModels => Resource.pure(MemoryBackend(readModels, this)))
 
 object MemoryDatabase:
   /** A database without events, read models or keys. */

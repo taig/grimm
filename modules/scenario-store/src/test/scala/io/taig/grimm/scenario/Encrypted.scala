@@ -179,7 +179,7 @@ object Encrypted:
           Instant.EPOCH
         )
         for
-          _ <- factory.backend.use(_.append(NonEmptyList.one(event), condition = None))
+          _ <- factory.backend.use(_.appending(_.insert(NonEmptyList.one(event), condition = None)))
           read <- store(factory).use(_.execute(greet)(Greet(ada), author)).exit
         yield assertTrue(read.causeOption.flatMap(_.failureOption) == Some(Defect.MissingKey(Tag("Member", "ada"))))
     )
