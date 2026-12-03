@@ -14,6 +14,7 @@ import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
+import io.taig.grimm.store.Commits
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
@@ -165,14 +166,14 @@ final class MemoryBackend[F[_]] private (
           .get(RunnerId.ReadModel(readModel.id))
           .liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered"))
           .flatMap: registration =>
-            Backend.refusal(upTo, maxBatch, current.head) match
+            Commits.refusal(upTo, maxBatch, current.head) match
               case Some(refusal)                           => F.raiseError(refusal)
               case None if registration.checkpoint != from => F.pure(None)
               case None                                    =>
                 val events = current.events
                   .filter(event => event.position > from && event.position <= upTo && readModel.handled(event))
                   .take(maxBatch)
-                val reached = Backend.reached(events, maxBatch, upTo)
+                val reached = Commits.reached(events, maxBatch, upTo)
                 // One batch, revealed with the keys as they are now
                 reveal(Chunk.from(events)).flatMap: revealed =>
                   val routed = current.rows(readModel.id, revealed.toList.flatMap(readModel.routes))

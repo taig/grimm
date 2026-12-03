@@ -19,6 +19,7 @@ import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
+import io.taig.grimm.store.Commits
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Names
@@ -330,9 +331,9 @@ final private class PostgresBackend[F[_]](
       session.transaction.use: _ =>
         for
           head <- session.unique(sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8))
-          _ <- Backend.refusal(upTo, maxBatch, Position(head)).fold(F.unit)(F.raiseError)
+          _ <- Commits.refusal(upTo, maxBatch, Position(head)).fold(F.unit)(F.raiseError)
           events <- handled.fold(F.pure(List.empty[StoredEvent]))(this.events(session, _, from, upTo, Some(maxBatch)))
-          reached = Backend.reached(events, maxBatch, upTo)
+          reached = Commits.reached(events, maxBatch, upTo)
           moved <- session.execute(
             sql"""UPDATE #$checkpoints SET position = $int8, failed_position = NULL, failure = NULL
                   WHERE (kind, name, version) = ($runner) AND position = $int8""".command
