@@ -522,7 +522,11 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       head <- backend.head
       state <- at(automation, position):
         // Binding the model reads the event's data, which happens before `F` runs
-        F.defer(Interpreter.react(automation)(event)(reading(automation.metadata, head)))
+        F.defer(
+          Interpreter.react(automation)(event)(reading(automation.metadata, head))([X] =>
+            (value: () => X) => F.delay(value())
+          )
+        )
       // The port's response, or `()` for an automation that calls none, unless it skipped the event
       answered <- automation.call match
         case None       => F.pure(Some(()))

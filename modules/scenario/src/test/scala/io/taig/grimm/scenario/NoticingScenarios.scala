@@ -76,3 +76,9 @@ object NoticingScenarios:
       .answering(BookId("1"), ())
       .thenUndropped(BookId("1"), NoMember(bob))
   )
+
+  /** A scenario of an automation whose request throws, which no outcome can expect: it is unreactable. */
+  val unreactable: Scenario.Reaction = scenario(ringBroken, "A bell whose request throws is unreactable")
+    .when(lend(alice, "1"), librarian)
+    .answering(BookId("1"), ())
+    .thenCalled(BookId("1"))

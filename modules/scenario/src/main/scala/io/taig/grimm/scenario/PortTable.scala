@@ -16,14 +16,23 @@ final private class PortTable(write: Any => Json, rows: List[(Json, Any)]):
     val asked = write(request)
     asked -> rows.collectFirst { case (json, response) if json == asked => response }
 
+  /** The response the table answers `request` with, raising [[PortTable.Unmatched]] if it doesn't answer it, as a
+    * port's failing handler raises.
+    */
+  def answer(request: Any): Either[Throwable, Any] =
+    val (asked, response) = apply(request)
+    response.toRight(PortTable.Unmatched(asked))
+
 private object PortTable:
+  /** What a port table raises for the request `request`, which it doesn't answer. */
+  final class Unmatched(request: Json) extends RuntimeException(s"The port table doesn't answer ${request.noSpaces}")
+
   /** The `answers` of a scenario, read through `port`: each request and response decoded by the port's schemas, and the
     * request written again, so that two spellings of the same request compare equal.
     */
   def apply(port: Port[?, ?, ?], answers: List[Answer]): Either[String, PortTable] = port match
     case port: Port[?, q, r] => typed[q, r](port, answers)
 
-  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def typed[Q, R](port: Port[?, Q, R], answers: List[Answer]): Either[String, PortTable] =
     answers
       .traverse: answer =>
@@ -31,5 +40,4 @@ private object PortTable:
           request <- Decode(port.request, answer.request, s"request to ${port.name}")
           response <- Decode(port.response, answer.response, s"response of ${port.name}")
         yield Encode(port.request, request) -> (response: Any)
-      // The automation built the request through the port's declaration, so it is a `Q`
-      .map(new PortTable(request => Encode(port.request, request.asInstanceOf[Q]), _))
+      .map(new PortTable(Encode.request(port), _))

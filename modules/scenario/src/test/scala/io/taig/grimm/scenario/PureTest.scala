@@ -92,6 +92,12 @@ object PureTest extends ZIOSpecDefault:
       val pure = Pure(io.taig.grimm.Noticing.bells)
       assertTrue(NoticingScenarios.rings.map(pure.run) == NoticingScenarios.rings.map(_ => Result.Passed))
     ,
+    test("a scenario whose automation throws is unreactable, with the class of what it threw"):
+      val pure = Pure(io.taig.grimm.Noticing.broken)
+      assertTrue(
+        pure.run(NoticingScenarios.unreactable) == Result.Unreactable("RingBroken", "java.lang.IllegalStateException")
+      )
+    ,
     test("a reaction compares the request made of the port as JSON, and shows the one made when it differs"):
       val pure = Pure(io.taig.grimm.Noticing.bells)
       val called = NoticingScenarios.rings.head

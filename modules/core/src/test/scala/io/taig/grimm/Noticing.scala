@@ -83,6 +83,15 @@ object Noticing:
     .drops(AlreadyNoticed, Conflict)
     .metadata(_ => automaton)
 
+  /** Rings the bell for every book lent, through a request that throws: a defect of its declaration. */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
+  val ringBroken = automation("RingBroken")
+    .triggeredBy(borrowed)
+    .calls(Bell)((_, _) => throw IllegalStateException("The bell's rope snapped"))
+
+  /** The broken bell's automation alone. */
+  val broken = EventModel("Broken")(events, EmptyTuple, noticing, EmptyTuple, ringBroken)
+
   /** The bell's automations: one that calls it alone, and one that issues a command after the call. */
   val bells = EventModel("Bells")(events, EmptyTuple, noticing, EmptyTuple, (ringLoans, ringUnnoticed))
 
