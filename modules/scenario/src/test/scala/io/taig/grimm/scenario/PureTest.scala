@@ -98,6 +98,12 @@ object PureTest extends ZIOSpecDefault:
         pure.run(NoticingScenarios.unreactable) == Result.Unreactable("RingBroken", "java.lang.IllegalStateException")
       )
     ,
+    test("what an automation's command throws escapes as it is, as in a command scenario, blaming no automation"):
+      val pure = Pure(io.taig.grimm.Noticing.broken)
+      assertTrue(scala.util.Try(pure.run(NoticingScenarios.snapped)) match
+        case scala.util.Failure(thrown: IllegalStateException) => thrown.getMessage == "The notice's pen snapped"
+        case _                                                  => false)
+    ,
     test("a reaction compares the request made of the port as JSON, and shows the one made when it differs"):
       val pure = Pure(io.taig.grimm.Noticing.bells)
       val called = NoticingScenarios.rings.head

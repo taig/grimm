@@ -21,6 +21,7 @@ import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.otter.JsonCirce
+import zio.Exit
 import zio.Ref
 import zio.Task
 import zio.ZIO
@@ -75,19 +76,33 @@ object Automations:
           .run(NoticingScenarios.unreactable)
           .map(result => assertTrue(result == Result.Unreactable("RingBroken", "java.lang.IllegalStateException")))
       ,
+      test("what an automation's command throws fails the run as it is on a store, as in a command scenario"):
+        snapping
+          .run(NoticingScenarios.snapped)
+          .exit
+          .map(exit =>
+            assertTrue(exit match
+              // Whether `F` holds it as a failure or a defect is the effect's own business
+              case Exit.Failure(cause) =>
+                cause.squash match
+                  case thrown: IllegalStateException => thrown.getMessage == "The notice's pen snapped"
+                  case _                             => false
+              case Exit.Success(_) => false)
+          )
+      ,
       on("an automation ignores the events appended before it was first registered"): factory =>
         for
           _ <- Store[Task](removed, factory).use:
             _.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))
-          step <- Store[Task](model, factory).use(_.step(noticeLoans))
+          reaction <- Store[Task](model, factory).use(_.step(noticeLoans))
           head <- factory.backend.use(_.head)
           at <- checkpoint(factory)
-        yield assertTrue(step == Reaction.Idle, at == Some(head)),
+        yield assertTrue(reaction == Reaction.Idle, at == Some(head)),
       on("a changed declaration keeps its checkpoint, so it handles what was appended before the change"): factory =>
         for
           _ <- Store[Task](model, factory).use(_.seed(automaton)(joined(Joined(alice)), lend(alice, "1")))
-          step <- Store[Task](changed, factory).use(_.step(noticeEveryLoan))
-        yield assertTrue(step match
+          reaction <- Store[Task](changed, factory).use(_.step(noticeEveryLoan))
+        yield assertTrue(reaction match
           case Reaction.Issued(None, List(event)) => event.eventType == "Noticed"
           case _                                  => false),
       on("an automation removed and added again starts at the head"): factory =>
@@ -96,8 +111,8 @@ object Automations:
             _.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))
           _ <- Store[Task](removed, factory).use_
           removedAt <- checkpoint(factory)
-          step <- Store[Task](model, factory).use(_.step(noticeLoans))
-        yield assertTrue(removedAt.isEmpty, step == Reaction.Idle),
+          reaction <- Store[Task](model, factory).use(_.step(noticeLoans))
+        yield assertTrue(removedAt.isEmpty, reaction == Reaction.Idle),
       on("a rejection an automation doesn't drop stops it at the event, keeping its checkpoint"): factory =>
         Store[Task](model, factory).use: store =>
           for
@@ -135,8 +150,8 @@ object Automations:
               Store[Task](model, factory).use: store =>
                 for
                   _ <- store.seed(List(stored(lend(alice, "2"), trigger)))
-                  step <- store.step(noticeLoans)
-                yield step match
+                  reaction <- store.step(noticeLoans)
+                yield reaction match
                   case Reaction.Issued(None, List(event)) => Some(noticeOf(event).id)
                   case _                                  => None
         for

@@ -89,8 +89,20 @@ object Noticing:
     .triggeredBy(borrowed)
     .calls(Bell)((_, _) => throw IllegalStateException("The bell's rope snapped"))
 
-  /** The broken bell's automation alone. */
-  val broken = EventModel("Broken")(events, EmptyTuple, noticing, EmptyTuple, ringBroken)
+  /** Notices a member of a book through a decision that throws: a defect of the command, not of an automation. */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
+  val snap = command("Snap", input = notice)
+    .emits(noticed)
+    .decide((_, _, _, _) => throw IllegalStateException("The notice's pen snapped"))
+
+  /** Notices every borrower of the book they borrowed, through the command that throws. */
+  val noticeSnapped = automation("NoticeSnapped")
+    .triggeredBy(borrowed)
+    .issues(snap)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+    .metadata(_ => automaton)
+
+  /** The broken bell's automation, and the automation that issues the command that throws. */
+  val broken = EventModel("Broken")(events, EmptyTuple, (noticing, snap), EmptyTuple, (ringBroken, noticeSnapped))
 
   /** The bell's automations: one that calls it alone, and one that issues a command after the call. */
   val bells = EventModel("Bells")(events, EmptyTuple, noticing, EmptyTuple, (ringLoans, ringUnnoticed))

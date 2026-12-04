@@ -50,22 +50,25 @@ private object Encode:
   def arguments[A](lookup: Lookup[?, ?, ?, A, ?], arguments: A): List[Json] =
     lookup.arguments(arguments)([X] => (schema: io.taig.otter.Json[X], argument: X) => Encode(schema, argument))
 
-  /** `reaction`, what one step of an automation led to, as a scenario states it: its request written by `request`, and
-    * what its command was accepted with by `accepted`. A conflict is written like a rejection, named `Conflict`, with
-    * no data.
+  /** `reaction`, what one step of `automation` led to, as a scenario states it: its request written through the
+    * request schema of the port it calls, and what its command was accepted with by `accepted`. A conflict is written
+    * like a rejection, named `Conflict`, with no data.
     */
   def reaction[A](
       reaction: Reaction[Any, A],
-      request: Any => Json,
+      automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?],
       accepted: A => Either[String, List[Outcome.Event]]
-  ): Either[String, Outcome.Reacted] = reaction match
-    case Reaction.Idle                      => Right(Outcome.Idle)
-    case Reaction.Skipped(asked)            => Right(Outcome.Skipped(asked.map(request)))
-    case Reaction.Called(asked)             => Right(Outcome.Called(request(asked)))
-    case Reaction.Unanswered(asked, _)      => Right(Outcome.Unanswered(request(asked)))
-    case Reaction.Issued(asked, acceptance) => accepted(acceptance).map(Outcome.Issued(asked.map(request), _))
-    case Reaction.Dropped(asked, outcome)   => Right(dropped(asked.map(request), outcome))
-    case Reaction.Undropped(asked, outcome) => Right(undropped(asked.map(request), outcome))
+  ): Either[String, Outcome.Reacted] =
+    // An automation that calls no port makes no request, so it never writes one
+    val writeRequest = automation.port.fold[Any => Json](_ => Json.Null)(request)
+    reaction match
+      case Reaction.Idle                      => Right(Outcome.Idle)
+      case Reaction.Skipped(asked)            => Right(Outcome.Skipped(asked.map(writeRequest)))
+      case Reaction.Called(asked)             => Right(Outcome.Called(writeRequest(asked)))
+      case Reaction.Unanswered(asked, _)      => Right(Outcome.Unanswered(writeRequest(asked)))
+      case Reaction.Issued(asked, acceptance) => accepted(acceptance).map(Outcome.Issued(asked.map(writeRequest), _))
+      case Reaction.Dropped(asked, outcome)   => Right(dropped(asked.map(writeRequest), outcome))
+      case Reaction.Undropped(asked, outcome) => Right(undropped(asked.map(writeRequest), outcome))
 
   /** A request of `port`, written through its request schema. */
   def request(port: Port[?, ?, ?]): Any => Json = port match

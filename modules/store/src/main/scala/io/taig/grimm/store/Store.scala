@@ -434,7 +434,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         case None =>
           Registry.advance(id, checkpoint, head).on(backend).whenA(checkpoint < head).as(Reaction.Idle)
         case Some(stored) =>
-          handle(automation, stored, handlers, pinned = None).flatTap: reaction =>
+          handle(automation, stored, handlers, supplied = None).flatTap: reaction =>
             Registry.advance(id, checkpoint, stored.position).on(backend).unlessA(reaction.stops)
     yield reaction
     // The automation built every request through the declaration of the port `P` holds
@@ -493,7 +493,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         else
           triggering(automation, checkpoint, head)
             .parEvalMap(concurrency): stored =>
-              handle(automation, stored, handlers, pinned = None)
+              handle(automation, stored, handlers, supplied = None)
                 .flatMap(stop(automation, stored.position))
                 .as(stored.position)
             // In the order of the events, each once it and every one before it are handled
@@ -514,21 +514,23 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   /** Raises `reaction` of `automation` to the event at `position` if it stops the automation, as a runner records it: a
     * rejection or a conflict it doesn't drop as a [[Defect.Undropped]], and a port that didn't answer as
-    * [[Unanswered]].
+    * [[Unanswered]]. Every reaction that stops the automation raises, so none moves on past its event.
     */
   private def stop(automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?], position: Position)(
       reaction: Reaction[Any, ?]
-  ): F[Unit] = (reaction, automation.port) match
-    case (Reaction.Undropped(_, outcome), _) =>
+  ): F[Unit] = reaction match
+    case Reaction.Undropped(_, outcome) =>
       F.raiseError(Defect.Undropped(automation.name, position, Automation.named(outcome)))
-    case (Reaction.Unanswered(_, cause), Some(port)) =>
-      F.raiseError(Unanswered(automation.name, port.name, position)(cause))
+    case Reaction.Unanswered(_, cause) =>
+      automation.port
+        .liftTo[F](IllegalStateException(s"The automation ${automation.name} calls no port, yet one didn't answer it"))
+        .flatMap(port => F.raiseError(Unanswered(automation.name, port.name, position)(cause)))
     case _ => F.unit
 
   /** Handles `stored`, an event that triggers `automation`, as [[io.taig.grimm.Reaction.step]] does, without moving the
     * checkpoint: reads the decision model at the head as it is now, after whatever the events handled before it
     * appended, calls the port through the handler `handlers` holds for it, and runs the command, with its supplied
-    * values pinned to `pinned` if there are any, else derived from the event's id and the automation's name. Reports
+    * values pinned to `supplied` if there are any, else derived from the event's id and the automation's name. Reports
     * what it skips and drops.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
@@ -536,7 +538,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       automation: Automation[?, ?, A, S, ?, I, E, Sup, M],
       stored: StoredEvent,
       handlers: Store.Handlers[F],
-      pinned: Option[Sup]
+      supplied: Option[Sup]
   ): F[Reaction[Any, List[Event[Any, M]]]] =
     val position = stored.position
     def answer(request: Any): F[Any] =
@@ -549,7 +551,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         input: I,
         metadata: M
     ): F[Either[Rejected[String] | Conflict, List[Event[Any, M]]]] =
-      pinned
+      supplied
         .fold(supply(command, Some(stored.id -> automation.name)))(F.pure)
         .flatMap(run(command)(input, _, metadata))
         // A command's outcome other than acceptance is a rejection, its own or a constraint's, or a conflict

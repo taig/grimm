@@ -4,7 +4,6 @@ import cats.data.NonEmptyList
 import cats.effect.MonadCancelThrow
 import cats.effect.Resource
 import cats.syntax.all.*
-import io.circe.Json
 import io.taig.grimm.Automation
 import io.taig.grimm.Command
 import io.taig.grimm.Conflict
@@ -49,7 +48,8 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
   /** Seeds the history and settles every async read model to the head, then appends the trigger and takes exactly one
     * step of the automation on it, as [[io.taig.grimm.Reaction.step]] does, with the command's supplied values pinned,
     * and its port bound to a handler that answers from the scenario's port table, raising for a request the table
-    * doesn't answer, as a port's failing handler does. What the automation throws is [[Result.Unreactable]].
+    * doesn't answer, as a port's failing handler does. What the automation throws is [[Result.Unreactable]]. What its
+    * command throws fails the run as it is, as in a command scenario.
     */
   private def reaction[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
       automation: Automation[?, ?, A, S, ?, I, E, Sup, M],
@@ -64,8 +64,6 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
       (supplied, table) =>
         val handlers: Store.Handlers[F] =
           table.toList.map((port, table) => port -> ((request: Any) => table.answer(request).liftTo[F])).toMap
-        // An automation that calls no port makes no request, so it never writes one
-        val requests = automation.port.fold[Any => Json](_ => Json.Null)(Encode.request)
         acquire
           .use: store =>
             store
@@ -73,12 +71,13 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
               .flatMap(_.flatTraverse: _ =>
                 store.settleReadModels *> store.react(automation, stored(scenario.when.event), handlers, supplied))
           .map(
-            _.flatMap(Encode.reaction(_, requests, _.traverse(Encode.envelope(model.events, automation.metadata, _))))
+            _.flatMap(
+              Encode.reaction(_, automation, _.traverse(Encode.envelope(model.events, automation.metadata, _)))
+            )
           )
           .map(compare(scenario.expected, _))
           .recover:
-            case unreactable: Unreactable =>
-              Result.Unreactable(unreactable.automation, unreactable.cause.getClass.getName)
+            case unreactable: Unreactable => Result.unreactable(unreactable)
     )
 
   /** Seeds the history and settles every async read model to the head, then fetches the row the scenario names, or runs

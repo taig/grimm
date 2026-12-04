@@ -332,3 +332,10 @@ enum Result:
     * runner records it, never its message.
     */
   case Unreactable(automation: String, exception: String)
+
+object Result:
+  /** What a runner observes when the automation of a reaction scenario threw at its trigger: the class of what it
+    * threw, as a runner records it.
+    */
+  def unreactable(unreactable: grimm.Unreactable): Result =
+    Result.Unreactable(unreactable.automation, unreactable.cause.getClass.getName)

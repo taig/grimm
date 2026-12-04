@@ -82,3 +82,10 @@ object NoticingScenarios:
     .when(lend(alice, "1"), librarian)
     .answering(BookId("1"), ())
     .thenCalled(BookId("1"))
+
+  /** A scenario of an automation whose command throws, which is the command's failure, not the automation's: it passes
+    * through the runner as it does in a command scenario.
+    */
+  val snapped: Scenario.Reaction = scenario(noticeSnapped, "A notice whose command throws fails as the command does")
+    .when(lend(alice, "1"), librarian)
+    .thenSkipped

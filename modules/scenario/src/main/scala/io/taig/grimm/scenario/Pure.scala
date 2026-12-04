@@ -2,7 +2,6 @@ package io.taig.grimm.scenario
 
 import cats.data.NonEmptyList
 import cats.syntax.all.*
-import io.circe.Json
 import io.taig.grimm.Automation
 import io.taig.grimm.Command
 import io.taig.grimm.Conflict
@@ -31,7 +30,9 @@ import scala.NamedTuple.AnyNamedTuple
   * [[EventModel#validate]] finds violations in fails every run before any scenario is decided.
   *
   * It observes the actual outcome as the same data the expected one is written in and never throws or asserts: a
-  * framework adapter turns the [[Result]] into assertions.
+  * framework adapter turns the [[Result]] into assertions. What a command's decision throws is the one exception, in a
+  * command scenario and in a reaction scenario's command alike: it is no outcome and no automation's defect, so it
+  * escapes as it is, as the Store runner fails its effect with it.
   */
 final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
   private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)
@@ -49,8 +50,10 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
   /** One step of `automation` for the scenario's trigger, appended after its history, as [[Reaction.step]] takes it: it
     * reads the history, the trigger included, its port answers from the scenario's port table, raising for a request
     * the table doesn't answer, and its command is decided with the scenario's supplied values over the history, guarded
-    * like any other. What the automation throws is [[Result.Unreactable]].
+    * like any other. What the automation throws is [[Result.Unreactable]]. What its command throws escapes as it is,
+    * as in a command scenario.
     */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
   private def reaction[A, S, I, E <: String, Sup <: AnyNamedTuple, Meta](
       automation: Automation[?, ?, A, S, ?, I, E, Sup, Meta],
       scenario: Scenario.Reaction
@@ -74,21 +77,17 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
       ): Either[Throwable, Either[Rejected[String] | Conflict, List[Outcome.Event]]] =
         supplied
           .toRight(IllegalStateException(s"${automation.name} issues no command"))
-          .flatMap: supplied =>
-            // What the command throws is the automation's failure at its trigger, as the step's own throws are
-            Either.catchNonFatal(Interpreter.decide(model)(command)(input, supplied, metadata, events))
+          .map(Interpreter.decide(model)(command)(input, _, metadata, events))
           .map:
             case Right(accept)   => Right(accept.events.map(Encode.event(_, Encode(schema.schema, metadata))))
             case Left(rejection) => Left(rejection)
 
       Reaction.step(automation, events.last)(read, answer, execute) match
         case Right(reaction) =>
-          // An automation that calls no port makes no request, so it never writes one
-          val requests = automation.port.fold[Any => Json](_ => Json.Null)(Encode.request)
-          Encode.reaction(reaction, requests, Right(_)).fold(Result.Invalid(_), compare(scenario.expected, _))
-        case Left(unreactable: Unreactable) =>
-          Result.Unreactable(unreactable.automation, unreactable.cause.getClass.getName)
-        case Left(error) => Result.Unreactable(automation.name, error.getClass.getName)
+          Encode.reaction(reaction, automation, Right(_)).fold(Result.Invalid(_), compare(scenario.expected, _))
+        case Left(unreactable: Unreactable) => Result.unreactable(unreactable)
+        // What `execute` raises passes through the step as it is, and so through the runner, as the command's throws do
+        case Left(error) => throw error
 
     observed.fold(Result.Invalid(_), identity)
 
