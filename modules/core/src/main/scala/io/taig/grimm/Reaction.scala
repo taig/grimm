@@ -139,7 +139,8 @@ object Reaction:
     *
     *   - `read` selects the events any of the items it is given selects, up to one head the runner fixes, in position
     *     order.
-    *   - `answer` is the port's response to a request. Anything it raises means the port didn't answer.
+    *   - `answer` is the port's response to a request. Anything it raises, or throws before it gets to raise, means the
+    *     port didn't answer.
     *   - `execute` is the command's outcome for an input and metadata: the runner supplies the command's values in it,
     *     and decides it over a list or appends it.
     *
@@ -189,6 +190,7 @@ object Reaction:
               evaluate(() => call.request(trigger, state)).flatMap:
                 case None          => F.pure(Skipped(request = None))
                 case Some(request) =>
-                  answer(request).attempt.flatMap:
+                  // A port that throws before it gets to raise didn't answer either
+                  F.catchNonFatal(answer(request)).flatten.attempt.flatMap:
                     case Left(cause)     => F.pure(Unanswered(request, cause))
                     case Right(response) => issuing(state, Some(request), response)

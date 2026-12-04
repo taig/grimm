@@ -206,6 +206,14 @@ object ReactionTest extends ZIOSpecDefault:
         Reaction.Unanswered(BookId("1"), boom).stops
       )
     ,
+    test("a port that throws before it gets to raise is unanswered as well, and nothing is executed"):
+      @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
+      val recording = Recording(stored(lend(alice, "1")), answering = _ => throw boom)
+      assertTrue(
+        recording.step(ringing(recording.log)) == Right(Reaction.Unanswered(BookId("1"), boom)),
+        recording.log.toList == List("read", "request", "answer")
+      )
+    ,
     test("a rejection the automation lists is dropped, with the request, and one it doesn't list is undropped"):
       val dropping = Recording(stored(lend(alice, "1")), ending = Right(Left(AlreadyNoticed)))
       val undropping = Recording(stored(lend(alice, "1")), ending = Right(Left(NoMember(alice))))
