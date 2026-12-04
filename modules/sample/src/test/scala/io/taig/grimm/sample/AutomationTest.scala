@@ -1,7 +1,7 @@
 package io.taig.grimm.sample
 
 import cats.effect.Resource
-import io.taig.grimm.store.Step
+import io.taig.grimm.Reaction
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.memory.*
 import io.taig.grimm.store.postgres.*
@@ -75,10 +75,11 @@ object AutomationTest extends ZIOSpecDefault:
             current <- store.step(translateAbstract, (Translator = translator))
             asked <- requests.get
           yield assertTrue(
-            stale == Step.Skipped,
+            stale == Reaction.Skipped(None),
             current match
-              case Step.Issued(List(event)) => event.data == translated(revised)
-              case _                        => false
+              case Reaction.Issued(Some(TranslationRequest(`revised`, "de")), List(event)) =>
+                event.data == translated(revised)
+              case _ => false
             ,
             asked == List(TranslationRequest(revised, "de"))
           )
@@ -101,10 +102,11 @@ object AutomationTest extends ZIOSpecDefault:
             current <- store.step(translateAbstract, (Translator = translator))
             asked <- requests.get
           yield assertTrue(
-            dropped == Step.Dropped(AbstractChanged),
+            dropped == Reaction.Dropped(Some(TranslationRequest(draft, "de")), AbstractChanged),
             current match
-              case Step.Issued(List(event)) => event.data == translated(revised)
-              case _                        => false
+              case Reaction.Issued(Some(TranslationRequest(`revised`, "de")), List(event)) =>
+                event.data == translated(revised)
+              case _ => false
             ,
             asked == List(TranslationRequest(draft, "de"), TranslationRequest(revised, "de"))
           )

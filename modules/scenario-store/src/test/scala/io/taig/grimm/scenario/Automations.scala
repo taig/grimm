@@ -1,6 +1,7 @@
 package io.taig.grimm.scenario
 
 import cats.syntax.all.*
+import io.taig.grimm.Automation
 import io.taig.grimm.Conflict
 import io.taig.grimm.Emitted
 import io.taig.grimm.EventModel
@@ -11,17 +12,15 @@ import io.taig.grimm.Fixture.joined
 import io.taig.grimm.Metadata
 import io.taig.grimm.Noticing.*
 import io.taig.grimm.Position
+import io.taig.grimm.Reaction
 import io.taig.grimm.automation
 import io.taig.grimm.scenario.Conformance.*
 import io.taig.grimm.scenario.NoticingScenarios.*
 import io.taig.grimm.store.Backend
-import io.taig.grimm.store.Defect
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
-import io.taig.grimm.store.Step
 import io.taig.grimm.store.Store
 import io.taig.otter.JsonCirce
-import zio.Exit
 import zio.Ref
 import zio.Task
 import zio.ZIO
@@ -56,6 +55,7 @@ object Automations:
   def apply(database: Database): Spec[Any, Throwable] =
     val runner = StoreRunner(model, store(database, model))
     val ringer = StoreRunner(bells, store(database, bells))
+    val snapping = StoreRunner(broken, store(database, broken))
 
     def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
@@ -70,6 +70,11 @@ object Automations:
           test(scenario.title)(ringer.run(scenario).map(result => assertTrue(result == Result.Passed)))
         )*
       ),
+      test("a scenario whose automation throws is unreactable on a store, by the class of what it threw"):
+        snapping
+          .run(NoticingScenarios.unreactable)
+          .map(result => assertTrue(result == Result.Unreactable("RingBroken", "java.lang.IllegalStateException")))
+      ,
       on("an automation ignores the events appended before it was first registered"): factory =>
         for
           _ <- Store[Task](removed, factory).use:
@@ -77,14 +82,14 @@ object Automations:
           step <- Store[Task](model, factory).use(_.step(noticeLoans))
           head <- factory.backend.use(_.head)
           at <- checkpoint(factory)
-        yield assertTrue(step == Step.Idle, at == Some(head)),
+        yield assertTrue(step == Reaction.Idle, at == Some(head)),
       on("a changed declaration keeps its checkpoint, so it handles what was appended before the change"): factory =>
         for
           _ <- Store[Task](model, factory).use(_.seed(automaton)(joined(Joined(alice)), lend(alice, "1")))
           step <- Store[Task](changed, factory).use(_.step(noticeEveryLoan))
         yield assertTrue(step match
-          case Step.Issued(List(event)) => event.eventType == "Noticed"
-          case _                        => false),
+          case Reaction.Issued(None, List(event)) => event.eventType == "Noticed"
+          case _                                  => false),
       on("an automation removed and added again starts at the head"): factory =>
         for
           _ <- Store[Task](model, factory).use:
@@ -92,14 +97,14 @@ object Automations:
           _ <- Store[Task](removed, factory).use_
           removedAt <- checkpoint(factory)
           step <- Store[Task](model, factory).use(_.step(noticeLoans))
-        yield assertTrue(removedAt.isEmpty, step == Step.Idle),
+        yield assertTrue(removedAt.isEmpty, step == Reaction.Idle),
       on("a rejection an automation doesn't drop stops it at the event, keeping its checkpoint"): factory =>
         Store[Task](model, factory).use: store =>
           for
             _ <- store.seed(automaton)(lend(bob, "1"), lend(bob, "2"))
             before <- checkpoint(factory)
-            first <- store.step(noticeLoans).exit
-            second <- store.step(noticeLoans).exit
+            first <- store.step(noticeLoans)
+            second <- store.step(noticeLoans)
             after <- checkpoint(factory)
           yield assertTrue(
             first == second,
@@ -116,19 +121,24 @@ object Automations:
             idle <- store.step(noticeLoans)
             head <- factory.backend.use(_.head)
             at <- checkpoint(factory)
-          yield assertTrue(skipped == Step.Skipped, past.exists(_ < head), idle == Step.Idle, at == Some(head)),
+          yield assertTrue(
+            skipped == Reaction.Skipped(None),
+            past.exists(_ < head),
+            idle == Reaction.Idle,
+            at == Some(head)
+          ),
       test("an event delivered again mints the same ids for the command it issues, derived from the event's id"):
         def issued(trigger: UUID): Task[Option[UUID]] =
           database.flatMap: factory =>
-            Store[Task](model, factory).use: store =>
-              for
-                _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"))
-                _ <- store.reregister(noticeLoans)
-                _ <- store.seed(List(stored(lend(alice, "2"), trigger)))
-                step <- store.step(noticeLoans)
-              yield step match
-                case Step.Issued(List(event)) => Some(noticeOf(event).id)
-                case _                        => None
+            // The history comes before the automation is registered, which acquiring then does at the head
+            Store[Task](removed, factory).use(_.seed(automaton)(joined(Joined(alice)), lend(alice, "1"))) *>
+              Store[Task](model, factory).use: store =>
+                for
+                  _ <- store.seed(List(stored(lend(alice, "2"), trigger)))
+                  step <- store.step(noticeLoans)
+                yield step match
+                  case Reaction.Issued(None, List(event)) => Some(noticeOf(event).id)
+                  case _                                  => None
         for
           first <- issued(UUID(7, 7))
           again <- issued(UUID(7, 7))
@@ -152,7 +162,7 @@ object Automations:
               crashed <- store.step(noticeLoans).exit
               again <- store.step(noticeLoans)
               notices <- noticesIn(factory)
-            yield assertTrue(crashed.isFailure, again == Step.Dropped(AlreadyNoticed), notices == 1)
+            yield assertTrue(crashed.isFailure, again == Reaction.Dropped(None, AlreadyNoticed), notices == 1)
       ,
       on("a step reports what it skips and what it drops, by the automation's name, the event and the outcome"):
         factory =>
@@ -169,7 +179,7 @@ object Automations:
                 signals <- recorded.get
               yield (skipped, dropped, first, second, signals.collect { case signal: Signal.Automation => signal })
           yield reported match
-            case (Step.Skipped, Step.Dropped(_), Some(first), Some(second), signals) =>
+            case (Reaction.Skipped(None), Reaction.Dropped(None, _), Some(first), Some(second), signals) =>
               assertTrue(
                 signals == List(
                   Signal.Automation.Skipped("NoticeLoans", first),
@@ -190,10 +200,10 @@ object Automations:
         backend.head.flatMap(head => backend.read(query(item("Noticed")()), Position.start, head).compile.count)
       .map(_.toInt)
 
-  /** The name of the outcome an automation didn't drop, if `exit` failed on one. */
-  def undropped(exit: Exit[Throwable, ?]): Option[String] = exit match
-    case Exit.Failure(cause) => cause.failureOption.collect { case Defect.Undropped(_, _, outcome) => outcome }
-    case Exit.Success(_)     => None
+  /** The name of the outcome an automation didn't drop, if `reaction` is one it didn't drop. */
+  def undropped(reaction: Reaction[?, ?]): Option[String] = reaction match
+    case Reaction.Undropped(_, outcome) => Some(Automation.named(outcome))
+    case _                              => None
 
   /** `event` as a release of the application stored it, with the id `id`, recorded by the automaton. */
   def stored(event: Emitted[String], id: UUID): Store.Stored =

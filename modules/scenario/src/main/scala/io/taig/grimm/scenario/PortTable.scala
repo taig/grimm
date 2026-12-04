@@ -9,19 +9,12 @@ import io.taig.grimm.Port
   * automation's call holds them.
   */
 final private class PortTable(write: Any => Json, rows: List[(Json, Any)]):
-  /** `request`, one the automation built for the port, as JSON, and the response the table answers it with, if it
-    * answers it: the response of the first row whose request is the same JSON.
-    */
-  def apply(request: Any): (Json, Option[Any]) =
-    val asked = write(request)
-    asked -> rows.collectFirst { case (json, response) if json == asked => response }
-
-  /** The response the table answers `request` with, raising [[PortTable.Unmatched]] if it doesn't answer it, as a
-    * port's failing handler raises.
+  /** The response the table answers `request`, one the automation built for the port, with: that of the first row whose
+    * request is the same JSON. Raises [[PortTable.Unmatched]] if no row is, as a port's failing handler raises.
     */
   def answer(request: Any): Either[Throwable, Any] =
-    val (asked, response) = apply(request)
-    response.toRight(PortTable.Unmatched(asked))
+    val asked = write(request)
+    rows.collectFirst { case (json, response) if json == asked => response }.toRight(PortTable.Unmatched(asked))
 
 private object PortTable:
   /** What a port table raises for the request `request`, which it doesn't answer. */
