@@ -319,10 +319,23 @@ object Outcome:
 
 /** What a runner observed. A scenario passes when the observed outcome equals the expected one. `Invalid` means the
   * scenario doesn't decode against the event model it runs with, and `InvalidModel` that the event model itself breaks
-  * rules, so neither says anything about the behaviour.
+  * rules, so neither says anything about the behaviour. `Unreactable` means the scenario's automation threw at its
+  * trigger, which no outcome can expect.
   */
 enum Result:
   case Passed
   case Failed(expected: Outcome, actual: Outcome)
   case Invalid(reason: String)
   case InvalidModel(violations: NonEmptyList[grimm.EventModel.Violation])
+
+  /** The automation `automation` threw at the scenario's trigger, an `exception`: the class of what it threw, as a
+    * runner records it, never its message.
+    */
+  case Unreactable(automation: String, exception: String)
+
+object Result:
+  /** What a runner observes when the automation of a reaction scenario threw at its trigger: the class of what it
+    * threw, as a runner records it.
+    */
+  def unreactable(unreactable: grimm.Unreactable): Result =
+    Result.Unreactable(unreactable.automation, unreactable.cause.getClass.getName)

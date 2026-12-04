@@ -50,6 +50,8 @@ object Scenarios:
     case Result.Invalid(reason)          => assertNever(s"The scenario is invalid: $reason")
     case Result.InvalidModel(violations) =>
       assertNever(violations.map(_.message).toList.mkString("The event model is invalid:\n", "\n", ""))
+    case Result.Unreactable(automation, exception) =>
+      assertNever(s"The automation $automation threw $exception at the scenario's trigger")
 
   /** Both outcomes as pretty-printed JSON, the expected one first. */
   def report(expected: Outcome, actual: Outcome): String =

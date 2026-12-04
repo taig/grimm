@@ -24,11 +24,13 @@ import io.taig.grimm.Port
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
+import io.taig.grimm.Reaction
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Recorded
 import io.taig.grimm.Rejected
 import io.taig.grimm.Several
 import io.taig.grimm.Supply
+import io.taig.grimm.Unreactable
 import io.taig.otter.JsonCirce
 import io.taig.otter.codec.JsonTextDecoder
 
@@ -365,7 +367,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       window(automation, handlers, settings.automation(automation.name).concurrency),
       {
         case Defect.Undropped(_, position, _) => F.pure(position)
-        case Defect.Unreactable(_, position)  => F.pure(position)
+        case Unreactable(_, position)         => F.pure(position)
         case Defect.Undecodable(position, _)  => F.pure(position)
         case Unanswered(_, _, position)       => F.pure(position)
         case _                                => checkpointOf(automation.name)
@@ -375,20 +377,22 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** Takes one step of `automation`, which calls no port, as [[step(automation:*,ports:Ps)*]] does. */
   def step[N <: String, T <: String, A, S, P <: Tuple, I, E <: String, Sup <: AnyNamedTuple, M](
       automation: Automation[N, T, A, S, P, I, E, Sup, M]
-  )(using Store.Reacts[X, Automation[N, T, A, S, P, I, E, Sup, M]], Store.Unported[P]): F[Step[M]] =
+  )(using
+      Store.Reacts[X, Automation[N, T, A, S, P, I, E, Sup, M]],
+      Store.Unported[P]
+  ): F[Reaction[Automation.Request[P], List[Event[Any, M]]]] =
     stepping(automation, Map.empty)
 
-  /** Takes one step of `automation`: handles the next event after its checkpoint that triggers it, and moves the
-    * checkpoint past it, or moves the checkpoint to the head if no event triggers it. It reads the automation's
-    * decision model at the head, unguarded, builds the port's request, or skips the event, and calls the port through
-    * the handler `ports` names it by. Then it builds the command's input from the event, the state and the response, or
-    * skips the event, and executes the command, whose `fresh` values are derived from the event's id, with the metadata
-    * the automation gives it.
+  /** Takes one step of `automation`: handles the next event after its checkpoint that triggers it, as
+    * [[io.taig.grimm.Reaction.step]] does, and moves the checkpoint past it, or moves the checkpoint to the head and is
+    * [[io.taig.grimm.Reaction.Idle]] if no event triggers it. It reads the automation's decision model at the head,
+    * unguarded, and calls its port through the handler `ports` names it by. The command it issues has its `fresh`
+    * values derived from the event's id, and what it accepted holds the envelopes of the events it appended.
     *
     * The append and the checkpoint's move are two steps (ADR 0004): if the step fails between them, the next one
-    * handles the same event again. A rejection or a conflict that the automation doesn't drop is a
-    * [[Defect.Undropped]], a port whose handler raises an error is [[Unanswered]], and either way the checkpoint stays
-    * where it was.
+    * handles the same event again. A reaction that stops the automation, a rejection or a conflict it doesn't drop, or
+    * a port whose handler raised, is returned as it is, and the checkpoint stays where it was. What the automation
+    * declares throwing is raised as [[io.taig.grimm.Unreactable]], and the checkpoint stays as well.
     *
     * Compiles only for an automation of this store's event model, and only if `ports` binds the port it calls, if any.
     * The runners handle these events on their own, several at once if the settings say so; a test takes them one at a
@@ -408,48 +412,57 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   ](
       automation: Automation[N, T, A, S, P, I, E, Sup, M],
       ports: Ps
-  )(using Store.Reacts[X, Automation[N, T, A, S, P, I, E, Sup, M]]): F[Step[M]] =
+  )(using
+      Store.Reacts[X, Automation[N, T, A, S, P, I, E, Sup, M]]
+  ): F[Reaction[Automation.Request[P], List[Event[Any, M]]]] =
     Store.Bound.check[P, Ps, F]
     stepping(automation, Store.Bound.handlers[Ps, F](ports))
 
   /** One step of `automation`, calling its port through `handlers`. */
   @publicInBinary
-  private[store] def stepping[M](
-      automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, M],
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private[store] def stepping[A, S, P <: Tuple, I, E <: String, Sup <: AnyNamedTuple, M](
+      automation: Automation[?, ?, A, S, P, I, E, Sup, M],
       handlers: Store.Handlers[F]
-  ): F[Step[M]] =
-    react(automation, handlers, pinned = None).flatMap(undropped(automation))
-
-  /** `handled`, or the [[Defect.Undropped]] of the outcome `automation` doesn't drop, at the event it stopped at. */
-  private def undropped[M](automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?])(
-      handled: Either[(Position, Rejected[String] | Conflict), Step[M]]
-  ): F[Step[M]] =
-    handled.fold(
-      (position, outcome) => F.raiseError(Defect.Undropped(automation.name, position, Automation.named(outcome))),
-      F.pure
-    )
-
-  /** One step of `automation`, calling its port through `handlers`, with the command's supplied values pinned to
-    * `pinned` if there are any, as a scenario does: what it led to, or the position of the event it stopped at and the
-    * outcome it doesn't drop.
-    */
-  private[grimm] def react[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
-      automation: Automation[?, ?, A, S, ?, I, E, Sup, M],
-      handlers: Store.Handlers[F],
-      pinned: Option[Sup]
-  ): F[Either[(Position, Rejected[String] | Conflict), Step[M]]] =
+  ): F[Reaction[Automation.Request[P], List[Event[Any, M]]]] =
     val id = RunnerId.Automation(automation.name)
-    for
+    val stepped = for
       head <- backend.head
       checkpoint <- checkpointOf(automation.name)
       next <- triggering(automation, checkpoint, head).take(1).compile.last
-      result <- next match
+      reaction <- next match
         case None =>
-          Registry.advance(id, checkpoint, head).on(backend).whenA(checkpoint < head).as(Right(Step.Idle))
+          Registry.advance(id, checkpoint, head).on(backend).whenA(checkpoint < head).as(Reaction.Idle)
         case Some(stored) =>
-          handle(automation, stored, handlers, pinned).flatTap: handled =>
-            Registry.advance(id, checkpoint, stored.position).on(backend).whenA(handled.isRight)
-    yield result
+          handle(automation, stored, handlers, supplied = None).flatTap: reaction =>
+            Registry.advance(id, checkpoint, stored.position).on(backend).unlessA(reaction.stops)
+    yield reaction
+    // The automation built every request through the declaration of the port `P` holds
+    stepped.map(_.asInstanceOf[Reaction[Automation.Request[P], List[Event[Any, M]]]])
+
+  /** Appends `trigger`, a reaction scenario's, and handles it as one step of `automation` does, calling its port
+    * through `handlers` and pinning the command's supplied values to `supplied`, if it issues one. It never reads or
+    * moves a checkpoint. A trigger that doesn't decode against the event model is refused, and nothing is appended.
+    */
+  private[grimm] def react[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
+      automation: Automation[?, ?, A, S, ?, I, E, Sup, M],
+      trigger: Store.Stored,
+      handlers: Store.Handlers[F],
+      supplied: Option[Sup]
+  ): F[Either[String, Reaction[Any, List[Event[Any, M]]]]] =
+    backend.head.flatMap: before =>
+      seed(List(trigger)).flatMap:
+        _.traverse: _ =>
+          backend.head.flatMap: after =>
+            // The trigger read back as every event is, revealed, so a subject erased before it reads shredded
+            backend
+              .read(Query.All, before, after)
+              .chunks
+              .evalMap(reveal)
+              .unchunks
+              .compile
+              .lastOrError
+              .flatMap(handle(automation, _, handlers, supplied))
 
   /** Handles every event after `automation`'s checkpoint that triggers it, up to the head, up to `concurrency` of them
     * at once, calling its port through `handlers`. The checkpoint moves past an event only once it and every event
@@ -480,8 +493,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         else
           triggering(automation, checkpoint, head)
             .parEvalMap(concurrency): stored =>
-              handle(automation, stored, handlers, pinned = None)
-                .flatMap(undropped(automation))
+              handle(automation, stored, handlers, supplied = None)
+                .flatMap(stop(automation, stored.position))
                 .as(stored.position)
             // In the order of the events, each once it and every one before it are handled
             .evalScan(Option(checkpoint))(advance)
@@ -499,87 +512,61 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   ): fs2.Stream[F, StoredEvent] =
     backend.read(Query.Items(NonEmptyList.one(automation.trigger)), after, upTo).chunks.evalMap(reveal).unchunks
 
-  /** Handles `stored`, an event that triggers `automation`, without moving the checkpoint: reads the decision model at
-    * the head as it is now, after whatever the events handled before it appended, calls the port through the handler
-    * `handlers` holds for it, issues the command, with its supplied values pinned to `pinned` if there are any, and
-    * reports what it skips and drops. What it led to, or the position of the event and the outcome the automation
-    * doesn't drop.
+  /** Raises `reaction` of `automation` to the event at `position` if it stops the automation, as a runner records it: a
+    * rejection or a conflict it doesn't drop as a [[Defect.Undropped]], and a port that didn't answer as
+    * [[Unanswered]]. Every reaction that stops the automation raises, so none moves on past its event.
+    */
+  private def stop(automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?], position: Position)(
+      reaction: Reaction[Any, ?]
+  ): F[Unit] = reaction match
+    case Reaction.Undropped(_, outcome) =>
+      F.raiseError(Defect.Undropped(automation.name, position, Automation.named(outcome)))
+    case Reaction.Unanswered(_, cause) =>
+      automation.port
+        .liftTo[F](IllegalStateException(s"The automation ${automation.name} calls no port, yet one didn't answer it"))
+        .flatMap(port => F.raiseError(Unanswered(automation.name, port.name, position)(cause)))
+    case _ => F.unit
+
+  /** Handles `stored`, an event that triggers `automation`, as [[io.taig.grimm.Reaction.step]] does, without moving the
+    * checkpoint: reads the decision model at the head as it is now, after whatever the events handled before it
+    * appended, calls the port through the handler `handlers` holds for it, and runs the command, with its supplied
+    * values pinned to `supplied` if there are any, else derived from the event's id and the automation's name. Reports
+    * what it skips and drops.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def handle[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
       automation: Automation[?, ?, A, S, ?, I, E, Sup, M],
       stored: StoredEvent,
       handlers: Store.Handlers[F],
-      pinned: Option[Sup]
-  ): F[Either[(Position, Rejected[String] | Conflict), Step[M]]] =
+      supplied: Option[Sup]
+  ): F[Reaction[Any, List[Event[Any, M]]]] =
     val position = stored.position
-    val skipped: F[Either[(Position, Rejected[String] | Conflict), Step[M]]] =
-      signal(Signal.Automation.Skipped(automation.name, position)).as(Right(Step.Skipped))
+    def answer(request: Any): F[Any] =
+      automation.port
+        .flatMap(port => handlers.get(port.name))
+        .liftTo[F](IllegalStateException(s"The port of the automation ${automation.name} isn't bound"))
+        .flatMap(handler => F.defer(handler(request)))
+    def execute(
+        command: Command[?, I, ?, ?, E, ?, Sup, M],
+        input: I,
+        metadata: M
+    ): F[Either[Rejected[String] | Conflict, List[Event[Any, M]]]] =
+      supplied
+        .fold(supply(command, Some(stored.id -> automation.name)))(F.pure)
+        .flatMap(run(command)(input, _, metadata))
+        // A command's outcome other than acceptance is a rejection, its own or a constraint's, or a conflict
+        .map(_.bimap(_.asInstanceOf[Rejected[String] | Conflict], _.events))
     for
-      decoded <- F.fromEither(Store.decode(model.events, automation.metadata)(stored))
-      // Read through one of the event types that trigger the automation, whose data is `A`
-      event = decoded.asInstanceOf[Event[A, M]]
+      event <- F.fromEither(Store.decode(model.events, automation.metadata)(stored))
       head <- backend.head
-      state <- at(automation, position):
-        // Binding the model reads the event's data, which happens before `F` runs
-        F.defer(Interpreter.react(automation)(event)(reading(automation.metadata, head)))
-      // The port's response, or `()` for an automation that calls none, unless it skipped the event
-      answered <- automation.call match
-        case None       => F.pure(Some(()))
-        case Some(call) =>
-          at(automation, position)(F.catchNonFatal(call.request(event, state))).flatMap:
-            _.traverse: request =>
-              handlers
-                .get(call.port.name)
-                .liftTo[F](IllegalStateException(s"The port ${call.port.name} isn't bound"))
-                .flatMap(handler => F.defer(handler(request)))
-                .adaptError(Unanswered(automation.name, call.port.name, position)(_))
-      outcome <- (answered, automation.issue) match
-        case (None, _)                     => skipped
-        case (Some(_), None)               => F.pure(Right(Step.Called))
-        case (Some(response), Some(issue)) =>
-          at(automation, position)(F.catchNonFatal(issue.input(event, state, response))).flatMap:
-            case None        => skipped
-            case Some(input) =>
-              val command = issue.command
-              (
-                pinned.fold(supply(command, Some(event.id -> automation.name)))(F.pure),
-                at(automation, position)(F.catchNonFatal(issue.metadata(event)))
-              ).tupled
-                .flatMap((supplied, metadata) => run(command)(input, supplied, metadata))
-                .map:
-                  case Right(accepted) => Right(Step.Issued(accepted.events))
-                  case Left(outcome)   =>
-                    // A command's outcome other than acceptance is a rejection, its own or a constraint's, or a
-                    // conflict
-                    val ended = outcome.asInstanceOf[Rejected[String] | Conflict]
-                    if automation.dropping(ended) then Right(Step.Dropped(ended)) else Left(position -> ended)
-                .flatTap:
-                  case Right(Step.Dropped(outcome)) =>
-                    signal(Signal.Automation.Dropped(automation.name, position, Automation.named(outcome)))
-                  case _ => F.unit
-    yield outcome
-
-  /** `run`, which runs what `automation` declares on the event at `position`, with anything it throws but a defect
-    * raised as the event's [[Defect.Unreactable]].
-    */
-  private def at[X](automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?], position: Position)(run: F[X]): F[X] =
-    run.adaptError:
-      case defect: Defect => defect
-      case error          => Defect.Unreactable(automation.name, position)(error)
-
-  /** Puts `automation` back at the head, with one swap from its checkpoint, as a scenario does once its history is
-    * appended. Raises an `IllegalStateException` if the swap loses, because something else moved the checkpoint.
-    */
-  private[grimm] def reregister(automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?]): F[Unit] =
-    (checkpointOf(automation.name), backend.head).flatMapN: (checkpoint, head) =>
-      Registry
-        .advance(RunnerId.Automation(automation.name), checkpoint, head)
-        .on(backend)
-        .flatMap: swapped =>
-          F.raiseError(
-            IllegalStateException(s"The automation ${automation.name}'s checkpoint moved while reregistering it")
-          ).unlessA(swapped)
+      // Binding the model reads the event's data, which happens before `F` runs
+      reaction <- F.defer(Reaction.step(automation, event)(reading(automation.metadata, head), answer, execute))
+      _ <- reaction match
+        case Reaction.Skipped(_)          => signal(Signal.Automation.Skipped(automation.name, position))
+        case Reaction.Dropped(_, outcome) =>
+          signal(Signal.Automation.Dropped(automation.name, position, Automation.named(outcome)))
+        case _ => F.unit
+    yield reaction
 
   /** The checkpoint of the automation named `name`, which acquiring the store registered. */
   private def checkpointOf(name: String): F[Position] =

@@ -69,13 +69,6 @@ object Defect:
           position.value
       )
 
-  /** The automation `automation` failed at the event at `position`: a function it declares, or the decision model it
-    * reads, threw `cause`, which a runner records as the failure's class.
-    */
-  final case class Unreactable(automation: String, position: Position)(val cause: Throwable)
-      extends Defect(s"The automation $automation failed at the event at position ${position.value}"):
-    initCause(cause)
-
   /** The settings give the automation `automation` a concurrency window of `concurrency` events, fewer than one, so it
     * could never handle an event. Acquiring the store refused to start.
     */

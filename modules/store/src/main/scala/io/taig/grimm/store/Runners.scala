@@ -6,6 +6,7 @@ import cats.syntax.all.*
 import fs2.Stream
 import io.taig.grimm.Position
 import io.taig.grimm.Query
+import io.taig.grimm.Unreactable
 
 import java.time.Instant
 import java.util.UUID
@@ -133,11 +134,11 @@ private[grimm] object Runners:
     */
   private def exceptionOf(error: Throwable): String =
     error match
-      case unfoldable: Defect.Unfoldable   => unfoldable.cause.getOrElse(unfoldable).getClass.getName
-      case ErasureRunner.Failed(_, cause)  => cause.getClass.getName
-      case unreactable: Defect.Unreactable => unreactable.cause.getClass.getName
-      case unanswered: Unanswered          => unanswered.cause.getClass.getName
-      case _                               => error.getClass.getName
+      case unfoldable: Defect.Unfoldable  => unfoldable.cause.getOrElse(unfoldable).getClass.getName
+      case ErasureRunner.Failed(_, cause) => cause.getClass.getName
+      case unreactable: Unreactable       => unreactable.cause.getClass.getName
+      case unanswered: Unanswered         => unanswered.cause.getClass.getName
+      case _                              => error.getClass.getName
 
   /** The events `query` selects after `after`, those appended later too, in order, looking for new ones every `poll`.
     * Each read goes up to a head, after which no event ever appears at or below it, so a follower skips nothing.

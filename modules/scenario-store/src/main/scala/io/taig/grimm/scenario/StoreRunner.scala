@@ -2,10 +2,8 @@ package io.taig.grimm.scenario
 
 import cats.data.NonEmptyList
 import cats.effect.MonadCancelThrow
-import cats.effect.Ref
 import cats.effect.Resource
 import cats.syntax.all.*
-import io.circe.Json
 import io.taig.grimm.Automation
 import io.taig.grimm.Command
 import io.taig.grimm.Conflict
@@ -13,12 +11,10 @@ import io.taig.grimm.Cursor
 import io.taig.grimm.EventModel
 import io.taig.grimm.Lookup
 import io.taig.grimm.Page
-import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Rejected
-import io.taig.grimm.store.Step
+import io.taig.grimm.Unreactable
 import io.taig.grimm.store.Store
-import io.taig.grimm.store.Unanswered
 
 import scala.NamedTuple.AnyNamedTuple
 
@@ -31,8 +27,7 @@ import scala.NamedTuple.AnyNamedTuple
   * observes the outcome as data, never asserting. Only a failure of the store itself is raised in `F`.
   */
 final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, acquire: Resource[F, Store[F, X]])(using
-    F: MonadCancelThrow[F],
-    ref: Ref.Make[F]
+    F: MonadCancelThrow[F]
 ):
   private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)
 
@@ -50,10 +45,11 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
         case scenario: Scenario.Reaction =>
           Resolve.reaction(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), reaction(_, scenario))
 
-  /** Seeds the history and settles every async read model to the head, registers the one automation at the head, as
-    * acquiring a store over that history would, then appends the trigger and takes exactly one step, with the command's
-    * supplied values pinned, and its port bound to a handler that answers from the scenario's port table and records
-    * the request it is asked. A request the table doesn't answer raises, as a port's failing handler does.
+  /** Seeds the history and settles every async read model to the head, then appends the trigger and takes exactly one
+    * step of the automation on it, as [[io.taig.grimm.Reaction.step]] does, with the command's supplied values pinned,
+    * and its port bound to a handler that answers from the scenario's port table, raising for a request the table
+    * doesn't answer, as a port's failing handler does. What the automation throws is [[Result.Unreactable]]. What its
+    * command throws fails the run as it is, as in a command scenario.
     */
   private def reaction[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
       automation: Automation[?, ?, A, S, ?, I, E, Sup, M],
@@ -66,57 +62,23 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
     decoded.fold(
       reason => F.pure(Result.Invalid(reason)),
       (supplied, table) =>
-        Ref
-          .of[F, Option[Json]](None)
-          .flatMap: asked =>
-            val handlers: Store.Handlers[F] = table.toList
-              .map: (port, table) =>
-                port -> ((request: Any) =>
-                  val (json, response) = table(request)
-                  asked.set(Some(json)) *> response.liftTo[F](Unmatched())
-                )
-              .toMap
-            acquire
-              .use: store =>
-                store
-                  .seed(history(scenario.history))
-                  .flatMap(_.flatTraverse: _ =>
-                    store.settleReadModels *> store.reregister(automation) *>
-                      store
-                        .seed(history(List(scenario.when.event)))
-                        .flatMap(_.traverse(_ => store.react(automation, handlers, supplied))))
-              .attempt
-              .product(asked.get)
-              .flatMap:
-                case (Left(unanswered @ Unanswered(_, _, _)), Some(request)) if unmatched(unanswered.cause) =>
-                  F.pure(compare(scenario.expected, Right(Outcome.Unanswered(request))))
-                case (Left(error), _)                 => F.raiseError(error)
-                case (Right(Left(reason)), _)         => F.pure(Result.Invalid(reason))
-                case (Right(Right(stepped)), request) =>
-                  reacted(automation, request, stepped).map(compare(scenario.expected, _))
+        val handlers: Store.Handlers[F] =
+          table.toList.map((port, table) => port -> ((request: Any) => table.answer(request).liftTo[F])).toMap
+        acquire
+          .use: store =>
+            store
+              .seed(history(scenario.history))
+              .flatMap(_.flatTraverse: _ =>
+                store.settleReadModels *> store.react(automation, stored(scenario.when.event), handlers, supplied))
+          .map(
+            _.flatMap(
+              Encode.reaction(_, automation, _.traverse(Encode.envelope(model.events, automation.metadata, _)))
+            )
+          )
+          .map(compare(scenario.expected, _))
+          .recover:
+            case unreactable: Unreactable => Result.unreactable(unreactable)
     )
-
-  /** What a step of `automation` led to, after it made `request` of its port, if it made one, as a scenario states it.
-    */
-  private def reacted[M](
-      automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, M],
-      request: Option[Json],
-      stepped: Either[(Position, Rejected[String] | Conflict), Step[M]]
-  ): F[Either[String, Outcome]] = stepped match
-    case Left((_, rejection: Rejected[String] @unchecked)) => F.pure(Right(Encode.undropped(request, rejection)))
-    case Left((_, conflict))                               => F.raiseError(raced(conflict))
-    case Right(Step.Issued(events))                        =>
-      F.pure(events.traverse(Encode.envelope(model.events, automation.metadata, _)).map(Outcome.Issued(request, _)))
-    case Right(Step.Dropped(rejection: Rejected[String] @unchecked)) =>
-      F.pure(Right(Encode.dropped(request, rejection)))
-    case Right(Step.Dropped(conflict)) => F.raiseError(raced(conflict))
-    case Right(Step.Skipped)           => F.pure(Right(Outcome.Skipped(request)))
-    case Right(Step.Called)            =>
-      request
-        .map(Outcome.Called(_))
-        .liftTo[F](IllegalStateException("The automation called its port without asking its handler"))
-        .map(Right(_))
-    case Right(Step.Idle) => F.pure(Right(Outcome.Idle))
 
   /** Seeds the history and settles every async read model to the head, then fetches the row the scenario names, or runs
     * its lookup. A paged lookup is read page by page, a row at a time, so every cursor is followed. Its rows are
@@ -167,7 +129,10 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
   /** The events of a scenario's history, stored as the scenario holds them, at their versions, so that the store reads
     * and upcasts them.
     */
-  private def history(events: List[Given]): List[Store.Stored] = events.map: event =>
+  private def history(events: List[Given]): List[Store.Stored] = events.map(stored)
+
+  /** An event of a scenario, stored as the scenario holds it, at its version. */
+  private def stored(event: Given): Store.Stored =
     Store.Stored(event.eventType, event.version, event.data, event.metadata, event.id, event.recorded)
 
   private def command[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
@@ -198,18 +163,6 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
               val events = accepted.events.traverse(Encode.envelope(model.events, command.metadata, _))
               F.pure(compare(scenario.expected, events.map(Outcome.Accepted(_, Encode(command.reply, accepted.reply)))))
     )
-
-  /** What the handler of a scenario's port raises for a request its port table doesn't answer. */
-  final private class Unmatched extends RuntimeException("The port table answers no such request")
-
-  private def unmatched(cause: Throwable): Boolean = cause match
-    case _: Unmatched => true
-    case _            => false
-
-  /** A conflict the command a scenario's automation issued ended in, which can't happen: the runner is the store's only
-    * writer, so nothing can have raced it.
-    */
-  private def raced(conflict: Any): Throwable = IllegalStateException(s"A scenario's command ended in $conflict")
 
   private def compare(expected: Outcome, actual: Either[String, Outcome]): Result =
     actual.fold(

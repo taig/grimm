@@ -48,12 +48,12 @@ object Interpreter:
   )(command: Command[?, I, Rep, S, E, Rej, Sup, M])(input: I, supplied: Sup, metadata: M)(
       read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]]
   )(using F: Monad[F]): F[Either[Rej | EventModel.Refusals[X, E], Decision[E, Rep]]] =
-    settle(start(command, input), read).flatMap: decided =>
+    settle(start(command, input), read, pure).flatMap: decided =>
       command.decide(input, decided.fold.state, supplied, metadata) match
         case Left(rejection) => F.pure(Left(rejection))
         case Right(accept)   =>
           val targets = Guard.targets(model.constraints, accept.events)
-          settle(Guard.holders[M](targets), beyond(decided, read)).map: guarded =>
+          settle(Guard.holders[M](targets), beyond(decided, read), pure).map: guarded =>
             // A fold's last items select what it decided on: a holder's releases matter while it holds the value
             val model = decided.fold.items
             val condition = model ++ guarded.fold.items.filterNot(item => model.exists(_.covers(item)))
@@ -65,23 +65,26 @@ object Interpreter:
   /** The state `automation` reacts to the triggering `event` with: it reads the automation's decision model through
     * `read`, as far as it reaches, unguarded. The port it calls and the command it issues build their request and input
     * from the event and this state, and the command guards again.
+    *
+    * Binding the model to the event, folding the events and assembling the state is the model's own work, which runs
+    * through `evaluate`, so that what it throws is told apart from what `read` raises.
     */
-  def react[F[_], A, S, M](automation: Automation[?, ?, A, S, ?, ?, ?, ?, M])(event: Event[A, M])(
+  private[grimm] def react[F[_], A, S, M](automation: Automation[?, ?, A, S, ?, ?, ?, ?, M])(event: Event[A, M])(
       read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]]
-  )(using F: Monad[F]): F[S] =
-    settle(start(automation.model, event.data), read).map(_.fold.state)
+  )(evaluate: Evaluation[F])(using F: Monad[F]): F[S] =
+    evaluate(() => start(automation.model, event.data))
+      .flatMap(settle(_, read, evaluate))
+      .flatMap(settled => evaluate(() => settled.fold.state))
 
-  /** The state `automation` reacts to the triggering `event` with, reading from `events`, a plain list in position
-    * order up to the head, the trigger among them.
-    */
-  def state[A, S, M](automation: Automation[?, ?, A, S, ?, ?, ?, ?, M])(
-      event: Event[A, M],
-      events: Iterable[Event[Any, M]]
-  ): S = react[Id, A, S, M](automation)(event)(from(events))
+  /** How a fold's own work, a pure computation that may throw, is run in `F`. */
+  private[grimm] type Evaluation[F[_]] = [X] => (() => X) => F[X]
+
+  /** Runs a fold's own work as it is, so that what it throws escapes as it would without `F`. */
+  private def pure[F[_]](using F: Monad[F]): Evaluation[F] = [X] => (value: () => X) => F.pure(value())
 
   /** The state of the command's decision model after `events`, a plain list in position order. */
   def state[I, S, M](command: Command[?, I, ?, S, ?, ?, ?, M])(input: I, events: Iterable[Event[Any, M]]): S =
-    settle[Id, M, S](start(command, input), from(events)).fold.state
+    settle[Id, M, S](start(command, input), from(events), pure).fold.state
 
   /** The query the command's decision model starts reading with for `input`. A read of a constraint's holders selects
     * more once it has read who claimed the value.
@@ -95,18 +98,22 @@ object Interpreter:
   final private case class Settled[M, S](fold: Fold[M, S], read: List[QueryItem], events: List[Event[Any, M]])
 
   /** Reads what `start` selects, then what it selects after those events, until it selects nothing new. Each round
-    * folds from the start again, so the events of every round are stepped through in position order.
+    * folds from the start again, so the events of every round are stepped through in position order. The fold's own
+    * work runs through `evaluate`.
     */
-  private def settle[F[_], M, S](start: Fold[M, S], read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]])(using
-      F: Monad[F]
-  ): F[Settled[M, S]] =
+  private def settle[F[_], M, S](
+      start: Fold[M, S],
+      read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]],
+      evaluate: Evaluation[F]
+  )(using F: Monad[F]): F[Settled[M, S]] =
     F.tailRecM(Settled(start, read = Nil, events = Nil)): settled =>
-      NonEmptyList.fromList(settled.fold.items.distinct.filterNot(settled.read.contains)) match
+      evaluate(() => NonEmptyList.fromList(settled.fold.items.distinct.filterNot(settled.read.contains))).flatMap:
         case None          => F.pure(Right(settled))
         case Some(missing) =>
-          read(missing).map: more =>
-            val events = (settled.events ++ more).distinctBy(_.position).sortBy(_.position)
-            Left(Settled(events.foldLeft(start)(_.step(_)), settled.read ++ missing.toList, events))
+          read(missing).flatMap: more =>
+            evaluate[Either[Settled[M, S], Settled[M, S]]]: () =>
+              val events = (settled.events ++ more).distinctBy(_.position).sortBy(_.position)
+              Left(Settled(events.foldLeft(start)(_.step(_)), settled.read ++ missing.toList, events))
 
   /** Reads through `read` only the items none of the items `decided` read covers. The events of those it covers are
     * among the ones `decided` holds already.

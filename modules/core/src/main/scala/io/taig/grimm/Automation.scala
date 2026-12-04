@@ -101,6 +101,13 @@ object Automation:
   type Ports[X] <: Tuple = X match
     case Automation[?, ?, ?, ?, p, ?, ?, ?, ?] => p
 
+  /** The requests an automation that calls the ports `P`, a tuple of at most one, makes: those of its port, or
+    * `Nothing` if it calls none.
+    */
+  type Request[P <: Tuple] = P match
+    case EmptyTuple                  => Nothing
+    case Port[?, q, ?] *: EmptyTuple => q
+
   /** The name of `outcome`, as an automation lists it among what it drops: its rejection's, or `Conflict`. */
   def named(outcome: Rejected[String] | Conflict): String = outcome match
     case _: Conflict                => conflict

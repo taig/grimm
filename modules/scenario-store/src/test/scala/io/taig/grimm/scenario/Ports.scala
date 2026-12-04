@@ -9,6 +9,7 @@ import io.taig.grimm.Fixture.joined
 import io.taig.grimm.Noticing
 import io.taig.grimm.Noticing.*
 import io.taig.grimm.Position
+import io.taig.grimm.Reaction
 import io.taig.grimm.scenario.Automations.noticesIn
 import io.taig.grimm.scenario.Conformance.*
 import io.taig.grimm.scenario.NoticingScenarios.*
@@ -16,7 +17,6 @@ import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Status
-import io.taig.grimm.store.Step
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.Unanswered
 import zio.Exit
@@ -67,16 +67,19 @@ object Ports:
               ring = (book: BookId) => rung.update(_ :+ book) *> ZIO.whenZIO(broken.get)(ZIO.fail(Broken())).unit
               _ <- store.seed(automaton)(lend(alice, "1"))
               before <- checkpoint(factory)
-              failed <- store.step(ringLoans, (Bell = ring)).exit
+              failed <- store.step(ringLoans, (Bell = ring))
               kept <- checkpoint(factory)
               _ <- broken.set(false)
               called <- store.step(ringLoans, (Bell = ring))
               moved <- checkpoint(factory)
               books <- rung.get
             yield assertTrue(
-              unanswered(failed) == Some("Bell"),
+              failed match
+                case Reaction.Unanswered(BookId("1"), _: Broken) => true
+                case _                                           => false
+              ,
               kept == before,
-              called == Step.Called,
+              called == Reaction.Called(BookId("1")),
               moved.exists(moved => before.exists(_ < moved)),
               books == List(BookId("1"), BookId("1"))
             )

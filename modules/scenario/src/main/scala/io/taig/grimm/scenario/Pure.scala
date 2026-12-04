@@ -4,14 +4,18 @@ import cats.data.NonEmptyList
 import cats.syntax.all.*
 import io.taig.grimm.Automation
 import io.taig.grimm.Command
+import io.taig.grimm.Conflict
 import io.taig.grimm.Event
 import io.taig.grimm.EventModel
 import io.taig.grimm.Interpreter
 import io.taig.grimm.Metadata
 import io.taig.grimm.Personal
 import io.taig.grimm.Position
+import io.taig.grimm.QueryItem
+import io.taig.grimm.Reaction
 import io.taig.grimm.Rejected
 import io.taig.grimm.Tag
+import io.taig.grimm.Unreactable
 
 import scala.NamedTuple.AnyNamedTuple
 
@@ -26,7 +30,9 @@ import scala.NamedTuple.AnyNamedTuple
   * [[EventModel#validate]] finds violations in fails every run before any scenario is decided.
   *
   * It observes the actual outcome as the same data the expected one is written in and never throws or asserts: a
-  * framework adapter turns the [[Result]] into assertions.
+  * framework adapter turns the [[Result]] into assertions. What a command's decision throws is the one exception, in a
+  * command scenario and in a reaction scenario's command alike: it is no outcome and no automation's defect, so it
+  * escapes as it is, as the Store runner fails its effect with it.
   */
 final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
   private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)
@@ -41,12 +47,13 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
         case scenario: Scenario.Reaction =>
           Resolve.reaction(model, scenario).fold(Result.Invalid(_), reaction(_, scenario))
 
-  /** One step of `automation` for the scenario's trigger, appended after its history: nothing if the trigger lacks a
-    * bare tag the automation is narrowed by. Else it builds the port's request from its model's state at the head, the
-    * trigger included, which the scenario's port table answers, then the command's input from the response, and decides
-    * the command it issues with it, guarded like any other.
+  /** One step of `automation` for the scenario's trigger, appended after its history, as [[Reaction.step]] takes it: it
+    * reads the history, the trigger included, its port answers from the scenario's port table, raising for a request
+    * the table doesn't answer, and its command is decided with the scenario's supplied values over the history, guarded
+    * like any other. What the automation throws is [[Result.Unreactable]]. What its command throws escapes as it is, as
+    * in a command scenario.
     */
-  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
   private def reaction[A, S, I, E <: String, Sup <: AnyNamedTuple, Meta](
       automation: Automation[?, ?, A, S, ?, I, E, Sup, Meta],
       scenario: Scenario.Reaction
@@ -57,41 +64,32 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
       supplied <- automation.command.traverse(Decode.supplied(_, scenario.when.supplied))
       table <- automation.call.traverse(call => PortTable(call.port, scenario.when.portTable))
     yield
-      // Resolving the scenario held the trigger to an event type the automation is triggered by, whose data is `A`
-      val trigger = events.last.asInstanceOf[Event[A, Meta]]
-      if !automation.trigger.matches(trigger.eventType, trigger.tags) then Outcome.Idle
-      else
-        val state = Interpreter.state(automation)(trigger, events)
-        // The request the automation made, and the response that answered it, `()` if it calls no port
-        val answered: Either[Outcome.Reacted, (Option[io.circe.Json], Any)] =
-          (automation.call, table) match
-            case (Some(call), Some(table)) =>
-              call.request(trigger, state) match
-                case None          => Left(Outcome.Skipped(request = None))
-                case Some(request) =>
-                  val (asked, response) = table(request)
-                  response.map(Some(asked) -> _).toRight(Outcome.Unanswered(asked))
-            case _ => Right(None -> ())
-        answered.fold(
-          identity,
-          (request, response) =>
-            (automation.issue, supplied) match
-              case (Some(issue), Some(supplied)) =>
-                issue.input(trigger, state, response) match
-                  case None        => Outcome.Skipped(request)
-                  case Some(input) =>
-                    val metadata = issue.metadata(trigger)
-                    Interpreter.decide(model)(issue.command)(input, supplied, metadata, events) match
-                      case Right(accept) =>
-                        Outcome.Issued(request, accept.events.map(Encode.event(_, Encode(schema.schema, metadata))))
-                      case Left(rejection) =>
-                        if automation.dropping(rejection) then Encode.dropped(request, rejection)
-                        else Encode.undropped(request, rejection)
-              // An automation issues a command, calls a port, or both, so this one called its port
-              case _ => request.fold(Outcome.Skipped(request = None))(Outcome.Called(_))
-        )
+      def read(items: NonEmptyList[QueryItem]): Either[Throwable, List[Event[Any, Meta]]] =
+        Right(events.filter(event => items.exists(_.matches(event.eventType, event.tags))))
 
-    observed.fold(Result.Invalid(_), compare(scenario.expected, _))
+      def answer(request: Any): Either[Throwable, Any] =
+        table.toRight(IllegalStateException(s"${automation.name} calls no port")).flatMap(_.answer(request))
+
+      def execute(
+          command: Command[?, I, ?, ?, E, ?, Sup, Meta],
+          input: I,
+          metadata: Meta
+      ): Either[Throwable, Either[Rejected[String] | Conflict, List[Outcome.Event]]] =
+        supplied
+          .toRight(IllegalStateException(s"${automation.name} issues no command"))
+          .map(Interpreter.decide(model)(command)(input, _, metadata, events))
+          .map:
+            case Right(accept)   => Right(accept.events.map(Encode.event(_, Encode(schema.schema, metadata))))
+            case Left(rejection) => Left(rejection)
+
+      Reaction.step(automation, events.last)(read, answer, execute) match
+        case Right(reaction) =>
+          Encode.reaction(reaction, automation, Right(_)).fold(Result.Invalid(_), compare(scenario.expected, _))
+        case Left(unreactable: Unreactable) => Result.unreactable(unreactable)
+        // What `execute` raises passes through the step as it is, and so through the runner, as the command's throws do
+        case Left(error) => throw error
+
+    observed.fold(Result.Invalid(_), identity)
 
   /** Reads the stored data through its event type, by its version's reader and every upcaster after it. */
   private def decode(scenario: Scenario.Decode): Result =
