@@ -100,6 +100,54 @@ object ReactionTest extends ZIOSpecDefault:
     .reads(event => (loans = Broken.of(event.member)))
     .calls(Bell)((event, _) => Some(event.data.book))
 
+  /** Histories that end in an event triggering the fixture's automations, or not: a book lent to a member who didn't
+    * join, who joined, who has another book out, who has it out and was noticed of it, and a rare gift to a shelf built
+    * or not, and one that isn't rare.
+    */
+  val histories: List[List[Event[Any, Author]]] = List(
+    stored(lend(alice, "1")),
+    stored(lend(alice, "1"), lend(alice, "2")),
+    stored(joined(Joined(alice)), lend(alice, "1")),
+    stored(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2")),
+    stored(joined(Joined(alice)), noticed(Noticed(UUID(0, 9), alice, BookId("2"))), lend(alice, "1"), lend(alice, "2")),
+    stored(donated(Donated(BookId("1"), front, donors = Set(alice), rare = true))),
+    stored(shelfBuilt(ShelfBuilt(front, capacity = 1)), donated(Donated(BookId("1"), front, Set(bob), rare = true))),
+    stored(shelfBuilt(ShelfBuilt(front, capacity = 1)), donated(Donated(BookId("1"), front, Set(bob), rare = false)))
+  )
+
+  /** Every reaction a step of `automation` returns over each of [[histories]], its port answering or raising, and its
+    * command decided with `supplied` over the history or ending in a conflict, each with whether [[Reaction.reaches]]
+    * accepts its ending.
+    */
+  def law[A, S, I, E <: String, Sup <: NamedTuple.AnyNamedTuple](
+      model: EventModel[?, ?, ?, ?, ?, ?, Author],
+      automation: Automation[?, ?, A, S, ?, I, E, Sup, Author],
+      supplied: Sup
+  ): List[(Attempt[Reaction[Any, List[Emitted[E]]]], Either[String, Unit])] =
+    for
+      history <- histories
+      answering <- List[Any => Attempt[Any]](_ => Right(()), _ => Left(boom))
+      conflicting <- List(false, true)
+    yield
+      def read(items: NonEmptyList[QueryItem]): Attempt[List[Event[Any, Author]]] =
+        Right(history.filter(event => items.exists(_.matches(event.eventType, event.tags))))
+      def execute(
+          command: Command[?, I, ?, ?, E, ?, Sup, Author],
+          input: I,
+          metadata: Author
+      ): Attempt[Either[Rejected[String] | Conflict, List[Emitted[E]]]] =
+        if conflicting then Right(Left(Conflict(attempts = 3)))
+        else
+          Right(Interpreter.decide(model)(command)(input, supplied, metadata, history) match
+            case Right(accept)   => Right(accept.events)
+            case Left(rejection) => Left(rejection))
+      val reaction = Reaction.step(automation, history.last)(read, answering, execute)
+      val verdict = reaction.fold(
+        cause => Left(cause.toString),
+        reaction => Reaction.reaches(model, automation)(reaction.ending(_.map(_.eventType.name)))
+      )
+      reaction -> verdict
+
   /** Whether `reaction` raised [[Unreactable]] for `automation` at `position`, caused by [[boom]]. */
   def unreactable(reaction: Attempt[Reaction[Any, ?]], automation: String, position: Long): Boolean =
     reaction match
@@ -207,4 +255,88 @@ object ReactionTest extends ZIOSpecDefault:
     test("what executing raises passes through as it is"):
       val recording = Recording(stored(lend(alice, "1")), ending = Left(boom))
       assertTrue(recording.step(ringing(recording.log)) == Left(boom))
+    ,
+    test("every reaction the step returns is one the automation reaches, and the fixture leads to each kind of them"):
+      val supplied = (id = UUID(0, 99), now = Instant.EPOCH)
+      val log = ListBuffer.empty[String]
+      val outcomes =
+        law(model, noticeLoans, supplied) ++ law(model, noticeRareGifts, supplied) ++
+          law(bells, ringLoans, NamedTuple.Empty) ++ law(bells, ringUnnoticed, supplied) ++
+          law(bells, ringing(log), supplied) ++ law(bells, ringing(log, notices = false), supplied)
+      val reactions = outcomes.flatMap(_._1.toOption)
+      assertTrue(
+        outcomes.forall((reaction, verdict) => reaction.isRight && verdict == Right(())),
+        // Idle, Skipped, Called, Unanswered, Issued, Dropped and Undropped, in the enum's order
+        reactions.map(_.ordinal).toSet == Set(0, 1, 2, 3, 4, 5, 6),
+        reactions.exists:
+          case Reaction.Issued(_, emitted) => emitted.nonEmpty
+          case _                           => false
+        ,
+        reactions.exists:
+          case Reaction.Undropped(_, _: Rejected[?]) => true
+          case _                                     => false
+      )
+    ,
+    test("an automation reaches no request unless it calls a port, and always one if it calls it before issuing"):
+      assertTrue(
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Skipped(requested = true)) ==
+          Left("NoticeLoans calls no port, so it makes no request"),
+        Reaction.reaches(bells, ringUnnoticed)(Reaction.Ending.Issued(requested = false, emitted = Nil)) ==
+          Left("RingUnnoticed calls Bell before it issues its command"),
+        Reaction.reaches(bells, ringUnnoticed)(Reaction.Ending.Skipped(requested = false)) == Right(()),
+        Reaction.reaches(bells, ringLoans)(Reaction.Ending.Called) == Right(()),
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Unanswered) ==
+          Left("NoticeLoans calls no port, so it makes no request")
+      )
+    ,
+    test("an automation reaches a command's ending only if it issues one, and what it issues after its call"):
+      assertTrue(
+        Reaction.reaches(bells, ringLoans)(Reaction.Ending.Issued(requested = true, emitted = Nil)) ==
+          Left("RingLoans issues no command"),
+        Reaction.reaches(bells, ringLoans)(Reaction.Ending.Dropped(requested = true, outcome = "AlreadyNoticed")) ==
+          Left("RingLoans issues no command"),
+        Reaction.reaches(bells, ringLoans)(Reaction.Ending.Skipped(requested = true)) ==
+          Left("RingLoans issues no command, so it skips only before it calls its port"),
+        Reaction.reaches(bells, ringUnnoticed)(Reaction.Ending.Called) ==
+          Left("RingUnnoticed issues Notice after it calls its port")
+      )
+    ,
+    test("an automation reaches only events its command emits"):
+      assertTrue(
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Issued(requested = false, emitted = List("Joined"))) ==
+          Left("Notice doesn't emit Joined"),
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Issued(requested = false, emitted = List("Noticed"))) ==
+          Right(())
+      )
+    ,
+    test("an automation drops only what it drops, and stops only at its command's rejections it doesn't drop"):
+      assertTrue(
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Dropped(requested = false, outcome = "NoMember")) ==
+          Left("NoticeLoans doesn't drop NoMember"),
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Dropped(requested = false, outcome = "Conflict")) ==
+          Right(()),
+        Reaction.reaches(model, noticeLoans)(
+          Reaction.Ending.Undropped(requested = false, outcome = "AlreadyNoticed")
+        ) ==
+          Left("NoticeLoans drops AlreadyNoticed, so it never stops at it"),
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, outcome = "Lost")) ==
+          Left("Notice has no rejection Lost"),
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, outcome = "NoMember")) ==
+          Right(()),
+        Reaction.reaches(model, noticeRareGifts)(Reaction.Ending.Undropped(requested = false, outcome = "Conflict")) ==
+          Right(())
+      )
+    ,
+    test("an automation stops at the rejection of a constraint guarding its command only in a model that registers it"):
+      // Takes a freed locker back for the member who freed it, which the locker's occupancy may refuse
+      val retaking = automation("Retaking")
+        .triggeredBy(Lockers.lockerFreed)
+        .issues(Lockers.take)((event, _, _) => Some(Lockers.Take(event.data.locker, event.data.member)))
+        .metadata(_.metadata)
+      val unregistered = EventModel("Lockers")(Lockers.events, commands = Lockers.take)
+      val occupied = Reaction.Ending.Undropped(requested = false, outcome = "LockerOccupied")
+      assertTrue(
+        Reaction.reaches(Lockers.model, retaking)(occupied) == Right(()),
+        Reaction.reaches(unregistered, retaking)(occupied) == Left("Take has no rejection LockerOccupied")
+      )
   )
