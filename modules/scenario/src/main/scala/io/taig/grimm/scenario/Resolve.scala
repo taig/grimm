@@ -6,6 +6,7 @@ import io.taig.grimm.Command
 import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
 import io.taig.grimm.Lookup
+import io.taig.grimm.Reaction
 import io.taig.grimm.ReadModel
 
 /** Whether every name a scenario holds resolves in an event model: its element, the event types and versions of the
@@ -26,9 +27,7 @@ private object Resolve:
 
   /** The automation of `model` that `scenario` is tied to, once every name the scenario holds resolves: the event that
     * triggers it is of a type it is triggered by, the values it supplies are its command's, it has a port table only if
-    * it calls a port, and the outcome it is expected to lead to is one it can: a request only if it calls a port, and
-    * always one if it calls a port before it issued its command, a command's outcome only if it issues one, what it
-    * drops among what it drops, and what it stops at among what it doesn't.
+    * it calls a port, and the outcome it is expected to lead to is one it reaches, by [[Reaction.reaches]].
     */
   def reaction[M](
       model: EventModel[?, ?, ?, ?, ?, ?, M],
@@ -60,75 +59,18 @@ private object Resolve:
         (),
         s"${automation.name} calls no port, so nothing answers it"
       )
-      _ <- expected(model, automation, scenario.expected)
+      _ <- Reaction.reaches(model, automation)(ending(scenario.expected))
     yield automation
 
-  /** Whether `automation` can lead to `outcome`. */
-  private def expected[M](
-      model: EventModel[?, ?, ?, ?, ?, ?, M],
-      automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, M],
-      outcome: Outcome.Reacted
-  ): Either[String, Unit] =
-    val name = automation.name
-
-    /** Whether the automation made `request` of its port only if it calls one, and before it issued its command if so.
-      */
-    def requested(request: Option[io.circe.Json], issued: Boolean): Either[String, Unit] =
-      (request, automation.port) match
-        case (Some(_), None)              => Left(s"$name calls no port, so it makes no request")
-        case (None, Some(port)) if issued => Left(s"$name calls ${port.name} before it issues its command")
-        case _                            => Right(())
-    def command = automation.command.toRight(s"$name issues no command")
-    outcome match
-      case Outcome.Issued(request, events) =>
-        for
-          command <- command
-          _ <- requested(request, issued = true)
-          _ <- events.traverse_ : event =>
-            Either.cond(
-              command.emits.exists(_.name == event.eventType),
-              (),
-              s"${command.name} doesn't emit ${event.eventType}"
-            )
-        yield ()
-      case Outcome.Dropped(request, rejection, _) =>
-        for
-          _ <- command
-          _ <- requested(request, issued = true)
-          _ <- Either.cond(automation.dropped.contains(rejection), (), s"$name doesn't drop $rejection")
-        yield ()
-      case Outcome.Undropped(request, rejection, _) =>
-        for
-          command <- command
-          _ <- requested(request, issued = true)
-          _ <- Either.cond(
-            model.rejections(command).exists(_.name == rejection),
-            (),
-            s"${command.name} has no rejection $rejection"
-          )
-          _ <- Either.cond(
-            !automation.dropped.contains(rejection),
-            (),
-            s"$name drops $rejection, so it never stops at it"
-          )
-        yield ()
-      case Outcome.Called(request) =>
-        for
-          _ <- requested(Some(request), issued = false)
-          _ <- automation.command.map(command => s"$name issues ${command.name} after it calls its port").toLeft(())
-        yield ()
-      case Outcome.Unanswered(request) => requested(Some(request), issued = false)
-      case Outcome.Skipped(request)    =>
-        for
-          _ <- requested(request, issued = false)
-          // What calls its port and issues no command has nothing left to skip once it called it
-          _ <- Either.cond(
-            request.isEmpty || automation.command.isDefined,
-            (),
-            s"$name issues no command, so it skips only before it calls its port"
-          )
-        yield ()
-      case Outcome.Idle => Right(())
+  /** `outcome` at the level of names, as [[Reaction.reaches]] judges it. */
+  private def ending(outcome: Outcome.Reacted): Reaction.Ending = outcome match
+    case Outcome.Issued(request, events)          => Reaction.Ending.Issued(request.isDefined, events.map(_.eventType))
+    case Outcome.Dropped(request, rejection, _)   => Reaction.Ending.Dropped(request.isDefined, rejection)
+    case Outcome.Undropped(request, rejection, _) => Reaction.Ending.Undropped(request.isDefined, rejection)
+    case Outcome.Called(_)                        => Reaction.Ending.Called
+    case Outcome.Unanswered(_)                    => Reaction.Ending.Unanswered
+    case Outcome.Skipped(request)                 => Reaction.Ending.Skipped(request.isDefined)
+    case Outcome.Idle                             => Reaction.Ending.Idle
 
   /** The read model of `model` that `scenario` is tied to, once every name the scenario holds resolves. */
   def read[M](

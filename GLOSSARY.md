@@ -177,7 +177,7 @@ A declared reaction to the events that trigger it, as they occur, which calls a 
 _Avoid_: Process step, processor, policy, saga, process manager
 
 **Reaction**:
-What one step of an automation led to for one event: nothing triggered it, it skipped the event, it called its port, its port didn't answer, or it issued its command, which was accepted, or ended in a rejection or conflict that it drops or doesn't. Every reaction after the port was called holds the request it made. Both the scenario runners and the store take this step the same way. A declared function that throws is a defect, not a reaction.
+What one step of an automation led to for one event: nothing triggered it, it skipped the event, it called its port, its port didn't answer, or it issued its command, which was accepted, or ended in a rejection or conflict that it drops or doesn't. Every reaction after the port was called holds the request it made. Both the scenario runners and the store take this step the same way. Which reactions an automation can reach follows from its declaration, at the level of names, and the step leads to no other. A declared function that throws is a defect, not a reaction.
 _Avoid_: Step result, outcome (what a scenario expects), result
 
 **Concurrency Window**:
