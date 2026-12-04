@@ -38,6 +38,12 @@ private[grimm] object Encryption:
   /** The format of the envelope a store keeps. */
   val Format: Int = 1
 
+  /** The reveal pass: a batch of stored events with every personal value in its plaintext form, decrypted or shredded,
+    * fetching the keys of the whole batch at once. The store runs every batch it folds through it, never caching a key
+    * from one batch to the next, so a key destroyed in between shreds the next batch.
+    */
+  type Reveal[F[_]] = Chunk[StoredEvent] => F[Chunk[StoredEvent]]
+
   private val Algorithm: String = "AES/GCM/NoPadding"
   private val NonceSize: Int = 12
   private val TagBits: Int = 128

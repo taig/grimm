@@ -2,9 +2,7 @@ package io.taig.grimm.store
 
 import cats.data.NonEmptyList
 import cats.effect.Resource
-import cats.effect.Sync
 import cats.syntax.all.*
-import fs2.Chunk
 import fs2.Stream
 import io.circe.Json
 import io.taig.grimm.Delivery
@@ -17,41 +15,34 @@ import java.util.UUID
 import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
-/** The port a store's backend implements: events as JSON, in one total order, the rows of the read models it is built
-  * with, every read model version stored with its fingerprint, the registry of every checkpoint, each read model
-  * version's among them (ADR 0031), and the runner lock.
+/** The port a store's backend implements, storage only (ADR 0032): events as JSON, in one total order, the rows of the
+  * read models it is built with, every read model version stored with its fingerprint, the registry of every
+  * checkpoint, each read model version's among them (ADR 0031), the runner lock, and transactions over them. It folds
+  * nothing and reveals nothing: the store does both, over its transactions.
   *
-  * Every append takes one store-wide lock, so positions are commit order: once [[head]] returns `p`, no event at or
-  * below `p` ever appears.
+  * Only an [[appending]] transaction can insert events, and it holds the store-wide lock, so positions are commit
+  * order: once [[head]] returns `p`, no event at or below `p` ever appears.
   */
 trait Backend[F[_]]:
   /** The position of the last event appended, or [[Position.start]] while there is none. */
   def head: F[Position]
 
-  /** The head once every append in progress has committed or rolled back: it waits for the store-wide lock, as an
-    * append does, and reads the head while it holds it. Every append that revealed a personal value before this was
-    * called is at or below it.
+  /** Runs `body` against a transaction and commits everything it did, or nothing if it fails: all of it is seen by
+    * others at once, or none of it. It needn't hold the store-wide lock, as a catch-up needn't, and it can't insert
+    * events, but two transactions that [[Backend.Transaction.move]] one checkpoint take turns.
     */
-  def committedHead: F[Position]
+  def transaction[A](body: Backend.Transaction[F] => F[A]): F[A]
+
+  /** Runs `body` against a transaction, as [[transaction]] does, while it holds the store-wide lock, so its transaction
+    * alone can insert events, and positions are commit order. A lock that isn't free in time is a
+    * [[Defect.LockTimeout]] raised in `F`.
+    */
+  def appending[A](body: Backend.Appending[F] => F[A]): F[A]
 
   /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order, as they are
     * stored: their personal values encrypted. Read up to a head, it returns the same events every time.
     */
   def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent]
-
-  /** Appends `events` in order, after every event stored, unless `condition` selects an event: then it appends nothing
-    * and returns [[Backend.Conflict]]. Without a condition, it always appends. An id that is stored already, or that
-    * occurs twice in `events`, is a [[Defect]] raised in `F`.
-    *
-    * Under the same lock and in the same commit, it folds the appended events, revealed by the reveal pass, into every
-    * inline read model that handles one of them, by [[Backend.ReadModel.fold]], and moves its version's checkpoint in
-    * the registry to the last of them, unless it is past it already. A fold that fails is a [[Defect.Unfoldable]]
-    * raised in `F`, and nothing is appended. Every inline read model was [[register]]ed before.
-    */
-  def append(
-      events: NonEmptyList[NewEvent],
-      condition: Option[AppendCondition]
-  ): F[Either[Backend.Conflict, NonEmptyList[Position]]]
 
   /** The state of the row of the read model `id` at `key`, one printed value per kept-by tag type, if any event was
     * folded into it.
@@ -103,29 +94,6 @@ trait Backend[F[_]]:
     */
   def register(readModel: Backend.ReadModel): F[Unit]
 
-  /** Folds the events `readModel` handles after its version's checkpoint `from`, up to `upTo`, but at most `maxBatch`
-    * of them, into its rows, and moves the checkpoint in the same step: to the last event it folded if it folded
-    * `maxBatch`, else to `upTo`, even if nothing matched. Returns the new checkpoint, or nothing if the checkpoint
-    * wasn't `from`: then another catch-up moved it, and this one writes nothing. Its version is [[register]]ed, `upTo`
-    * is at most the head, and `maxBatch` is at least one, or the catch-up fails as [[Backend.unbatched]] does.
-    *
-    * The checkpoint is the version's registration in the [[registry]], which it compares and moves as [[swap]] does,
-    * and catch-ups of one version take turns. Each batch is revealed by the reveal pass before it is folded. The
-    * fold-once rule holds, so a catch-up racing an append or a [[rebuild]] folds no event twice. Advancing the
-    * checkpoint clears the failure the registration records.
-    */
-  def catchUp(readModel: Backend.ReadModel, from: Position, upTo: Position, maxBatch: Int): F[Option[Position]]
-
-  /** Folds the rows of `readModel` at `keys` again, from the projection's initial state, from every event they route
-    * to, and replaces them, leaving the checkpoint as it is. It folds outside the store-wide lock up to a head `h`,
-    * then takes the lock only to fold the events after `h` into those rows and write them, so appends wait for the tail
-    * alone. Every batch is revealed by the reveal pass before it is folded. Its version is [[register]]ed.
-    *
-    * The rows it writes reflect every event up to the head, so a catch-up that lags behind it skips their events by the
-    * fold-once rule and folds none of them twice.
-    */
-  def rebuild(readModel: Backend.ReadModel, keys: NonEmptyList[List[String]]): F[Unit]
-
   /** Every registration in the registry, by the runner it registers: its checkpoint and why its runner failed, if it
     * hasn't advanced since.
     */
@@ -163,54 +131,71 @@ trait Backend[F[_]]:
   def replace(readModel: Backend.ReadModel): F[Unit]
 
 object Backend:
-  /** An append's condition selected an event, so nothing was appended. */
+  /** The failure of an append because its append condition matched events appended after the decision model was read:
+    * [[Appending.insert]] found an event its condition selects, so it inserted nothing.
+    */
   case object Conflict
 
   type Conflict = Conflict.type
 
-  /** The reveal pass: a batch of stored events with every personal value in its plaintext form, decrypted or shredded,
-    * fetching the keys of the whole batch at once. A backend runs it on every batch it folds, inside an append and in a
-    * catch-up, never caching a key from one batch to the next, so a key destroyed in between shreds the next batch.
+  /** What a transaction offers: storage, and nothing that decides (ADR 0032). Everything it reads includes what it
+    * wrote before, and nothing it does is seen by others until it commits.
     */
-  type Reveal[F[_]] = Chunk[StoredEvent] => F[Chunk[StoredEvent]]
+  trait Transaction[F[_]]:
+    /** The position of the last event, or [[Position.start]] while there is none. */
+    def head: F[Position]
+
+    /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order, at most
+      * `limit` of them, as they are stored: their personal values encrypted.
+      */
+    def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]]
+
+    /** The rows of `readModel`'s version at `keys`, those that exist. */
+    def rows(readModel: ReadModel, keys: List[List[String]]): F[List[Row]]
+
+    /** Upserts `rows` of `readModel`'s version, each only over a stored row whose position is below its own (the
+      * fold-once rule), unless they `overwrite` what is stored.
+      */
+    def write(readModel: ReadModel, rows: List[Folded], overwrite: Boolean): F[Unit]
+
+    /** Moves the checkpoint of `readModel`'s version to `to`, unless it is past it already. */
+    def advance(readModel: ReadModel, to: Position): F[Unit]
+
+    /** Moves the checkpoint of `readModel`'s version from `from` to `to` and clears its failure: true if it moved.
+      * False, writing nothing, if the checkpoint isn't `from` or the version isn't registered. Two transactions that
+      * move one version's checkpoint take turns: the second waits for the first to commit, and then finds it moved.
+      */
+    def move(readModel: ReadModel, from: Position, to: Position): F[Boolean]
+
+  /** A transaction that holds the store-wide lock, which alone can insert events. */
+  trait Appending[F[_]] extends Transaction[F]:
+    /** Inserts `events` in order, after every event stored, and returns them at their positions, unless `condition`
+      * selects an event: then it inserts nothing and returns [[Backend.Conflict]]. Without a condition, it always
+      * inserts. Both see the events this transaction inserted before. An id that is stored already, or that occurs
+      * twice in `events`, is a [[Defect.DuplicateId]] raised in `F`, and nothing is inserted.
+      */
+    def insert(
+        events: NonEmptyList[NewEvent],
+        condition: Option[AppendCondition]
+    ): F[Either[Conflict, NonEmptyList[StoredEvent]]]
 
   /** How a store builds what it is acquired over: its `keys`, which its personal values are encrypted under, and its
-    * backend, opened with the read models it keeps, derived once from the event model by the store, and the reveal pass
-    * over those keys. A store acquires its key store first, and every key read goes through that one, never through the
-    * backend's connections (ADR 0005).
+    * backend, opened with the read models it keeps, derived once from the event model by the store. A store acquires
+    * its key store first and reveals what it folds itself, so every key read goes through the key store, never through
+    * the backend's connections (ADR 0005).
     */
   final class Factory[F[_]](
       val keys: Resource[F, KeyStore[F]],
-      val open: (List[ReadModel], Reveal[F]) => Resource[F, Backend[F]]
+      val open: List[ReadModel] => Resource[F, Backend[F]]
   ):
     /** This factory, its backends changed by `change`. */
-    def map(change: Backend[F] => Backend[F]): Factory[F] =
-      Factory(keys, (readModels, reveal) => open(readModels, reveal).map(change))
-
-    /** The backend alone, keeping `readModels`, revealing with this factory's keys, as another node opens it. */
-    def backend(readModels: List[ReadModel])(using Sync[F]): Resource[F, Backend[F]] =
-      keys.flatMap(keys => open(readModels, Encryption.reveal(keys)))
+    def map(change: Backend[F] => Backend[F]): Factory[F] = Factory(keys, open.andThen(_.map(change)))
 
     /** The backend alone, keeping no read models. */
-    def backend(using Sync[F]): Resource[F, Backend[F]] = backend(Nil)
+    def backend: Resource[F, Backend[F]] = open(Nil)
 
   /** Why stepping a row with an event failed, as `reason` says, and what was thrown, if anything was. */
   final case class Unstepped(reason: String, cause: Option[Throwable] = None)
-
-  /** Why a catch-up from `from` up to `upTo` with batches of `maxBatch` can't run, with the store's head at `head`, if
-    * it can't: a batch of fewer than one event, which would move the checkpoint past events it never folded, or an
-    * `upTo` past the head, which would move it past events appended later.
-    */
-  private[grimm] def refusal(upTo: Position, maxBatch: Int, head: Position): Option[Throwable] =
-    if maxBatch < 1 then
-      Some(IllegalArgumentException(s"A catch-up folds a batch of at least one event, not $maxBatch"))
-    else Option.when(upTo > head)(Defect.BeyondHead(upTo, head))
-
-  /** Where a catch-up up to `upTo` that folded `events`, a batch of at most `maxBatch`, moves its checkpoint: to the
-    * last of them if the batch is full, since more events may follow, else to `upTo`.
-    */
-  private[grimm] def reached(events: Seq[StoredEvent], maxBatch: Int, upTo: Position): Position =
-    events.lastOption.filter(_ => events.sizeIs == maxBatch).fold(upTo)(_.position)
 
   /** A read model version as a backend stores it: its `fingerprint`, and whether it is the `current` one of its name,
     * which at most one version is. Its checkpoint is its registration in the registry.
@@ -340,7 +325,7 @@ object Backend:
     * a global projection's single row), maintained by its `delivery`, and the [[Fingerprint]] of its declaration. Its
     * `lookups` filter on and order by its derived `columns`, each named by its path into the state.
     *
-    * The store derives it from the declaration, so a backend never sees a typed value: it asks which rows an event
+    * The store derives it from the declaration, so folding it never needs a typed value: it asks which rows an event
     * routes to, and steps a row's JSON state with an event, which also writes the row's columns.
     */
   final class ReadModel private[grimm] (
@@ -391,5 +376,5 @@ object Backend:
     /** The lookup named `name`, if this read model declares one. */
     def lookup(name: String): Option[Lookup] = lookups.find(_.name == name)
 
-    /** Whether the backend folds this read model inside the append. */
+    /** Whether the store folds this read model inside the append. */
     def inline: Boolean = delivery == Delivery.Inline

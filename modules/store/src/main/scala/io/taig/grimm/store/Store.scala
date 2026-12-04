@@ -53,17 +53,16 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     backend: Backend[F],
     readModels: List[Backend.ReadModel],
     keys: KeyStore[F],
+    reveal: Encryption.Reveal[F],
+    commits: Commits[F],
     settings: Store.Settings,
     signal: Signal => F[Unit],
     random: SecureRandom[F]
 )(using F: Async[F]):
   private val ids: Ids[F] = Ids(random)
 
-  /** The reveal pass over this store's keys, which every read of events goes through before it decodes them. */
-  private val reveal: Backend.Reveal[F] = Encryption.reveal(keys)
-
   /** The erasure runner over this store's keys and the read models it keeps. */
-  private val erasure: ErasureRunner[F] = ErasureRunner(backend, keys, model.erasing, readModels)
+  private val erasure: ErasureRunner[F] = ErasureRunner(backend, commits, keys, model.erasing, readModels)
 
   /** `events` with their personal values encrypted, as every append stores them. */
   private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] = Encryption.seal(keys, random)(events)
@@ -254,8 +253,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .eval(ids.next)
       .flatMap: node =>
         Resource
-          .make(F.start(Runners.run(backend, asynchronous, erasure, automations, settings, node, now, signal))):
-            fiber => fiber.cancel *> backend.releaseRunnerLock(node).voidError
+          .make(
+            F.start(Runners.run(backend, commits, asynchronous, erasure, automations, settings, node, now, signal))
+          ): fiber =>
+            fiber.cancel *> backend.releaseRunnerLock(node).voidError
           .void
 
   /** Runs every async read model, the erasure runner and every automation that the settings don't switch off until all
@@ -602,7 +603,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     */
   private[grimm] def settleReadModels: F[Unit] =
     erasure.settle *> backend.head.flatMap: head =>
-      asynchronous.traverse_(Runners.catchUp(backend, _, head, settings.batch, _ => F.unit))
+      asynchronous.traverse_(commits.catchUpTo(_, head, settings.batch, _ => F.unit))
 
   /** Executes `command` with the `supplied` values pinned, as a scenario does. */
   private[grimm] def run[I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
@@ -647,7 +648,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         batch
           .traverse((event, metadata) => stamp(schema, metadata, event))
           .flatMap(seal)
-          .flatMap(backend.append(_, condition = None))
+          .flatMap(commits.append(_, condition = None))
 
   /** Appends `events` as the releases that wrote them stored them, as one unconditional batch: a scenario's history,
     * possibly at older versions. Each is read through its event type and upcast to the current version only to derive
@@ -661,7 +662,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
           .find(event.eventType)
           .toRight(s"The event set has no event type ${event.eventType}")
           .flatMap(tagged(_, event))
-      .traverse(stored => NonEmptyList.fromList(stored).traverse_(seal(_).flatMap(backend.append(_, condition = None))))
+      .traverse(stored => NonEmptyList.fromList(stored).traverse_(seal(_).flatMap(commits.append(_, condition = None))))
 
   private def tagged[A](eventType: EventType[?, A, ?], event: Store.Stored): Either[String, NewEvent] =
     Store
@@ -690,7 +691,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .traverse(stamp(schema, metadata, _))
       .flatMap: stamped =>
         seal(stamped)
-          .flatMap(backend.append(_, condition))
+          .flatMap(commits.append(_, condition))
           .map(_.map: positions =>
             events.zip(stamped).zip(positions).map { case ((event, row), position) =>
               Event(row.id, row.eventType, event.data, row.tags, position, row.recorded, metadata)
@@ -892,12 +893,12 @@ object Store:
         Iterator.iterate(initial.min(limit))(wait => (wait * 2).min(limit)).drop((failures - 1).max(0).min(64)).next()
 
   /** The store of `model` over the key store and the backend `backend` builds, the backend opened for the model's read
-    * models with the reveal pass over those keys, ready to serve. Refuses an event model that [[EventModel#validate]]
-    * finds violations in, a read model with two parts that would write one column in two ways, as a
-    * [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as a [[Defect.Unorderable]],
-    * or read models whose columns, tables, views or indexes can't be named apart, as a [[Defect.Unnameable]], and
-    * settings that give an automation a concurrency window of no event, as a [[Defect.Windowless]], all before it
-    * acquires the backend. Then:
+    * models, which the store folds with the reveal pass over those keys, ready to serve. Refuses an event model that
+    * [[EventModel#validate]] finds violations in, a read model with two parts that would write one column in two ways,
+    * as a [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as a
+    * [[Defect.Unorderable]], or read models whose columns, tables, views or indexes can't be named apart, as a
+    * [[Defect.Unnameable]], and settings that give an automation a concurrency window of no event, as a
+    * [[Defect.Windowless]], all before it acquires the backend. Then:
     *
     *   1. refuses to start if a declared read model's stored version has another fingerprint, as a
     *      [[Defect.Unversioned]]
@@ -956,10 +957,14 @@ object Store:
     for
       keys <- backend.keys
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
-      opened <- backend.open(declared, Encryption.reveal(keys))
-      _ <- Resource.eval(acquire(opened, declared, settings, signal))
+      // The reveal pass over the store's keys, which every read of events goes through before it decodes them
+      reveal = Encryption.reveal(keys)
+      opened <- backend.open(declared)
+      // What the store commits to its backend, folding the read models it keeps with its reveal pass
+      commits = Commits(opened, declared, reveal)
+      _ <- Resource.eval(acquire(opened, commits, declared, settings, signal))
       _ <- Resource.eval(register(opened, ErasureRunner.id(model.erasing), model.automations.map(_.name), settings))
-    yield new Store(model, opened, declared, keys, settings, signal, random)
+    yield new Store(model, opened, declared, keys, reveal, commits, settings, signal, random)
 
   /** Registers the erasure runner `erasure` at the start unless it is registered, then deletes the registrations that
     * aren't declared, any other erasure runner's and those of the automations that aren't among `automations`, so one
@@ -986,9 +991,12 @@ object Store:
       _ <- Registry.missing(registry, automations, head).traverse_(_.on(backend))
     yield ()
 
-  /** Brings the `declared` read models' versions to the head and makes them current, all before the store serves. */
+  /** Brings the `declared` read models' versions to the head, catching them up through `commits`, and makes them
+    * current, all before the store serves.
+    */
   private def acquire[F[_]](
       backend: Backend[F],
+      commits: Commits[F],
       declared: List[Backend.ReadModel],
       settings: Settings,
       signal: Signal => F[Unit]
@@ -1008,7 +1016,7 @@ object Store:
         val progress = (reached: Position) =>
           signal(Signal.Startup.BuildProgress(readModel.id, reached, head)).unlessA(current(readModel))
         backend.register(readModel).unlessA(stored.contains(readModel.id)) *>
-          Runners.catchUp(backend, readModel, head, settings.batch, progress)
+          commits.catchUpTo(readModel, head, settings.batch, progress)
       // Only once every version is built, so a failing build replaces nothing. A failing replacement leaves the read
       // models replaced before it current: each one's replacement is atomic, acquire as a whole isn't
       _ <- declared.traverse_ : readModel =>

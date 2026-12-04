@@ -76,12 +76,10 @@ object StoreTest extends ZIOSpecDefault:
   def interleaved(interleave: Ref[Task[Unit]]): Backend.Factory[Task] =
     Backend.Factory(
       Resource.eval(MemoryKeyStore.empty[Task]),
-      (readModels, reveal) =>
+      readModels =>
         Resource
           .eval(MemoryDatabase.empty[Task])
-          .map(database =>
-            BeforeAppend(MemoryBackend(readModels, reveal, database), interleave.getAndSet(ZIO.unit).flatten)
-          )
+          .map(database => BeforeAppend(MemoryBackend(readModels, database), interleave.getAndSet(ZIO.unit).flatten))
     )
 
   def seeded(store: Store[Task, library.type], capacity: Int): Task[Unit] =
@@ -185,7 +183,7 @@ object StoreTest extends ZIOSpecDefault:
       )
       for
         database <- MemoryDatabase.empty[Task]
-        _ <- database.factory.backend.use(_.append(NonEmptyList.of(stored), condition = None))
+        _ <- database.factory.backend.use(_.appending(_.insert(NonEmptyList.of(stored), condition = None)))
         _ <- ZIO.succeed(seen.clear())
         result <- Store[Task](library, database.factory)
           .use(_.execute(inspect)(borrowing(alice, "1"), author))

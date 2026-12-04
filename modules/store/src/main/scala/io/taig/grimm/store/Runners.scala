@@ -17,9 +17,10 @@ import scala.concurrent.duration.FiniteDuration
   * runner that an event was appended.
   */
 private[grimm] object Runners:
-  /** Runs `readModels`' loops, `erasure`'s and `automations`' for as long as `node` holds the runner lock, renewing it
-    * three times per lease, and stands by while another node holds it, trying to take it as often. Each take and
-    * renewal is at the time `now` reads, the node's clock. Never ends: cancelling it stops the loops.
+  /** Runs `readModels`' loops, which catch up through `commits`, `erasure`'s and `automations`' for as long as `node`
+    * holds the runner lock, renewing it three times per lease, and stands by while another node holds it, trying to
+    * take it as often. Each take and renewal is at the time `now` reads, the node's clock. Never ends: cancelling it
+    * stops the loops.
     *
     * Losing the lock, because a renewal found another holder or failed, stops the loops and goes back to standing by.
     * The checkpoints keep a node that lost the lock without noticing yet from folding anything twice. Taking and losing
@@ -27,6 +28,7 @@ private[grimm] object Runners:
     */
   def run[F[_]](
       backend: Backend[F],
+      commits: Commits[F],
       readModels: List[Backend.ReadModel],
       erasure: ErasureRunner[F],
       automations: List[Looped[F]],
@@ -43,7 +45,7 @@ private[grimm] object Runners:
 
     val running: F[Unit] =
       Stream
-        .emits(erasing(erasure) :: readModels.map(catchingUp(backend, _, settings.batch)) ++ automations)
+        .emits(erasing(erasure) :: readModels.map(catchingUp(commits, _, settings.batch)) ++ automations)
         .map(runner => Stream.eval(loop(backend, runner, settings, signal)))
         .parJoinUnbounded
         .compile
@@ -62,11 +64,15 @@ private[grimm] object Runners:
     */
   final private[grimm] case class Looped[F[_]](runner: RunnerId, step: F[Boolean], failedAt: Throwable => F[Position])
 
-  /** The runner of `readModel`, which catches it up in steps of at most `batch` events. */
-  private def catchingUp[F[_]](backend: Backend[F], readModel: Backend.ReadModel, batch: Int)(using
+  /** The runner of `readModel`, which catches it up through `commits` in steps of at most `batch` events. */
+  private def catchingUp[F[_]](commits: Commits[F], readModel: Backend.ReadModel, batch: Int)(using
       F: MonadThrow[F]
   ): Looped[F] =
-    Looped(RunnerId.ReadModel(readModel.id), step(backend, readModel, batch), failedAt(backend, readModel, _))
+    Looped(
+      RunnerId.ReadModel(readModel.id),
+      commits.stepTowardsHead(readModel, batch),
+      failedAt(commits, readModel, _)
+    )
 
   /** The erasure runner, which erases one erasure event per step. */
   private def erasing[F[_]](erasure: ErasureRunner[F]): Looped[F] = Looped(erasure.id, erasure.step, erasure.failedAt)
@@ -112,25 +118,14 @@ private[grimm] object Runners:
             F.sleep(retryIn) *> from(failures + 1)
     from(failures = 0)
 
-  /** One step of catching `readModel` up to the head: true if it is there, so there is nothing to do for now. */
-  private def step[F[_]](backend: Backend[F], readModel: Backend.ReadModel, batch: Int)(using
-      F: MonadThrow[F]
-  ): F[Boolean] =
-    for
-      head <- backend.head
-      checkpoint <- checkpointOf(backend, readModel)
-      // A step that finds the checkpoint moved by another catch-up isn't idle: the next one goes on from there
-      reached <- if checkpoint >= head then F.pure(Some(head)) else backend.catchUp(readModel, checkpoint, head, batch)
-    yield reached.contains(head)
-
   /** Where `readModel`'s runner failed with `error`: a fold at the event it names, and anything else at the checkpoint.
     */
-  private def failedAt[F[_]](backend: Backend[F], readModel: Backend.ReadModel, error: Throwable)(using
+  private def failedAt[F[_]](commits: Commits[F], readModel: Backend.ReadModel, error: Throwable)(using
       F: MonadThrow[F]
   ): F[Position] =
     error match
       case Defect.Unfoldable(_, position, _) => F.pure(position)
-      case _                                 => checkpointOf(backend, readModel)
+      case _                                 => commits.checkpoint(readModel)
 
   /** The class of what failed a runner: what a fold's handler or a column threw, if anything did, what failed erasing
     * an erasure event, what an automation's declaration threw, what a port's handler raised, else `error`'s own. Never
@@ -144,28 +139,6 @@ private[grimm] object Runners:
       case unanswered: Unanswered          => unanswered.cause.getClass.getName
       case _                               => error.getClass.getName
 
-  /** Catches `readModel` up to `upTo` in steps of at most `batch` events, from its checkpoint, handing `progress` where
-    * each step moved the checkpoint to. A step that finds the checkpoint moved by another catch-up goes on from where
-    * that one left it.
-    */
-  def catchUp[F[_]](
-      backend: Backend[F],
-      readModel: Backend.ReadModel,
-      upTo: Position,
-      batch: Int,
-      progress: Position => F[Unit]
-  )(using F: MonadThrow[F]): F[Unit] =
-    def from(checkpoint: Position): F[Unit] =
-      if checkpoint >= upTo then F.unit
-      else
-        backend
-          .catchUp(readModel, checkpoint, upTo, batch)
-          .flatMap:
-            case Some(reached) => progress(reached) *> from(reached)
-            case None          => catchUp(backend, readModel, upTo, batch, progress)
-
-    checkpointOf(backend, readModel).flatMap(from)
-
   /** The events `query` selects after `after`, those appended later too, in order, looking for new ones every `poll`.
     * Each read goes up to a head, after which no event ever appears at or below it, so a follower skips nothing.
     */
@@ -177,13 +150,6 @@ private[grimm] object Runners:
       .flatMap: head =>
         if head <= after then Stream.sleep_[F](poll) ++ follow(backend, query, after, poll)
         else backend.read(query, after, head) ++ follow(backend, query, head, poll)
-
-  /** The checkpoint of `readModel`'s version, which acquiring the store registered. */
-  private def checkpointOf[F[_]](backend: Backend[F], readModel: Backend.ReadModel)(using
-      F: MonadThrow[F]
-  ): F[Position] =
-    checkpoint(backend, readModel.id)
-      .flatMap(_.liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered")))
 
   /** The checkpoint of the read model version `id` in the registry, if it is registered. */
   def checkpoint[F[_]](backend: Backend[F], id: io.taig.grimm.ReadModel.Id)(using

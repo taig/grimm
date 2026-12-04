@@ -8,6 +8,7 @@ import cats.effect.std.Mutex
 import cats.syntax.all.*
 import io.taig.grimm.EventModel
 import io.taig.grimm.Position
+import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Fingerprint
@@ -40,7 +41,7 @@ final class MemoryDatabase[F[_]] private (
 
   /** How a store opens this database: over its key store, and as a backend over its events and rows. */
   def factory(using Temporal[F]): Backend.Factory[F] =
-    Backend.Factory(Resource.pure(keys), (readModels, reveal) => Resource.pure(MemoryBackend(readModels, reveal, this)))
+    Backend.Factory(Resource.pure(keys), readModels => Resource.pure(MemoryBackend(readModels, this)))
 
 object MemoryDatabase:
   /** A database without events, read models or keys. */
@@ -79,6 +80,11 @@ object MemoryDatabase:
   ):
     /** The position of the last event, or the start while there is none. */
     def head: Position = events.lastOption.fold(Position.start)(_.position)
+
+    /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order. */
+    def events(query: Query, after: Position, upTo: Position): Vector[StoredEvent] =
+      events.filter: event =>
+        event.position > after && event.position <= upTo && query.matches(event.eventType, event.tags)
 
     /** The rows of the read model version `id` at `keys`, those that exist. */
     def rows(id: ReadModel.Id, keys: List[List[String]]): List[Backend.Row] =

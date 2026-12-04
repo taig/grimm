@@ -124,7 +124,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
         MemoryDatabase
           .empty[Task]
           .flatMap: database =>
-            (database.store(fragility.model), database.factory.backend(Store.readModels(fragility.model))).tupled.use:
+            (database.store(fragility.model), database.factory.open(Store.readModels(fragility.model))).tupled.use:
               (store, other) =>
                 def registration = other.registry.map(_.get(RunnerId.ReadModel(Fragile.id)))
                 def failure = registration.map(_.flatMap(_.failure))
@@ -232,7 +232,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
         MemoryDatabase
           .empty[Task]
           .flatMap: database =>
-            (database.store(Deliveries.model), database.factory.backend(Store.readModels(Deliveries.model))).tupled.use:
+            (database.store(Deliveries.model), database.factory.open(Store.readModels(Deliveries.model))).tupled.use:
               (store, backend) =>
                 for
                   _ <- store

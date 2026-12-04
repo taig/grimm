@@ -101,9 +101,9 @@ object PostgresLoadTest extends ZIOSpecDefault:
               returned <- ZIO.foreachPar(batches): batches =>
                 ZIO.foreach(batches): batch =>
                   backend
-                    .append(batch, condition = None)
+                    .appending(_.insert(batch, condition = None))
                     .flatMap(appended => ZIO.fromEither(appended).orElseFail(new IllegalStateException("A conflict")))
-                    .map(positions => batch.toList.zip(positions.toList))
+                    .map(appended => batch.toList.zip(appended.toList.map(_.position)))
               followed <- following.join.timeoutFail(new IllegalStateException("The follower stalled"))(30.seconds)
               stored <- backend.head.flatMap(backend.read(Query.All, Position.start, _).compile.toList)
             yield (returned.flatten, followed, stored)
@@ -128,7 +128,7 @@ object PostgresLoadTest extends ZIOSpecDefault:
         release <- Promise.make[Nothing, Unit]
         factory = Backend.Factory[Task](
           PostgresKeyStore[Task](config).map(holding(_, armed, entered, release)),
-          PostgresBackend[Task](config, _, _)
+          PostgresBackend[Task](config, _)
         )
         (queuedOnLock, whileHeld, followed) <- Store[Task](model, factory).use: store =>
           PostgresBackend

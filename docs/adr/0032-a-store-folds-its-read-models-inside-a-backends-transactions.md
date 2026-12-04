@@ -17,7 +17,7 @@ A transaction offers storage and nothing else:
 - `advance(readModel, to)`: moves the version's checkpoint to `to`, unless it is past it already. An append uses this.
 - `move(readModel, from, to)`: moves the version's checkpoint from `from` to `to` and clears its failure. It writes nothing and returns false if the checkpoint isn't `from`, or if the version isn't registered. Two transactions that move one version's checkpoint take turns: the second waits for the first to commit, and then finds the checkpoint moved.
 
-Over these, one store-side module (working name `Commits`) owns four operations:
+Over these, one store-side module, `Commits`, owns four operations:
 
 - An append, with its inline delivery.
 - A catch-up, as ADR 0024 orders it: refuse an `upTo` past the head or a batch below one, read the batch, `move` the checkpoint, then reveal, fold and `write`.
