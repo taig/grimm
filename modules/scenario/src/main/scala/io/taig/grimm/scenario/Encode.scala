@@ -50,9 +50,9 @@ private object Encode:
   def arguments[A](lookup: Lookup[?, ?, ?, A, ?], arguments: A): List[Json] =
     lookup.arguments(arguments)([X] => (schema: io.taig.otter.Json[X], argument: X) => Encode(schema, argument))
 
-  /** `reaction`, what one step of `automation` led to, as a scenario states it: its request written through the
-    * request schema of the port it calls, and what its command was accepted with by `accepted`. A conflict is written
-    * like a rejection, named `Conflict`, with no data.
+  /** `reaction`, what one step of `automation` led to, as a scenario states it: its request written through the request
+    * schema of the port it calls, and what its command was accepted with by `accepted`. A conflict is written like a
+    * rejection, named `Conflict`, with no data.
     */
   def reaction[A](
       reaction: Reaction[Any, A],

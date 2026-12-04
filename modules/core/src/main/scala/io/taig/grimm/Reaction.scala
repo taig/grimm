@@ -191,6 +191,9 @@ object Reaction:
                 case None          => F.pure(Skipped(request = None))
                 case Some(request) =>
                   // A port that throws before it gets to raise didn't answer either
-                  F.catchNonFatal(answer(request)).flatten.attempt.flatMap:
-                    case Left(cause)     => F.pure(Unanswered(request, cause))
-                    case Right(response) => issuing(state, Some(request), response)
+                  F.catchNonFatal(answer(request))
+                    .flatten
+                    .attempt
+                    .flatMap:
+                      case Left(cause)     => F.pure(Unanswered(request, cause))
+                      case Right(response) => issuing(state, Some(request), response)

@@ -102,7 +102,7 @@ object PureTest extends ZIOSpecDefault:
       val pure = Pure(io.taig.grimm.Noticing.broken)
       assertTrue(scala.util.Try(pure.run(NoticingScenarios.snapped)) match
         case scala.util.Failure(thrown: IllegalStateException) => thrown.getMessage == "The notice's pen snapped"
-        case _                                                  => false)
+        case _                                                 => false)
     ,
     test("a reaction compares the request made of the port as JSON, and shows the one made when it differs"):
       val pure = Pure(io.taig.grimm.Noticing.bells)

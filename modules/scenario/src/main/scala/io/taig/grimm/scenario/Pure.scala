@@ -50,8 +50,8 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
   /** One step of `automation` for the scenario's trigger, appended after its history, as [[Reaction.step]] takes it: it
     * reads the history, the trigger included, its port answers from the scenario's port table, raising for a request
     * the table doesn't answer, and its command is decided with the scenario's supplied values over the history, guarded
-    * like any other. What the automation throws is [[Result.Unreactable]]. What its command throws escapes as it is,
-    * as in a command scenario.
+    * like any other. What the automation throws is [[Result.Unreactable]]. What its command throws escapes as it is, as
+    * in a command scenario.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
   private def reaction[A, S, I, E <: String, Sup <: AnyNamedTuple, Meta](
