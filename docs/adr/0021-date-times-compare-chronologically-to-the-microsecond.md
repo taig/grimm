@@ -2,7 +2,7 @@
 
 Amends ADR 0020.
 
-ADR 0020 left a value written as a JSON Schema `date-time`, such as otter's `Instant`, as text: a `text COLLATE "C"` column that `Range`, `Ascending` and `Descending` compare by its ISO-8601 text. Both stores agreed, but not chronologically, since `Instant` writes zero, three, six or nine fraction digits, so `10:00:00.5Z` sorted before `10:00:00Z`. Ordering by a start time is common, spatz/api orders schedules by it, so date-times get their own scalar.
+ADR 0020 left a value written as a JSON Schema `date-time`, such as otter's `Instant`, as text: a `text COLLATE "C"` column that `Range`, `Ascending` and `Descending` compare by its ISO-8601 text. Both stores agreed, but not chronologically, since `Instant` writes zero, three, six or nine fraction digits, so `10:00:00.5Z` sorted before `10:00:00Z`. Ordering by a start time is common, so date-times get their own scalar.
 
 A derived column whose schema renders as `{"type": "string", "format": "date-time"}`, or a union of such strings with `null`, holds a date-time. Its column is a `timestamptz` in Postgres, and it compares chronologically in both stores, for equality as well as for ranges and orderings.
 

@@ -1,11 +1,11 @@
-# v0 is scoped to spatz/api's must-haves
+# v0 is scoped to the first application's must-haves
 
 Supersedes ADRs 0006 and 0007, and amends ADRs 0005 and 0009.
 
-Grimm v0 builds what migrating spatz/api needs and nothing that spatz/api's survey (#6) rated a nice-to-have. The simplification review of the v0 spec (#27) cut the following, each because no must-have needs it and adding it later doesn't break anything:
+The first application to be built on Grimm is an existing API that is to move onto it. Grimm v0 builds what that move needs and nothing that the survey of the API (#6) rated a nice-to-have. The simplification review of the v0 spec (#27) cut the following, each because no must-have needs it and adding it later doesn't break anything:
 
-- **Integration events and relays** (ADR 0006). spatz/api publishes nothing. If it ever does, a port-only automation with `concurrency = 1` is an ordered, at-least-once outbox.
-- **Copy-and-transform and retired event types** (ADR 0007). There is no history to reshape until spatz/api is migrated. The explicit version literals stay, so adding the tool later is cheap.
+- **Integration events and relays** (ADR 0006). The first application publishes nothing. If it ever does, a port-only automation with `concurrency = 1` is an ordered, at-least-once outbox.
+- **Copy-and-transform and retired event types** (ADR 0007). There is no history to reshape until the first application runs on Grimm. The explicit version literals stay, so adding the tool later is cheap.
 - **otel4s spans, metrics and `TraceContext`** (amends ADR 0009). Signals and `store.status` are the only ways Grimm reports, and `status` already shows async lag.
 - **`LISTEN`/`NOTIFY` wakeups** (amends ADR 0005). Runners, waits and `follow` poll. The direct listen connection goes; the key store keeps its own pool.
 - **One lease per runner.** One runner lock per store decides which node runs all runners. The checkpoint compare-and-set remains the correctness guarantee.
@@ -20,4 +20,4 @@ Grimm v0 builds what migrating spatz/api needs and nothing that spatz/api's surv
 
 - Without copy-and-transform, the history can't be rewritten. An event type's tags never change. A change of tags means a new event type, because envelopes carry the tags stored with each event, and a query item that names a newly added tag type would silently miss every older event.
 - Running all runners on one node caps how many runners can work in parallel. Distributing them is a later, finer lock that doesn't touch any declaration.
-- spatz/api's must-haves the spec still covers: multi-tag appends with typed rejections and constraints, inline read models, guarded long-running automations, crypto-shredding for subjects with and without accounts, and schema evolution by upcasting.
+- The first application's must-haves that the spec still covers: multi-tag appends with typed rejections and constraints, inline read models, guarded long-running automations, crypto-shredding for subjects with and without accounts, and schema evolution by upcasting.
