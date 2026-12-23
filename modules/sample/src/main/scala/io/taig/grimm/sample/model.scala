@@ -35,6 +35,7 @@ val conferenceModel = EventModel("Conference")(
     createConference,
     renameConference,
     handOverChair,
+    publishConference,
     issueVoucher,
     scheduleSession,
     cancelSession,

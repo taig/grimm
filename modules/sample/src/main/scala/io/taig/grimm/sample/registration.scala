@@ -345,31 +345,29 @@ val registerForSession = command(
         Registered(supplied.registration, input.user, input.session, input.conference, slot, input.voucher)
       Accept(List(registered(registration)), supplied.registration)
 
-/** What planning a session of a conference needs: the organizer's view of the conference, and the session's seats. */
-val SessionPlanning = decisionModel("SessionPlanning", (conference = Conference, session = Session))
-  .reads(parameters =>
-    (organizing = Organizing((conference = parameters.conference)), seats = Seats.of(parameters.session))
-  )
+/** What an organizer's command needs about a session: its seats, and then the organizer's view of the conference that
+  * the seats name, if the session was ever scheduled.
+  */
+val SessionPlanning = decisionModel("SessionPlanning", (session = Session))
+  .reads(parameters => (seats = Seats.of(parameters.session)))
+  .thenReads(state => (organizing = Organizing((conference = state.seats.conference))))
 
-/** The chair cancels `session` of `conference`. */
-final case class CancelSession(conference: ConferenceId, session: SessionId)
+final case class CancelSession(session: SessionId)
 
 /** The chair cancels a session of their conference, which ends every registration in it in the same append. The
   * cancellation records when it happened, at the instant the store supplies.
   */
-val cancelSession = command(
-  "CancelSession",
-  input = (field("conference", ConferenceId.schema) :* field("session", SessionId.schema)).to[CancelSession]
-)
-  .reads(SessionPlanning)(input => (conference = input.conference, session = input.session))
+val cancelSession = command("CancelSession", input = field("session", SessionId.schema).toRecord.to[CancelSession])
+  .reads(SessionPlanning)(input => (session = input.session))
   .emits(sessionCancelled, registrationEnded)
   .rejects(ConferenceNotFound, NotChair, SessionNotFound)
   .supplies((now = now))
   .decide: (input, state, supplied, author) =>
     for
-      _ <- chairing(state.organizing, author)
-      _ <- Either.cond(state.seats.open(input.conference), (), SessionNotFound)
+      organizing <- state.organizing.toRight(SessionNotFound)
+      _ <- chairing(organizing, author)
+      conference <- state.seats.conference.filter(state.seats.open).toRight(SessionNotFound)
     yield
       val ended = state.seats.taken.map: seat =>
         registrationEnded(RegistrationEnded(seat.registration, seat.user, input.session))
-      Accept(sessionCancelled(SessionCancelled(input.session, input.conference, supplied.now)) :: ended, ())
+      Accept(sessionCancelled(SessionCancelled(input.session, conference, supplied.now)) :: ended, ())

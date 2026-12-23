@@ -20,7 +20,7 @@ object CancellationScenarios:
     registered(Registered(earlier, grace, keynote, devconf, morning))
   )
 
-  val cancel: CancelSession = CancelSession(devconf, keynote)
+  val cancel: CancelSession = CancelSession(keynote)
 
   /** When the chair cancels the keynote: the day before. */
   val dayBefore: Instant = Instant.parse("2026-05-03T12:00:00Z")
@@ -56,6 +56,10 @@ object CancellationScenarios:
       .givenEvents(booked*)
       .givenEvents(sessionCancelled(cancelled))
       .when(cancel, byAda, (now = dayBefore))
+      .thenRejected(SessionNotFound),
+    scenario(cancelSession, "A session that was never scheduled can't be cancelled")
+      .givenEvents(booked*)
+      .when(CancelSession(workshop), byAda, (now = dayBefore))
       .thenRejected(SessionNotFound),
     scenario(registerForSession, "A cancelled session takes no registrations")
       .givenEvents(
