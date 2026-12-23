@@ -1,5 +1,6 @@
 package io.taig.grimm.scenario
 
+import cats.effect.std.CountDownLatch
 import fs2.Stream
 import io.taig.grimm.Announcing
 import io.taig.grimm.Announcing.*
@@ -28,13 +29,12 @@ import io.taig.grimm.scenario.Conformance.store
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
+import zio.FiberRef
 import zio.Ref
 import zio.Task
 import zio.ZIO
-import zio.durationInt
 import zio.interop.catz.*
 import zio.test.Spec
-import zio.test.TestAspect
 import zio.test.assertTrue
 import zio.test.suite
 import zio.test.test
@@ -109,11 +109,11 @@ object Steps:
       shelfReserved(ShelfReserved(back, poetry))
     )
 
-    /** The only member of a club leaves the library, which dissolves it, while another one joins it, from a tenth of a
-      * millisecond to 13 ms later, so that on a fast backend and on a slow one either of them comes first in some of
-      * the races. Gives the club, a new one for each `number`, and what each of the two was refused for, if it was.
+    /** The only member of a club leaves the library, which dissolves it, while another one joins it. They always meet:
+      * neither appends before both have read, as each runs `beforeAppend`, so the one that appends second conflicts and
+      * decides again. Gives the club, a new one for each `number`, and what each of the two was refused for, if it was.
       */
-    def dissolving(store: Clubbing, number: Int) =
+    def dissolving(store: Clubbing, beforeAppend: FiberRef[Task[Unit]], number: Int) =
       val club = ClubId(s"club $number")
       val founder = MemberId(s"founder $number")
       val joiner = MemberId(s"joiner $number")
@@ -121,7 +121,10 @@ object Steps:
       val entering = store.execute(join)(ClubJoined(membership(joiner, club), club, joiner), librarian)
       for
         _ <- store.seed(librarian)(joining(founder, club))
-        (departed, entered) <- departing <&> entering.delay((100 << number % 8).micros)
+        met <- CountDownLatch[Task](2)
+        // One that is done without an append releases the other, too, which would wait for it forever otherwise
+        (departed, entered) <- beforeAppend.locally(met.release *> met.await):
+          departing.ensuring(met.release.orDie) <&> entering.ensuring(met.release.orDie)
       yield (club, departed.left.toOption, entered.left.toOption)
 
     suite("Decisions")(
@@ -174,23 +177,25 @@ object Steps:
           .map(result => assertTrue(result == Left(Conflict(1))))
       ,
       test("nobody is left in a dissolved club when deletions and joins run at once, whichever is first"):
-        for
-          (record, recorded) <- Conformance.recording
-          factory <- database
-          races <- Store[Task](Clubs.model, factory, signals = record).use: store =>
-            ZIO.foreachPar(List.range(0, 100))(dissolving(store, _)).withParallelism(4)
-          signals <- recorded
-        yield
-          // Either the club is dissolved or the other member is in it, and whoever came second was refused for that
-          val sound = races.forall: (club, departed, entered) =>
-            (departed == None && entered == Some(ClubGone)) ||
-              (departed == Some(OthersRemain(club)) && entered == None)
-          // They met if an append landed between the read of a command and its append, which decided it again
-          val met = signals.exists:
-            case _: Signal.Command.Retried => true
-            case _                         => false
-          assertTrue(sound, met)
-      @@ TestAspect.withLiveClock
+        ZIO.scoped:
+          for
+            (record, recorded) <- Conformance.recording
+            beforeAppend <- FiberRef.make[Task[Unit]](ZIO.unit)
+            factory <- database
+            meeting = factory.map(BeforeAppend(_, beforeAppend.get.flatten))
+            races <- Store[Task](Clubs.model, meeting, signals = record).use: store =>
+              ZIO.foreachPar(List.range(0, 100))(dissolving(store, beforeAppend, _)).withParallelism(4)
+            signals <- recorded
+          yield
+            // Either the club is dissolved or the other member is in it, and whoever came second was refused for that
+            val sound = races.forall: (club, departed, entered) =>
+              (departed == None && entered == Some(ClubGone)) ||
+                (departed == Some(OthersRemain(club)) && entered == None)
+            // In every race, one append landed between the other command's read and its append, which decided it again
+            val retried = signals.count:
+              case _: Signal.Command.Retried => true
+              case _                         => false
+            assertTrue(sound, retried == races.size)
     )
 
   def reactions(database: Database): Spec[Any, Throwable] =
