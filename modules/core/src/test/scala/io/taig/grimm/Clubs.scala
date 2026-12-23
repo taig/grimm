@@ -174,4 +174,34 @@ object Clubs:
         _ <- Either.cond(loans.values.sum < limit, (), LimitReached(limit))
       yield Accept(List(borrowed(Borrowed(input.member, input.book, Location(shelf)))), ())
 
-  val model = EventModel("Clubs")(events, constraints = Reservations, commands = (quit, lend))
+  /** What a club keeps its books on: its shelf, if it reserved one. */
+  val Keeping = decisionModel("Keeping", (club = Club))
+    .reads(parameters => (roster = Rosters.of(parameters.club)))
+    .thenReads(state => (shelf = Shelves.of(state.roster.shelf)))
+
+  /** What handing a book over needs: the club that owns it, if any, and the clubs of the member it goes to, and then
+    * what each of them keeps its books on, by one model nested for something optional and for several.
+    */
+  val Handing = decisionModel("Handing", (book = Book, member = Member))
+    .reads(parameters => (book = Owners.of(parameters.book), member = Belongings.of(parameters.member)))
+    .thenReads(state => (from = Keeping((club = state.book.club)), to = Keeping((club = state.member.clubs))))
+
+  final case class HandOver(book: BookId, member: MemberId)
+
+  /** Hands a club's book over to a club of `member` whose shelf has a place free, unless a book is still out from the
+    * shelf it leaves.
+    */
+  val handOver = command("HandOver", input = (field("book", bookId) :* field("member", memberId)).to[HandOver])
+    .reads(Handing)(input => (book = input.book, member = input.member))
+    .emits(bookTakenBack, bookGiven)
+    .rejects(NotShared, BooksOut, ShelfFull)
+    .decide: (input, state, _, _) =>
+      for
+        from <- state.book.club.toRight(NotShared)
+        _ <- Either.cond(!state.from.exists(_.shelf.exists(_.taken > 0)), (), BooksOut)
+        to <- state.to
+          .collectFirst { case (club, keeping) if keeping.shelf.exists(shelf => shelf.taken < shelf.capacity) => club }
+          .toRight(ShelfFull)
+      yield Accept(List(bookTakenBack(BookTakenBack(input.book, from)), bookGiven(BookGiven(input.book, to))), ())
+
+  val model = EventModel("Clubs")(events, constraints = Reservations, commands = (quit, lend, handOver))

@@ -210,9 +210,6 @@ object StepsTest extends ZIOSpecDefault:
       )
     ,
     test("a model nested in a step has the shape of what it is bound to, and its own steps"):
-      val Keeping = decisionModel("Keeping", (club = Club))
-        .reads(parameters => (roster = Rosters.of(parameters.club)))
-        .thenReads(state => (shelf = Shelves.of(state.roster.shelf)))
       val OfBook = decisionModel("OfBook", (book = Book))
         .reads(parameters => (book = Owners.of(parameters.book)))
         .thenReads(state => (keeping = Keeping((club = state.book.club))))
@@ -332,6 +329,21 @@ object StepsTest extends ZIOSpecDefault:
         ),
         // Nothing to read by, so the condition is on the first step alone
         executed(quit, Quit(bob), history).condition == Set(belongings(bob))
+      )
+    ,
+    test("the condition holds what a nested model reads in every step, bound to something optional and to several"):
+      val history = stored(
+        shelfBuilt(ShelfBuilt(front, capacity = 1)),
+        shelfBuilt(ShelfBuilt(back, capacity = 1)),
+        shelfReserved(ShelfReserved(front, chess)),
+        shelfReserved(ShelfReserved(back, poetry)),
+        bookGiven(BookGiven(BookId("1"), chess)),
+        joining(alice, poetry)
+      )
+      val owner = QueryItem(NonEmptySet.of("BookGiven", "BookTakenBack"), Set(Tag("Book", "1")))
+      assertTrue(
+        executed(handOver, HandOver(BookId("1"), alice), history).condition ==
+          Set(owner, belongings(alice), roster(chess), shelf(front), roster(poetry), shelf(back))
       )
     ,
     test("a model nested in a further step reads each of its steps once, by what the step before it found"):

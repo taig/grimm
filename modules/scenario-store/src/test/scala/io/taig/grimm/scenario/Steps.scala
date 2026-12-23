@@ -11,8 +11,11 @@ import io.taig.grimm.Fixture.Borrowed
 import io.taig.grimm.Fixture.Joined
 import io.taig.grimm.Fixture.Location
 import io.taig.grimm.Fixture.MemberId
+import io.taig.grimm.Fixture.ShelfBuilt
+import io.taig.grimm.Fixture.ShelfFull
 import io.taig.grimm.Fixture.borrowed
 import io.taig.grimm.Fixture.joined
+import io.taig.grimm.Fixture.shelfBuilt
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.Reaction
@@ -93,6 +96,14 @@ object Steps:
 
     val quitting = (store: Clubbing) => store.execute(quit)(Quit(alice), librarian)
     val lending = (store: Clubbing) => store.execute(lend)(Lend(book, alice), librarian)
+    val handing = (store: Clubbing) => store.execute(handOver)(HandOver(book, bob), librarian)
+
+    /** Bob is in the poetry club, which reserved a shelf with room for one, too: the chess club's book can go there. */
+    val neighboured = founded ++ List(
+      shelfBuilt(ShelfBuilt(back, capacity = 1)),
+      joining(bob, poetry),
+      shelfReserved(ShelfReserved(back, poetry))
+    )
 
     suite("Decisions")(
       suite("The fixture's decisions on a store")(
@@ -125,6 +136,14 @@ object Steps:
         // Borrowed from another shelf, so that only the read of bob's loans selects it
         lost((founded :+ joining(bob, chess))*)(borrowed(Borrowed(bob, other, Location(back))))(lending).map:
           (conflicted, decided) => assertTrue(conflicted == Left(Conflict(1)), decided == Left(LimitReached(1)))
+      ,
+      test("a nested model's steps are guarded as well: one bound to something optional"):
+        lost(neighboured*)(borrowing(bob, other))(handing).map: (conflicted, decided) =>
+          assertTrue(conflicted == Left(Conflict(1)), decided == Left(BooksOut))
+      ,
+      test("a nested model's steps are guarded as well: one bound to several"):
+        lost(neighboured*)(borrowed(Borrowed(alice, other, Location(back))))(handing).map: (conflicted, decided) =>
+          assertTrue(conflicted == Left(Conflict(1)), decided == Left(ShelfFull))
       ,
       test("a change of what was read by a key that was lost again doesn't conflict"):
         val history = founded ++ List(joining(alice, poetry), joining(bob, poetry), leaving(alice, poetry))
