@@ -359,14 +359,14 @@ object Constraint:
   sealed trait Single[X]
 
   object Single:
-    given [K <: String, V] => Single[TagType[K, V]] = new Single[TagType[K, V]] {}
+    given [K <: String, V, T <: TagType[K, V]] => Single[T] = new Single[T] {}
 
   object Bare:
     given [K <: String] => Bare[BareTagType[K]]:
       override def tagType(value: BareTagType[K]): BareTagType[?] = value
 
   /** Evidence that `X` is a valued tag type or a tuple of up to three, or a bare tag type, which a value can be made
-    * of, with the schema its rejection's data is written in.
+    * of, with the schema its rejection's data is written in. A [[Subject]] is a valued tag type like any other here.
     */
   @implicitNotFound(
     "A constraint's value is a valued tag type, a tuple of up to three of them, or a bare tag type, but ${X} isn't"
@@ -395,23 +395,23 @@ object Constraint:
           override def from(held: Held[Unit, H]): H = held.holder
         field("holder", holder).toRecord.to[Held[Unit, H]]
 
-    given one: [K <: String, V] => Values[TagType[K, V]]:
-      override def keys(value: TagType[K, V]): List[TagType[?, ?]] = List(value)
+    given one: [K <: String, V, T <: TagType[K, V]] => Values[T]:
+      override def keys(value: T): List[TagType[?, ?]] = List(value)
 
-      override def paths[A](paths: Paths[TagType[K, V], A]): List[Path[A, ?]] = List(paths)
+      override def paths[A](paths: Paths[T, A]): List[Path[A, ?]] = List(paths)
 
-      override def held[H](value: TagType[K, V], holder: Json.Primitive.Text[H]): Json[Held[V, H]] =
+      override def held[H](value: T, holder: Json.Primitive.Text[H]): Json[Held[V, H]] =
         (field("value", value.schema) :* field("holder", holder)).to[Held[V, H]]
 
-    given two: [K1 <: String, V1, K2 <: String, V2] => Values[(TagType[K1, V1], TagType[K2, V2])]:
-      override def keys(value: (TagType[K1, V1], TagType[K2, V2])): List[TagType[?, ?]] = List(value._1, value._2)
+    given two: [K1 <: String, V1, T1 <: TagType[K1, V1], K2 <: String, V2, T2 <: TagType[K2, V2]] => Values[(T1, T2)]:
+      override def keys(value: (T1, T2)): List[TagType[?, ?]] = List(value._1, value._2)
 
-      override def paths[A](paths: Paths[(TagType[K1, V1], TagType[K2, V2]), A]): List[Path[A, ?]] =
+      override def paths[A](paths: Paths[(T1, T2), A]): List[Path[A, ?]] =
         val (first, second) = paths
         List(first, second)
 
       override def held[H](
-          value: (TagType[K1, V1], TagType[K2, V2]),
+          value: (T1, T2),
           holder: Json.Primitive.Text[H]
       ): Json[Held[(V1, V2), H]] =
         given Convert[(V1, V2, H), Held[(V1, V2), H]]:
@@ -422,17 +422,26 @@ object Constraint:
         val record = field(first.name, first.schema) :* field(second.name, second.schema)
         (field("value", record) :* field("holder", holder)).to[Held[(V1, V2), H]]
 
-    given three: [K1 <: String, V1, K2 <: String, V2, K3 <: String, V3]
-        => Values[(TagType[K1, V1], TagType[K2, V2], TagType[K3, V3])]:
-      override def keys(value: (TagType[K1, V1], TagType[K2, V2], TagType[K3, V3])): List[TagType[?, ?]] =
+    given three: [
+        K1 <: String,
+        V1,
+        T1 <: TagType[K1, V1],
+        K2 <: String,
+        V2,
+        T2 <: TagType[K2, V2],
+        K3 <: String,
+        V3,
+        T3 <: TagType[K3, V3]
+    ] => Values[(T1, T2, T3)]:
+      override def keys(value: (T1, T2, T3)): List[TagType[?, ?]] =
         List(value._1, value._2, value._3)
 
-      override def paths[A](paths: Paths[(TagType[K1, V1], TagType[K2, V2], TagType[K3, V3]), A]): List[Path[A, ?]] =
+      override def paths[A](paths: Paths[(T1, T2, T3), A]): List[Path[A, ?]] =
         val (first, second, third) = paths
         List(first, second, third)
 
       override def held[H](
-          value: (TagType[K1, V1], TagType[K2, V2], TagType[K3, V3]),
+          value: (T1, T2, T3),
           holder: Json.Primitive.Text[H]
       ): Json[Held[(V1, V2, V3), H]] =
         given Convert[(V1, V2, V3, H), Held[(V1, V2, V3), H]]:

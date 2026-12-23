@@ -518,6 +518,45 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(valued.isEmpty, bare.isEmpty, other.nonEmpty)
     ,
+    test("a subject is one of the valued tag types that a constraint's value is made of, alone or in a tuple"):
+      val alone = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        val Loan = unique("Loan", value = Member, holder = Shelf)
+          .claimedBy(borrowed)(value = _.member, holder = _.location.shelf)
+          .rejects("MemberHasLoan")
+        val reading = command("Join", input = field("member", memberId).toRecord.to[Joined], reply = shelfId.nullable)
+          .reads(input => (shelf = Loan.holder.of(input.member)))
+          .decide((_, state, _, _) => Right(Accept(Nil, state.shelf)))
+        val rejected = Loan.rejection(Held(MemberId("ada"), ShelfId("front")))
+      """)
+      val first = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        val Loan = unique("Loan", value = (Member, Shelf), holder = Book)
+          .claimedBy(borrowed)(value = event => (event.member, event.location.shelf), holder = _.book)
+          .rejects("MemberHasLoan")
+        val rejected = Loan.rejection(Held((MemberId("ada"), ShelfId("front")), BookId("1")))
+      """)
+      val second = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        atLeastOne("Loan", value = (Shelf, Member), holder = Book)
+          .claimedBy(borrowed)(value = event => (event.location.shelf, event.member), holder = _.book)
+      """)
+      val third = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        unique("Loan", value = (Shelf, Label, Member), holder = Book)
+      """)
+      val swapped = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Lockers.*
+        unique("Loan", value = (Member, Shelf), holder = Book)
+          .claimedBy(borrowed)(value = event => (event.location.shelf, event.member), holder = _.book)
+      """)
+      assertTrue(alone.isEmpty, first.isEmpty, second.isEmpty, third.isEmpty, swapped.nonEmpty)
+    ,
     test("at least one is declared as at most one is, and the one value of a bare tag type is claimed without a path"):
       val valued = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
