@@ -158,14 +158,14 @@ object DecisionModel:
       override private[grimm] def bindings(paths: EmptyTuple): List[Binding[R]] = Nil
 
     given next: [R, T, X, D, Xs <: Tuple, Ps <: Tuple, C, Rest, B]
-      => (path: T <:< Path.To[R, X])
+      => (leads: T <:< Path.To[R, X])
       => (takes: Takes[X, Parameter.Of[D], C])
       => (shape: Shape[C])
       => (rest: Every[R, Xs, Ps, Rest])
       => Shape.Both[C, Rest, B] => Every[R, T *: Xs, D *: Ps, B]:
       override private[grimm] def bindings(paths: T *: Xs): List[Binding[R]] =
-        val to = path(paths.head)
-        Binding(to.names, shape.cardinality, root => takes.values(to.read(root))) :: rest.bindings(paths.tail)
+        val path = leads(paths.head)
+        Binding(path.names, shape.cardinality, root => takes.values(path.read(root))) :: rest.bindings(paths.tail)
 
   /** Proof that the parameter `Q` takes an `X`, what a path leads to, for which its model's state has the shape `C`. */
   sealed trait Takes[X, Q, C]:

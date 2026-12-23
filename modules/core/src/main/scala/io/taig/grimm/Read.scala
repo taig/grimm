@@ -64,10 +64,10 @@ object Read:
 
     override private[grimm] def start(root: R): Fold[M, S] =
       // At most one parameter is bound to several values, which the states are then under
-      val several = bindings.indexWhere((_, binding) => binding.cardinality.several)
+      val index = bindings.indexWhere((_, binding) => binding.cardinality.several)
       val reads = bindings
         .traverse((_, binding) => binding.values(root))
-        .map(_.traverse(_.toList).map(values => values.lift(several) -> model.start(Tuple.fromArray(values.toArray))))
+        .map(_.traverse(_.toList).map(values => values.lift(index) -> model.start(Tuple.fromArray(values.toArray))))
       shaped(cardinality, reads.map(_.map((key, fold) => key.getOrElse(()) -> fold)))
 
   /** The states of `reads`, each a key with the fold for it, in the shape that `cardinality` says, or absent if there

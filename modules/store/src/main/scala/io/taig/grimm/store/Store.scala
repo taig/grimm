@@ -110,8 +110,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       readModel: ReadModel[N, S, K, D, M, L],
       keys: Iterable[K]
   )(using Store.Reads[X, ReadModel[N, S, K, D, M, L]]): F[Map[K, S]] =
-    val printed = keys.toList.fproduct(readModel.projection.printed)
-    states(readModel, printed.map(_._2)).map(state => printed.map((key, printed) => key -> state(printed)).toMap)
+    val entries = keys.toList.fproduct(readModel.projection.printed)
+    states(readModel, entries.map(_._2)).map(stateAt => entries.map((key, printed) => key -> stateAt(printed)).toMap)
 
   /** The rows of `lookup`'s read model that it matches with `arguments`, one per filter: the value itself for one
     * filter, a tuple of them for several, `()` for none. A `single` lookup answers with the one row it matches, if any,
@@ -195,7 +195,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   /** The state of `readModel`'s row for the printed `key`, as a scenario names it. */
   private[grimm] def fetch[S](readModel: ReadModel[?, S, ?, ?, ?, ?], key: List[String]): F[S] =
-    states(readModel, List(key)).map(state => state(key))
+    states(readModel, List(key)).map(stateAt => stateAt(key))
 
   /** The state of `readModel`'s row for each of the printed `keys`, all as of one moment: the projection's initial
     * state for one without a row.
