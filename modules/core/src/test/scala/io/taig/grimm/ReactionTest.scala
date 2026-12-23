@@ -1,8 +1,15 @@
 package io.taig.grimm
 
 import cats.data.NonEmptyList
-import io.taig.grimm.Fixture.{*, given}
+import io.taig.grimm.Announcing.{events as _, model as _, *}
+import io.taig.grimm.Clubs.{events as _, model as _, *}
+import io.taig.grimm.Fixture.{events as _, *, given}
 import io.taig.grimm.Noticing.*
+import io.taig.grimm.Personal.Revealed
+import io.taig.grimm.StepsTest.chess
+import io.taig.grimm.StepsTest.joining
+import io.taig.grimm.StepsTest.leaving
+import io.taig.grimm.StepsTest.poetry
 import zio.test.*
 
 import java.time.Instant
@@ -30,6 +37,14 @@ object ReactionTest extends ZIOSpecDefault:
     )
 
   def lend(member: MemberId, book: String): Emitted[String] = borrowed(Borrowed(member, BookId(book), Location(front)))
+
+  /** `member` introduces themself, with the phone number they give, if any. */
+  def introducing(member: MemberId, phone: Option[String]): Emitted[String] =
+    introduced(Introduced(member, Profile(Revealed(member, member.value), phone.map(Revealed(member, _)))))
+
+  /** The card for the membership that [[StepsTest.joining]] begins. */
+  def cardFor(member: MemberId, club: ClubId): Emitted[String] =
+    cardPrinted(CardPrinted(MembershipId(s"${member.value} in $club")))
 
   /** Raised or thrown where a test makes something fail. */
   val boom: RuntimeException = RuntimeException("boom")
@@ -255,6 +270,101 @@ object ReactionTest extends ZIOSpecDefault:
     test("what the decision model's fold throws is unreactable at the event's position, and nothing is called"):
       val recording = Recording(stored(joined(Joined(alice)), lend(alice, "1")))
       assertTrue(unreactable(recording.step(breaking), "Breaking", position = 2), recording.log.toList == List("read"))
+    ,
+    test("an automation reads in steps before it builds its request, each by what the steps before it found"):
+      val recording = Recording(
+        stored(
+          introducing(alice, Some("1")),
+          introducing(bob, Some("2")),
+          joining(alice, chess),
+          joining(bob, chess),
+          cardFor(alice, chess)
+        )
+      )
+      assertTrue(
+        recording.step(announceCard) == Right(Reaction.Called(Call(List("1"), "alice in chess"))),
+        recording.log.toList == List("read", "read", "answer")
+      )
+    ,
+    test("what an automation reaches through something optional is optional in its state, and absent isn't read"):
+      val phones = ListBuffer.empty[Option[Option[Personal[MemberId, String]]]]
+      val watching = automation("Watching")
+        .triggeredBy(cardPrinted)
+        .reads(event => (membership = Enrolments.of(event.membership)))
+        .thenReads(state => (phone = Phones.of(state.membership.member)))
+        .calls(Telephone): (_, state) =>
+          phones += state.phone
+          None
+      def reads(history: Emitted[String]*): List[String] =
+        val recording = Recording(stored((history :+ cardFor(alice, chess))*))
+        val _ = recording.step(watching)
+        recording.log.toList
+      val reachable = reads(introducing(alice, Some("1")), joining(alice, chess))
+      val silent = reads(introducing(alice, phone = None), joining(alice, chess))
+      val left = reads(introducing(alice, Some("1")), joining(alice, chess), leaving(alice, chess))
+      assertTrue(
+        phones.toList == List(Some(Some(Revealed(alice, "1"))), Some(None), None),
+        reachable == List("read", "read"),
+        silent == List("read", "read"),
+        // The membership that ended names no member, so there is nothing to read by
+        left == List("read")
+      )
+    ,
+    test("an automation reads by each of several, and leaves out what is absent among them"):
+      val carol = MemberId("carol")
+      val dave = MemberId("dave")
+      val gift = bookGiven(BookGiven(BookId("1"), chess))
+      val recording = Recording(
+        stored(
+          introducing(alice, Some("1")),
+          introducing(bob, Some("2")),
+          introducing(carol, Some("3")),
+          introducing(dave, phone = None),
+          joining(alice, chess),
+          joining(bob, chess),
+          joining(carol, poetry),
+          joining(dave, chess),
+          gift
+        )
+      )
+      val deserted = Recording(stored(introducing(alice, Some("1")), joining(alice, poetry), gift))
+      assertTrue(
+        recording.step(announceBook) == Right(Reaction.Called(Call(List("1", "2"), about = "1"))),
+        recording.log.toList == List("read", "read", "read", "answer"),
+        deserted.step(announceBook) == Right(Reaction.Skipped(None)),
+        deserted.log.toList == List("read")
+      )
+    ,
+    test("an automation that reads a named model reads all of the model's steps, before it issues its command"):
+      val owned = List(joining(alice, chess), bookGiven(BookGiven(BookId("1"), chess)))
+      val stranger = Recording(stored((owned :+ lend(bob, "1"))*))
+      val member = Recording(stored((owned :+ lend(alice, "1"))*))
+      val unowned = Recording(stored((owned :+ lend(bob, "2"))*))
+      assertTrue(
+        stranger.step(noticeStrangers) ==
+          Right(Reaction.Issued(None, ("Notice", Notice(bob, BookId("1")), automaton))),
+        // The book's club, the club's roster, its memberships, and the loans of each of their members
+        stranger.log.toList == List("read", "read", "read", "read", "execute"),
+        member.step(noticeStrangers) == Right(Reaction.Skipped(None)),
+        unowned.step(noticeStrangers) == Right(Reaction.Skipped(None)),
+        unowned.log.toList == List("read")
+      )
+    ,
+    test("what a fold in a later step throws is unreactable at the event's position, and nothing is called"):
+      val history = List(joining(alice, chess), introducing(alice, Some("1")))
+      val recording = Recording(stored((history :+ cardFor(alice, chess))*))
+      // Throws only once it reads whom the first step found
+      val nobody = Recording(stored((history :+ cardFor(bob, chess))*))
+      assertTrue(
+        recording.step(announceSmudged) match
+          case Left(unreactable @ Unreactable(automation, position)) =>
+            automation == "AnnounceSmudged" && position == Position(3) &&
+            unreactable.cause.getMessage == "The phone number is smudged"
+          case _ => false
+        ,
+        recording.log.toList == List("read", "read"),
+        nobody.step(announceSmudged) == Right(Reaction.Skipped(None))
+      )
     ,
     test("what reading raises passes through as it is"):
       val recording = Recording(stored(lend(alice, "1")), reading = Some(boom))

@@ -9,8 +9,9 @@ import scala.annotation.publicInBinary
 /** A named, reusable selection of reads: a permanent literal name `N`, parameters `P` (a named tuple of valued tag
   * types, each taking one value, an optional one or a set of them) and reads `R` (a named tuple of [[Read]]s:
   * projections, the holders of constraints' values and other decision models). It reads in one or more steps: the first
-  * is keyed by the parameters, and each further one by what the steps before it found. A command reads exactly one of
-  * these, bound to its input, or declares one inline that is named after it.
+  * is keyed by the parameters, and each further one by what the steps before it found. A command or an automation reads
+  * exactly one of these, bound to its input or to the data of the event that triggers it, or declares one inline that
+  * is named after it.
   */
 final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M] @publicInBinary private[grimm] (
     val name: N,
@@ -22,8 +23,9 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
     * `.thenReads(state => (organizing = Organizing((conference = state.seats.conference))))`. What it reads joins that
     * state, which a further step starts from.
     *
-    * Every step reads up to the same head, and the append condition holds what each of them read, so an event that
-    * changes a key that was found conflicts as much as one that changes what was read by it.
+    * Every step reads up to the same head, and a command's append condition holds what each of them read, so an event
+    * that changes a key that was found conflicts as much as one that changes what was read by it. An automation reads
+    * them all unguarded.
     */
   inline def thenReads[Ns <: Tuple, Vs <: Tuple](
       declare: Path[DecisionModel.State[R], DecisionModel.State[R]] => NamedTuple.NamedTuple[Ns, Vs]
@@ -189,9 +191,10 @@ object DecisionModel:
       override private[grimm] def cardinality: Parameter.Cardinality = Parameter.Cardinality.One
       override private[grimm] def values(value: X): Option[Set[Any]] = Some(Set(keys.in(value).getOrElse(Set.empty)))
 
-  /** The model a command declares inline, `.reads(input => (seats = Seats.of(input.session)))`, named `name` after it:
-    * one parameter per keyed read, under the read's name, of the tag type its read is keyed by and with its
-    * cardinality, bound to the read's path into the input. A global projection is read as it is, with no parameter.
+  /** The model a command or an automation declares inline, `.reads(input => (seats = Seats.of(input.session)))`, named
+    * `name` after it: one parameter per keyed read, under the read's name, of the tag type its read is keyed by and
+    * with its cardinality, bound to the read's path into the input. A global projection is read as it is, with no
+    * parameter.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private[grimm] def inline[I, S, M](name: String, reads: List[(String, Read.Inline[I, M])]): Bound[I, ?, S, M] =

@@ -137,11 +137,11 @@ A fold that computes state from events, given as an initial state, a handler per
 _Avoid_: Event interpreter, reducer, event handler, evolver
 
 **Decision Model**:
-A named, reusable selection of projections, of the holders of constraints' values and of other decision models, for given parameter values, whose transient state a command is decided against. It reads them in one or more read steps. Each projection in it is built only from the events its own query item selects, and from all of them.
+A named, reusable selection of projections, of the holders of constraints' values and of other decision models, for given parameter values, whose transient state a command is decided against, or an automation reacts with. It reads them in one or more read steps. Each projection in it is built only from the events its own query item selects, and from all of them.
 _Avoid_: Aggregate, write model, state
 
 **Read Step**:
-The part of a decision model's reads that is keyed by the same thing: the first step's by the model's parameters, and each further one's by what the steps before it found. A step picks fields of that, through something optional and through each of several, and computes nothing. What it reads is optional, or kept by key, as what it is keyed by is. Every step reads the same state of the event store, and the append condition holds what each of them read.
+The part of a decision model's reads that is keyed by the same thing: the first step's by the model's parameters, and each further one's by what the steps before it found. A step picks fields of that, through something optional and through each of several, and computes nothing. What it reads is optional, or kept by key, as what it is keyed by is. Every step reads the same state of the event store. A command's append condition holds what each of them read, while an automation reads all of them unguarded.
 _Avoid_: Round, stage, join, step (on its own, an automation's)
 
 **Read Model**:
@@ -177,7 +177,7 @@ A hash of the part of the event model a read model's rows depend on: its name, t
 _Avoid_: Checksum, signature, schema hash
 
 **Automation**:
-A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model at the head without guarding it, and issues the command, skips the event, or drops what the command ended in, a listed rejection or a conflict. Each step leads to a reaction. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.
+A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops what the command ended in, a listed rejection or a conflict. Each step leads to a reaction. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.
 _Avoid_: Process step, processor, policy, saga, process manager
 
 **Reaction**:

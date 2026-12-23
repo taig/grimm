@@ -113,8 +113,8 @@ def command[N <: String & Singleton, I, M](name: N, input: Json[I])(using
 ): Command.Named[N, I, Unit, M] = command(name, input, JsonComponent.RNil)
 
 /** An automation, a reaction to the events that trigger it, declared in order:
-  * `automation("TranslateAbstract").triggeredBy(…).reads(…).calls(…)(…).issues(…)(…).drops(…).metadata(…)`. It calls a
-  * port, issues a command, or both.
+  * `automation("TranslateAbstract").triggeredBy(…).reads(…).thenReads(…).calls(…)(…).issues(…)(…).drops(…).metadata(…)`.
+  * It calls a port, issues a command, or both, and may read nothing, or in any number of steps.
   */
 def automation[N <: String & Singleton, M](name: N)(using metadata: Metadata[M]): Automation.Named[N, M] =
   Automation.Named(name, metadata)

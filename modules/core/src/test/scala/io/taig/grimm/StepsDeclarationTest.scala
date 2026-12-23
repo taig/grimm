@@ -15,7 +15,7 @@ import scala.compiletime.testing.typeCheckErrors
   * declaration, change this file too, or its tests run against the classes it was last compiled with.
   */
 object StepsDeclarationTest extends ZIOSpecDefault:
-  /** Commands and models that have read their first steps, for the snippets to go on from. */
+  /** Commands, models and automations that have read their first steps, for the snippets to go on from. */
   val quitting = command("Quitting", input = field("member", memberId).toRecord.to[Quit])
   val member = quitting.reads(input => (member = Belongings.of(input.member)))
   val clubs = member.thenReads(state => (clubs = Rosters.of(state.member.clubs)))
@@ -24,6 +24,14 @@ object StepsDeclarationTest extends ZIOSpecDefault:
   val sharing = decisionModel("Sharing", (book = Book))
   val owner = sharing.reads(parameters => (book = Owners.of(parameters.book)))
   val club = owner.thenReads(state => (club = Rosters.of(state.book.club)))
+
+  val giving = automation("Giving").triggeredBy(bookGiven)
+  val roster = giving.reads(event => (club = Rosters.of(event.club)))
+  val enrolled = roster.thenReads(state => (memberships = Enrolments.of(state.club.memberships)))
+  val lent = automation("Lent").triggeredBy(borrowed)
+  val shared = lent.reads(Sharing)(event => (book = event.book))
+  val owned = lent.reads(event => (book = Owners.of(event.book)))
+  val ownedClub = owned.thenReads(state => (club = Rosters.of(state.book.club)))
 
   val joined = decisionModel("Joined", (book = Book, member = Member))
     .reads(parameters => (book = Owners.of(parameters.book), member = Belongings.of(parameters.member)))
@@ -44,14 +52,20 @@ object StepsDeclarationTest extends ZIOSpecDefault:
   def messages(errors: List[Error]): String = errors.map(_.message).mkString("\n")
 
   override def spec: Spec[TestEnvironment, Any] = suite("StepsDeclarationTest")(
-    test("a command that reads a named model has no further step, and one that declares its reads has any number"):
+    test("a reader of a named model has no further step, and one that declares its reads has any number"):
       val inline = typeCheckErrors(
         """member.thenReads(state => (clubs = Rosters.of(state.member.clubs))).thenReads(state => (shelves = Shelves.of(state.clubs.each.shelf)))"""
       )
       val model = typeCheckErrors("""named.thenReads(state => (again = Rosters.of(state.book.club)))""")
+      val automationInline = typeCheckErrors(
+        """roster.thenReads(state => (memberships = Enrolments.of(state.club.memberships))).thenReads(state => (loans = Loans.of(state.memberships.each.member)))"""
+      )
+      val automationModel = typeCheckErrors("""shared.thenReads(state => (again = Rosters.of(state.book.club)))""")
       assertTrue(
         inline.isEmpty,
-        messages(model).startsWith("value thenReads is not a member of io.taig.grimm.Command.Builder")
+        messages(model).startsWith("value thenReads is not a member of io.taig.grimm.Command.Builder"),
+        automationInline.isEmpty,
+        messages(automationModel).startsWith("value thenReads is not a member of io.taig.grimm.Automation.Builder")
       )
     ,
     test("a further step comes after the first, which is declared once"):
@@ -66,6 +80,15 @@ object StepsDeclarationTest extends ZIOSpecDefault:
       )
       val modelBefore = typeCheckErrors("""sharing.thenReads(parameters => (book = Owners.of(parameters.book)))""")
       val modelTwice = typeCheckErrors("""owner.reads(parameters => (again = Owners.of(parameters.book)))""")
+      val automation = typeCheckErrors(
+        """lent.reads(event => (book = Owners.of(event.book))).thenReads(state => (club = Rosters.of(state.book.club)))"""
+      )
+      val automationBefore = typeCheckErrors("""lent.thenReads(event => (book = Owners.of(event.book)))""")
+      val automationTwice = typeCheckErrors("""owned.reads(event => (again = Owners.of(event.book)))""")
+      val automationThenNamed = typeCheckErrors("""owned.reads(Sharing)(event => (book = event.book))""")
+      val automationNamed = typeCheckErrors("""lent.reads(Sharing)(event => (book = event.book))""")
+      val automationNamedTwice = typeCheckErrors("""shared.reads(Sharing)(event => (book = event.book))""")
+      val automationNamedThen = typeCheckErrors("""shared.reads(event => (again = Owners.of(event.book)))""")
       assertTrue(
         command.isEmpty,
         messages(commandBefore).startsWith("value thenReads is not a member of"),
@@ -73,7 +96,14 @@ object StepsDeclarationTest extends ZIOSpecDefault:
         messages(commandTwiceNamed).startsWith("value reads is not a member of"),
         model.isEmpty,
         messages(modelBefore).startsWith("value thenReads is not a member of"),
-        modelTwice.nonEmpty
+        modelTwice.nonEmpty,
+        automation.isEmpty,
+        messages(automationBefore).startsWith("value thenReads is not a member of"),
+        messages(automationTwice).startsWith("value reads is not a member of"),
+        messages(automationThenNamed).startsWith("value reads is not a member of"),
+        automationNamed.isEmpty,
+        messages(automationNamedTwice).startsWith("value reads is not a member of"),
+        messages(automationNamedThen).startsWith("value reads is not a member of")
       )
     ,
     test("a step's entry doesn't repeat the name of one in any step before it"):
@@ -83,21 +113,35 @@ object StepsDeclarationTest extends ZIOSpecDefault:
         """clubs.thenReads(state => (shelves = Shelves.of(state.clubs.each.shelf), member = Rosters.of(state.member.clubs)))"""
       )
       val model = typeCheckErrors("""club.thenReads(state => (book = Rosters.of(state.book.club)))""")
+      val automation =
+        typeCheckErrors("""enrolled.thenReads(state => (again = Enrolments.of(state.club.memberships)))""")
+      val automationBefore =
+        typeCheckErrors("""roster.thenReads(state => (club = Enrolments.of(state.club.memberships)))""")
+      val automationFurther = typeCheckErrors(
+        """enrolled.thenReads(state => (loans = Loans.of(state.memberships.each.member), club = Enrolments.of(state.club.memberships)))"""
+      )
       assertTrue(
         command.isEmpty,
         messages(before) == "Two reads are named member",
         messages(further) == "Two reads are named member",
-        messages(model) == "Two reads are named book"
+        messages(model) == "Two reads are named book",
+        automation.isEmpty,
+        messages(automationBefore) == "Two reads are named club",
+        messages(automationFurther) == "Two reads are named club"
       )
     ,
-    test("a model is nested in a step of a decision model, and never in one of a command"):
+    test("a model is nested in a step of a decision model, and never in one of a command or an automation"):
       val model = typeCheckErrors("""club.thenReads(state => (nested = OfOne((club = state.book.club))))""")
       val first = typeCheckErrors("""quitting.reads(input => (nested = OfMember((member = input.member))))""")
       val step = typeCheckErrors("""member.thenReads(state => (nested = OfEach((clubs = state.member.clubs))))""")
+      val automationFirst = typeCheckErrors("""lent.reads(event => (nested = OfMember((member = event.member))))""")
+      val automationStep = typeCheckErrors("""owned.thenReads(state => (nested = OfOne((club = state.book.club))))""")
       assertTrue(
         model.isEmpty,
         first.nonEmpty,
-        step.nonEmpty
+        step.nonEmpty,
+        automationFirst.nonEmpty,
+        automationStep.nonEmpty
       )
     ,
     test("a step only selects fields, and computes nothing"):
@@ -112,6 +156,15 @@ object StepsDeclarationTest extends ZIOSpecDefault:
       val constants = typeCheckErrors("""member.thenReads(_ => (clubs = Rosters.of(Set(ClubId("chess")))))""")
       val alternative =
         typeCheckErrors("""club.thenReads(state => (again = Rosters.of(state.book.club.getOrElse(ClubId("chess")))))""")
+      val automation =
+        typeCheckErrors("""roster.thenReads(state => (memberships = Enrolments.of(state.club.memberships)))""")
+      val automationHead =
+        typeCheckErrors("""roster.thenReads(state => (memberships = Enrolments.of(state.club.memberships.head)))""")
+      val automationFiltered = typeCheckErrors(
+        """roster.thenReads(state => (memberships = Enrolments.of(state.club.memberships.filter(_ => true))))"""
+      )
+      val automationConstant =
+        typeCheckErrors("""roster.thenReads(_ => (memberships = Enrolments.of(MembershipId("alice in chess"))))""")
       assertTrue(
         selected.isEmpty,
         size.nonEmpty,
@@ -120,7 +173,11 @@ object StepsDeclarationTest extends ZIOSpecDefault:
         filtered.nonEmpty,
         constant.nonEmpty,
         constants.nonEmpty,
-        alternative.nonEmpty
+        alternative.nonEmpty,
+        automation.isEmpty,
+        automationHead.nonEmpty,
+        automationFiltered.nonEmpty,
+        automationConstant.nonEmpty
       )
     ,
     test("each selects a field of everything in a collection, and lets nothing else through"):
@@ -139,6 +196,12 @@ object StepsDeclarationTest extends ZIOSpecDefault:
         typeCheckErrors("""clubs.thenReads(state => (shelves = Shelves.of(state.clubs(ClubId("chess")).shelf)))""")
       val missing = typeCheckErrors("""clubs.thenReads(state => (shelves = Shelves.of(state.clubs.shelf)))""")
       val notSeveral = typeCheckErrors("""member.thenReads(state => (clubs = Rosters.of(state.member.each.clubs)))""")
+      val automation =
+        typeCheckErrors("""enrolled.thenReads(state => (loans = Loans.of(state.memberships.each.member)))""")
+      val automationMissing =
+        typeCheckErrors("""enrolled.thenReads(state => (loans = Loans.of(state.memberships.member)))""")
+      val automationNotSeveral =
+        typeCheckErrors("""roster.thenReads(state => (memberships = Enrolments.of(state.club.each.memberships)))""")
       assertTrue(
         selected.isEmpty,
         mapped.nonEmpty,
@@ -148,7 +211,10 @@ object StepsDeclarationTest extends ZIOSpecDefault:
         method.nonEmpty,
         one.nonEmpty,
         missing.nonEmpty,
-        messages(notSeveral).contains("value each is not a member of")
+        messages(notSeveral).contains("value each is not a member of"),
+        automation.isEmpty,
+        automationMissing.nonEmpty,
+        messages(automationNotSeveral).contains("value each is not a member of")
       )
     ,
     test("what is optional is selected through with present, also before each"):
@@ -160,13 +226,22 @@ object StepsDeclarationTest extends ZIOSpecDefault:
       val missingEach = typeCheckErrors("""club.thenReads(state => (shelf = Shelves.of(state.club.each.shelf)))""")
       val notOptional = typeCheckErrors("""club.thenReads(state => (again = Rosters.of(state.book.present.club)))""")
       val computed = typeCheckErrors("""club.thenReads(state => (shelf = Shelves.of(state.club.present.shelf.get)))""")
+      val automation =
+        typeCheckErrors("""ownedClub.thenReads(state => (shelf = Shelves.of(state.club.present.shelf)))""")
+      val automationMissing =
+        typeCheckErrors("""ownedClub.thenReads(state => (shelf = Shelves.of(state.club.shelf)))""")
+      val automationNotOptional =
+        typeCheckErrors("""ownedClub.thenReads(state => (again = Rosters.of(state.book.present.club)))""")
       assertTrue(
         optional.isEmpty,
         each.isEmpty,
         missing.nonEmpty,
         messages(missingEach).contains("value each is not a member of"),
         messages(notOptional).contains("value present is not a member of"),
-        computed.nonEmpty
+        computed.nonEmpty,
+        automation.isEmpty,
+        automationMissing.nonEmpty,
+        messages(automationNotOptional).contains("value present is not a member of")
       )
     ,
     test("a step reads by a value of the read's own tag type"):
@@ -177,12 +252,16 @@ object StepsDeclarationTest extends ZIOSpecDefault:
         typeCheckErrors("""club.thenReads(state => (holder = Reservations.holder.of(state.club.present.shelf)))""")
       val holderOptional =
         typeCheckErrors("""club.thenReads(state => (holder = Reservations.holder.of(state.book.club)))""")
+      val automation = typeCheckErrors("""owned.thenReads(state => (club = Rosters.of(state.book.club)))""")
+      val automationOther = typeCheckErrors("""owned.thenReads(state => (club = Shelves.of(state.book.club)))""")
       assertTrue(
         one.isEmpty,
         messages(optional).contains("holds no key of the tag type (\"Shelf\" : String)"),
         messages(each).contains("holds no key of the tag type (\"Shelf\" : String)"),
         holder.isEmpty,
-        holderOptional.nonEmpty
+        holderOptional.nonEmpty,
+        automation.isEmpty,
+        messages(automationOther).contains("holds no key of the tag type (\"Shelf\" : String)")
       )
     ,
     test(

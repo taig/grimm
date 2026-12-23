@@ -63,8 +63,8 @@ object Interpreter:
               .as(Decision(accept, NonEmptyList.fromList(condition.distinct).map(Query.Items(_))))
 
   /** The state `automation` reacts to the triggering `event` with: it reads the automation's decision model through
-    * `read`, as far as it reaches, unguarded. The port it calls and the command it issues build their request and input
-    * from the event and this state, and the command guards again.
+    * `read`, step by step as far as it reaches, unguarded. The port it calls and the command it issues build their
+    * request and input from the event and this state, and the command guards again.
     *
     * Binding the model to the event, folding the events and assembling the state is the model's own work, which runs
     * through `evaluate`, so that what it throws is told apart from what `read` raises.
