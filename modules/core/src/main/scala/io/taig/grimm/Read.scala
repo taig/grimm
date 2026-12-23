@@ -217,9 +217,11 @@ private[grimm] object Fold:
     override def items: List[QueryItem] = before.items ++ following.items
 
     override def unread(read: List[QueryItem]): List[QueryItem] =
-      List(() => before, () => started, () => following)
-        .collectFirstSome: fold =>
-          Some(fold().unread(read)).filter(_.nonEmpty)
+      // No event was stepped through `started`, whatever was read, so it is only asked for what it selects first: what
+      // a step of a nested model selects after that would follow from a state before any event
+      def first: List[QueryItem] = started.unread(read = Nil).filterNot(read.contains)
+      List(() => before.unread(read), () => first, () => following.unread(read))
+        .collectFirstSome(items => Some(items()).filter(_.nonEmpty))
         .orEmpty
 
     override def step(event: Event[Any, M]): Following[M] = copy(before = before.step(event), events = events :+ event)

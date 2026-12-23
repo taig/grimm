@@ -10,6 +10,7 @@ import zio.test.*
 
 import java.time.Instant
 import java.util.UUID
+import scala.collection.mutable.ListBuffer
 
 /** Decisions that read in steps, as the pure interpreter reads them. */
 object StepsTest extends ZIOSpecDefault:
@@ -40,23 +41,29 @@ object StepsTest extends ZIOSpecDefault:
       metadata = Author(member = None)
     )
 
-  /** The items of the condition that `command` appends on, reading from `history`. */
-  def condition[I, S, E <: String, Rej <: Rejected[String]](
+  /** What `command` reads from `history`: the items of each read it makes, one after the other, and those of the
+    * condition it appends on.
+    */
+  def executed[I, S, E <: String, Rej <: Rejected[String]](
       command: Command[?, I, Unit, S, E, Rej, NamedTuple.Empty, Author],
       input: I,
       history: List[Event[Any, Author]]
-  ): Set[QueryItem] =
-    Interpreter
+  ): (reads: List[Set[QueryItem]], condition: Set[QueryItem]) =
+    val reads = ListBuffer.empty[Set[QueryItem]]
+    val decision = Interpreter
       .execute[Id, model.type, I, Unit, S, E, Rej, NamedTuple.Empty, Author](model)(command)(
         input,
         NamedTuple.Empty,
         Author(member = None)
-      )(items => history.filter(event => items.exists(_.matches(event.eventType, event.tags))))
-      .toOption
+      ): items =>
+        reads += items.toList.toSet
+        history.filter(event => items.exists(_.matches(event.eventType, event.tags)))
+    val condition = decision.toOption
       .flatMap(_.condition)
-      .fold(Set.empty):
+      .fold(Set.empty[QueryItem]):
         case Query.Items(items) => items.toList.toSet
         case Query.All          => Set.empty
+    (reads = reads.toList, condition = condition)
 
   /** What the reads of [[quit]] select: the member's clubs, a club's roster and a shelf's books. */
   def belongings(member: MemberId): QueryItem =
@@ -67,6 +74,19 @@ object StepsTest extends ZIOSpecDefault:
 
   def shelf(shelf: ShelfId): QueryItem =
     QueryItem(NonEmptySet.of("ShelfBuilt", "Borrowed", "Returned"), Set(Tag("Shelf", shelf.value)))
+
+  /** Where a club's books are: at the back, with everybody's, until it reserves a shelf. So this names a shelf before
+    * it has seen any event, which a step after it must not read by.
+    */
+  val Places = projection("Places", by = Club)(back).on(shelfReserved)((_, event) => event.data.shelf)
+
+  /** What the read of [[Places]] selects. */
+  def place(club: ClubId): QueryItem = QueryItem(NonEmptySet.of("ShelfReserved"), Set(Tag("Club", s"$club")))
+
+  /** Where a club keeps its books, and how many are there. */
+  val Placing = decisionModel("Placing", (club = Club))
+    .reads(parameters => (place = Places.of(parameters.club)))
+    .thenReads(state => (shelf = Shelves.of(state.place)))
 
   final case class Located(book: BookId)
 
@@ -304,9 +324,61 @@ object StepsTest extends ZIOSpecDefault:
         shelfReserved(ShelfReserved(front, chess))
       )
       assertTrue(
-        condition(quit, Quit(alice), history) == Set(belongings(alice), roster(chess), roster(poetry), shelf(front)),
+        executed(quit, Quit(alice), history).condition == Set(
+          belongings(alice),
+          roster(chess),
+          roster(poetry),
+          shelf(front)
+        ),
         // Nothing to read by, so the condition is on the first step alone
-        condition(quit, Quit(bob), history) == Set(belongings(bob))
+        executed(quit, Quit(bob), history).condition == Set(belongings(bob))
+      )
+    ,
+    test("a model nested in a further step reads each of its steps once, by what the step before it found"):
+      val OfMember = decisionModel("OfMember", (member = Member))
+        .reads(parameters => (member = Belongings.of(parameters.member)))
+        .thenReads(state => (placing = Placing((club = state.member.clubs))))
+      val ofMember = command("OfMember", input = field("member", memberId).toRecord.to[Quit])
+        .reads(OfMember)(input => (member = input.member))
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val history = stored(joining(alice, chess), shelfReserved(ShelfReserved(front, chess)))
+      assertTrue(
+        executed(ofMember, Quit(alice), history).reads ==
+          List(Set(belongings(alice)), Set(place(chess)), Set(shelf(front)))
+      )
+    ,
+    test("a model nested twice reads each of its steps once as well, as it does when it is read on its own"):
+      // The poetry club's until it is given to a club, so the step in between names a key before any event, too
+      val Homes = projection("Homes", by = Book)(poetry).on(bookGiven)((_, event) => event.data.club)
+      val Borrowings = projection("Borrowings", by = Member)(Option.empty[BookId])
+        .on(borrowed)((_, event) => Some(event.data.book))
+      val Housing = decisionModel("Housing", (book = Book))
+        .reads(parameters => (home = Homes.of(parameters.book)))
+        .thenReads(state => (placing = Placing((club = state.home))))
+      val Borrowing = decisionModel("Borrowing", (member = Member))
+        .reads(parameters => (book = Borrowings.of(parameters.member)))
+        .thenReads(state => (housing = Housing((book = state.book))))
+      val nested = command("Borrowing", input = field("member", memberId).toRecord.to[Quit])
+        .reads(Borrowing)(input => (member = input.member))
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val alone = command("Housing", input = field("book", bookId).toRecord.to[Located])
+        .reads(Housing)(input => (book = input.book))
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val history = stored(
+        joining(alice, chess),
+        shelfReserved(ShelfReserved(front, chess)),
+        bookGiven(BookGiven(BookId("1"), chess)),
+        borrowed(Borrowed(alice, BookId("1"), Location(front)))
+      )
+      val borrowing = QueryItem(NonEmptySet.of("Borrowed"), Set(Tag("Member", "alice")))
+      val housing = List(
+        Set(QueryItem(NonEmptySet.of("BookGiven"), Set(Tag("Book", "1")))),
+        Set(place(chess)),
+        Set(shelf(front))
+      )
+      assertTrue(
+        executed(alone, Located(BookId("1")), history).reads == housing,
+        executed(nested, Quit(alice), history).reads == Set(borrowing) :: housing
       )
     ,
     test("a key that was found and then lost again is neither in the state nor in the condition"):
@@ -322,6 +394,6 @@ object StepsTest extends ZIOSpecDefault:
       assertTrue(
         state.clubs.keySet == Set(poetry),
         state.shelves.isEmpty,
-        condition(quit, Quit(alice), history) == Set(belongings(alice), roster(poetry))
+        executed(quit, Quit(alice), history).condition == Set(belongings(alice), roster(poetry))
       )
   )
