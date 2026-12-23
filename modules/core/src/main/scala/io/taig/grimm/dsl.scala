@@ -99,24 +99,22 @@ inline def decisionModel[N <: String & Singleton, Ns <: Tuple, Vs <: Tuple, M](
 )(using
     declared: Tuple.Union[Vs] <:< Parameter.Declared,
     @unused metadata: Metadata[M]
-): DecisionModel[N, NamedTuple.NamedTuple[Ns, Vs], NamedTuple.Empty, M] =
+): DecisionModel.Builder[N, NamedTuple.NamedTuple[Ns, Vs], M] =
   val declarations = Several.named(parameters).map((name, parameter) => name -> Parameter.declaration(parameter))
-  DecisionModel(name, declarations, reads = Nil)
+  DecisionModel.Builder(name, declarations)
 
 def command[N <: String & Singleton, I, Rep, M](name: N, input: Json[I], reply: Json[Rep])(using
     metadata: Metadata[M]
-): Command.Builder[N, I, Rep, NamedTuple.Empty, Nothing, Nothing, NamedTuple.Empty, M] =
-  Command.Builder(name, input, reply, metadata, model = None, emits = Nil, rejects = Nil, supplies = Nil)
+): Command.Named[N, I, Rep, M] = Command.Named(name, input, reply, metadata)
 
 /** A command whose reply is `Unit`. */
 def command[N <: String & Singleton, I, M](name: N, input: Json[I])(using
     Metadata[M]
-): Command.Builder[N, I, Unit, NamedTuple.Empty, Nothing, Nothing, NamedTuple.Empty, M] =
-  command(name, input, JsonComponent.RNil)
+): Command.Named[N, I, Unit, M] = command(name, input, JsonComponent.RNil)
 
 /** An automation, a reaction to the events that trigger it, declared in order:
-  * `automation("TranslateAbstract").triggeredBy(…).reads(…).calls(…)(…).issues(…)(…).drops(…).metadata(…)`. It calls a
-  * port, issues a command, or both.
+  * `automation("TranslateAbstract").triggeredBy(…).reads(…).thenReads(…).calls(…)(…).issues(…)(…).drops(…).metadata(…)`.
+  * It calls a port, issues a command, or both, and may read nothing, or in any number of read steps.
   */
 def automation[N <: String & Singleton, M](name: N)(using metadata: Metadata[M]): Automation.Named[N, M] =
   Automation.Named(name, metadata)

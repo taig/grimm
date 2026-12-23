@@ -35,6 +35,7 @@ val conferenceModel = EventModel("Conference")(
     createConference,
     renameConference,
     handOverChair,
+    publishConference,
     issueVoucher,
     scheduleSession,
     cancelSession,
@@ -44,5 +45,5 @@ val conferenceModel = EventModel("Conference")(
     recordTranslation
   ),
   readModels = (MyAgenda, ConferenceDirectory, PublicSchedule),
-  automations = (translateAbstract, confirmRegistration)
+  automations = (translateAbstract, confirmRegistration, announceCancellation)
 )

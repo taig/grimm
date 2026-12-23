@@ -24,6 +24,14 @@ object Parameter:
     /** A set of values, so the read gives a `Map` with the state for each of them. */
     case Each
 
+    /** A set of values, if there is one, so the read gives an `Option` of a `Map`. No parameter is declared to take
+      * one, but what a path leads to can be one.
+      */
+    case OptionalEach
+
+    /** Whether there may be several. */
+    private[grimm] def several: Boolean = this == Each || this == OptionalEach
+
   /** A parameter as a decision model declares it: its tag type and how many values it takes. */
   final case class Declaration(tagType: TagType[?, ?], cardinality: Cardinality)
 
@@ -34,6 +42,12 @@ object Parameter:
     case tagType: TagType[?, ?]           => Declaration(tagType, Cardinality.One)
     case optional: TagType.Optional[?, ?] => Declaration(optional.tagType, Cardinality.Optional)
     case each: TagType.Each[?, ?]         => Declaration(each.tagType, Cardinality.Each)
+
+  private[grimm] def value[K <: String, V](parameter: Parameter[K, V]): V = parameter
+
+  private[grimm] def optional[K <: String, V](parameter: Optional[K, V]): Option[V] = parameter
+
+  private[grimm] def each[K <: String, V](parameter: Each[K, V]): Set[V] = parameter
 
   /** The parameter that a declaration `X` takes, as the model's reads see it. */
   type Of[X] = X match

@@ -291,7 +291,7 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(optional.isEmpty, each.isEmpty, optionalOfAnotherTagType.nonEmpty)
     ,
-    test("a nested model binds each parameter to a parameter of the same tag type and cardinality"):
+    test("a nested model binds each parameter to a parameter of the same tag type, which gives its state its shape"):
       val same = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         decisionModel("Outer", (who = Member, where = Shelf))
@@ -302,17 +302,26 @@ object DeclarationTest extends ZIOSpecDefault:
         decisionModel("Outer", (who = Member, where = Shelf))
           .reads(parameters => (inner = Lending(member = parameters.who, shelf = parameters.who)))
       """)
-      val cardinality = typeCheckErrors("""
+      val optional = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        decisionModel("Outer", (who = Member.optional, where = Shelf))
+        val Outer = decisionModel("Outer", (who = Member.optional, where = Shelf))
           .reads(parameters => (inner = Lending(member = parameters.who, shelf = parameters.where)))
+        command("Return", input = returning)
+          .reads(Outer)(input => (who = input.member, where = input.shelf))
+          .decide((_, state, _, _) => Right(Accept(Nil, state.inner.map(_.loans): Option[Int])))
+      """)
+      // The model's own optional parameter takes an optional one alone, as it says itself what it reads without it
+      val value = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        decisionModel("Outer", (who = Member, where = Shelf))
+          .reads(parameters => (inner = Returning(shelf = parameters.where, member = parameters.who)))
       """)
       val missing = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         decisionModel("Outer", (who = Member, where = Shelf))
           .reads(parameters => (inner = Lending(member = parameters.who)))
       """)
-      assertTrue(same.isEmpty, tagType.nonEmpty, cardinality.nonEmpty, missing.nonEmpty)
+      assertTrue(same.isEmpty, tagType.nonEmpty, optional.isEmpty, value.nonEmpty, missing.nonEmpty)
     ,
     test("an inline model reads a projection for a field of the input with the value type of its tag type"):
       val matching = typeCheckErrors("""

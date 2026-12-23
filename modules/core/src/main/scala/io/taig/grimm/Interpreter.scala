@@ -37,9 +37,9 @@ object Interpreter:
   /** Decides `command` of `model` and guards the model's constraints, reading every event through `read`, which selects
     * the events any of the items it is given selects, all up to one head and in position order.
     *
-    * It reads the decision model's query, as far as it reaches, and decides. If it accepts, the guard reads the holders
-    * of every value the decision can take out of a constraint's bound, except what the model already read, at the same
-    * head.
+    * It reads the decision model's query, step by step as far as it reaches, and decides. If it accepts, the guard
+    * reads the holders of every value the decision can take out of a constraint's bound, except what the model already
+    * read, at the same head.
     */
   def execute[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
     String
@@ -63,8 +63,8 @@ object Interpreter:
               .as(Decision(accept, NonEmptyList.fromList(condition.distinct).map(Query.Items(_))))
 
   /** The state `automation` reacts to the triggering `event` with: it reads the automation's decision model through
-    * `read`, as far as it reaches, unguarded. The port it calls and the command it issues build their request and input
-    * from the event and this state, and the command guards again.
+    * `read`, step by step as far as it reaches, unguarded. The port it calls and the command it issues build their
+    * request and input from the event and this state, and the command guards again.
     *
     * Binding the model to the event, folding the events and assembling the state is the model's own work, which runs
     * through `evaluate`, so that what it throws is told apart from what `read` raises.
@@ -86,14 +86,15 @@ object Interpreter:
   def state[I, S, M](command: Command[?, I, ?, S, ?, ?, ?, M])(input: I, events: Iterable[Event[Any, M]]): S =
     settle[Id, M, S](start(command, input), from(events), pure).fold.state
 
-  /** The query the command's decision model starts reading with for `input`. A read of a constraint's holders selects
-    * more once it has read who claimed the value.
+  /** The query the command's decision model starts reading with for `input`. A further step selects more once the steps
+    * before it are read, and a read of a constraint's holders once it has read who claimed the value.
     */
   def query[I](command: Command[?, I, ?, ?, ?, ?, ?, ?])(input: I): Option[Query] =
-    NonEmptyList.fromList(start(command, input).items.distinct).map(Query.Items(_))
+    NonEmptyList.fromList(start(command, input).unread(read = Nil)).map(Query.Items(_))
 
   /** A fold settled at one head: stepped through every event its items select, once those items stopped growing, with
-    * the items it `read` and the `events` they selected, in position order.
+    * the items it `read` and the `events` they selected, in position order. It may have read more than its items select
+    * in the end, such as the releases by a holder that has lost the value since.
     */
   final private case class Settled[M, S](fold: Fold[M, S], read: List[QueryItem], events: List[Event[Any, M]])
 
@@ -107,7 +108,7 @@ object Interpreter:
       evaluate: Evaluation[F]
   )(using F: Monad[F]): F[Settled[M, S]] =
     F.tailRecM(Settled(start, read = Nil, events = Nil)): settled =>
-      evaluate(() => NonEmptyList.fromList(settled.fold.items.distinct.filterNot(settled.read.contains))).flatMap:
+      evaluate(() => NonEmptyList.fromList(settled.fold.unread(settled.read))).flatMap:
         case None          => F.pure(Right(settled))
         case Some(missing) =>
           read(missing).flatMap: more =>

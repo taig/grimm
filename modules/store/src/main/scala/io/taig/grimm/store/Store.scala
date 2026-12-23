@@ -98,6 +98,21 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       Store.Reads[X, ReadModel[N, S, Unit, D, M, L]]
   ): F[S] = get(readModel, ())
 
+  /** The state of `readModel`'s row for each of `keys`, as [[get]] answers it for one: the projection's initial state
+    * for a key no event was folded into, and one entry for a key given twice. All of them are as of one moment, however
+    * many keys there are, so the rows of an inline read model that one command changed are read all changed or all
+    * unchanged.
+    *
+    * Compiles only for a read model of this store's event model. A row that doesn't decode is a [[Defect]], and fails
+    * the whole read.
+    */
+  def getAll[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple](
+      readModel: ReadModel[N, S, K, D, M, L],
+      keys: Iterable[K]
+  )(using Store.Reads[X, ReadModel[N, S, K, D, M, L]]): F[Map[K, S]] =
+    val entries = keys.toList.fproduct(readModel.projection.printed)
+    states(readModel, entries.map(_._2)).map(stateAt => entries.map((key, printed) => key -> stateAt(printed)).toMap)
+
   /** The rows of `lookup`'s read model that it matches with `arguments`, one per filter: the value itself for one
     * filter, a tuple of them for several, `()` for none. A `single` lookup answers with the one row it matches, if any,
     * and two rows are a [[Defect.Ambiguous]]. A `list` answers with every row it matches, in the lookup's order. An
@@ -180,12 +195,23 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   /** The state of `readModel`'s row for the printed `key`, as a scenario names it. */
   private[grimm] def fetch[S](readModel: ReadModel[?, S, ?, ?, ?, ?], key: List[String]): F[S] =
+    states(readModel, List(key)).map(stateAt => stateAt(key))
+
+  /** The state of `readModel`'s row for each of the printed `keys`, all as of one moment: the projection's initial
+    * state for one without a row.
+    */
+  private def states[S](
+      readModel: ReadModel[?, S, ?, ?, ?, ?],
+      keys: List[List[String]]
+  ): F[List[String] => S] =
     backend
-      .get(readModel.id, key)
-      .flatMap:
-        case None        => F.pure(readModel.projection.initial)
-        case Some(state) =>
-          F.fromEither(Store.row(readModel, state).leftMap(Defect.UndecodableRow(readModel.id, key, _)))
+      .rows(readModel.id, keys)
+      .flatMap: rows =>
+        rows
+          .traverse: row =>
+            Store.row(readModel, row.state).bimap(Defect.UndecodableRow(readModel.id, row.key, _), row.key -> _)
+          .liftTo[F]
+      .map(_.toMap.withDefaultValue(readModel.projection.initial))
 
   /** Waits until `readModel`'s runner caught it up past `position`, such as an [[Accepted]] command's, so that what it
     * answers next holds every event up to there. Gives up as a [[Timeout]] after [[Store.Settings.timeout]]. It looks

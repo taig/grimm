@@ -111,7 +111,7 @@ An event's statement that a holder takes a value under a constraint, or, as a re
 _Avoid_: Reservation, lock, lease
 
 **Holder**:
-The entity, named by a tag, that currently claims a value under a constraint. A value's holders are read in two steps, because a release by holder carries only the holder's tag: first the claims and releases of the value, then the releases by the holders those name. The values a holder holds are found through the holder's tag on the claims.
+The entity, named by a tag, that currently claims a value under a constraint. A value's holders are read in two rounds, because a release by holder carries only the holder's tag: first the claims and releases of the value, then the releases by the holders those name. The values a holder holds are found through the holder's tag on the claims.
 _Avoid_: Owner, assignee
 
 **Consistency Boundary**:
@@ -137,8 +137,12 @@ A fold that computes state from events, given as an initial state, a handler per
 _Avoid_: Event interpreter, reducer, event handler, evolver
 
 **Decision Model**:
-A named, reusable selection of projections, of the holders of constraints' values and of other decision models, for given parameter values, whose transient state a command is decided against. Each projection in it is built only from the events its own query item selects.
+A named, reusable selection of projections, of the holders of constraints' values and of other decision models, for given parameter values, whose transient state a command is decided against, or an automation reacts with. It reads them in one or more read steps. Each projection in it is built only from the events its own query item selects, and from all of them.
 _Avoid_: Aggregate, write model, state
+
+**Read Step**:
+The part of a decision model's reads that is keyed by the same thing: the first step's by the model's parameters, and each further one's by what the steps before it found. A step picks fields of that, through something optional and through each of several, and computes nothing. What it reads is optional, or kept by key, as what it is keyed by is. Every step reads the same state of the event store. A command's append condition holds what each of them read, while an automation reads all of them unguarded.
+_Avoid_: Round, stage, join, step (on its own, an automation's)
 
 **Read Model**:
 Durable state kept up to date by a projection, one row per combination of values of the tag types the projection is kept by, or a single row for a global projection, so the application can answer lookups and fetches by key. A row holds its key, the state, and the position of the last event folded into it, and an event is only folded into a row whose position is below its own. Every change to its declaration makes a new version, built from the event store before the store serves, which replaces the old one.
@@ -173,7 +177,7 @@ A hash of the part of the event model a read model's rows depend on: its name, t
 _Avoid_: Checksum, signature, schema hash
 
 **Automation**:
-A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model at the head without guarding it, and issues the command, skips the event, or drops what the command ended in, a listed rejection or a conflict. Each step leads to a reaction. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.
+A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops what the command ended in, a listed rejection or a conflict. Each step leads to a reaction. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.
 _Avoid_: Process step, processor, policy, saga, process manager
 
 **Reaction**:

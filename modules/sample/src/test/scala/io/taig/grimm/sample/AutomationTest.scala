@@ -1,6 +1,7 @@
 package io.taig.grimm.sample
 
 import cats.effect.Resource
+import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Reaction
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.memory.*
@@ -12,14 +13,21 @@ import zio.interop.catz.*
 import zio.test.*
 
 /** The sample's automations end to end, where one step of a reaction scenario can't show it: a registration mails one
-  * confirmation however often the runners settle, and an abstract that changes before or during the paid call is
-  * translated once, in its final version. The mail server and the translator are fakes that record what they were
-  * asked.
+  * confirmation however often the runners settle, a cancelled session mails everyone who held a seat in it once, and an
+  * abstract that changes before or during the paid call is translated once, in its final version. The mail server and
+  * the translator are fakes that record what they were asked.
   */
 object AutomationTest extends ZIOSpecDefault:
   import AbstractScenarios.*
   import AgendaScenarios.adaSignedUp
   import RegistrationScenarios.*
+
+  val graceSignedUp: UserSignedUp = UserSignedUp(
+    grace,
+    IdentityId("google|grace"),
+    Revealed(grace, "Grace"),
+    Revealed(grace, "grace@example.com")
+  )
 
   /** What fails a test if it is called: a port the test doesn't expect to be called. */
   def unexpected[Q, R](port: String): Q => Task[R] = _ => ZIO.fail(IllegalStateException(s"$port was called"))
@@ -62,6 +70,29 @@ object AutomationTest extends ZIOSpecDefault:
             _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
             sent <- mails.get
           yield assertTrue(sent.isEmpty)
+      ,
+      test("cancelling a session mails everyone who holds a seat in it once, by the conference that the session names"):
+        acquire.use: store =>
+          for
+            (mails, mail) <- recording[Mail, Unit](_ => ZIO.unit)
+            _ <- store.seed(byAda)(
+              userSignedUp(adaSignedUp),
+              userSignedUp(graceSignedUp),
+              conferenceCreated(ConferenceScenarios.created),
+              chairAppointed(ChairAppointed(devconf, ada)),
+              conferencePublished(ConferencePublished(devconf)),
+              sessionScheduled(SessionScheduled(keynote, devconf, morning, capacity = 10))
+            )
+            _ <- store.execute(registerForSession)(register, byAda)
+            _ <- store.execute(registerForSession)(RegisterForSession(grace, keynote, devconf), byAda)
+            _ <- store.execute(cancelSession)(CancelSession(keynote), byAda)
+            _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
+            _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
+            sent <- mails.get
+          yield assertTrue(
+            sent.filter(_.subject == CancellationScenarios.apology.subject) ==
+              List(CancellationScenarios.apology, CancellationScenarios.apology.copy(to = "grace@example.com"))
+          )
       ,
       test("an abstract that changed before the paid call is skipped, so only the current one is translated"):
         acquire.use: store =>

@@ -6,7 +6,7 @@ import io.taig.grimm.scenario.scenario
 import java.time.Instant
 import scala.collection.immutable.SortedMap
 
-/** Examples of cancelling a session, which ends every registration in it. */
+/** Examples of cancelling a session, which ends every registration in it, and of telling everyone who held one. */
 object CancellationScenarios:
   import AgendaScenarios.adaSignedUp
   import RegistrationScenarios.*
@@ -20,7 +20,7 @@ object CancellationScenarios:
     registered(Registered(earlier, grace, keynote, devconf, morning))
   )
 
-  val cancel: CancelSession = CancelSession(devconf, keynote)
+  val cancel: CancelSession = CancelSession(keynote)
 
   /** When the chair cancels the keynote: the day before. */
   val dayBefore: Instant = Instant.parse("2026-05-03T12:00:00Z")
@@ -57,6 +57,10 @@ object CancellationScenarios:
       .givenEvents(sessionCancelled(cancelled))
       .when(cancel, byAda, (now = dayBefore))
       .thenRejected(SessionNotFound),
+    scenario(cancelSession, "A session that was never scheduled can't be cancelled")
+      .givenEvents(booked*)
+      .when(CancelSession(workshop), byAda, (now = dayBefore))
+      .thenRejected(SessionNotFound),
     scenario(registerForSession, "A cancelled session takes no registrations")
       .givenEvents(
         conferencePublished(ConferencePublished(devconf)),
@@ -75,6 +79,36 @@ object CancellationScenarios:
       )
       .when(RegisterForSession(ada, workshop, devconf), byAda, (registration = registration))
       .thenAccepted(List(registered(Registered(registration, ada, workshop, devconf, lateMorning))), registration)
+  )
+
+  /** What ada is told once the keynote she registered for is cancelled. */
+  val apology: Mail =
+    Mail("ada@example.com", "DevConf: a session is cancelled", "It would have started at 2026-05-04T09:00:00Z")
+
+  val adaEnded: RegistrationEnded = RegistrationEnded(registration, ada, keynote)
+
+  val reactions: List[Scenario.Reaction] = List(
+    scenario(announceCancellation, "Whoever held a seat in a cancelled session is told, by the conference's title")
+      .givenEvents(userSignedUp(adaSignedUp))
+      .givenEvents(booked*)
+      .givenEvents(sessionCancelled(cancelled))
+      .when(registrationEnded(adaEnded), byAda)
+      .answering(apology, ())
+      .thenCalled(apology),
+    scenario(announceCancellation, "A user erased before the mail goes out isn't told, as their address is shredded")
+      .givenEvents(userSignedUp(adaSignedUp))
+      .givenEvents(booked*)
+      .givenEvents(sessionCancelled(cancelled), userErased(UserErased(ada)))
+      .when(registrationEnded(adaEnded), byAda)
+      .thenSkipped,
+    scenario(
+      announceCancellation,
+      "A session that was never scheduled names no conference, so there is nothing to tell"
+    )
+      .givenEvents(userSignedUp(adaSignedUp))
+      .givenEvents(booked*)
+      .when(registrationEnded(RegistrationEnded(registration, ada, workshop)), byAda)
+      .thenSkipped
   )
 
   val reads: List[Scenario.Read] = List(

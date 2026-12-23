@@ -16,11 +16,12 @@ import scala.compiletime.summonFrom
   * the command it issues, if any, with the input `I`, emitting the event types named `E` and supplied the values `Sup`.
   * It calls a port, issues a command, or both.
   *
-  * For each triggering event it reads its model at the head, unguarded. It builds the port's request from the event and
-  * the state, or skips the event, and calls the port. It builds the command's input from the event, the state and the
-  * port's response, or skips the event, and issues the command, which guards again, as every command does. The
-  * rejections it lists, and a conflict if it lists [[Conflict]], are dropped: anything else stops it until the event
-  * succeeds, and so does a port that raises an error. It reads every event with the metadata `metadata`.
+  * For each triggering event it reads its model, in however many read steps, at one head and unguarded. It builds the
+  * port's request from the event and the state, or skips the event, and calls the port. It builds the command's input
+  * from the event, the state and the port's response, or skips the event, and issues the command, which guards again,
+  * as every command does. The rejections it lists, and a conflict if it lists [[Conflict]], are dropped: anything else
+  * stops it until the event succeeds, and so does a port that raises an error. It reads every event with the metadata
+  * `metadata`.
   *
   * It is at least once (ADR 0004): a port may be called again for an event, and the command's `fresh` values are
   * derived from the triggering event's id, so an event delivered again issues the command with the same ids.
@@ -150,8 +151,8 @@ object Automation:
       */
     def triggeredBy[X](eventTypes: X)(using
         several: Several[X, EventType[?, ?, ?]]
-    ): Triggered[N, EventType.Names[X], Data[X], NamedTuple.Empty, M] =
-      Triggered(name, schema, several.toList(eventTypes), narrowedBy = Nil, model = None)
+    ): Triggered[N, EventType.Names[X], Data[X], M] =
+      Triggered(name, schema, several.toList(eventTypes), narrowedBy = Nil)
 
     /** Triggered by the events of `eventTypes` that carry every bare tag of `tags`, a single bare tag type or a tuple
       * of them: `.triggeredBy(donated, Rare)`. Compiles only if every one of the event types declares every one of the
@@ -160,9 +161,9 @@ object Automation:
     inline def triggeredBy[X, B](eventTypes: X, tags: B)(using
         several: Several[X, EventType[?, ?, ?]],
         bare: Several[B, BareTagType[?]]
-    ): Triggered[N, EventType.Names[X], Data[X], NamedTuple.Empty, M] =
+    ): Triggered[N, EventType.Names[X], Data[X], M] =
       carried[Several.Tupled[X], Tuple.Union[Tuple.Map[Several.Tupled[B], BareTagType.Name]]]
-      Triggered(name, schema, several.toList(eventTypes), bare.toList(tags), model = None)
+      Triggered(name, schema, several.toList(eventTypes), bare.toList(tags))
 
   /** Fails to compile unless every event type of `Ts` declares every bare tag type named in `B`. */
   private inline def carried[Ts <: Tuple, B]: Unit = inline erasedValue[Ts] match
@@ -177,36 +178,16 @@ object Automation:
           " doesn't declare every bare tag type the automation is narrowed by, so its trigger can't name both"
       )
 
-  /** What an automation reacts to: what triggers it, and the decision model giving the state `S` it reads, if any. It
-    * isn't an automation yet, until it calls a port, issues a command, or both.
+  /** What an automation reacts to and with what: what triggers it, and the decision model giving the state `S` it
+    * reads, if any. It isn't an automation yet, until it calls a port, issues a command, or both.
     */
-  final class Triggered[N <: String, T <: String, A, S, M] @publicInBinary private[grimm] (
+  sealed class Builder[N <: String, T <: String, A, S, M] @publicInBinary private[grimm] (
       name: N,
       schema: Metadata[M],
       triggers: List[EventType[?, ?, ?]],
       narrowedBy: List[BareTagType[?]],
       model: Option[DecisionModel.Bound[A, ?, S, M]]
   ):
-    /** The one decision model this automation reads, at the head and unguarded, with every parameter bound to a path
-      * into the triggering event's data: `.reads(Registration)(event => (session = event.session, user = event.user))`.
-      */
-    def reads[P <: AnyNamedTuple, R <: AnyNamedTuple](model: DecisionModel[?, P, R, M])(
-        bindings: Path[A, A] => NamedTuple.Map[DecisionModel.Values[P], [x] =>> Path[A, x]]
-    ): Triggered[N, T, A, DecisionModel.State[R], M] =
-      Triggered(name, schema, triggers, narrowedBy, Some(model.bind(bindings)))
-
-    /** The one decision model this automation reads, declared inline and named after the automation, each read keyed by
-      * a path into the triggering event's data: `.reads(event => (abstract = AbstractStatus.of(event.session)))`.
-      */
-    inline def reads[Ns <: Tuple, Vs <: Tuple](declare: Path[A, A] => NamedTuple.NamedTuple[Ns, Vs])(using
-        read: Tuple.Union[Vs] <:< (Read.OfKey[A, ?, M] | GlobalProjection[?, ?, ?, M])
-    ): Triggered[N, T, A, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], M] =
-      val model = DecisionModel.inline[A, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], M](
-        name,
-        Several.named(declare(Path.root))
-      )
-      Triggered(name, schema, triggers, narrowedBy, Some(model))
-
     /** Calls `port` with the request `request` builds from the triggering event and the state, or skips the event with
       * `None` before the call: `.calls(Translator)((event, state) => Option.when(…)(…))`. That is an automation
       * already, which may go on to issue a command with the port's response.
@@ -224,6 +205,59 @@ object Automation:
     ): Issuing[N, T, A, S, EmptyTuple, I, E, Sup, M] =
       val answered = (event: Event[A, M], state: S, _: Any) => input(event, state, ())
       Issuing(name, schema, triggers, narrowedBy, model, call = None)(command, answered, drops = Nil)
+
+  /** An automation being declared that knows what triggers it, before it reads anything, which it may do once, with
+    * either form of `reads`.
+    */
+  final class Triggered[N <: String, T <: String, A, M] @publicInBinary private[grimm] (
+      name: N,
+      schema: Metadata[M],
+      triggers: List[EventType[?, ?, ?]],
+      narrowedBy: List[BareTagType[?]]
+  ) extends Builder[N, T, A, NamedTuple.Empty, M](name, schema, triggers, narrowedBy, model = None):
+    /** The one decision model this automation reads, at the head and unguarded, with every parameter bound to a path
+      * into the triggering event's data: `.reads(Registration)(event => (session = event.session, user = event.user))`.
+      * A named model has its own read steps, and the automation that reads it can't add one.
+      */
+    def reads[P <: AnyNamedTuple, R <: AnyNamedTuple](model: DecisionModel[?, P, R, M])(
+        bindings: Path[A, A] => NamedTuple.Map[DecisionModel.Values[P], [x] =>> Path[A, x]]
+    ): Builder[N, T, A, DecisionModel.State[R], M] =
+      Builder(name, schema, triggers, narrowedBy, Some(model.bind(bindings)))
+
+    /** The one decision model this automation reads, declared inline and named after the automation, each read keyed by
+      * a path into the triggering event's data: `.reads(event => (abstract = AbstractStatus.of(event.session)))`.
+      */
+    inline def reads[Ns <: Tuple, Vs <: Tuple](declare: Path[A, A] => NamedTuple.NamedTuple[Ns, Vs])(using
+        read: Tuple.Union[Vs] <:< Read.Inline[A, M]
+    ): Reading[N, T, A, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], M] =
+      Reading(name, schema, triggers, narrowedBy, DecisionModel.inline(name, Several.named(declare(Path.root))))
+
+  /** An automation being declared that reads a model it declares inline, in the read steps so far, giving the state
+    * `S`.
+    */
+  final class Reading[N <: String, T <: String, A, S <: AnyNamedTuple, M] @publicInBinary private[grimm] (
+      name: N,
+      schema: Metadata[M],
+      triggers: List[EventType[?, ?, ?]],
+      narrowedBy: List[BareTagType[?]],
+      model: DecisionModel.Bound[A, ?, S, M]
+  ) extends Builder[N, T, A, S, M](name, schema, triggers, narrowedBy, Some(model)):
+    /** What this automation reads next, each read keyed by a path into the state of the read steps before it, or a
+      * global projection read as it is: `.thenReads(state => (email = Contact.of(state.chair)))`. What it reads joins
+      * that state, which the request, the input and a further read step get.
+      *
+      * Every read step reads up to the same head, and unguarded, as the first does: an event that changes any of it
+      * after that conflicts with nothing. What has to hold when the issued command appends, the command reads itself.
+      */
+    inline def thenReads[Ns <: Tuple, Vs <: Tuple](declare: Path[S, S] => NamedTuple.NamedTuple[Ns, Vs])(using
+        read: Tuple.Union[Vs] <:< Read.Inline[S, M]
+    ): Reading[N, T, A, NamedTuple.Concat[S, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]]], M] =
+      distinct["reads", Tuple.Concat[NamedTuple.Names[S], Ns]]
+      following(Several.named(declare(Path.root)))
+
+    @publicInBinary private[grimm] def following[R <: AnyNamedTuple](
+        step: DecisionModel.ReadStep[M]
+    ): Reading[N, T, A, R, M] = Reading(name, schema, triggers, narrowedBy, model.following(step))
 
   /** An automation that issues a command, before it knows the metadata the command is issued with. */
   final class Issuing[

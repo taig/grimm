@@ -214,6 +214,66 @@ object EventModelTest extends ZIOSpecDefault:
         reading.validate == List(Violation.UnregisteredConstraint("constraint:Occupancy"))
       )
     ,
+    test("what a further step reads belongs to the event model, as what the first one reads does"):
+      import Clubs.{events as _, *}
+      import JsonComponent.*
+      val Keeping = decisionModel("Keeping", (shelf = Shelf))
+        .reads(parameters => (club = Reservations.holder.of(parameters.shelf)))
+        .thenReads(state => (roster = Rosters.of(state.club)))
+      val Visiting = decisionModel("Visiting", (member = Member))
+        .reads(parameters => (member = Belongings.of(parameters.member)))
+        .thenReads(state => (clubs = Rosters.of(state.member.clubs)))
+        .thenReads(state => (keeping = Keeping((shelf = state.clubs.each.shelf))))
+      val visit = command("Visit", input = field("member", memberId).toRecord.to[Quit])
+        .reads(Visiting)(input => (member = input.member))
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val unregistered = EventModel("Clubs")(Clubs.events, commands = visit)
+      // Leaves out what only the second step of `Visiting` and of the model it nests consumes
+      val unknown = EventModel("Clubs")(
+        Events(clubJoined, clubLeft, clubDissolved, shelfReserved),
+        constraints = Reservations,
+        commands = visit
+      )
+      assertTrue(
+        Clubs.model.validate.isEmpty,
+        Clubs.model.decisionModels.map(_.name) == List("Join", "Quit", "Sharing", "Handing", "Keeping"),
+        Clubs.model.projections.map(_.name) ==
+          List("Dissolutions", "Belongings", "Rosters", "Shelves", "Owners", "Enrolments", "Loans"),
+        unregistered.decisionModels.map(_.name) == List("Visiting", "Keeping"),
+        unregistered.validate == List(Violation.UnregisteredConstraint("constraint:Reservations")),
+        unknown.validate == List(
+          Violation.UnknownEventType("projection:Rosters", "ShelfGivenUp"),
+          Violation.UnknownEventType("constraint:Reservations", "ShelfGivenUp")
+        )
+      )
+    ,
+    test("what an automation reads in a further step belongs to the event model as well"):
+      import Clubs.{events as _, *}
+      val shelving = automation("Shelving")
+        .triggeredBy(bookGiven)
+        .reads(event => (club = Rosters.of(event.club)))
+        .thenReads(state => (holder = Reservations.holder.of(state.club.shelf)))
+        .thenReads(state => (memberships = Enrolments.of(state.club.memberships)))
+        .calls(Noticing.Bell)((event, _) => Some(event.data.book))
+      val unregistered = EventModel("Clubs")(Clubs.events, EmptyTuple, EmptyTuple, EmptyTuple, shelving)
+      // Leaves out what only the constraint consumes, whose holder the second step reads
+      val unknown = EventModel("Clubs")(
+        Events(clubJoined, clubLeft, bookGiven, shelfReserved, shelfGivenUp),
+        constraints = Reservations,
+        commands = EmptyTuple,
+        readModels = EmptyTuple,
+        automations = shelving
+      )
+      assertTrue(
+        Announcing.model.validate.isEmpty,
+        Announcing.model.decisionModels.map(_.name) == List("Notice", "AnnounceCard", "AnnounceBook", "Sharing"),
+        Announcing.model.projections.map(_.name) ==
+          List("Notices", "Membership", "Enrolments", "Phones", "Rosters", "Owners", "Shelves", "Loans"),
+        unregistered.projections.map(_.name) == List("Rosters", "Enrolments"),
+        unregistered.validate == List(Violation.UnregisteredConstraint("constraint:Reservations")),
+        unknown.validate == List(Violation.UnknownEventType("constraint:Reservations", "ClubDissolved"))
+      )
+    ,
     test("the constraints that guard a command add their rejections to its own, and no two share a name"):
       import Lockers.*
       val clashing = command("Clash", input = taking)

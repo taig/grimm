@@ -33,7 +33,9 @@ object StatusTest extends ZIOSpecDefault:
   /** The public schedule's next version, which never builds a row. */
   val BrokenPublicSchedule = readModel(BrokenSchedule, scheduleEntry, version = 3, Async)
 
-  /** The conference as the broken release declares it. */
+  /** The conference as the broken release declares it, without publishing it and announcing its cancellations, which
+    * read the schedule that works.
+    */
   val broken = EventModel("Conference")(
     events,
     constraints = (UserIdentity, LastAdministrator, ConferenceSlug, Chair, VoucherCodes),

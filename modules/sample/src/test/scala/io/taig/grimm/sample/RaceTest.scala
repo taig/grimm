@@ -95,6 +95,25 @@ object RaceTest extends ZIOSpecDefault:
         yield result
     yield result
 
+  /** The chair publishes the conference, while the speaker of its keynote is erased between the read and the append.
+    * The input names neither the session nor the speaker: the decision found both in the steps before.
+    */
+  def publications(settings: Store.Settings) =
+    for
+      interleave <- Ref.make[Task[Unit]](ZIO.unit)
+      factory <- interleaved(interleave)
+      result <- Store[Task](conferenceModel, factory, settings).use: store =>
+        for
+          _ <- store.seed(byAda)(
+            conferenceCreated(ConferenceScenarios.created),
+            chairAppointed(ChairAppointed(devconf, ada)),
+            sessionScheduled(ScheduleScenarios.withLinus)
+          )
+          _ <- interleave.set(store.execute(eraseSpeaker)(SpeakerErased(SessionScenarios.linus), byAda).unit)
+          result <- store.execute(publishConference)(PublishingScenarios.publish, byAda)
+        yield result
+    yield result
+
   override def spec: Spec[TestEnvironment, Any] = suite("RaceTest")(
     test("a release racing another release of the last two holders is decided again and rejected"):
       revocations(Store.Settings.default).map(result =>
@@ -130,4 +149,10 @@ object RaceTest extends ZIOSpecDefault:
       vouchers(Store.Settings(retries = 0)).map((other, result) =>
         assertTrue(other.isDefined, result == Left(Conflict(1)))
       )
+    ,
+    test("a speaker erased while their conference is published makes the chair decide again, and find them missing"):
+      publications(Store.Settings.default).map(result => assertTrue(result == Left(SpeakerMissing(keynote))))
+    ,
+    test("without retries, erasing a speaker while their conference is published is a conflict"):
+      publications(Store.Settings(retries = 0)).map(result => assertTrue(result == Left(Conflict(1))))
   )

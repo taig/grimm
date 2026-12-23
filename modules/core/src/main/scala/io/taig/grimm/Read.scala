@@ -1,7 +1,10 @@
 package io.taig.grimm
 
-/** What a decision model reads from its parameters `R`, giving a state `S`. A read that needs nothing from them, such
-  * as a [[GlobalProjection]], reads from any parameters.
+import cats.syntax.all.*
+
+/** What a decision model reads by an `R`, giving a state `S`: by its parameters in the first step, and by the state of
+  * the steps before in a further one. A read that needs nothing from it, such as a [[GlobalProjection]], reads by any
+  * `R`.
   *
   * Only Grimm implements it: its members are private to Grimm.
   */
@@ -22,14 +25,19 @@ object Read:
   type State[X] = X match
     case Read[?, s, ?] => s
 
-  /** A keyed read for the tag values at a path, as many as its cardinality says: its state for one value, an `Option`
-    * of it for an optional value, or a `Map` from each value to its state.
+  /** What a command or an automation reads inline from an `R`, in every step: a keyed read, or a global projection, and
+    * never a decision model, as it reads exactly one of those (ADR 0008).
+    */
+  type Inline[R, M] = OfKey[R, ?, M] | GlobalProjection[?, ?, ?, M]
+
+  /** A keyed read for the tag values a path leads to, as many as its cardinality says: its state for one value, an
+    * `Option` of it for an optional value, a `Map` from each value to its state, or an `Option` of one.
     */
   final class OfKey[R, S, M] private[grimm] (
-      val keyed: Keyed[?, M],
+      val keyed: Keyed[?, ?, ?, M],
       val path: List[String],
       val cardinality: Parameter.Cardinality,
-      private[grimm] val key: R => Any
+      private[grimm] val keys: R => Option[Set[Any]]
   ) extends Read[R, S, M]:
     override private[grimm] def projections: List[Projection[?, ?, ?, M]] = keyed.projections
 
@@ -37,36 +45,66 @@ object Read:
 
     override private[grimm] def models: List[DecisionModel[?, ?, ?, M]] = Nil
 
-    // The cardinality fixes both the shape of the key at run time and the state `S` that the typed `of` promised
-    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     override private[grimm] def start(root: R): Fold[M, S] =
-      val fold = cardinality match
-        case Parameter.Cardinality.One      => keyed.folding(key(root))
-        case Parameter.Cardinality.Optional =>
-          Fold.Many(key(root).asInstanceOf[Option[Any]].toList.map(keyed.folding), _.headOption)
-        case Parameter.Cardinality.Each =>
-          val keys = key(root).asInstanceOf[Set[Any]].toList
-          Fold.Many(keys.map(keyed.folding), states => keys.zip(states).toMap)
-      fold.asInstanceOf[Fold[M, S]]
+      shaped(cardinality, keys(root).map(_.toList.map(key => key -> keyed.folding(key))))
 
-  /** A decision model nested in another, with its parameters bound to the other's: its state, under the entry it is
-    * read as.
+  /** A decision model nested in another, with its parameters bound to paths into what the other reads by: its state,
+    * under the entry it is read as, in the shape of what its parameters are bound to. The model is read once, unless a
+    * parameter that takes one value is bound to an optional one or to several, as many times as `cardinality` says.
     */
-  final class OfModel[R, S, M] private[grimm] (val bound: DecisionModel.Bound[R, ?, S, M]) extends Read[R, S, M]:
-    override private[grimm] def projections: List[Projection[?, ?, ?, M]] = bound.model.projections
+  final class OfModel[R, S, M] private[grimm] (
+      val model: DecisionModel[?, ?, ?, M],
+      val cardinality: Parameter.Cardinality,
+      val bindings: List[(String, DecisionModel.Binding[R])]
+  ) extends Read[R, S, M]:
+    override private[grimm] def projections: List[Projection[?, ?, ?, M]] = model.projections
 
-    override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = bound.model.constraints
+    override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = model.constraints
 
-    override private[grimm] def models: List[DecisionModel[?, ?, ?, M]] = bound.model.reached
+    override private[grimm] def models: List[DecisionModel[?, ?, ?, M]] = model.reached
 
-    override private[grimm] def start(root: R): Fold[M, S] = bound.start(root)
+    override private[grimm] def start(root: R): Fold[M, S] =
+      // At most one parameter is bound to several values, which the states are then under
+      val index = bindings.indexWhere((_, binding) => binding.cardinality.several)
+      val reads = bindings
+        .traverse((_, binding) => binding.values(root))
+        .map(_.traverse(_.toList).map(values => values.lift(index) -> model.start(Tuple.fromArray(values.toArray))))
+      shaped(cardinality, reads.map(_.map((key, fold) => key.getOrElse(()) -> fold)))
+
+  /** The states of `reads`, each a key with the fold for it, in the shape that `cardinality` says, or absent if there
+    * are no `reads`.
+    */
+  // The cardinality fixes both how many reads there are and the state `S` that the typed declaration promised
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private def shaped[M, S](cardinality: Parameter.Cardinality, reads: Option[List[(Any, Fold[M, Any])]]): Fold[M, S] =
+    val fold = Fold.Many(
+      reads.toList.flatten.map((_, fold) => fold),
+      states =>
+        val found = reads.map(_.map((key, _) => key).zip(states).toMap)
+        cardinality match
+          case Parameter.Cardinality.One          => states.head
+          case Parameter.Cardinality.Optional     => states.headOption
+          case Parameter.Cardinality.Each         => found.getOrElse(Map.empty)
+          case Parameter.Cardinality.OptionalEach => found
+    )
+    fold.asInstanceOf[Fold[M, S]]
 
 /** What a read keyed by one valued tag type folds for each of its keys, giving a state `S`: a projection, or the
-  * holders of a constraint's value.
+  * holders of a constraint's value. Its keys are the values `V` of the tag type named `K`.
   */
-trait Keyed[S, M]:
+trait Keyed[K <: String, V, S, M]:
   /** The valued tag type whose values key this. */
   def by: TagType[?, ?]
+
+  /** This for the keys at `path`: the parameter of a decision model, which is labelled with this tag type, or values of
+    * it in a command's input, an event's data or the state of the steps before. The state has the shape of the path: an
+    * `Option` if it goes through something optional, a `Map` from each key if it goes through several, an `Option` of a
+    * `Map` if it does both, and a state itself if it does neither.
+    */
+  def of[R, X, C](
+      path: Path.To[R, X]
+  )(using keys: Keys[X, K, V, C], shape: Shape[C]): Read.OfKey[R, Shape.State[C, S], M] =
+    Read.OfKey(this, path.names, shape.cardinality, root => keys.in(path.read(root)).map(_.toSet))
 
   /** The fold for one `key`, a value of [[by]]. */
   private[grimm] def folding(key: Any): Fold[M, S]
@@ -80,6 +118,11 @@ trait Keyed[S, M]:
   */
 sealed private[grimm] trait Fold[M, +S]:
   def items: List[QueryItem]
+
+  /** What to read next, once the events that the items in `read` select were stepped through. The items a fold can't
+    * know yet are left out: they are among these as soon as what they follow from is read whole.
+    */
+  def unread(read: List[QueryItem]): List[QueryItem] = items.distinct.filterNot(read.contains)
 
   def step(event: Event[Any, M]): Fold[M, S]
 
@@ -153,9 +196,47 @@ private[grimm] object Fold:
     def apply[M](constraint: Constraint[?, ?, ?, ?, ?, ?], holder: Tag): ValuesOf[M] =
       ValuesOf(constraint, holder, Vector.empty)
 
+  /** The reads of a step after those of the steps `before` it: `next` starts them from the state those give, and this
+    * gives the states of both, in declaration order.
+    *
+    * What a step selects follows from the events the steps before it have read, so it keeps the `events` it is stepped
+    * through, in position order, and folds its own reads from the first of them. They start from the state after all of
+    * those events, so nothing is read by a key that was found and then lost again.
+    *
+    * No projection is ever given a part of what its item selects, such as the events that an earlier step happened to
+    * read: a step only starts once the steps before it have read everything, and only folds once its own items are
+    * read.
+    */
+  final case class Following[M](before: Fold[M, Tuple], next: Tuple => Fold[M, Tuple], events: Vector[Event[Any, M]])
+      extends Fold[M, Tuple]:
+    private lazy val started: Fold[M, Tuple] = next(before.state)
+
+    private lazy val following: Fold[M, Tuple] = events.foldLeft(started)(_.step(_))
+
+    override def items: List[QueryItem] = before.items ++ following.items
+
+    override def unread(read: List[QueryItem]): List[QueryItem] =
+      // No event was stepped through `started`, whatever was read, so it is only asked for what it selects first: what
+      // a step of a nested model selects after that would follow from a state before any event
+      def first: List[QueryItem] = started.unread(read = Nil).filterNot(read.contains)
+      List(() => before.unread(read), () => first, () => following.unread(read))
+        .collectFirstSome(items => Some(items()).filter(_.nonEmpty))
+        .orEmpty
+
+    override def step(event: Event[Any, M]): Following[M] = copy(before = before.step(event), events = events :+ event)
+
+    override def state: Tuple = before.state ++ following.state
+
+  object Following:
+    /** The reads `next` starts after those `before` them, before any event. */
+    def apply[M](before: Fold[M, Tuple], next: Tuple => Fold[M, Tuple]): Following[M] =
+      Following(before, next, Vector.empty)
+
   /** Several folds side by side, whose states `assemble` makes one. */
   final case class Many[M, S](reads: List[Fold[M, Any]], assemble: List[Any] => S) extends Fold[M, S]:
     override def items: List[QueryItem] = reads.flatMap(_.items)
+
+    override def unread(read: List[QueryItem]): List[QueryItem] = reads.flatMap(_.unread(read)).distinct
 
     override def step(event: Event[Any, M]): Fold[M, S] = copy(reads = reads.map(_.step(event)))
 

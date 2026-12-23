@@ -117,7 +117,8 @@ val translateAbstract = automation("TranslateAbstract")
   .drops(AbstractChanged, Conflict)
   .metadata(_ => Author(user = None))
 
-// Confirmations: every registration is confirmed by mail, to the address the user signed up with.
+// Mails: every registration is confirmed, and one that a cancelled session ends is announced, to the address the user
+// signed up with.
 
 final case class Mail(to: String, subject: String, body: String)
 
@@ -137,3 +138,18 @@ val confirmRegistration = automation("ConfirmRegistration")
   .reads(event => (email = Contact.of(event.user)))
   .calls(Mailer): (event, state) =>
     state.email.flatMap(_.revealed).map(Mail(_, "You're registered", s"Your seat: ${event.data.registration}"))
+
+/** Mails everyone who held a seat in a session that is cancelled, once for each registration the cancellation ends. The
+  * mail says which conference it is about, which the event doesn't: it names the session, the session its conference,
+  * if it was ever scheduled, and the conference has the title.
+  */
+val announceCancellation = automation("AnnounceCancellation")
+  .triggeredBy(registrationEnded)
+  .reads(event => (email = Contact.of(event.user), session = Schedule.of(event.session)))
+  .thenReads(state => (conference = Directory.of(state.session.conference)))
+  .calls(Mailer): (_, state) =>
+    for
+      email <- state.email.flatMap(_.revealed)
+      slot <- state.session.slot
+      conference <- state.conference
+    yield Mail(email, s"${conference.title}: a session is cancelled", s"It would have started at ${slot.start}")

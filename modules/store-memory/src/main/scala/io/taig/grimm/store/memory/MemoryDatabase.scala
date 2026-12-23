@@ -86,7 +86,7 @@ object MemoryDatabase:
       events.filter: event =>
         event.position > after && event.position <= upTo && query.matches(event.eventType, event.tags)
 
-    /** The rows of the read model version `id` at `keys`, those that exist. */
+    /** The rows of the read model version `id` at `keys`, those that exist, each once. */
     def rows(id: ReadModel.Id, keys: List[List[String]]): List[Backend.Row] =
       versions.get(id).toList.flatMap(version => keys.distinct.flatMap(version.rows.get).map(_.row))
 

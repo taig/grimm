@@ -6,13 +6,14 @@ import io.taig.grimm.scenario.Scenario
 object SampleScenarios:
   val commands: List[Scenario.Command] =
     RegistrationScenarios.commands ++ UserScenarios.commands ++ AdministratorScenarios.commands ++
-      ConferenceScenarios.commands ++ VoucherScenarios.commands ++ VoucherScenarios.redemptions ++
+      ConferenceScenarios.commands ++ PublishingScenarios.commands ++ VoucherScenarios.commands ++ VoucherScenarios.redemptions ++
       ScheduleScenarios.commands ++ SessionScenarios.commands ++ CancellationScenarios.commands ++
       AbstractScenarios.commands
 
   val decodes: List[Scenario.Decode] = RegistrationScenarios.decodes ++ SessionScenarios.decodes
 
-  val reactions: List[Scenario.Reaction] = AbstractScenarios.reactions ++ RegistrationScenarios.reactions
+  val reactions: List[Scenario.Reaction] =
+    AbstractScenarios.reactions ++ RegistrationScenarios.reactions ++ CancellationScenarios.reactions
 
   /** What the Pure runner can run: everything but the reads. */
   val pure: List[Scenario.Command | Scenario.Decode | Scenario.Reaction] =

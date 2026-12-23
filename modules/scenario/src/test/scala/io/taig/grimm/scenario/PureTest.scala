@@ -58,9 +58,19 @@ object PureTest extends ZIOSpecDefault:
       val pure = Pure(io.taig.grimm.Staff.model)
       assertTrue(StaffScenarios.commands.map(pure.run).forall(_ == Result.Passed))
     ,
+    test("the scenarios of the fixture's decisions that read in steps pass"):
+      val pure = Pure(io.taig.grimm.Clubs.model)
+      assertTrue(ClubScenarios.commands.map(pure.run).forall(_ == Result.Passed))
+    ,
     test("the reaction scenarios of the fixture's automations pass: issued, skipped, dropped, undropped and idle"):
       val pure = Pure(io.taig.grimm.Noticing.model)
       assertTrue(NoticingScenarios.reactions.map(pure.run).forall(_ == Result.Passed))
+    ,
+    test("the reaction scenarios of the fixture's automations that read in steps pass"):
+      val pure = Pure(io.taig.grimm.Announcing.model)
+      assertTrue(
+        AnnouncingScenarios.reactions.map(pure.run) == AnnouncingScenarios.reactions.map(_ => Result.Passed)
+      )
     ,
     test("a reaction compares the events issued, with the metadata the automation issued them with"):
       val pure = Pure(io.taig.grimm.Noticing.model)
@@ -96,6 +106,13 @@ object PureTest extends ZIOSpecDefault:
       val pure = Pure(io.taig.grimm.Noticing.broken)
       assertTrue(
         pure.run(NoticingScenarios.unreactable) == Result.Unreactable("RingBroken", "java.lang.IllegalStateException")
+      )
+    ,
+    test("a scenario whose automation throws in a later step of its reads is unreactable as well"):
+      val pure = Pure(io.taig.grimm.Announcing.broken)
+      assertTrue(
+        pure.run(AnnouncingScenarios.unreactable) ==
+          Result.Unreactable("AnnounceSmudged", "java.lang.IllegalStateException")
       )
     ,
     test("what an automation's command throws escapes as it is, as in a command scenario, blaming no automation"):
