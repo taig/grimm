@@ -39,6 +39,13 @@ def handleRegistration[F[_]: Monad](store: Store[F, conferenceModel.type])(
       case Left(Conflict(_))           => RegistrationResponse.Busy.pure[F].widen
       case Left(rejected: Rejected[?]) => RegistrationResponse.Refused(rejected.rejection.name).pure[F].widen
 
+/** Every session `user` holds a seat in, as the public schedule shows it. The agenda names the sessions, and one call
+  * fetches their entries, however many there are, all as of one moment. The public schedule is an async read model, so
+  * a session it hasn't caught up with yet is there without a slot, as its projection starts.
+  */
+def handleAgenda[F[_]: Monad](store: Store[F, conferenceModel.type])(user: UserId): F[Map[SessionId, ScheduleEntry]] =
+  store.get(MyAgenda, user).flatMap(page => store.getAll(PublicSchedule, page.sessions.keys))
+
 /** What scheduling a session answers. */
 enum SchedulingResponse:
   /** The new session, and the conference's schedule that already holds it: its sessions in the order of their slots. */

@@ -103,7 +103,7 @@ final private class PostgresBackend[F[_]](
       PostgresBackend.this.events(session, query, after, upTo, limit)
 
     override def rows(readModel: Backend.ReadModel, keys: List[List[String]]): F[List[Backend.Row]] =
-      NonEmptyList.fromList(keys.distinct).fold(F.pure(Nil))(select(session, readModel, _))
+      select(session, readModel, keys)
 
     override def write(readModel: Backend.ReadModel, rows: List[Backend.Folded], overwrite: Boolean): F[Unit] =
       NonEmptyList.fromList(rows).traverse_(upsert(session, readModel, _, overwrite))
@@ -162,13 +162,11 @@ final private class PostgresBackend[F[_]](
             val next = if events.size < config.batchSize then None else events.lastOption.map(_.position)
             Some(Chunk.from(events) -> next)
 
-  override def get(id: ReadModel.Id, key: List[String]): F[Option[Json]] =
+  /** One statement, so every row is as of the one snapshot it reads. */
+  override def rows(id: ReadModel.Id, keys: List[List[String]]): F[List[Backend.Row]] =
     readModels
       .find(_.id == id)
-      .flatTraverse: readModel =>
-        val statement = sql"SELECT state FROM #${table(readModel)} WHERE TRUE".apply(Void) |+|
-          readModel.keys.zip(key).foldMap((column, value) => sql" AND #${quote(snake(column))} = $text".apply(value))
-        sessions.use(_.option(statement.fragment.query(jsonb))(statement.argument))
+      .fold(F.pure(Nil))(readModel => sessions.use(select(_, readModel, keys)))
 
   /** One statement: the rows that match every filter, each comparing the filter's column with its argument, the `n`th
     * element of one `jsonb` array, past the cursor `after`, in the lookup's order. Keys compare in the `C` collation,
@@ -365,24 +363,25 @@ final private class PostgresBackend[F[_]](
       .execute(PostgresBackend.dependents)(relation)
       .flatMap(found => NonEmptyList.fromList(found).traverse_(found => F.raiseError(Defect.InUse(relation, found))))
 
-  /** The rows of `readModel` at `keys`. */
+  /** The rows of `readModel` at `keys`, each once: one statement, with one `text[]` per key column as its arguments,
+    * however many keys there are. The planner counts an array's elements, as it doesn't a `jsonb`'s, so it finds a
+    * single key through the primary key, whatever the size of the table.
+    */
   private def select(
       session: Session[F],
       readModel: Backend.ReadModel,
-      keys: NonEmptyList[List[String]]
+      keys: List[List[String]]
   ): F[List[Backend.Row]] =
     val columns = readModel.keys.map(column => s"stored.${quote(snake(column))}")
-    val key = PostgresBackend.key(readModel)
+    val rows =
+      sql"SELECT #${key(readModel)}, stored.state, stored.position FROM #${table(readModel)} stored".apply(Void)
     val statement =
-      if columns.isEmpty then
-        sql"SELECT #$key, stored.state, stored.position FROM #${table(readModel)} stored".apply(Void)
+      // A global read model's one row has no key to find it by
+      if columns.isEmpty then rows
       else
-        val records = columns.indices.map(index => s"incoming.key$index").mkString(", ")
-        sql"""SELECT #$key, stored.state, stored.position FROM #${table(readModel)} stored
-              WHERE (#${columns.mkString(", ")}) IN (
-                SELECT #$records FROM jsonb_to_recordset($jsonb) AS incoming(#${recordset(readModel.keys.size)})
-              )""".apply(keyed(keys.toList))
-    session.execute(statement.fragment.query(rowOf))(statement.argument)
+        rows |+| sql" WHERE (#${columns.mkString(", ")}) IN (SELECT * FROM ".apply(Void) |+|
+          keys.transpose.map(values => sql"${_text}".apply(Arr(values*))).foldSmash(void"unnest(", void", ", void"))")
+    if keys.isEmpty then F.pure(Nil) else session.execute(statement.fragment.query(rowOf))(statement.argument)
 
   /** Writes `rows` of `readModel`, each only over a row whose position is below its own, the fold-once rule, unless
     * they `overwrite` what is there. A state written as JSON `null`, such as an empty `Option`, is stored as that,
@@ -752,12 +751,6 @@ object PostgresBackend:
 
   /** The column list of a `jsonb_to_recordset` of `size` keys, `key0 text, key1 text, …`. */
   private def recordset(size: Int): String = List.tabulate(size)(index => s"key$index text").mkString(", ")
-
-  /** `keys` as one `jsonb` array of records, each value under `key0`, `key1`, …. */
-  private def keyed(keys: List[List[String]]): Json =
-    Json.arr(
-      keys.map(key => Json.fromFields(key.zipWithIndex.map((value, index) => s"key$index" -> Json.fromString(value))))*
-    )
 
   /** How a store opens the schema `config` names: over a [[PostgresKeyStore]] on a pool of its own, and as a backend.
     */

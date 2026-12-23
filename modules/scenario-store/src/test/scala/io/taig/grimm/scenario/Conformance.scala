@@ -87,6 +87,7 @@ object Conformance:
       lookups(database),
       versions(database),
       catchUps(database),
+      Fetches(database),
       Encrypted(database),
       Erased(database),
       signals(database),
@@ -312,7 +313,7 @@ object Conformance:
                 transaction.advance(mentions, Position(6)) *>
                 failing
             .exit
-          front <- backend.get(mentions.id, List("front"))
+          front <- stateOf(backend, mentions.id, "front")
           registry <- backend.registry
         yield assertTrue(
           failed.isFailure,
@@ -329,7 +330,7 @@ object Conformance:
                 failing
             .exit
           head <- backend.head
-          front <- backend.get(mentions.id, List("front"))
+          front <- stateOf(backend, mentions.id, "front")
           checkpoint <- checkpointOf(backend, mentions.id)
           // Its id was never stored
           again <- backend.appending(_.insert(NonEmptyList.of(event(1, "A")), condition = None))
@@ -353,12 +354,12 @@ object Conformance:
               rows <- shelves(transaction)
               // Through the backend, as another node reads
               headOutside <- backend.head
-              frontOutside <- backend.get(mentions.id, List("front"))
+              frontOutside <- stateOf(backend, mentions.id, "front")
             yield ((inserted, head, all, first, rows), (headOutside, frontOutside))
           (inserted, head, all, first, rows) = inside
           committed <- backend.head
           stored <- backend.read(Query.All, Position.start, committed).compile.toList
-          front <- backend.get(mentions.id, List("front"))
+          front <- stateOf(backend, mentions.id, "front")
         yield assertTrue(
           inserted.map(_.toList) == Right(all),
           all.map(_.id) == events.toList.map(_.id),
@@ -386,7 +387,7 @@ object Conformance:
               )
             second = moved.await *> backend.transaction(moving(6))
             results <- first.zipPar(second)
-            front <- backend.get(mentions.id, List("front"))
+            front <- stateOf(backend, mentions.id, "front")
             checkpoint <- checkpointOf(backend, mentions.id)
           yield assertTrue(
             results == (true, false),
@@ -1145,6 +1146,10 @@ object Conformance:
   def checkpointOf(backend: Backend[Task], id: ReadModel.Id): Task[Option[Position]] =
     backend.registry.map(_.get(RunnerId.ReadModel(id)).map(_.checkpoint))
 
+  /** The state of the row of the read model version `id` at `key`, as `backend` stores it, if there is one. */
+  def stateOf(backend: Backend[Task], id: ReadModel.Id, key: String*): Task[Option[Json]] =
+    backend.rows(id, List(key.toList)).map(_.headOption.map(_.state))
+
   /** A store of `model` over a fresh database, and a backend of its read models over the same database, changed by
     * `change`, with the commits a store makes through it, as another node's: the store writes events as the application
     * does, and the backend and its commits are what the test drives.
@@ -1187,10 +1192,10 @@ object Conformance:
           for
             _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)), bookMoved(BookMoved(BookId("1"), front, back)))
             head <- backend.head
-            before <- backend.get(Mentions.id, List("front"))
+            before <- stateOf(backend, Mentions.id, "front")
             caughtUp <- commits.catchUp(mentions, Position.start, head, maxBatch = 10)
-            atFront <- backend.get(Mentions.id, List("front"))
-            atBack <- backend.get(Mentions.id, List("back"))
+            atFront <- stateOf(backend, Mentions.id, "front")
+            atBack <- stateOf(backend, Mentions.id, "back")
             checkpoint <- checkpointOf(backend, Mentions.id)
           yield assertTrue(
             before.isEmpty,
@@ -1211,10 +1216,10 @@ object Conformance:
             stored <- positions(backend)
             head <- backend.head
             first <- commits.catchUp(mentions, Position.start, head, maxBatch = 2)
-            halfway <- backend.get(Mentions.id, List("front"))
+            halfway <- stateOf(backend, Mentions.id, "front")
             second <- first.traverse(commits.catchUp(mentions, _, head, maxBatch = 2))
-            atFront <- backend.get(Mentions.id, List("front"))
-            atBack <- backend.get(Mentions.id, List("back"))
+            atFront <- stateOf(backend, Mentions.id, "front")
+            atBack <- stateOf(backend, Mentions.id, "back")
           yield assertTrue(
             first == stored.lift(1),
             halfway.contains(Json.fromInt(1)),
@@ -1242,7 +1247,7 @@ object Conformance:
             head <- backend.head
             // A node that read the checkpoint before the first catch-up, and only now gets to fold
             stale <- commits.catchUp(mentions, Position.start, head, maxBatch = 10)
-            atFront <- backend.get(Mentions.id, List("front"))
+            atFront <- stateOf(backend, Mentions.id, "front")
             checkpoint <- checkpointOf(backend, Mentions.id)
           yield assertTrue(stale.isEmpty, atFront.contains(Json.fromInt(1)), checkpoint.contains(first))
       ,
@@ -1272,7 +1277,7 @@ object Conformance:
             _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
             head <- backend.head
             caughtUp <- commits.catchUp(weights.backend, Position.start, head, maxBatch = 10)
-            atFront <- backend.get(weights.Weighted.id, List("front"))
+            atFront <- stateOf(backend, weights.Weighted.id, "front")
             registry <- backend.registry
             versions <- backend.versions
           yield assertTrue(
@@ -1341,8 +1346,8 @@ object Conformance:
                   // Appended after the head the rebuild folds up to, right before it takes the lock for the rest
                   _ <- racing.set(store.seed(author)(bookMoved(BookMoved(BookId("1"), back, front))))
                   _ <- commits.rebuild(weights.backend, NonEmptyList.one(List("front")))
-                  atFront <- backend.get(weights.Weighted.id, List("front"))
-                  atBack <- backend.get(weights.Weighted.id, List("back"))
+                  atFront <- stateOf(backend, weights.Weighted.id, "front")
+                  atBack <- stateOf(backend, weights.Weighted.id, "back")
                 yield assertTrue(atFront.contains(Json.fromInt(2)), atBack.isEmpty)
       ,
       test("a rebuild folds its rows again from the start, and a lagging catch-up folds none of their events twice"):
@@ -1359,10 +1364,10 @@ object Conformance:
             lagging <- commits.catchUp(weights.backend, Position.start, head, maxBatch = 1)
             _ <- ZIO.succeed(weights.weight.set(10))
             _ <- commits.rebuild(weights.backend, NonEmptyList.one(List("front")))
-            rebuilt <- backend.get(weights.Weighted.id, List("front"))
+            rebuilt <- stateOf(backend, weights.Weighted.id, "front")
             _ <- lagging.traverse(commits.catchUp(weights.backend, _, head, maxBatch = 10))
-            atFront <- backend.get(weights.Weighted.id, List("front"))
-            atBack <- backend.get(weights.Weighted.id, List("back"))
+            atFront <- stateOf(backend, weights.Weighted.id, "front")
+            atBack <- stateOf(backend, weights.Weighted.id, "back")
             checkpoint <- checkpointOf(backend, weights.Weighted.id)
           yield assertTrue(
             rebuilt.contains(Json.fromInt(20)),
