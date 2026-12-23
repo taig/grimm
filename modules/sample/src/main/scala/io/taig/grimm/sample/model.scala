@@ -45,5 +45,5 @@ val conferenceModel = EventModel("Conference")(
     recordTranslation
   ),
   readModels = (MyAgenda, ConferenceDirectory, PublicSchedule),
-  automations = (translateAbstract, confirmRegistration)
+  automations = (translateAbstract, confirmRegistration, announceCancellation)
 )
