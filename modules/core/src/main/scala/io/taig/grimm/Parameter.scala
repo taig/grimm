@@ -29,19 +29,8 @@ object Parameter:
       */
     case OptionalEach
 
-    /** Whether there may be none, because something optional is absent. */
-    private[grimm] def optional: Boolean = this == Optional || this == OptionalEach
-
     /** Whether there may be several. */
     private[grimm] def several: Boolean = this == Each || this == OptionalEach
-
-    /** This cardinality once it is reached through something optional. */
-    private[grimm] def optionally: Cardinality = if several then OptionalEach else Optional
-
-    /** The cardinality of a read keyed by both this and `other`, at most one of which is several. */
-    private[grimm] def and(other: Cardinality): Cardinality =
-      val both = if several || other.several then Each else One
-      if optional || other.optional then both.optionally else both
 
   /** A parameter as a decision model declares it: its tag type and how many values it takes. */
   final case class Declaration(tagType: TagType[?, ?], cardinality: Cardinality)

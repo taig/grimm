@@ -11,46 +11,50 @@ import scala.annotation.implicitNotFound
   "${X} holds no key of the tag type ${K}: a read is keyed by a value of the type ${V}, by an optional one or by a set of them"
 )
 sealed trait Keys[X, K <: String, V, C]:
-  private[grimm] def cardinality: Parameter.Cardinality
-
   /** The keys in `value`, or `None` if they are absent, because something optional on the way to them is. */
   private[grimm] def in(value: X): Option[Set[V]]
 
 object Keys:
-  private def apply[X, K <: String, V, C](keyed: Parameter.Cardinality)(find: X => Option[Set[V]]): Keys[X, K, V, C] =
+  private def apply[X, K <: String, V, C](find: X => Option[Set[V]]): Keys[X, K, V, C] =
     new Keys[X, K, V, C]:
-      override private[grimm] def cardinality: Parameter.Cardinality = keyed
       override private[grimm] def in(value: X): Option[Set[V]] = find(value)
 
-  given value: [K <: String, V] => Keys[V, K, V, Shape.One] =
-    Keys(Parameter.Cardinality.One)(value => Some(Set(value)))
+  given value: [K <: String, V] => Keys[V, K, V, Shape.One] = Keys(value => Some(Set(value)))
 
   /** What is reached through something optional is optional, once. */
   given optional: [X, K <: String, V, C] => (inner: Keys[X, K, V, C]) => Keys[Option[X], K, V, Shape.Optionally[C]] =
-    Keys(inner.cardinality.optionally)(_.flatMap(inner.in))
+    Keys(_.flatMap(inner.in))
 
   /** What is found in several is one set, without what is absent in any of them. */
   given each: [X, K <: String, V, C] => (inner: Keys[X, K, V, C]) => Keys[Set[X], K, V, Shape.Each[V]] =
-    Keys(Parameter.Cardinality.Each)(values => Some(values.flatMap(inner.in(_).getOrElse(Set.empty))))
+    Keys(values => Some(values.flatMap(inner.in(_).getOrElse(Set.empty))))
 
   given parameter: [K <: String, V] => Keys[Parameter[K, V], K, V, Shape.One] =
-    Keys(Parameter.Cardinality.One)(parameter => Some(Set(Parameter.value(parameter))))
+    Keys(parameter => Some(Set(Parameter.value(parameter))))
 
   given optionalParameter: [K <: String, V] => Keys[Parameter.Optional[K, V], K, V, Shape.Optional] =
-    Keys(Parameter.Cardinality.Optional)(Parameter.optional(_).map(Set(_)))
+    Keys(Parameter.optional(_).map(Set(_)))
 
   given eachParameter: [K <: String, V] => Keys[Parameter.Each[K, V], K, V, Shape.Each[V]] =
-    Keys(Parameter.Cardinality.Each)(parameter => Some(Parameter.each(parameter)))
+    Keys(parameter => Some(Parameter.each(parameter)))
 
 /** The shape a read gives its state in, which is the shape of what keys it: an `Option` around it if the path to the
   * keys goes through something optional, and in it a `Map` from each key to its state if the path goes through several.
-  * It is a [[Parameter.Cardinality]] as a type, with the type of the keys of a `Map`.
+  * The shape `C` is a [[Parameter.Cardinality]] as a type, with the type of the keys of a `Map`, and a `Shape[C]` says
+  * which.
   */
+final class Shape[C] private (private[grimm] val cardinality: Parameter.Cardinality)
+
 object Shape:
   final class One private ()
   final class Optional private ()
   final class Each[V] private ()
   final class OptionalEach[V] private ()
+
+  given one: Shape[One] = Shape(Parameter.Cardinality.One)
+  given optional: Shape[Optional] = Shape(Parameter.Cardinality.Optional)
+  given each: [V] => Shape[Each[V]] = Shape(Parameter.Cardinality.Each)
+  given optionalEach: [V] => Shape[OptionalEach[V]] = Shape(Parameter.Cardinality.OptionalEach)
 
   /** The state `S` of a read, in the shape `C`. */
   type State[C, S] = C match

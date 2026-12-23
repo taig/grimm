@@ -53,9 +53,10 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
     * parentheses: `Organizing((conference = parameters.conference))`.
     */
   def apply[X <: AnyNamedTuple, C](bindings: X)(using
-      binds: DecisionModel.Binds[X, P, C]
+      binds: DecisionModel.Binds[X, P, C],
+      shape: Shape[C]
   ): Read.OfModel[DecisionModel.Root[X], Shape.State[C, DecisionModel.State[R]], M] =
-    Read.OfModel(this, parameters.map(_._1).zip(binds.bindings(bindings)))
+    Read.OfModel(this, shape.cardinality, parameters.map(_._1).zip(binds.bindings(bindings)))
 
   /** Binds every parameter to a path into the reader's input `I`, with exactly the parameter's shape. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
@@ -159,36 +160,32 @@ object DecisionModel:
     given next: [R, T, X, D, Xs <: Tuple, Ps <: Tuple, C, Rest, B]
       => (path: T <:< Path.To[R, X])
       => (takes: Takes[X, Parameter.Of[D], C])
+      => (shape: Shape[C])
       => (rest: Every[R, Xs, Ps, Rest])
       => Shape.Both[C, Rest, B] => Every[R, T *: Xs, D *: Ps, B]:
       override private[grimm] def bindings(paths: T *: Xs): List[Binding[R]] =
         val to = path(paths.head)
-        Binding(to.names, takes.cardinality, root => takes.values(to.read(root))) :: rest.bindings(paths.tail)
+        Binding(to.names, shape.cardinality, root => takes.values(to.read(root))) :: rest.bindings(paths.tail)
 
   /** Proof that the parameter `Q` takes an `X`, what a path leads to, for which its model's state has the shape `C`. */
   sealed trait Takes[X, Q, C]:
-    private[grimm] def cardinality: Parameter.Cardinality
-
     /** The values the parameter takes for `value`, one after the other, or `None` if they are absent. */
     private[grimm] def values(value: X): Option[Set[Any]]
 
   object Takes:
     /** A parameter that takes one value takes each of the keys, however many. */
     given one: [X, K <: String, V, C] => (keys: Keys[X, K, V, C]) => Takes[X, Parameter[K, V], C]:
-      override private[grimm] def cardinality: Parameter.Cardinality = keys.cardinality
       override private[grimm] def values(value: X): Option[Set[Any]] = keys.in(value).map(_.toSet)
 
     // The shape is found first and compared then: a `Keys` that is asked for one can't work out which it came from
     given optional: [X, K <: String, V, C]
       => (keys: Keys[X, K, V, C])
       => (C =:= Shape.Optional) => Takes[X, Parameter.Optional[K, V], Shape.One]:
-      override private[grimm] def cardinality: Parameter.Cardinality = Parameter.Cardinality.One
       override private[grimm] def values(value: X): Option[Set[Any]] = Some(Set(keys.in(value).flatMap(_.headOption)))
 
     given each: [X, K <: String, V, C]
       => (keys: Keys[X, K, V, C])
       => (C =:= Shape.Each[V]) => Takes[X, Parameter.Each[K, V], Shape.One]:
-      override private[grimm] def cardinality: Parameter.Cardinality = Parameter.Cardinality.One
       override private[grimm] def values(value: X): Option[Set[Any]] = Some(Set(keys.in(value).getOrElse(Set.empty)))
 
   /** The model a command or an automation declares inline, `.reads(input => (seats = Seats.of(input.session)))`, named

@@ -48,18 +48,14 @@ object Read:
       shaped(cardinality, keys(root).map(_.toList.map(key => key -> keyed.folding(key))))
 
   /** A decision model nested in another, with its parameters bound to paths into what the other reads by: its state,
-    * under the entry it is read as, in the shape of what its parameters are bound to.
+    * under the entry it is read as, in the shape of what its parameters are bound to. The model is read once, unless a
+    * parameter that takes one value is bound to an optional one or to several, as many times as `cardinality` says.
     */
   final class OfModel[R, S, M] private[grimm] (
       val model: DecisionModel[?, ?, ?, M],
+      val cardinality: Parameter.Cardinality,
       val bindings: List[(String, DecisionModel.Binding[R])]
   ) extends Read[R, S, M]:
-    /** How many times the model is read: once, unless a parameter that takes one value is bound to an optional one or
-      * to several.
-      */
-    def cardinality: Parameter.Cardinality =
-      bindings.map((_, binding) => binding.cardinality).foldLeft(Parameter.Cardinality.One)(_.and(_))
-
     override private[grimm] def projections: List[Projection[?, ?, ?, M]] = model.projections
 
     override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = model.constraints
@@ -104,8 +100,10 @@ trait Keyed[K <: String, V, S, M]:
     * `Option` if it goes through something optional, a `Map` from each key if it goes through several, an `Option` of a
     * `Map` if it does both, and a state itself if it does neither.
     */
-  def of[R, X, C](path: Path.To[R, X])(using keys: Keys[X, K, V, C]): Read.OfKey[R, Shape.State[C, S], M] =
-    Read.OfKey(this, path.names, keys.cardinality, root => keys.in(path.read(root)).map(_.toSet))
+  def of[R, X, C](
+      path: Path.To[R, X]
+  )(using keys: Keys[X, K, V, C], shape: Shape[C]): Read.OfKey[R, Shape.State[C, S], M] =
+    Read.OfKey(this, path.names, shape.cardinality, root => keys.in(path.read(root)).map(_.toSet))
 
   /** The fold for one `key`, a value of [[by]]. */
   private[grimm] def folding(key: Any): Fold[M, S]
