@@ -13,7 +13,6 @@ import io.taig.grimm.Fixture.ShelfBuilt
 import io.taig.grimm.Fixture.ShelfId
 import io.taig.grimm.Fixture.borrowed
 import io.taig.grimm.Fixture.shelfBuilt
-import io.taig.grimm.MembershipId
 
 /** The fixture's decisions that read in steps, with scenarios that every runner has to pass: what a step reads by is
   * one key, an optional one or several, and none of them once it was lost again.
@@ -31,14 +30,6 @@ object ClubScenarios:
 
   /** An event of the clubs' event model. */
   type Happened = Emitted[EventModel.EventTypeNames[model.type] & String]
-
-  def membership(member: MemberId, club: ClubId): MembershipId = MembershipId(s"${member.value} in $club")
-
-  def joining(member: MemberId, club: ClubId): Emitted["ClubJoined"] =
-    clubJoined(ClubJoined(membership(member, club), club, member))
-
-  def leaving(member: MemberId, club: ClubId): Emitted["ClubLeft"] =
-    clubLeft(ClubLeft(membership(member, club), club, member))
 
   def borrowing(member: MemberId, book: BookId): Emitted["Borrowed"] = borrowed(Borrowed(member, book, Location(front)))
 

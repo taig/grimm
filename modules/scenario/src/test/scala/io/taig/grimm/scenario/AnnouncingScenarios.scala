@@ -1,21 +1,18 @@
 package io.taig.grimm.scenario
 
 import io.taig.grimm.Announcing.*
-import io.taig.grimm.ClubId
 import io.taig.grimm.Clubs.BookGiven
 import io.taig.grimm.Clubs.bookGiven
+import io.taig.grimm.Clubs.joining
+import io.taig.grimm.Clubs.leaving
 import io.taig.grimm.Emitted
 import io.taig.grimm.EventModel
-import io.taig.grimm.Fixture.Introduced
 import io.taig.grimm.Fixture.Joined
 import io.taig.grimm.Fixture.MemberId
-import io.taig.grimm.Fixture.Profile
-import io.taig.grimm.Fixture.introduced
 import io.taig.grimm.Fixture.joined
 import io.taig.grimm.Noticing.Noticed
 import io.taig.grimm.Noticing.automaton
 import io.taig.grimm.Noticing.noticed
-import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.scenario.ClubScenarios.*
 import io.taig.grimm.scenario.NoticingScenarios.id
 import io.taig.grimm.scenario.NoticingScenarios.supplied
@@ -27,14 +24,6 @@ import io.taig.grimm.scenario.NoticingScenarios.supplied
 object AnnouncingScenarios:
   /** An event of the event model these automations belong to. */
   type Announced = Emitted[EventModel.EventTypeNames[model.type] & String]
-
-  /** `member` introduces themself, with the phone number they give, if any. */
-  def introducing(member: MemberId, phone: Option[String]): Emitted["Introduced"] =
-    introduced(Introduced(member, Profile(Revealed(member, member.value), phone.map(Revealed(member, _)))))
-
-  /** The card for the membership of `member` in `club` is ready. */
-  def cardFor(member: MemberId, club: ClubId): Emitted["CardPrinted"] =
-    cardPrinted(CardPrinted(membership(member, club)))
 
   /** Alice and bob are in the chess club, which owns a book, and both gave a phone number. */
   val reachable: List[Announced] =

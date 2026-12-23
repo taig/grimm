@@ -69,6 +69,17 @@ object Clubs:
     libraryLeft
   )
 
+  /** The membership of `member` in `club`, one per pair. */
+  def membership(member: MemberId, club: ClubId): MembershipId = MembershipId(s"${member.value} in $club")
+
+  /** `member` joins `club`. */
+  def joining(member: MemberId, club: ClubId): Emitted["ClubJoined"] =
+    clubJoined(ClubJoined(membership(member, club), club, member))
+
+  /** `member` leaves `club`, which ends the membership that [[joining]] began. */
+  def leaving(member: MemberId, club: ClubId): Emitted["ClubLeft"] =
+    clubLeft(ClubLeft(membership(member, club), club, member))
+
   /** The clubs a member is in. */
   final case class Belonging(clubs: Set[ClubId])
 

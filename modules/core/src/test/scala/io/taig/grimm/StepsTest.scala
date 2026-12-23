@@ -21,14 +21,6 @@ object StepsTest extends ZIOSpecDefault:
   val front: ShelfId = ShelfId("front")
   val back: ShelfId = ShelfId("back")
 
-  /** The membership of `member` in `club`, one per pair. */
-  def joining(member: MemberId, club: ClubId): Emitted["ClubJoined"] =
-    clubJoined(ClubJoined(MembershipId(s"${member.value} in $club"), club, member))
-
-  /** The end of the membership that [[joining]] began. */
-  def leaving(member: MemberId, club: ClubId): Emitted["ClubLeft"] =
-    clubLeft(ClubLeft(MembershipId(s"${member.value} in $club"), club, member))
-
   /** `emitted` as the store would hand it back: at a position, with an id and a time recorded. */
   def stored(emitted: Emitted[String]*): List[Event[Any, Author]] = emitted.toList.zipWithIndex.map: (event, index) =>
     Event(

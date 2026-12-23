@@ -2,6 +2,7 @@ package io.taig.grimm
 
 import io.taig.grimm.Clubs.*
 import io.taig.grimm.Fixture.{*, given}
+import io.taig.grimm.Personal.Revealed
 import io.taig.otter.component.JsonComponent.*
 
 /** The library phones the members of its clubs by automation, which reads in steps: the event names one thing, that
@@ -13,6 +14,14 @@ object Announcing:
   /** A member's card for a club is ready. It names only the membership, which says whose it is and may have ended. */
   val cardPrinted = event("CardPrinted")(field("membership", MembershipId.schema).toRecord.to[CardPrinted])
     .tags(event => Membership.of(event.membership))
+
+  /** The card for the membership of `member` in `club` is ready. */
+  def cardFor(member: MemberId, club: ClubId): Emitted["CardPrinted"] =
+    cardPrinted(CardPrinted(membership(member, club)))
+
+  /** `member` introduces themself, with the phone number they give, if any. */
+  def introducing(member: MemberId, phone: Option[String]): Emitted["Introduced"] =
+    introduced(Introduced(member, Profile(Revealed(member, member.value), phone.map(Revealed(member, _)))))
 
   /** The phone number each member gave the library, if they gave one. */
   val Phones = projection("Phones", by = Member)(Option.empty[Personal[MemberId, String]])

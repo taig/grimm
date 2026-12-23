@@ -7,8 +7,6 @@ import io.taig.grimm.Fixture.{events as _, *, given}
 import io.taig.grimm.Noticing.*
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.StepsTest.chess
-import io.taig.grimm.StepsTest.joining
-import io.taig.grimm.StepsTest.leaving
 import io.taig.grimm.StepsTest.poetry
 import zio.test.*
 
@@ -37,14 +35,6 @@ object ReactionTest extends ZIOSpecDefault:
     )
 
   def lend(member: MemberId, book: String): Emitted[String] = borrowed(Borrowed(member, BookId(book), Location(front)))
-
-  /** `member` introduces themself, with the phone number they give, if any. */
-  def introducing(member: MemberId, phone: Option[String]): Emitted[String] =
-    introduced(Introduced(member, Profile(Revealed(member, member.value), phone.map(Revealed(member, _)))))
-
-  /** The card for the membership that [[StepsTest.joining]] begins. */
-  def cardFor(member: MemberId, club: ClubId): Emitted[String] =
-    cardPrinted(CardPrinted(MembershipId(s"${member.value} in $club")))
 
   /** Raised or thrown where a test makes something fail. */
   val boom: RuntimeException = RuntimeException("boom")
