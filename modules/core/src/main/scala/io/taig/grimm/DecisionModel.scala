@@ -17,7 +17,7 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
     val name: N,
     val parameters: List[(String, Parameter.Declaration)],
     val reads: List[(String, Read[DecisionModel.Arguments[P], ?, M])],
-    val steps: List[DecisionModel.Step[M]]
+    val furtherSteps: List[DecisionModel.ReadStep[M]]
 ):
   /** Declares what the model reads next, each read keyed by a path into the state of the steps before it:
     * `.thenReads(state => (organizing = Organizing((conference = state.seats.conference))))`. What it reads joins that
@@ -37,8 +37,8 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
 
   /** This model with one more step, which reads `step`. */
   @publicInBinary private[grimm] def following[T <: AnyNamedTuple](
-      step: DecisionModel.Step[M]
-  ): DecisionModel[N, P, T, M] = DecisionModel(name, parameters, reads, steps :+ step)
+      step: DecisionModel.ReadStep[M]
+  ): DecisionModel[N, P, T, M] = DecisionModel(name, parameters, reads, furtherSteps :+ step)
 
   /** This model nested in another one, whose state it joins under the entry it is read as. Every parameter is bound to
     * a path that leads to values of its tag type: in the first step, to a parameter of the other model, `.reads(
@@ -69,7 +69,7 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
     DecisionModel.Bound(this, parameters.map(_._1).zip(paths))
 
   /** Every read of every step, in declaration order. */
-  private def all: List[Read[Nothing, ?, M]] = reads.map(_._2) ++ steps.flatMap(_.map(_._2))
+  private def all: List[Read[Nothing, ?, M]] = reads.map(_._2) ++ furtherSteps.flatMap(_.map(_._2))
 
   /** Every projection this model reads, in any step and through every model it nests, in declaration order. */
   private[grimm] def projections: List[Projection[?, ?, ?, M]] = all.flatMap(_.projections)
@@ -84,12 +84,12 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
 
   /** The reads of every step, started from the values of the `parameters`, giving their states in declaration order. */
   private[grimm] def start(parameters: Tuple): Fold[M, Tuple] =
-    steps.foldLeft(DecisionModel.start(reads, parameters)): (before, step) =>
+    furtherSteps.foldLeft(DecisionModel.start(reads, parameters)): (before, step) =>
       Fold.Following(before, DecisionModel.start(step, _))
 
 object DecisionModel:
   /** The reads of one step by their names, each keyed by a path into the state of the steps before it. */
-  type Step[M] = List[(String, Read[Nothing, ?, M])]
+  type ReadStep[M] = List[(String, Read[Nothing, ?, M])]
 
   /** What the parameters are bound to: their tag values, under their names. */
   type Values[P <: AnyNamedTuple] = NamedTuple.Map[P, Parameter.Value]
@@ -120,7 +120,7 @@ object DecisionModel:
     )(using
         read: Tuple.Union[Vs] <:< Read[Arguments[P], ?, M]
     ): DecisionModel[N, P, NamedTuple.NamedTuple[Ns, Vs], M] =
-      DecisionModel(name, parameters, Several.named(declare(Path.root)), steps = Nil)
+      DecisionModel(name, parameters, Several.named(declare(Path.root)), furtherSteps = Nil)
 
   /** What a parameter of a nested model is bound to: the names of the path, and the `values` it leads to, each of which
     * the model is read for, as many as `cardinality` says.
@@ -210,7 +210,7 @@ object DecisionModel:
         name,
         keyed.map((entry, read) => entry -> Parameter.Declaration(read.keyed.by, read.cardinality)),
         desugared,
-        steps = Nil
+        furtherSteps = Nil
       ),
       keyed.map((entry, read) => entry -> Path(read.path, read.keys))
     )
@@ -226,7 +226,7 @@ object DecisionModel:
     def query(input: I): Option[Query] = NonEmptyList.fromList(start(input).unread(read = Nil)).map(Query.Items(_))
 
     /** This model, declared inline by its reader, with one more step, which reads `step` and makes its state a `T`. */
-    private[grimm] def following[T](step: Step[M]): Bound[I, P, T, M] = new Bound(model.following(step), bindings)
+    private[grimm] def following[T](step: ReadStep[M]): Bound[I, P, T, M] = new Bound(model.following(step), bindings)
 
     // Named tuples are tuples at run time, so the reads' states in declaration order are the model's state
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
@@ -237,6 +237,6 @@ object DecisionModel:
     * which their paths were declared from.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
-  private def start[M](step: Step[M], root: Tuple): Fold[M, Tuple] =
+  private def start[M](step: ReadStep[M], root: Tuple): Fold[M, Tuple] =
     val folds = step.map((_, read) => read.asInstanceOf[Read[Any, Any, M]].start(root))
     Fold.Many(folds, states => Tuple.fromArray(states.toArray[Any]))

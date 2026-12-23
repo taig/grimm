@@ -16,11 +16,11 @@ import scala.compiletime.summonFrom
   * the command it issues, if any, with the input `I`, emitting the event types named `E` and supplied the values `Sup`.
   * It calls a port, issues a command, or both.
   *
-  * For each triggering event it reads its model, in however many steps, at one head and unguarded. It builds the port's
-  * request from the event and the state, or skips the event, and calls the port. It builds the command's input from the
-  * event, the state and the port's response, or skips the event, and issues the command, which guards again, as every
-  * command does. The rejections it lists, and a conflict if it lists [[Conflict]], are dropped: anything else stops it
-  * until the event succeeds, and so does a port that raises an error. It reads every event with the metadata
+  * For each triggering event it reads its model, in however many read steps, at one head and unguarded. It builds the
+  * port's request from the event and the state, or skips the event, and calls the port. It builds the command's input
+  * from the event, the state and the port's response, or skips the event, and issues the command, which guards again,
+  * as every command does. The rejections it lists, and a conflict if it lists [[Conflict]], are dropped: anything else
+  * stops it until the event succeeds, and so does a port that raises an error. It reads every event with the metadata
   * `metadata`.
   *
   * It is at least once (ADR 0004): a port may be called again for an event, and the command's `fresh` values are
@@ -217,7 +217,7 @@ object Automation:
   ) extends Builder[N, T, A, NamedTuple.Empty, M](name, schema, triggers, narrowedBy, model = None):
     /** The one decision model this automation reads, at the head and unguarded, with every parameter bound to a path
       * into the triggering event's data: `.reads(Registration)(event => (session = event.session, user = event.user))`.
-      * A named model has its own steps, and the automation that reads it can't add one.
+      * A named model has its own read steps, and the automation that reads it can't add one.
       */
     def reads[P <: AnyNamedTuple, R <: AnyNamedTuple](model: DecisionModel[?, P, R, M])(
         bindings: Path[A, A] => NamedTuple.Map[DecisionModel.Values[P], [x] =>> Path[A, x]]
@@ -232,7 +232,9 @@ object Automation:
     ): Reading[N, T, A, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], M] =
       Reading(name, schema, triggers, narrowedBy, DecisionModel.inline(name, Several.named(declare(Path.root))))
 
-  /** An automation being declared that reads a model it declares inline, in the steps so far, giving the state `S`. */
+  /** An automation being declared that reads a model it declares inline, in the read steps so far, giving the state
+    * `S`.
+    */
   final class Reading[N <: String, T <: String, A, S <: AnyNamedTuple, M] @publicInBinary private[grimm] (
       name: N,
       schema: Metadata[M],
@@ -240,12 +242,12 @@ object Automation:
       narrowedBy: List[BareTagType[?]],
       model: DecisionModel.Bound[A, ?, S, M]
   ) extends Builder[N, T, A, S, M](name, schema, triggers, narrowedBy, Some(model)):
-    /** What this automation reads next, each read keyed by a path into the state of the steps before it, or a global
-      * projection read as it is: `.thenReads(state => (email = Contact.of(state.chair)))`. What it reads joins that
-      * state, which the request, the input and a further step get.
+    /** What this automation reads next, each read keyed by a path into the state of the read steps before it, or a
+      * global projection read as it is: `.thenReads(state => (email = Contact.of(state.chair)))`. What it reads joins
+      * that state, which the request, the input and a further read step get.
       *
-      * Every step reads up to the same head, and unguarded, as the first does: an event that changes any of it after
-      * that conflicts with nothing. What has to hold when the issued command appends, the command reads itself.
+      * Every read step reads up to the same head, and unguarded, as the first does: an event that changes any of it
+      * after that conflicts with nothing. What has to hold when the issued command appends, the command reads itself.
       */
     inline def thenReads[Ns <: Tuple, Vs <: Tuple](declare: Path[S, S] => NamedTuple.NamedTuple[Ns, Vs])(using
         read: Tuple.Union[Vs] <:< Read.Inline[S, M]
@@ -254,7 +256,7 @@ object Automation:
       following(Several.named(declare(Path.root)))
 
     @publicInBinary private[grimm] def following[R <: AnyNamedTuple](
-        step: DecisionModel.Step[M]
+        step: DecisionModel.ReadStep[M]
     ): Reading[N, T, A, R, M] = Reading(name, schema, triggers, narrowedBy, model.following(step))
 
   /** An automation that issues a command, before it knows the metadata the command is issued with. */

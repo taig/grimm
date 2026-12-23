@@ -150,5 +150,5 @@ object Command:
       following(Several.named(declare(Path.root)))
 
     @publicInBinary private[grimm] def following[T <: AnyNamedTuple](
-        step: DecisionModel.Step[M]
+        step: DecisionModel.ReadStep[M]
     ): Reading[N, I, Rep, T, M] = Reading(name, input, reply, metadata, model.following(step))
