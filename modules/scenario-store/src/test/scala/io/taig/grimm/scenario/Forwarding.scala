@@ -20,7 +20,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def transaction[A](body: Backend.Transaction[Task] => Task[A]) = backend.transaction(body)
   override def appending[A](body: Backend.Appending[Task] => Task[A]) = backend.appending(body)
   override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
-  override def get(id: ReadModel.Id, key: List[String]) = backend.get(id, key)
+  override def rows(id: ReadModel.Id, keys: List[List[String]]) = backend.rows(id, keys)
   override def lookup(
       id: ReadModel.Id,
       lookup: String,

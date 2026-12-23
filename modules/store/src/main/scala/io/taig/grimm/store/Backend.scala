@@ -44,10 +44,11 @@ trait Backend[F[_]]:
     */
   def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent]
 
-  /** The state of the row of the read model `id` at `key`, one printed value per kept-by tag type, if any event was
-    * folded into it.
+  /** The rows of the read model `id` at `keys`, each one printed value per kept-by tag type: those an event was folded
+    * into, each once, however often its key is given, in no particular order. All of them are as of one moment, however
+    * many keys there are: what one commit changed is in all of them, or in none.
     */
-  def get(id: ReadModel.Id, key: List[String]): F[Option[Json]]
+  def rows(id: ReadModel.Id, keys: List[List[String]]): F[List[Backend.Row]]
 
   /** The rows of the read model `id` that its lookup named `lookup` matches with `arguments`, one per filter in the
     * order they are declared, in the lookup's order: at most `limit` of them, and only those past `after` in that
@@ -150,7 +151,7 @@ object Backend:
       */
     def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]]
 
-    /** The rows of `readModel`'s version at `keys`, those that exist. */
+    /** The rows of `readModel`'s version at `keys`, those that exist, as [[Backend.rows]] answers them. */
     def rows(readModel: ReadModel, keys: List[List[String]]): F[List[Row]]
 
     /** Upserts `rows` of `readModel`'s version, each only over a stored row whose position is below its own (the

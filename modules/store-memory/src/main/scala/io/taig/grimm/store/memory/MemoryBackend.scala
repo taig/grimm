@@ -62,8 +62,8 @@ final class MemoryBackend[F[_]] private (
       .eval(state.get)
       .flatMap(state => Stream.emits(state.events(query, after, upTo)))
 
-  override def get(id: ReadModel.Id, key: List[String]): F[Option[Json]] =
-    state.get.map(_.versions.get(id).flatMap(_.rows.get(key)).map(_.row.state))
+  override def rows(id: ReadModel.Id, keys: List[List[String]]): F[List[Backend.Row]] =
+    state.get.map(_.rows(id, keys))
 
   override def lookup(
       id: ReadModel.Id,
