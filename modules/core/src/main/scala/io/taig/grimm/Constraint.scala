@@ -260,17 +260,8 @@ object Constraint:
     * claims it has read.
     */
   final class Holder[K <: String, V, H, M] private[grimm] (val constraint: Constraint[?, ?, H, ?, ?, M])
-      extends Keyed[Option[H], M]:
+      extends Keyed[K, V, Option[H], M]:
     override def by: TagType[?, ?] = constraint.keys.head
-
-    /** The holder of the value of the parameter at `path`, as a decision model reads it. */
-    def of[R](path: Path[R, Parameter[K, V]]): Read.OfKey[R, Option[H], M] =
-      Read.OfKey(this, path.names, Parameter.Cardinality.One, path.read)
-
-    /** The holder of the value at `path`, as a model declared inline reads it from the command's input. */
-    @targetName("ofValue")
-    def of[R](path: Path[R, V]): Read.OfKey[R, Option[H], M] =
-      Read.OfKey(this, path.names, Parameter.Cardinality.One, path.read)
 
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     override private[grimm] def folding(key: Any): Fold[M, Option[H]] =

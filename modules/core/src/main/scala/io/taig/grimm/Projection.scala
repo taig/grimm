@@ -55,7 +55,7 @@ final class KeyedProjection[N <: String, S, K <: String, V, E <: String, M] priv
     val initial: S,
     private[grimm] val handlers: Map[String, (S, Event[Any, M], Any) => S]
 ) extends Projection[N, S, E, M],
-      Keyed[S, M]:
+      Keyed[K, V, S, M]:
   /** Folds events of `eventType` with `handler`. Compiles only if `eventType` declares the tag type this projection is
     * kept by, because otherwise the projection's query item would match less than it says.
     */
@@ -77,37 +77,6 @@ final class KeyedProjection[N <: String, S, K <: String, V, E <: String, M] priv
     KeyedProjection(name, by, initial, handlers.updated(eventType.name, untyped))
 
   override def keptBy: List[TagType[?, ?]] = List(by)
-
-  /** This projection for the parameter at `path`, as a decision model reads it. The parameter's tag type is the one
-    * this projection is kept by.
-    */
-  def of[R](path: Path[R, Parameter[K, V]]): Read.OfKey[R, S, M] =
-    Read.OfKey(this, path.names, Parameter.Cardinality.One, path.read)
-
-  /** This projection for the optional parameter at `path`: its state if the parameter is bound to a value. */
-  @targetName("ofOptional")
-  def of[R](path: Path[R, Parameter.Optional[K, V]]): Read.OfKey[R, Option[S], M] =
-    Read.OfKey(this, path.names, Parameter.Cardinality.Optional, path.read)
-
-  /** This projection for each value of the each parameter at `path`: the state for each of them. */
-  @targetName("ofEach")
-  def of[R](path: Path[R, Parameter.Each[K, V]]): Read.OfKey[R, Map[V, S], M] =
-    Read.OfKey(this, path.names, Parameter.Cardinality.Each, path.read)
-
-  /** This projection for the value at `path`, as a model declared inline reads it from the command's input. */
-  @targetName("ofValue")
-  def of[R](path: Path[R, V]): Read.OfKey[R, S, M] =
-    Read.OfKey(this, path.names, Parameter.Cardinality.One, path.read)
-
-  /** This projection for the optional value at `path`, as a model declared inline reads it. */
-  @targetName("ofOptionalValue")
-  def of[R](path: Path[R, Option[V]]): Read.OfKey[R, Option[S], M] =
-    Read.OfKey(this, path.names, Parameter.Cardinality.Optional, path.read)
-
-  /** This projection for each of the values at `path`, as a model declared inline reads it. */
-  @targetName("ofEachValue")
-  def of[R](path: Path[R, Set[V]]): Read.OfKey[R, Map[V, S], M] =
-    Read.OfKey(this, path.names, Parameter.Cardinality.Each, path.read)
 
   /** The tag this projection folds the events of for `key`. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))

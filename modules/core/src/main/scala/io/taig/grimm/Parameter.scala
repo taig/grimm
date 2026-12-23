@@ -24,6 +24,25 @@ object Parameter:
     /** A set of values, so the read gives a `Map` with the state for each of them. */
     case Each
 
+    /** A set of values, if there is one, so the read gives an `Option` of a `Map`. No parameter is declared to take
+      * one, but what a path leads to can be one.
+      */
+    case OptionalEach
+
+    /** Whether there may be none, because something optional is absent. */
+    private[grimm] def optional: Boolean = this == Optional || this == OptionalEach
+
+    /** Whether there may be several. */
+    private[grimm] def several: Boolean = this == Each || this == OptionalEach
+
+    /** This cardinality once it is reached through something optional. */
+    private[grimm] def optionally: Cardinality = if several then OptionalEach else Optional
+
+    /** The cardinality of a read keyed by both this and `other`, at most one of which is several. */
+    private[grimm] def and(other: Cardinality): Cardinality =
+      val both = if several || other.several then Each else One
+      if optional || other.optional then both.optionally else both
+
   /** A parameter as a decision model declares it: its tag type and how many values it takes. */
   final case class Declaration(tagType: TagType[?, ?], cardinality: Cardinality)
 
@@ -34,6 +53,12 @@ object Parameter:
     case tagType: TagType[?, ?]           => Declaration(tagType, Cardinality.One)
     case optional: TagType.Optional[?, ?] => Declaration(optional.tagType, Cardinality.Optional)
     case each: TagType.Each[?, ?]         => Declaration(each.tagType, Cardinality.Each)
+
+  private[grimm] def value[K <: String, V](parameter: Parameter[K, V]): V = parameter
+
+  private[grimm] def optional[K <: String, V](parameter: Optional[K, V]): Option[V] = parameter
+
+  private[grimm] def each[K <: String, V](parameter: Each[K, V]): Set[V] = parameter
 
   /** The parameter that a declaration `X` takes, as the model's reads see it. */
   type Of[X] = X match

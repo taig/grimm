@@ -199,7 +199,7 @@ object Automation:
       * a path into the triggering event's data: `.reads(event => (abstract = AbstractStatus.of(event.session)))`.
       */
     inline def reads[Ns <: Tuple, Vs <: Tuple](declare: Path[A, A] => NamedTuple.NamedTuple[Ns, Vs])(using
-        read: Tuple.Union[Vs] <:< (Read.OfKey[A, ?, M] | GlobalProjection[?, ?, ?, M])
+        read: Tuple.Union[Vs] <:< Read.Inline[A, M]
     ): Triggered[N, T, A, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], M] =
       val model = DecisionModel.inline[A, DecisionModel.State[NamedTuple.NamedTuple[Ns, Vs]], M](
         name,
