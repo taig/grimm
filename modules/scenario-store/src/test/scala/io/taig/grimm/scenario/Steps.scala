@@ -3,6 +3,7 @@ package io.taig.grimm.scenario
 import fs2.Stream
 import io.taig.grimm.Announcing
 import io.taig.grimm.Announcing.*
+import io.taig.grimm.ClubId
 import io.taig.grimm.Clubs
 import io.taig.grimm.Clubs.*
 import io.taig.grimm.Conflict
@@ -25,12 +26,15 @@ import io.taig.grimm.scenario.ClubScenarios.*
 import io.taig.grimm.scenario.Conformance.Database
 import io.taig.grimm.scenario.Conformance.store
 import io.taig.grimm.store.Backend
+import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import zio.Ref
 import zio.Task
 import zio.ZIO
+import zio.durationInt
 import zio.interop.catz.*
 import zio.test.Spec
+import zio.test.TestAspect
 import zio.test.assertTrue
 import zio.test.suite
 import zio.test.test
@@ -105,6 +109,21 @@ object Steps:
       shelfReserved(ShelfReserved(back, poetry))
     )
 
+    /** The only member of a club leaves the library, which dissolves it, while another one joins it, from a tenth of a
+      * millisecond to 13 ms later, so that on a fast backend and on a slow one either of them comes first in some of
+      * the races. Gives the club, a new one for each `number`, and what each of the two was refused for, if it was.
+      */
+    def dissolving(store: Clubbing, number: Int) =
+      val club = ClubId(s"club $number")
+      val founder = MemberId(s"founder $number")
+      val joiner = MemberId(s"joiner $number")
+      val departing = store.execute(quit)(Quit(founder), librarian)
+      val entering = store.execute(join)(ClubJoined(membership(joiner, club), club, joiner), librarian)
+      for
+        _ <- store.seed(librarian)(joining(founder, club))
+        (departed, entered) <- departing <&> entering.delay((100 << number % 8).micros)
+      yield (club, departed.left.toOption, entered.left.toOption)
+
     suite("Decisions")(
       suite("The fixture's decisions on a store")(
         ClubScenarios.commands.map(scenario =>
@@ -153,6 +172,25 @@ object Steps:
       test("every step reads the same state: what is appended between two of them conflicts, and is in neither"):
         race(amid = Some(2))(founded*)(joining(bob, chess))(quitting)
           .map(result => assertTrue(result == Left(Conflict(1))))
+      ,
+      test("nobody is left in a dissolved club when deletions and joins run at once, whichever is first"):
+        for
+          (record, recorded) <- Conformance.recording
+          factory <- database
+          races <- Store[Task](Clubs.model, factory, signals = record).use: store =>
+            ZIO.foreachPar(List.range(0, 100))(dissolving(store, _)).withParallelism(4)
+          signals <- recorded
+        yield
+          // Either the club is dissolved or the other member is in it, and whoever came second was refused for that
+          val sound = races.forall: (club, departed, entered) =>
+            (departed == None && entered == Some(ClubGone)) ||
+              (departed == Some(OthersRemain(club)) && entered == None)
+          // They met if an append landed between the read of a command and its append, which decided it again
+          val met = signals.exists:
+            case _: Signal.Command.Retried => true
+            case _                         => false
+          assertTrue(sound, met)
+      @@ TestAspect.withLiveClock
     )
 
   def reactions(database: Database): Spec[Any, Throwable] =

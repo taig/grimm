@@ -236,9 +236,9 @@ object EventModelTest extends ZIOSpecDefault:
       )
       assertTrue(
         Clubs.model.validate.isEmpty,
-        Clubs.model.decisionModels.map(_.name) == List("Quit", "Sharing", "Handing", "Keeping"),
+        Clubs.model.decisionModels.map(_.name) == List("Join", "Quit", "Sharing", "Handing", "Keeping"),
         Clubs.model.projections.map(_.name) ==
-          List("Belongings", "Rosters", "Shelves", "Owners", "Enrolments", "Loans"),
+          List("Dissolutions", "Belongings", "Rosters", "Shelves", "Owners", "Enrolments", "Loans"),
         unregistered.decisionModels.map(_.name) == List("Visiting", "Keeping"),
         unregistered.validate == List(Violation.UnregisteredConstraint("constraint:Reservations")),
         unknown.validate == List(

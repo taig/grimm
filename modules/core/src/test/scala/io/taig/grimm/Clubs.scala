@@ -109,6 +109,19 @@ object Clubs:
     .releasedBy(clubDissolved)(holder = _.club)
     .rejects("ShelfTaken")
 
+  /** Whether a club was dissolved. */
+  val Dissolutions = projection("Dissolutions", by = Club)(false).on(clubDissolved)((_, _) => true)
+
+  /** The club was dissolved, so nobody can join it any more. */
+  val ClubGone = rejection("ClubGone")
+
+  /** A member joins a club, or founds it as its first one, unless it was dissolved. */
+  val join = command("Join", input = clubJoined.schema)
+    .reads(input => (dissolved = Dissolutions.of(input.club)))
+    .emits(clubJoined)
+    .rejects(ClubGone)
+    .decide((input, state, _, _) => Either.cond(!state.dissolved, Accept(List(clubJoined(input)), ()), ClubGone))
+
   final case class Quit(member: MemberId)
 
   /** Others are in the club, so it can't be dissolved. */
@@ -204,4 +217,4 @@ object Clubs:
           .toRight(ShelfFull)
       yield Accept(List(bookTakenBack(BookTakenBack(input.book, from)), bookGiven(BookGiven(input.book, to))), ())
 
-  val model = EventModel("Clubs")(events, constraints = Reservations, commands = (quit, lend, handOver))
+  val model = EventModel("Clubs")(events, constraints = Reservations, commands = (join, quit, lend, handOver))
