@@ -102,8 +102,9 @@ object Command:
         supplies = Nil
       ):
     /** The one decision model this command reads, with every parameter bound to a path into the input, with exactly the
-      * parameter's shape: `.reads(Registration)(input => (session = input.session, user = input.user))`. Its query
-      * becomes the append condition. A named model has its own steps, and the command that reads it can't add one.
+      * parameter's shape: `.reads(Registration)(input => (session = input.session, user = input.user))`. What every
+      * step of it selects becomes the append condition. A named model has its own steps, and the command that reads it
+      * can't add one.
       */
     def reads[P <: AnyNamedTuple, R <: AnyNamedTuple](model: DecisionModel[?, P, R, M])(
         bindings: Path[I, I] => NamedTuple.Map[DecisionModel.Values[P], [x] =>> Path[I, x]]

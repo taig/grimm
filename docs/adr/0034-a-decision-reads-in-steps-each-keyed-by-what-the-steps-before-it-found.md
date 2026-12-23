@@ -46,9 +46,9 @@ This holds in a model's first step too, so binding an optional parameter to a ne
 
 ## Consequences
 
-- `reads` is offered once, by what `command(…)`, `decisionModel(…)` and an automation's `.triggeredBy(…)` return, and `thenReads` only after it. Before, a second `.reads` silently replaced the first model. A step's entry that repeats a name of an earlier step doesn't compile.
+- `reads` is offered once, by what `command(…)`, `decisionModel(…)` and an automation's `.triggeredBy(…)` return, and `thenReads` only after it, so a command reads right after `command(…)`, and `.emits(…).reads(…)` no longer compiles. Before, a second `.reads` silently replaced the first model. A step's entry that repeats a name of an earlier step doesn't compile.
 - A step starts once the steps before it have read everything they select, and folds once its own items are read. So no handler ever sees a part of what its projection selects, such as the one event of a club that the member's own read happened to hold. Steps cost one read each, one after the other, and a holder read one more. Reads that don't depend on each other belong in one step.
 - A command's condition is what the steps select at the end (ADR 0016). A key that was found and then lost again within the history is in neither the state nor the condition, so a later change of what it names doesn't conflict.
-- `EventModel` reaches the projections, the constraints and the nested models of every step, so `validate` checks them like the first step's. `Interpreter.query`, the query a model starts reading with, is the first step's.
+- `EventModel` reaches the projections, the constraints and the nested models of every step, so `validate` checks them like the first step's. `Interpreter.query`, the query a model starts reading with, is what its first step selects, or the first one after it that selects anything: a step that selects nothing is passed over.
 - `of` is written once, for projections and holders alike, and takes any path that leads to a key.
 - An automation's read steps are those of its decision model, which the one step of ADR 0033 already read, so both runners take them without a change. What a fold throws in a further read step is `Unreactable` at the event's position, as in the first one. The automation reads its model once per event, so its read steps add their reads to every event it handles.

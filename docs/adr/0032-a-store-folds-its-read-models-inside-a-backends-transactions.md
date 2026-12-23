@@ -64,4 +64,4 @@ We chose this over three alternatives.
   - It tests append, catch-up and rebuild through the store-side module over each backend, with the assertions it has now.
   - It tests separately what that module can't observe: a transaction that fails leaves nothing, two `move`s from the same checkpoint take turns, and `write` keeps the fold-once rule.
   - `Forwarding` forwards the narrow port, and a test that races an append interferes with `appending`.
-- **Lookups and reads are unchanged:** `get`, `lookup`, `versions`, `register` and `replace` stay on the port as they are.
+- **Lookups and reads are unchanged:** `get`, `lookup`, `versions`, `register` and `replace` stay on the port as they are, until ADR 0035 replaces `get` with `rows`.

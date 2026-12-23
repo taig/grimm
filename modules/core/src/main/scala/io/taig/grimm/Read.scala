@@ -2,8 +2,9 @@ package io.taig.grimm
 
 import cats.syntax.all.*
 
-/** What a decision model reads from its parameters `R`, giving a state `S`. A read that needs nothing from them, such
-  * as a [[GlobalProjection]], reads from any parameters.
+/** What a decision model reads by an `R`, giving a state `S`: by its parameters in the first step, and by the state of
+  * the steps before in a further one. A read that needs nothing from it, such as a [[GlobalProjection]], reads by any
+  * `R`.
   *
   * Only Grimm implements it: its members are private to Grimm.
   */

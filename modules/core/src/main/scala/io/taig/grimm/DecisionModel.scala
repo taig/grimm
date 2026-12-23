@@ -220,8 +220,9 @@ object DecisionModel:
       val model: DecisionModel[?, P, ?, M],
       val bindings: List[(String, Path[I, ?])]
   ):
-    /** The query this model starts reading with for `input`: the OR of every query item its first step reads, if it
-      * reads anything. A further step selects more once it has something to read by.
+    /** The query this model starts reading with for `input`: the OR of every query item its first step selects. A step
+      * that selects nothing is passed over, and there is no query if every one of them is. A further step selects more
+      * once it has something to read by.
       */
     def query(input: I): Option[Query] = NonEmptyList.fromList(start(input).unread(read = Nil)).map(Query.Items(_))
 
