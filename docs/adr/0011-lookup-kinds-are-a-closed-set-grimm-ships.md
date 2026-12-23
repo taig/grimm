@@ -6,7 +6,7 @@ The lookup kinds a read model can declare are a closed set that Grimm ships: `Eq
 
 ## Consequences
 
-- The kinds spatz/api needs are in the set: equality, ranges, membership, ordering, nearness (instead of PostGIS reads) and range overlap (instead of multirange columns). A kind it needs later is a change to Grimm, not code in the application.
+- The kinds the first application needs are in the set: equality, ranges, membership, ordering, nearness (instead of PostGIS reads) and range overlap (instead of multirange columns). A kind it needs later is a change to Grimm, not code in the application.
 - `Store` loses its `Kinds` type parameter, and `.supporting(…)`, the capability proof, `store-postgres-testkit` and the `geo`/`geo-postgres` modules go away. `Near` lives with the other kinds.
 - How a kind is implemented in Postgres becomes internal. SQL templates may stay as the implementation technique, but they are no longer an API.
 - A read that no kind expresses still has edge SQL against the read model's view. Such a read is tested against Postgres only.
