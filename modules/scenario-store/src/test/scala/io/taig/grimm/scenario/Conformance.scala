@@ -82,6 +82,7 @@ object Conformance:
       transactions(database),
       scenarios(database),
       constraints(database),
+      Steps(database),
       readModels(database),
       lookups(database),
       versions(database),

@@ -58,6 +58,10 @@ object PureTest extends ZIOSpecDefault:
       val pure = Pure(io.taig.grimm.Staff.model)
       assertTrue(StaffScenarios.commands.map(pure.run).forall(_ == Result.Passed))
     ,
+    test("the scenarios of the fixture's decisions that read in steps pass"):
+      val pure = Pure(io.taig.grimm.Clubs.model)
+      assertTrue(ClubScenarios.commands.map(pure.run).forall(_ == Result.Passed))
+    ,
     test("the reaction scenarios of the fixture's automations pass: issued, skipped, dropped, undropped and idle"):
       val pure = Pure(io.taig.grimm.Noticing.model)
       assertTrue(NoticingScenarios.reactions.map(pure.run).forall(_ == Result.Passed))
