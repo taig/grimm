@@ -7,11 +7,9 @@ import io.taig.grimm.sample.json.*
 // because it reads both the conferences and the sessions, which each declare what the other needs.
 
 /** The sessions of a conference that take place: the ones scheduled and not cancelled. */
-final case class ProgramState(sessions: Set[SessionId])
-
-val Program = projection("Program", by = Conference)(ProgramState(Set.empty))
-  .on(sessionScheduled)((program, event) => ProgramState(program.sessions + event.data.session))
-  .on(sessionCancelled)((program, event) => ProgramState(program.sessions - event.data.session))
+val Program = projection("Program", by = Conference)(Set.empty[SessionId])
+  .on(sessionScheduled)((sessions, event) => sessions + event.data.session)
+  .on(sessionCancelled)((sessions, event) => sessions - event.data.session)
 
 /** Whether a speaker asked to be erased. */
 val SpeakerGone = projection("SpeakerGone", by = Speaker)(false).on(speakerErased)((_, _) => true)
@@ -35,7 +33,7 @@ val publishConference =
         program = Program.of(input.conference)
       )
     )
-    .thenReads(state => (sessions = Schedule.of(state.program.sessions)))
+    .thenReads(state => (sessions = Schedule.of(state.program)))
     .thenReads(state => (gone = SpeakerGone.of(state.sessions.each.speaker.each.speaker)))
     .emits(conferencePublished)
     .rejects(ConferenceNotFound, NotChair, SpeakerMissing)
