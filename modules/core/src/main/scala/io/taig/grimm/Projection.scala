@@ -23,13 +23,17 @@ sealed trait Projection[N <: String, S, E <: String, M]:
   /** The valued tag types whose values key this projection's states, in order: none for a global projection. */
   def keptBy: List[TagType[?, ?]]
 
-  private[grimm] def handlers: Map[String, (S, Event[Any, M], Any) => S]
+  /** How this projection folds the events of each event type it consumes, by the event type's name. */
+  private[grimm] def handlers: Map[String, Projection.Handler[S, M]]
 
   /** The names of the event types this projection consumes. */
   def handles: Set[String] = handlers.keySet
 
+  /** The event types this projection consumes, as its handlers were declared on them. */
+  private[grimm] def eventTypes: List[EventType[?, ?, ?]] = handlers.values.map(_.eventType).toList
+
   private[grimm] def fold(state: S, event: Event[Any, M], key: Any): S =
-    handlers.get(event.eventType).fold(state)(_(state, event, key))
+    handlers.get(event.eventType).fold(state)(_.fold(state, event, key))
 
   /** The keys of the states an event carrying `tags` folds into, each printed as one value per kept-by tag type: every
     * combination of the event's values of those tag types, or the one empty key of a global projection.
@@ -43,6 +47,13 @@ sealed trait Projection[N <: String, S, E <: String, M]:
   /** `key`, a key this projection is typed by, printed as one value per kept-by tag type. */
   private[grimm] def printed(key: Any): List[String]
 
+object Projection:
+  /** How a projection folds an event of `eventType` into a state, for the key it folds for. */
+  final private[grimm] class Handler[S, M](
+      val eventType: EventType[?, ?, ?],
+      val fold: (S, Event[Any, M], Any) => S
+  )
+
 /** What a global projection is kept by: no tag type, so it folds every event it consumes into one state.
   * `projection("Totals", global)(0)`.
   */
@@ -53,7 +64,7 @@ final class KeyedProjection[N <: String, S, K <: String, V, E <: String, M] priv
     val name: N,
     val by: TagType[K, V],
     val initial: S,
-    private[grimm] val handlers: Map[String, (S, Event[Any, M], Any) => S]
+    private[grimm] val handlers: Map[String, Projection.Handler[S, M]]
 ) extends Projection[N, S, E, M],
       Keyed[K, V, S, M]:
   /** Folds events of `eventType` with `handler`. Compiles only if `eventType` declares the tag type this projection is
@@ -74,7 +85,7 @@ final class KeyedProjection[N <: String, S, K <: String, V, E <: String, M] priv
     // The interpreter only ever routes events of `eventType` here, which it decoded through `eventType.schema`, and
     // only ever folds for a key of this projection's tag type
     val untyped = handler.asInstanceOf[(S, Event[Any, M], Any) => S]
-    KeyedProjection(name, by, initial, handlers.updated(eventType.name, untyped))
+    KeyedProjection(name, by, initial, handlers.updated(eventType.name, Projection.Handler(eventType, untyped)))
 
   override def keptBy: List[TagType[?, ?]] = List(by)
 
@@ -111,14 +122,15 @@ final class KeyedProjection[N <: String, S, K <: String, V, E <: String, M] priv
 final class GlobalProjection[N <: String, S, E <: String, M] private[grimm] (
     val name: N,
     val initial: S,
-    private[grimm] val handlers: Map[String, (S, Event[Any, M], Any) => S]
+    private[grimm] val handlers: Map[String, Projection.Handler[S, M]]
 ) extends Projection[N, S, E, M],
       Read[Any, S, M]:
   /** Folds events of `eventType` with `handler`. Any event type qualifies, since no tag narrows what it selects. */
   def on[EN <: String, A, T](eventType: EventType[EN, A, T])(
       handler: (S, Event[A, M]) => S
   ): GlobalProjection[N, S, E | EN, M] =
-    GlobalProjection(name, initial, handlers.updated(eventType.name, GlobalProjection.untyped(handler)))
+    val untyped = GlobalProjection.untyped(handler)
+    GlobalProjection(name, initial, handlers.updated(eventType.name, Projection.Handler(eventType, untyped)))
 
   override def keptBy: List[TagType[?, ?]] = Nil
 

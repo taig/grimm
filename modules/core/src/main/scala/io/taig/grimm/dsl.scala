@@ -36,12 +36,15 @@ inline def tagType[N <: String & Singleton](name: N): BareTagType[N] =
   colonless[N]
   BareTagType(name, description = None)
 
-/** An event type at version 1, whose data round trips through `schema`. */
+/** An event type at version 1, whose data round trips through `schema`. It is declared once, and everything that refers
+  * to it refers to that one, which [[EventModel#validate]] checks.
+  */
 def event[N <: String & Singleton, A](name: N)(schema: Json[A]): EventType[N, A, Nothing] =
   EventType(name, version = 1, schema, upcasts = Nil, selectors = Nil, description = None, erased = Nil)
 
 /** An event type at the current version `version`, a positive literal, whose data round trips through `schema`. Above
-  * version 1, it is usable once every older version is declared with `upcastFrom`, newest first, down to 1.
+  * version 1, it is usable once every older version is declared with `upcastFrom`, newest first, down to 1. Like one at
+  * version 1, it is declared once.
   */
 @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
 def event[N <: String & Singleton, V <: Int & Singleton, A](name: N, version: V)(schema: Json[A])(using

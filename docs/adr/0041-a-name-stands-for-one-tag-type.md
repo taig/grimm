@@ -20,4 +20,4 @@ We chose this over:
 - **A schema that is built anew for each declaration makes another tag type,** even if it reads alike, if a function or a validation is part of it: `def Place = tagType("Place", string(std.text.required))` is refused once two elements refer to it. A `val` for the tag type, or for its schema, is all it takes.
 - **A codec written in place inside such a `def` equals itself on the JVM and doesn't on JS,** so that event model is valid on the one and refused on the other.
 - **Personal values in what a command or a port takes and answers aren't looked at,** since a store doesn't keep them.
-- **Event types are still told apart by their names alone.** A command may emit another event type of the name of one in the event set, with other tags, and `EventModel#validate` doesn't refuse it.
+- **Two event types of one name are refused as well,** but told apart by their declaration, since they hold functions that can't be compared (ADR 0042).
