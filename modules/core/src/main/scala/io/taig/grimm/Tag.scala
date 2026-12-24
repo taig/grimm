@@ -41,15 +41,27 @@ sealed class TagType[N <: String, V] @publicInBinary private[grimm] (
 
   /** Tags an event with the value at `path`, exactly one per event. */
   def of[R](path: Path[R, V]): TagSelector[R, N] =
-    TagSelector(name, path.names, TagSelector.Cardinality.One, root => List(apply(path.read(root))))
+    TagSelector(name, path.names, TagSelector.Cardinality.One, Some(schema), root => List(apply(path.read(root))))
 
   /** Tags an event with the value at `path` if there is one. */
   def optional[R](path: Path[R, Option[V]]): TagSelector[R, N] =
-    TagSelector(name, path.names, TagSelector.Cardinality.Optional, root => path.read(root).map(apply).toList)
+    TagSelector(
+      name,
+      path.names,
+      TagSelector.Cardinality.Optional,
+      Some(schema),
+      root => path.read(root).map(apply).toList
+    )
 
   /** Tags an event with every value of the collection at `path`. */
   def each[R, C](path: Path[R, C])(using values: C <:< Iterable[V]): TagSelector[R, N] =
-    TagSelector(name, path.names, TagSelector.Cardinality.Each, root => values(path.read(root)).map(apply).toList)
+    TagSelector(
+      name,
+      path.names,
+      TagSelector.Cardinality.Each,
+      Some(schema),
+      root => values(path.read(root)).map(apply).toList
+    )
 
   /** This tag type as a decision model's parameter that takes at most one value: `(voucher = Voucher.optional)`. */
   def optional: TagType.Optional[N, V] = TagType.Optional(this)
@@ -82,11 +94,17 @@ final class BareTagType[N <: String] @publicInBinary private[grimm] (val name: N
   val tag: Tag = Tag(name, None)
 
   /** Tags every event of the event type. */
-  def always: TagSelector[Any, N] = TagSelector(name, Nil, TagSelector.Cardinality.Always, _ => List(tag))
+  def always: TagSelector[Any, N] = TagSelector(name, Nil, TagSelector.Cardinality.Always, None, _ => List(tag))
 
   /** Tags the events whose field at `path` is true. */
   def when[R](path: Path[R, Boolean]): TagSelector[R, N] =
-    TagSelector(name, path.names, TagSelector.Cardinality.When, root => if path.read(root) then List(tag) else Nil)
+    TagSelector(
+      name,
+      path.names,
+      TagSelector.Cardinality.When,
+      None,
+      root => if path.read(root) then List(tag) else Nil
+    )
 
   def description(text: String): BareTagType[N] = BareTagType(name, Some(text))
 
@@ -95,11 +113,14 @@ object BareTagType:
   type Name[X] <: String = X match
     case BareTagType[n] => n
 
-/** How an `R` derives the tags of the tag type `N`: through a declared field path, with a cardinality. */
+/** How an `R` derives the tags of the tag type `N`: through a declared field path, with a cardinality, their values
+  * printed through `schema`, which a bare tag type has none of.
+  */
 final class TagSelector[-R, N <: String] private[grimm] (
     val tagType: N,
     val path: List[String],
     val cardinality: TagSelector.Cardinality,
+    private[grimm] val schema: Option[Json.Primitive.Text.Reader[?]],
     private[grimm] val derive: R => List[Tag]
 )
 

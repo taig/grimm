@@ -14,6 +14,7 @@ import io.taig.grimm.Personal
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Position
 import io.taig.grimm.Query
+import io.taig.grimm.ReadModel
 import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.metadata
@@ -26,6 +27,7 @@ import io.taig.grimm.store.Store
 import io.taig.grimm.subject
 import io.taig.grimm.tagType
 import io.taig.otter.Json
+import io.taig.otter.JsonCirce
 import io.taig.otter.component.JsonComponent.*
 import io.taig.validation.std
 import zio.Exit
@@ -59,12 +61,20 @@ object Roundtrips:
 
   final case class Installation(recorded: Instant)
 
+  /** A `sensor` is given a `name`, which may be empty, and a `place`, which may be too. */
+  final case class Named(sensor: String, name: String, place: String)
+
+  final case class Name(name: String)
+
   /** Who recorded an event, never nobody, which only reading it checks. */
   given Metadata[String] = metadata(string(std.text.required))
 
   val Sensor = tagType("Sensor", string)
 
   val Owner = subject("Owner", string)
+
+  /** Never empty, which only reading it checks, while an event writes it as any text. */
+  val Place = tagType("Place", string(std.text.required))
 
   /** Writes any text, and reads only units, saying which text isn't one. */
   val unit: Json.Primitive.Text[String] =
@@ -81,6 +91,13 @@ object Roundtrips:
   val installed = event("Installed")(field("sensor", string).toRecord.to[Installed])
     .tags(event => Sensor.of(event.sensor))
 
+  val named = event("Named")(
+    (field("sensor", string) :* field("name", string) :* field("place", string)).to[Named]
+  ).tags(event => (Sensor.of(event.sensor), Place.of(event.place)))
+
+  /** Renamed for the read model that is delivered asynchronously. */
+  val renamed = event("Renamed")(named.schema).tags(event => Sensor.of(event.sensor))
+
   val Measuring = projection("Measuring", by = Sensor)(0).on(measured)((count, _) => count + 1)
 
   /** Delivered asynchronously, so that no append folds a measurement. */
@@ -91,6 +108,26 @@ object Roundtrips:
 
   val Installations =
     readModel(Installing, field("recorded", now.schema).toRecord.to[Installation], version = 1, Inline)
+
+  /** A name that is never empty, which only reading a row checks. */
+  val name: Json.Record[Name] = field("name", string(std.text.required)).toRecord.to[Name]
+
+  val Naming = projection("Naming", by = Sensor)(Name("unnamed")).on(named)((_, event) => Name(event.data.name))
+
+  val Names = readModel(Naming, name, version = 1, Inline)
+
+  val Renaming = projection("Renaming", by = Sensor)(Name("unnamed")).on(renamed)((_, event) => Name(event.data.name))
+
+  val Renames = readModel(Renaming, name, version = 1, Async)
+
+  /** The last name given at a place, delivered asynchronously, so that no append reads the place as a key. */
+  val Placing = projection("Placing", by = Place)("").on(named)((_, event) => event.data.name)
+
+  val Places = readModel(Placing, string, version = 1, Async)
+
+  val rename = command("Name", input = named.schema)
+    .emits(named)
+    .decide((input, _, _, _) => Right(Accept(List(named(input)), ())))
 
   /** Takes a measurement, reading the ones there are of its sensor. */
   val measure = command("Measure", input = measured.schema)
@@ -103,10 +140,10 @@ object Roundtrips:
     .decide((input, _, _, _) => Right(Accept(List(installed(input)), ())))
 
   val model = EventModel("Roundtrips")(
-    Events(measured, installed),
+    Events(measured, installed, named, renamed),
     constraints = EmptyTuple,
-    commands = (measure, install),
-    readModels = (Measurements, Installations)
+    commands = (measure, install, rename),
+    readModels = (Measurements, Installations, Names, Renames, Places)
   )
 
   val plain: Measured = Measured("a", 1.5, "K", "ada", Revealed("ada", 2.5))
@@ -153,6 +190,72 @@ object Roundtrips:
             anonymous == refused("its metadata breaks primitive.text.minimum > 0 code points"),
             head == Position.start
           )
+      ,
+      test("an event is refused if the tag type of one of its tags wouldn't read it again"):
+        Conformance.deployed(database, model): (store, backend, _) =>
+          val nowhere = Named("a", "one", place = "")
+          val refused =
+            Exit.fail(Defect.Unreadable("Named", "its tag Place breaks primitive.text.minimum > 0 code points"))
+          val scenarios =
+            Store.Stored(
+              "Named",
+              version = 1,
+              JsonCirce.encoder(named.schema)(nowhere),
+              "ada".asJson,
+              UUID(0, 1),
+              Instant.EPOCH
+            )
+          for
+            seeded <- store.seed("ada")(named(nowhere)).exit
+            emitted <- store.execute(rename)(nowhere, "ada").exit
+            invalid <- store.seed(List(scenarios))
+            head <- backend.head
+            _ <- store.seed("ada")(named(nowhere.copy(place = "attic")))
+            _ <- store.settle
+            name <- store.get(Places, "attic")
+          yield assertTrue(seeded == refused, emitted == refused, invalid.isLeft, head == Position.start, name == "one")
+      ,
+      test("a row that its own schema wouldn't read again is refused, and stays as it was"):
+        Conformance.deployed(database, model): (store, backend, commits) =>
+          def refused(id: ReadModel.Id, position: Position) = Exit.fail(
+            Defect.Unfoldable(
+              id,
+              position,
+              "The row wouldn't be read again: it breaks primitive.text.minimum > 0 code points"
+            )()
+          )
+          val renames = Store.readModels(model).filter(_.id == Renames.id)
+          val one = Named("a", "one", "attic")
+          for
+            _ <- store.seed("ada")(named(one), renamed(one))
+            _ <- store.settle
+            before <- backend.head
+            appended <- store.seed("ada")(named(one.copy(name = ""))).exit
+            command <- store.execute(rename)(one.copy(name = ""), "ada").exit
+            after <- backend.head
+            _ <- store.seed("ada")(renamed(one.copy(name = "")))
+            // The empty name is refused although the next event of the same batch gives the row another one
+            _ <- store.seed("ada")(renamed(one.copy(name = "two")))
+            async <- store.settle.exit
+            rebuilt <- ZIO.foreach(renames)(commits.rebuild(_, NonEmptyList.one(List("a"))).exit)
+            kept <- store.get(Names, "a")
+            stale <- store.get(Renames, "a")
+            // The key can still be written
+            _ <- store.seed("ada")(named(one.copy(name = "two")))
+            next <- store.get(Names, "a")
+          yield
+            val position = (exit: Exit[Throwable, Any]) =>
+              exit.causeOption.flatMap(_.failureOption).collect { case defect: Defect.Unfoldable => defect.position }
+            assertTrue(
+              position(appended).exists(position => appended == refused(Names.id, position)),
+              position(command).exists(position => command == refused(Names.id, position)),
+              after == before,
+              position(async).exists(position => async == refused(Renames.id, position)),
+              rebuilt == List(async),
+              kept == Name("one"),
+              stale == Name("one"),
+              next == Name("two")
+            )
       ,
       test("the time an event was recorded is the same when it is appended, read and folded again"):
         /** The times every event was recorded, as the append answers them, as they are read, and as an inline read

@@ -91,6 +91,7 @@ object Conformance:
       Refusals(database),
       Lengths(database),
       Roundtrips(database),
+      KeyOrders(database),
       Encrypted(database),
       Erased(database),
       signals(database),

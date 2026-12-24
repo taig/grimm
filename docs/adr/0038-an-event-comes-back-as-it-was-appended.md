@@ -1,6 +1,6 @@
 # An event comes back as it was appended
 
-Extends ADR 0037, which has a store refuse what Postgres can't hold, to what a store holds but can't give back.
+Extends ADR 0037, which has a store refuse what Postgres can't hold, to what a store holds but can't give back. Extended by ADR 0040 to the rows of read models, to tags and to the order of the keys of an object, which the last two consequences leave open.
 
 A store keeps an event for good, and everything it answers is folded from its events. So an event that doesn't come back as it was appended is worse than one that is refused. Two kinds of them didn't.
 
