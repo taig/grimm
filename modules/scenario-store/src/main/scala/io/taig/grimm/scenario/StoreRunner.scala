@@ -165,7 +165,4 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
     )
 
   private def compare(expected: Outcome, actual: Either[String, Outcome]): Result =
-    actual.fold(
-      Result.Invalid(_),
-      actual => if actual == expected then Result.Passed else Result.Failed(expected, actual)
-    )
+    actual.fold(Result.Invalid(_), Result.compare(expected, _))

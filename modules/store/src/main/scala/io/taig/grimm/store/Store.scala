@@ -16,9 +16,9 @@ import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
 import io.taig.grimm.Events
 import io.taig.grimm.Interpreter
-import io.taig.grimm.KeyOrder
 import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
+import io.taig.grimm.NormalForm
 import io.taig.grimm.Page
 import io.taig.grimm.Paged
 import io.taig.grimm.Port
@@ -683,9 +683,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   /** Appends `events` as the releases that wrote them stored them, as one unconditional batch: a scenario's history,
     * possibly at older versions. Each is read through its event type and upcast to the current version only to derive
-    * its tags; its data and metadata are stored as they are but for the order of their keys, its version and id as they
-    * are, and its time recorded to the microsecond. Refuses the batch, appending nothing, if one of them doesn't decode
-    * against the event model, or has a tag that its tag type doesn't read again.
+    * its tags; its data and metadata are stored in their [[NormalForm]], its version and id as they are, and its time
+    * recorded to the microsecond. Refuses the batch, appending nothing, if one of them doesn't decode against the event
+    * model, or has a tag that its tag type doesn't read again.
     */
   private[grimm] def seed(events: List[Store.Stored]): F[Either[String, Unit]] =
     events
@@ -698,7 +698,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   private def tagged[A](eventType: EventType[?, A, ?], event: Store.Stored): Either[String, NewEvent] =
     val recorded = DateTime.truncated(event.recorded)
-    val (data, metadata) = (KeyOrder(event.data), KeyOrder(event.metadata))
+    val (data, metadata) = (NormalForm(event.data), NormalForm(event.metadata))
     for
       (current, _) <- Store
         .upcast(eventType, model.events.metadata, event.version, data, metadata, event.id, recorded)
@@ -786,11 +786,11 @@ object Store:
 
   /** `value` as a store keeps it through `schema`, or the constraints it breaks, if the schema doesn't read what it
     * wrote: otter's encoder writes a value that its decoder refuses, such as a `Double` that isn't finite, or one that
-    * breaks a constraint the schema declares (ADR 0038). It is read as every later read will find it, with the keys of
-    * its objects in the order every store keeps them in (ADR 0040).
+    * breaks a constraint the schema declares (ADR 0038). It is read as every later read will find it, in its
+    * [[NormalForm]] (ADR 0040).
     */
   private def kept[A](schema: io.taig.otter.Json[A], value: A): Either[String, Kept[A]] =
-    val json = KeyOrder(JsonCirce.encoder(schema)(value))
+    val json = NormalForm(JsonCirce.encoder(schema)(value))
     JsonCirceDecoder.decode(schema, json).toEither.bimap(broken, Kept(json, _))
 
   /** The tags of an event of `eventType` that holds `data`, or the constraints that the value of one breaks, if its tag

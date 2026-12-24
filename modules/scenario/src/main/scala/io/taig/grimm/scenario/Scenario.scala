@@ -3,6 +3,7 @@ package io.taig.grimm.scenario
 import cats.data.NonEmptyList
 import io.circe.Json
 import io.taig.grimm
+import io.taig.grimm.NormalForm
 import io.taig.grimm.scenario.json.*
 import io.taig.otter
 import io.taig.otter.Convert
@@ -165,6 +166,17 @@ sealed trait Outcome:
     case read: Outcome.Read       => JsonCirce.encoder(Outcome.Read.schema)(read)
     case reacted: Outcome.Reacted => JsonCirce.encoder(Outcome.Reacted.schema)(reacted)
 
+  /** This outcome with the events and states in it in the [[NormalForm]] a store keeps them in. JSON tells `-0.0` from
+    * `0.0`, so the event a command emitted would differ from the one a store answers with.
+    */
+  private[scenario] def kept: Outcome = this match
+    case Outcome.Accepted(events, reply)          => Outcome.Accepted(events.map(_.kept), reply)
+    case Outcome.Issued(request, events)          => Outcome.Issued(request, events.map(_.kept))
+    case Outcome.Decoded(data)                    => Outcome.Decoded(NormalForm(data))
+    case Outcome.Fetched(key, state)              => Outcome.Fetched(key, NormalForm(state))
+    case Outcome.Found(lookup, arguments, states) => Outcome.Found(lookup, arguments, states.map(NormalForm(_)))
+    case _: Outcome.Rejected | _: Outcome.Reacted => this
+
 object Outcome:
   /** What a command was decided as. */
   sealed trait Decided extends Outcome
@@ -235,9 +247,11 @@ object Outcome:
     */
   final case class Found(lookup: String, arguments: List[Json], states: List[Json]) extends Read:
     /** This outcome with its states in an order that only depends on what they are, so two sets of rows compare equal
-      * however each was ordered.
+      * however each was ordered. States are told apart in their [[NormalForm]], so that how a number is written doesn't
+      * move them.
       */
-    def unordered: Found = copy(states = states.sortBy(_.printWith(io.circe.Printer.noSpacesSortKeys)))
+    def unordered: Found =
+      copy(states = states.sortBy(NormalForm(_).printWith(io.circe.Printer.noSpacesSortKeys)))
 
   object Found:
     val schema: otter.Json.Record[Outcome.Found] =
@@ -246,7 +260,9 @@ object Outcome:
         field("states", collection.list(payload))).to[Outcome.Found]
 
   /** An emitted event, with the tags derived from its data and the metadata it was stamped with. */
-  final case class Event(eventType: String, data: Json, tags: List[String], metadata: Json)
+  final case class Event(eventType: String, data: Json, tags: List[String], metadata: Json):
+    /** This event with its data and metadata in the [[NormalForm]] a store keeps them in. */
+    private[scenario] def kept: Event = copy(data = NormalForm(data), metadata = NormalForm(metadata))
 
   object Event:
     val schema: otter.Json.Record[Outcome.Event] =
@@ -334,6 +350,13 @@ enum Result:
   case Unreactable(automation: String, exception: String)
 
 object Result:
+  /** What a runner that observed `actual` answers with for a scenario that expects `expected`, comparing both as a
+    * store keeps them, so that every runner judges alike.
+    */
+  private[scenario] def compare(expected: Outcome, actual: Outcome): Result =
+    val (keptExpected, keptActual) = (expected.kept, actual.kept)
+    if keptActual == keptExpected then Result.Passed else Result.Failed(keptExpected, keptActual)
+
   /** What a runner observes when the automation of a reaction scenario threw at its trigger: the class of what it
     * threw, as a runner records it.
     */

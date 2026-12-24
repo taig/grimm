@@ -50,6 +50,10 @@ object PureTest extends ZIOSpecDefault:
       val pure = Pure(Greetings.model)
       assertTrue(Greetings.commands.map(pure.run) == List(Result.Passed, Result.Passed))
     ,
+    test("a number is read, and an outcome judged, in the form a store keeps it in"):
+      val pure = Pure(Meters.model)
+      assertTrue(Meters.commands.map(pure.run) == List(Result.Passed, Result.Passed))
+    ,
     test("the scenarios of the fixture's constraints pass, their rejections included"):
       val pure = Pure(io.taig.grimm.Lockers.model)
       assertTrue(LockerScenarios.commands.map(pure.run).forall(_ == Result.Passed))
