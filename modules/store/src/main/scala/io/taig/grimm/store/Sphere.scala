@@ -29,15 +29,21 @@ private[grimm] object Sphere:
         case Some(List(Some(x), Some(y), Some(z))) => Some(Vector(x, y, z))
         case _                                     => None
 
-  /** The unit vector of `point`, without negative zeros, which a database may not keep. */
+  /** The unit vector of `point`, each coordinate as [[coordinate]] keeps it. */
   def vector(point: Point): Vector =
     val latitude = math.toRadians(point.latitude)
     val longitude = math.toRadians(point.longitude)
     Vector(
-      math.cos(latitude) * math.cos(longitude) + 0.0,
-      math.cos(latitude) * math.sin(longitude) + 0.0,
-      math.sin(latitude) + 0.0
+      coordinate(math.cos(latitude) * math.cos(longitude)),
+      coordinate(math.cos(latitude) * math.sin(longitude)),
+      coordinate(math.sin(latitude))
     )
+
+  /** `value`, or zero if it is closer to it than any two places on the Earth are apart. So two coordinates that differ
+    * at all differ by enough for the square of the difference in a [[chord]] to be more than zero, where Postgres fails
+    * a product that rounds to it. It also leaves no negative zeros, which a database may not keep.
+    */
+  private def coordinate(value: Double): Double = if math.abs(value) < 1e-100 then 0.0 else value
 
   /** The square of the chord between `point` and `center`,
     * `xDifference * xDifference + yDifference * yDifference + zDifference * zDifference` with

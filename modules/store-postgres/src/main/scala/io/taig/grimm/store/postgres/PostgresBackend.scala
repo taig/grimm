@@ -92,7 +92,9 @@ final private class PostgresBackend[F[_]](
           session.unique(configure)(s"${config.lockTimeout.toMillis}ms") *>
             session.unique(lock)((Lock.Append, config.schema)) *>
             body(Appending(session))
-      .adaptError { case SqlState.LockNotAvailable(_) => Defect.LockTimeout(config.lockTimeout) }
+      .adaptError:
+        case failure: StatementFailure if failure.code.contains(SqlState.LockNotAvailable.code) =>
+          Defect.LockTimeout(config.lockTimeout)
 
   /** A transaction on `session`, inside its database transaction, which can't insert events. */
   private class Transaction(session: Session[F]) extends Backend.Transaction[F]:
@@ -779,13 +781,15 @@ object PostgresBackend:
           .fromList(needed.filterNot(installed.contains).map(name => s"CREATE EXTENSION IF NOT EXISTS $name;"))
           .traverse_(statements => F.raiseError(Defect.MissingExtensions(statements)))
 
-  /** A pool of up to `size` sessions that plan every statement for its arguments. Refuses, as a
+  /** A pool of up to `size` sessions that plan every statement for its arguments. It is the only way a store connects,
+    * so whatever a statement fails with is a [[StatementFailure]], which shows none of its values. Refuses, as a
     * [[Defect.UnnameableSchema]], a schema whose name is empty or longer than Postgres keeps whole: it would truncate
     * it, so two such names would share a schema, but not the advisory locks taken on their whole names.
     */
   private[postgres] def pool[F[_]](config: PostgresConfig, size: Int)(using
       F: Async[F]
   ): Resource[F, Resource[F, Session[F]]] =
+    // Skunk's spans record the exceptions it raises before they are concealed, values and all
     given TracerProvider[F] = TracerProvider.noop[F]
     given MeterProvider[F] = MeterProvider.noop[F]
     given Console[F] = silent[F]
@@ -801,6 +805,7 @@ object PostgresBackend:
         .withDatabase(config.database)
         .withConnectionParameters(Session.DefaultConnectionParameters + ("plan_cache_mode" -> "force_custom_plan"))
         .pooled(size)
+        .map(_.map(_.mapK(StatementFailure.concealing[F])))
 
   /** A console that prints nothing, for skunk's debug output: Grimm never logs (ADR 0009). */
   private def silent[F[_]](using F: Async[F]): Console[F] = new Console[F]:

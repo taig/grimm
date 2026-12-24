@@ -32,9 +32,9 @@ whoever is responsible for data protection in your organisation.
 - **Application tables.** Grimm erases only what it stores. Your own tables, caches, search indexes, exports, and any
   copy your SQL made of a read model's view keep whatever they hold. Erase those yourself, for example from the same
   erasure event.
-- **Logs.** Grimm logs nothing, and its signals carry identifiers only. But your application's logs, your port
-  handlers' logs, and the database's logs (statement logging, for example) can hold personal values, and erasure
-  doesn't touch them.
+- **Logs.** Grimm logs nothing, its signals carry identifiers only, and a statement that fails shows no values
+  (ADR 0036). But your application's logs, your port handlers' logs, and the database's logs can hold personal values,
+  and erasure doesn't touch them. `operations.md` says how to keep values out of the database's log.
 - **Backups of the key store.** Destroying a key deletes it from the live key store only. A backup, a snapshot, a
   replica or an archived write-ahead log taken before the erasure still holds the key. Anyone who has one of them and
   the events can decrypt the subject's values. Until Postgres vacuums the table, the deleted key also stays in the

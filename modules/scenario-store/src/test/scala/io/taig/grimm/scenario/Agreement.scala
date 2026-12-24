@@ -8,6 +8,7 @@ import io.taig.grimm.Bound
 import io.taig.grimm.Bounds
 import io.taig.grimm.Circle
 import io.taig.grimm.Contains
+import io.taig.grimm.Cursor
 import io.taig.grimm.Descending
 import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
@@ -238,14 +239,17 @@ object Agreement:
     "2024-01-01T10:00:00.500Z"
   ).map(Instant.parse)
 
-  /** Points on a grid around the centers, symmetric about them, at the poles and on both sides of the antimeridian. */
+  /** Points on a grid around the centers, symmetric about them, at the poles and on both sides of the antimeridian, and
+    * two so close to the equator and the prime meridian that the square of the distance rounds to zero.
+    */
   val points: List[Point] =
-    (List(-90.0, -45.0, 0.0, 0.5, 45.0, 89.5, 90.0), List(-180.0, -90.0, -0.5, 0.0, 0.5, 90.0, 180.0)).mapN(Point(_, _))
+    (List(-90.0, -45.0, 0.0, 0.5, 45.0, 89.5, 90.0), List(-180.0, -90.0, -0.5, 0.0, 0.5, 90.0, 180.0))
+      .mapN(Point(_, _)) ++ List(Point(1e-200, 0), Point(0, -1e-200))
 
   /** Circles around grid points, of no radius, of the distances between grid points, and around the whole Earth. */
   val circles: List[Circle] =
     (
-      List(Point(0, 0), Point(45, 90), Point(90, 0), Point(0, 180)),
+      List(Point(0, 0), Point(-1e-200, 1e-200), Point(45, 90), Point(90, 0), Point(0, 180)),
       List(-1.0, 0.0, 55597.5, 5_000_000.0, 10_007_543.4, 20_015_086.8, 30_000_000.0)
     ).mapN(Circle(_, _))
 
@@ -326,6 +330,51 @@ object Agreement:
         )
     ZIO.foreach(lookups)(_.either)
 
+  /** Cursors no page ever ended at, as an application may be handed them, printed: with an ordering's value of every
+    * kind, at the edges of what a store holds and past them, and with keys of the wrong size or that no row has.
+    */
+  private val tampered: List[String] =
+    val texts = List("a", "\u0000", "a\u0000b", "\uffff", "2024-01-01T10:00:00Z").map(Cursor.Value.Text(_))
+    val numbers = List(
+      "1.5",
+      "9.99e131071",
+      "1e131072",
+      "-1e131072",
+      "1e-16383",
+      "1e-16384",
+      "0e131072",
+      "0e-16384",
+      "1e2147483647",
+      "1e-2147483647"
+    ).map(number => Cursor.Value.Number(BigDecimal(number)))
+    val instants = (incomparable ++ List(Instant.MIN, Instant.MAX, Instant.EPOCH)).map(Cursor.Value.Instant(_))
+    val points = List(
+      Point(1e-200, 0),
+      Point(0, -1e-200),
+      Point(Double.MinPositiveValue, Double.MinPositiveValue),
+      Point(Double.MaxValue, Double.MinValue),
+      Point(Double.NaN, 0)
+    ).map(Cursor.Value.Point(_))
+    val orderings = None :: (texts ++ numbers ++ List(Cursor.Value.Boolean(true)) ++ instants ++ points).map(Some(_))
+    val keys = List(Nil, List("a"), List("a", "a"), List("\u0000"), List("a\u0000"), List("4711"))
+    (orderings, keys).mapN(Cursor(_, _).print)
+
+  /** The page past `after` of every paged lookup, by its name. */
+  private def past(store: Of, after: Cursor): List[(String, Task[Paged[Row]])] =
+    val page = Page(size = 2, Some(after))
+    val around = Circle(Point(0, 0), meters = 30_000_000)
+    List(
+      "everyone" -> store.lookup(Labelled.everyone)((), page),
+      "labelAscending" -> store.lookup(Labelled.labelAscending)((), page),
+      "labelDescending" -> store.lookup(Labelled.labelDescending)((), page),
+      "sizedAscending" -> store.lookup(Labelled.sizedAscending)(Bounds(), page),
+      "flaggedDescending" -> store.lookup(Labelled.flaggedDescending)("a", page),
+      "startAscending" -> store.lookup(Labelled.startAscending)((), page),
+      "startDescending" -> store.lookup(Labelled.startDescending)((), page),
+      "nearbySized" -> store.lookup(Placed.nearbySized)((1, around), page),
+      "duringByStart" -> store.lookup(Placed.duringByStart)((1, Bounds()), page)
+    )
+
   /** The cases that hold `left` and `right`, a fresh store each, to the same answers. */
   def apply(left: Resource[Task, Of], right: Resource[Task, Of]): Spec[Any, Throwable] =
     def seeded[A](rows: List[Label])(answer: Of => Task[A])(acquire: Resource[Task, Of]): Task[A] =
@@ -396,6 +445,29 @@ object Agreement:
       ,
       test("Near finds the points within a circle, nearest first, as the haversine formula measures them"):
         check(Gen.listOfBounded(0, 12)(labelling))(haversine)
+      ,
+      test("a cursor that no page ended at doesn't read, is foreign, or pages alike, and never fails a statement"):
+        val rows = List(
+          Label("a", Some("a"), 1, List("a"), flagged = true, Nil, Some(Instant.EPOCH), Some(Point(0, 0))),
+          Label("b", None, 1, List("a"), flagged = false, Nil, None, Some(Point(1, 1))),
+          Label("c", Some("b"), 1, List("a"), flagged = false, Nil, Some(instants.last), Some(Point(0, 1e-200)))
+        )
+        val cursors = tampered.mapFilter(printed => Cursor.parse(printed).tupleLeft(printed))
+        def answer(store: Of): Task[List[((String, String), Either[Throwable, Paged[Row]])]] =
+          ZIO
+            .foreach(cursors)((printed, cursor) =>
+              ZIO.foreach(past(store, cursor))((name, answer) => answer.either.map((name, printed) -> _))
+            )
+            .map(_.flatten)
+        (seeded(rows)(answer)(left) <*> seeded(rows)(answer)(right)).map: (left, right) =>
+          val disagreements = left.zip(right).filter((left, right) => left != right)
+          val failures = (left ++ right).collect:
+            case (asked, Left(error)) if (error match
+                  case Defect.ForeignCursor(_, _) => false
+                  case _                          => true
+                ) =>
+              asked -> error.getMessage.take(200)
+          assertTrue(cursors.nonEmpty, failures.isEmpty, disagreements.isEmpty)
       ,
       test("a date-time outside the years 1 to 9999 refuses the fold alike"):
         def reason(start: Instant)(acquire: Resource[Task, Of]): Task[Option[String]] =
