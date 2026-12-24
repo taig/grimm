@@ -34,6 +34,8 @@ import io.taig.grimm.Supply
 import io.taig.grimm.Tag
 import io.taig.grimm.Unreactable
 import io.taig.otter.JsonCirce
+import io.taig.otter.Violations
+import io.taig.otter.codec.JsonCirceDecoder
 import io.taig.otter.codec.JsonTextDecoder
 
 import java.time.Instant
@@ -81,8 +83,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     *
     * Compiles only for a command of this store's event model. Rejections, the rejections of the constraints that guard
     * the command and conflicts are values; only infrastructure failures and [[Defect]]s are raised in `F`. An event
-    * that holds text, a number or a tag no store does is one, a [[Defect.Unstorable]], and so is a decision model or a
-    * constraint read by such a tag, a [[Defect.Untaggable]].
+    * that holds text, a number or a tag no store does is one, a [[Defect.Unstorable]], and so is an event that its
+    * event type or the metadata's schema wouldn't read again, a [[Defect.Unreadable]], and a decision model or a
+    * constraint read by a tag no store holds, a [[Defect.Untaggable]].
     */
   def execute[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[N, I, Rep, S, E, Rej, Sup, M]
@@ -678,8 +681,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   /** Appends `events` as the releases that wrote them stored them, as one unconditional batch: a scenario's history,
     * possibly at older versions. Each is read through its event type and upcast to the current version only to derive
-    * its tags; its data, metadata, version, id and time recorded are stored as they are. Refuses the batch, appending
-    * nothing, if one of them doesn't decode against the event model.
+    * its tags; its data, metadata, version and id are stored as they are, and its time recorded to the microsecond.
+    * Refuses the batch, appending nothing, if one of them doesn't decode against the event model.
     */
   private[grimm] def seed(events: List[Store.Stored]): F[Either[String, Unit]] =
     events
@@ -691,8 +694,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .traverse(stored => NonEmptyList.fromList(stored).traverse_(seal(_).flatMap(commits.append(_, condition = None))))
 
   private def tagged[A](eventType: EventType[?, A, ?], event: Store.Stored): Either[String, NewEvent] =
+    val recorded = DateTime.truncated(event.recorded)
     Store
-      .upcast(eventType, model.events.metadata, event.version, event.data, event.metadata, event.id, event.recorded)
+      .upcast(eventType, model.events.metadata, event.version, event.data, event.metadata, event.id, recorded)
       .map: (data, _) =>
         NewEvent(
           event.id,
@@ -701,7 +705,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
           eventType.tagsOf(data),
           event.data,
           event.metadata,
-          event.recorded
+          recorded
         )
 
   /** Encodes `events` through their event types, stamps each with an id, the time recorded and `metadata`, encrypts
@@ -723,20 +727,27 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
               Event(row.id, row.eventType, event.data, row.tags, position, row.recorded, metadata)
             })
 
+  /** `event` as it is appended with `metadata`: encoded, with a new id and the time it is recorded. One that its event
+    * type or the metadata's `schema` wouldn't read again is a [[Defect.Unreadable]].
+    */
   private def stamp[M](schema: Metadata[M], metadata: M, event: Emitted[String]): F[NewEvent] =
-    (ids.next, now).mapN: (id, recorded) =>
-      NewEvent(
-        id = id,
-        eventType = event.eventType.name,
-        version = event.eventType.version,
-        tags = event.tags,
-        data = JsonCirce.encoder(event.eventType.schema)(event.data),
-        metadata = JsonCirce.encoder(schema.schema)(metadata),
-        recorded = recorded
-      )
+    (ids.next, now)
+      .mapN: (id, recorded) =>
+        NewEvent(
+          id = id,
+          eventType = event.eventType.name,
+          version = event.eventType.version,
+          tags = event.tags,
+          data = JsonCirce.encoder(event.eventType.schema)(event.data),
+          metadata = JsonCirce.encoder(schema.schema)(metadata),
+          recorded = recorded
+        )
+      .flatTap(stamped => Store.readable(event.eventType.schema, schema.schema, stamped).liftTo[F])
 
-  /** The clock's time. `Clock#realTimeInstant` exists on the JVM only. */
-  private def now: F[Instant] = F.realTime.map(time => Instant.EPOCH.plusNanos(time.toNanos))
+  /** The clock's time, truncated to the microsecond, which is as fine as Postgres keeps when an event was recorded.
+    * `Clock#realTimeInstant` exists on the JVM only.
+    */
+  private def now: F[Instant] = F.realTime.map(time => DateTime.truncated(Instant.EPOCH.plusNanos(time.toNanos)))
 
   /** The values the runtime supplies to `command`, minted once per execution so every retry decides with the same. A
     * command an automation issues for a `trigger`, the event's id and the automation's name, is supplied `fresh` values
@@ -766,6 +777,30 @@ object Store:
       Storable.text(tag.show) *>
         tag.value.traverse_(Limits.tag).leftMap(held => s"a value of ${tag.tagType} with $held")
     (tags *> List(event.data, event.metadata).traverse_(Storable.json)).leftMap(Defect.Unstorable(event.eventType, _))
+
+  /** Refuses `event`, encoded a moment ago, if the schemas of its `data` and `metadata` don't read what they wrote:
+    * otter's encoder writes a value that its decoder refuses, such as a `Double` that isn't finite, or one that breaks
+    * a constraint the schema declares (ADR 0038).
+    */
+  private def readable(
+      data: io.taig.otter.Json.Reader[?],
+      metadata: io.taig.otter.Json.Reader[?],
+      event: NewEvent
+  ): Either[Defect.Unreadable, Unit] =
+    def read(part: String, reader: io.taig.otter.Json.Reader[?], json: io.circe.Json): Either[String, Unit] =
+      JsonCirceDecoder
+        .decode(reader, json)
+        .toEither
+        .bimap(violations => s"its $part breaks ${broken(violations).distinct.mkString(", ")}", _ => ())
+    (read("data", data, event.data) *> read("metadata", metadata, event.metadata))
+      .leftMap(Defect.Unreadable(event.eventType, _))
+
+  /** The constraints `violations` report, as their schema declares them. Neither what broke them, nor a parser's words
+    * for it, nor where it was found, since an object's keys may be personal as well.
+    */
+  private def broken(violations: Violations): List[String] = violations match
+    case Violations.Root(values, found) => found.toList.map(_.constraint.show) ++ values.values.flatMap(broken)
+    case Violations.Namespace(values)   => values.toSortedMap.values.toList.flatMap(broken)
 
   /** Refuses `tag`, which a read is by, if no store holds its value. */
   private def taggable(tag: Tag): Either[Defect.Untaggable, Unit] =

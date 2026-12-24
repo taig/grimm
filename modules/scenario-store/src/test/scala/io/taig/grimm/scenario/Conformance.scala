@@ -90,6 +90,7 @@ object Conformance:
       Fetches(database),
       Refusals(database),
       Lengths(database),
+      Roundtrips(database),
       Encrypted(database),
       Erased(database),
       signals(database),

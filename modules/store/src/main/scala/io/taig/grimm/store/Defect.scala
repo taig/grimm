@@ -33,6 +33,13 @@ object Defect:
   final case class Unstorable(eventType: String, held: String)
       extends Defect(s"An event of $eventType holds $held, which no store holds")
 
+  /** An event of the type `eventType` was to be appended whose data or metadata its own schema doesn't read again, as
+    * `reason` says, so every read, runner and rebuild over it would fail for good (ADR 0038). Nothing was appended.
+    * `reason` names what the schemas ask for, never what the event holds, which may be personal.
+    */
+  final case class Unreadable(eventType: String, reason: String)
+      extends Defect(s"An event of $eventType wouldn't be read again: $reason")
+
   /** The store was asked for the row at a key, or for the events a decision is made on, by a value of the tag type
     * `tagType` that holds `held`, which no store holds (ADR 0037), or that is longer than an index holds (ADR 0039), so
     * no event carries it. The value is never shown.
