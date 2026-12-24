@@ -89,6 +89,7 @@ object Conformance:
       catchUps(database),
       Fetches(database),
       Refusals(database),
+      Lengths(database),
       Roundtrips(database),
       Encrypted(database),
       Erased(database),

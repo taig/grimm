@@ -1,0 +1,29 @@
+package io.taig.grimm.store
+
+import java.nio.charset.StandardCharsets
+
+/** How long a value gets that an index holds whole, in every store (ADR 0039). In Postgres, an entry of a B-tree has up
+  * to 2704 bytes for all of its columns together, and whether a longer value fits depends on how well it compresses. So
+  * a store refuses by the value's length alone, before its backend sees it.
+  *
+  * Neither check quotes the value, which may be personal (ADR 0036).
+  */
+private[grimm] object Limits:
+  /** The bytes a tag's value has at most, in UTF-8. A row's key holds one value per tag type its projection is kept by,
+    * and five of this length fit one entry.
+    */
+  val bytes: Int = 512
+
+  /** The significant digits a number that a lookup compares has at most, which take no more than [[bytes]] either:
+    * Postgres's `numeric` keeps four digits in two bytes, and leaves out the zeros around them.
+    */
+  val digits: Int = 1000
+
+  /** The `value` of a tag, or what it has that no store holds, if it is longer than [[bytes]]. */
+  def tag(value: String): Either[String, String] =
+    Either.cond(value.getBytes(StandardCharsets.UTF_8).length <= bytes, value, s"more than $bytes bytes")
+
+  /** A `number` that a lookup compares, or what it is that no store compares, if it has more than [[digits]]. */
+  def number(number: BigDecimal): Either[String, BigDecimal] =
+    val significant = number.bigDecimal.stripTrailingZeros.precision
+    Either.cond(significant <= digits, number, s"a number of more than $digits significant digits")

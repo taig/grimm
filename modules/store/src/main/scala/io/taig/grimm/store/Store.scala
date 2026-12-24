@@ -83,9 +83,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     *
     * Compiles only for a command of this store's event model. Rejections, the rejections of the constraints that guard
     * the command and conflicts are values; only infrastructure failures and [[Defect]]s are raised in `F`. An event
-    * that holds text or a number no store does is one, a [[Defect.Unstorable]], and so is an event that its event type
-    * or the metadata's schema wouldn't read again, a [[Defect.Unreadable]], and a decision model or a constraint read
-    * by a tag of a value no store holds, a [[Defect.Untaggable]].
+    * that holds text, a number or a tag no store does is one, a [[Defect.Unstorable]], and so is an event that its
+    * event type or the metadata's schema wouldn't read again, a [[Defect.Unreadable]], and a decision model or a
+    * constraint read by a tag no store holds, a [[Defect.Untaggable]].
     */
   def execute[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[N, I, Rep, S, E, Rej, Sup, M]
@@ -773,8 +773,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 object Store:
   /** Refuses `event` if it holds what no store does, in its data, its metadata or its tags. */
   private def storable(event: NewEvent): Either[Defect.Unstorable, Unit] =
-    (event.tags.traverse_(tag => Storable.text(tag.show)) *> List(event.data, event.metadata).traverse_(Storable.json))
-      .leftMap(Defect.Unstorable(event.eventType, _))
+    val tags = event.tags.traverse_ : tag =>
+      Storable.text(tag.show) *>
+        tag.value.traverse_(Limits.tag).leftMap(held => s"a value of ${tag.tagType} with $held")
+    (tags *> List(event.data, event.metadata).traverse_(Storable.json)).leftMap(Defect.Unstorable(event.eventType, _))
 
   /** Refuses `event`, encoded a moment ago, if the schemas of its `data` and `metadata` don't read what they wrote:
     * otter's encoder writes a value that its decoder refuses, such as a `Double` that isn't finite, or one that breaks
@@ -802,7 +804,9 @@ object Store:
 
   /** Refuses `tag`, which a read is by, if no store holds its value. */
   private def taggable(tag: Tag): Either[Defect.Untaggable, Unit] =
-    tag.value.traverse_(Storable.text).leftMap(Defect.Untaggable(tag.tagType, _))
+    tag.value
+      .traverse_(value => Storable.text(value) *> Limits.tag(value))
+      .leftMap(Defect.Untaggable(tag.tagType, _))
 
   /** An event as a release of the application stored it: its event type, the version its data is written in, the data
     * and metadata as JSON, its id and the time it was recorded.

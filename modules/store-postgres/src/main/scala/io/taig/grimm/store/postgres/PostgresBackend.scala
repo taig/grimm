@@ -20,6 +20,7 @@ import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
+import io.taig.grimm.store.Limits
 import io.taig.grimm.store.Names
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
@@ -44,7 +45,8 @@ import scala.concurrent.duration.FiniteDuration
   * every checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031). A version's table has
   * a column per path its lookups use, named after the path and written with the row: of the scalar its schema writes, a
   * `cube` of a point's unit vector, a `tstzrange` of a span, or `jsonb`. It has an index per lookup and index method,
-  * created before the version is made current.
+  * created before the version is made current, which holds a text by its first characters and `jsonb` by its hash, so a
+  * value of any length fits it (ADR 0039).
   *
   * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
   * its read models' indexes or columns need.
@@ -429,13 +431,14 @@ final private class PostgresBackend[F[_]](
   private def matches(readModel: Backend.ReadModel, filter: Backend.Part, argument: String): String =
     val (name, holds) = derived(readModel, filter.column)
     filter.kind match
-      case io.taig.grimm.Lookup.Kind.Equal => s"stored.$name = ${cast(holds, argument)}"
+      case io.taig.grimm.Lookup.Kind.Equal => compares(holds, s"stored.$name", "=", cast(holds, argument))
       case io.taig.grimm.Lookup.Kind.Range =>
         // `x >= v AND (inclusive OR x <> v)` rather than a `CASE`, so the index serves the comparison
         def bound(side: String, operator: String) =
           val value = cast(holds, s"($argument -> '$side' -> 'value')")
           s"(coalesce(jsonb_typeof($argument -> '$side'), 'null') = 'null' OR " +
-            s"(stored.$name $operator= $value AND (($argument -> '$side' ->> 'inclusive')::boolean OR stored.$name <> $value)))"
+            s"(${compares(holds, s"stored.$name", s"$operator=", value)} AND " +
+            s"(($argument -> '$side' ->> 'inclusive')::boolean OR stored.$name <> $value)))"
         // Unbounded on both sides, a row without a value still matches nothing
         s"stored.$name IS NOT NULL AND ${bound("lower", ">")} AND ${bound("upper", "<")}"
       case io.taig.grimm.Lookup.Kind.Contains =>
@@ -500,6 +503,13 @@ object PostgresBackend:
   private[postgres] object Lock:
     val Append: Int = 0x6772696d
     val Ddl: Int = 0x6772696e
+
+  /** The bytes an entry of an index has for its columns, besides its own header of up to 16: a B-tree takes entries of
+    * up to 2704, and a GiST page of 8152 has to hold two, each with its points or spans besides.
+    */
+  private object Room:
+    val Btree: Int = 2704 - 16
+    val Gist: Int = 8152 / 2 - 16 - 128
 
   private val configure: skunk.Query[String, (String, String)] =
     sql"SELECT set_config('lock_timeout', $text, true), set_config('plan_cache_mode', 'force_custom_plan', true)"
@@ -660,6 +670,42 @@ object PostgresBackend:
         s"ELSE tstzrange(($json ->> 'start')::timestamptz, ($json ->> 'end')::timestamptz, '[)') END)"
     case Backend.Holds.Document => json
 
+  /** How many characters of a text an index holds. None has more than 4 bytes in UTF-8, so they are never longer than a
+    * tag's value.
+    */
+  private val leading: Int = Limits.bytes / 4
+
+  /** What an index holds of `value`, a value of a derived column that holds `holds`: the first characters of a text and
+    * the hash of `jsonb`, so that it fits an entry whatever its length, and anything else as it is (ADR 0039).
+    */
+  private def indexed(holds: Backend.Holds, value: String): String = holds match
+    case Backend.Holds.Text     => s"left($value, $leading)"
+    case Backend.Holds.Document => s"jsonb_hash_extended($value, 0)"
+    case _                      => value
+
+  /** Whether the derived column `column`, which holds `holds`, compares as `operator`, one of `=`, `>=` and `<=`, with
+    * `value`. If an index holds less than the whole of either, what it holds of both is compared first, which narrows
+    * the rows down through the index: it compares alike wherever the whole does.
+    */
+  private def compares(holds: Backend.Holds, column: String, operator: String, value: String): String =
+    val whole = s"$column $operator $value"
+    if indexed(holds, column) == column then whole
+    else s"(${indexed(holds, column)} $operator ${indexed(holds, value)} AND $whole)"
+
+  /** The bytes a value of a column that holds `holds` takes at most in an entry of an index, aligned and with the
+    * header of one whose length varies.
+    */
+  private def width(holds: Backend.Holds): Int = holds match
+    case Backend.Holds.Text | Backend.Holds.Number => Limits.bytes + 8
+    case _                                         => 8
+
+  /** The first of `columns`, each with the bytes it takes at most, that fit `room` bytes together: an index over them
+    * holds every row, however long its values are, and only narrows the rows down, so the rest needn't be in it.
+    */
+  private def fitting(room: Int)(columns: List[(String, Int)]): List[String] =
+    val sizes = columns.map(_._2).scanLeft(0)(_ + _).drop(1)
+    columns.zip(sizes).takeWhile(_._2 <= room).map(_._1._1)
+
   /** The square of the chord between the `cube` `point` and the center of the `jsonb` circle `circle`, `[x, y, z]`
     * under `center`, computed exactly as [[io.taig.grimm.store.Sphere.chord]] computes it: three differences, three
     * squares and two sums, from the left, each its own `float8` operator, so no two of them are ever fused.
@@ -690,11 +736,15 @@ object PostgresBackend:
       lookup.measuredFrom.fold(column)(index => chord(column, s"(request.arguments -> $index)"))
 
   /** The order of `readModel`'s rows, aliased `stored`, for `lookup`'s ordering: what it orders by, nulls last, then
-    * the keys, all in its direction. Without an ordering, the keys ascending.
+    * the keys, all in its direction. Without an ordering, the keys ascending. A text is ordered by what an index holds
+    * of it before the whole of it, which is the same order, so Postgres reads the rows in the index's order and only
+    * sorts those that agree in what it holds.
     */
   private def order(readModel: Backend.ReadModel, lookup: Backend.Lookup): List[String] =
     val direction = if descending(lookup.ordering) then "DESC" else "ASC"
-    orderedBy(readModel, lookup).toList.map(by => s"$by $direction NULLS LAST") ++
+    val by = (lookup.ordering, orderedBy(readModel, lookup)).tupled.toList.flatMap: (ordering, whole) =>
+      List(indexed(derived(readModel, ordering.column)._2, whole), whole).distinct
+    by.map(by => s"$by $direction NULLS LAST") ++
       readModel.keys.map(key => s"stored.${quote(snake(key))} COLLATE \"C\" $direction")
 
   /** The condition under which a row of `readModel`, aliased `stored`, comes past `after` in `lookup`'s order, with the
@@ -721,14 +771,20 @@ object PostgresBackend:
   /** The index method that serves `part`. */
   private def method(part: Backend.Part): Names.Method = Names.Method(part.kind)
 
-  /** The columns of `lookup`'s index of `method`, a GIN or a GiST: its scalar equality columns, then the columns of the
-    * parts the method serves. An equality column of `jsonb` has no operator class for `=` in either, so it is left out.
+  /** The columns of `lookup`'s index of `method`, a GIN or a GiST: its scalar equality columns, as an index holds them,
+    * then the columns of the parts the method serves. An equality column of `jsonb` has no operator class for `=` in
+    * either, so it is left out, and so are those of a GiST that don't fit. A GIN has an entry for each value.
     */
   private def joined(readModel: Backend.ReadModel, lookup: Backend.Lookup, method: Names.Method): List[String] =
-    val equal = lookup.filters
+    val scalars = lookup.filters
       .filter(_.kind == io.taig.grimm.Lookup.Kind.Equal)
       .map(filter => derived(readModel, filter.column))
-      .collect { case (name, holds) if holds.scalar => name }
+      .collect { case (name, holds) if holds.scalar => (indexed(holds, name), width(holds)) }
+      .distinct
+    val equal = method match
+      // An entry of an inner page holds the least and the greatest value of each column
+      case Names.Method.Gist => fitting(Room.Gist)(scalars.map((column, width) => (column, 2 * width)))
+      case _                 => scalars.map(_._1)
     val served = lookup.parts.filter(this.method(_) == method).map(part => derived(readModel, part.column)._1)
     (equal ++ served).distinct
 
@@ -867,7 +923,8 @@ object PostgresBackend:
     * one per index method it needs:
     *
     *   - a B-tree over its equality columns, its range columns, its scalar ordering's column in its direction with
-    *     nulls last, and then the key columns in the `C` collation its rows are ordered in, in the same direction
+    *     nulls last, and then the key columns in the `C` collation its rows are ordered in, in the same direction: as
+    *     many of them as fit an entry, each as an index holds it
     *   - a GIN over its scalar equality columns, through `btree_gin`, and its membership columns
     *   - a GiST over its scalar equality columns, through `btree_gist`, and its nearness and overlap columns
     */
@@ -878,11 +935,15 @@ object PostgresBackend:
       val direction = if descending(lookup.ordering) then " DESC" else ""
       val (equal, others) =
         lookup.filters.filter(method(_) == Names.Method.Btree).partition(_.kind == io.taig.grimm.Lookup.Kind.Equal)
-      val btree = ((equal ++ others).map(filter => derived(readModel, filter.column)._1).distinct ++
-        lookup.ordering
-          .filter(method(_) == Names.Method.Btree)
-          .map(ordering => derived(readModel, ordering.column)._1 + direction + " NULLS LAST") ++
-        readModel.keys.map(key => quote(snake(key)) + " COLLATE \"C\"" + direction)).mkString(", ")
+      def held(part: Backend.Part): (String, Int) =
+        val (name, holds) = derived(readModel, part.column)
+        (indexed(holds, name), width(holds))
+      val ordering = lookup.ordering.filter(method(_) == Names.Method.Btree).map(held)
+      val btree = fitting(Room.Btree)(
+        (equal ++ others).map(held).distinct ++
+          ordering.map((column, width) => (column + direction + " NULLS LAST", width)) ++
+          readModel.keys.map(key => (quote(snake(key)) + " COLLATE \"C\"" + direction, width(Backend.Holds.Text)))
+      ).mkString(", ")
       def using(name: Option[String], method: Names.Method) = name.map: name =>
         val columns = joined(readModel, lookup, method).mkString(", ")
         s"CREATE INDEX IF NOT EXISTS ${quote(name)} ON $table USING ${method.toString.toLowerCase} ($columns)"

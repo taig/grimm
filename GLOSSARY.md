@@ -23,7 +23,7 @@ A pure, total function that turns data of one version of an event type into the 
 _Avoid_: Migration function, converter, migration
 
 **Tag**:
-A tag type, with a value unless the tag type is bare, attached to an event to name a domain entity or concept the event concerns, such as `Organization:42` or `Administrator`. It is a namespace plus an identifier, stored in clear, and never a personal value. The tags stored with an event never change.
+A tag type, with a value unless the tag type is bare, attached to an event to name a domain entity or concept the event concerns, such as `Organization:42` or `Administrator`. It is a namespace plus an identifier of at most 512 bytes, stored in clear, and never a personal value. The tags stored with an event never change.
 _Avoid_: Stream, stream id, label, aggregate id
 
 **Tag Type**:
@@ -197,7 +197,7 @@ A named read of a read model, declared with it: its parts, filters that must all
 _Avoid_: Query (that selects events), finder, search
 
 **Lookup Kind**:
-A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store. A range or an ordering compares scalars only: text code point by code point, numbers by value, booleans, and date-times chronologically to the microsecond. Nearness is a filter and an ordering at once: it finds the points within a circle, nearest first, along a sphere of the Earth's mean radius, measured alike in every store to the last bit. Overlap finds the spans of time that overlap bounds.
+A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store. A range or an ordering compares scalars only: text code point by code point, numbers of at most 1000 significant digits by value, booleans, and date-times chronologically to the microsecond. Nearness is a filter and an ordering at once: it finds the points within a circle, nearest first, along a sphere of the Earth's mean radius, measured alike in every store to the last bit. Overlap finds the spans of time that overlap bounds.
 _Avoid_: Operator, index type, query type
 
 **Cursor**:
