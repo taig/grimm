@@ -4,8 +4,7 @@ import io.circe.Json as CirceJson
 import io.taig.otter.Convert
 import io.taig.otter.Json
 import io.taig.otter.JsonSchemaKeys
-import io.taig.otter.JsonSchemaProfile
-import io.taig.otter.codec.JsonSchemaRenderer
+import io.taig.otter.Metadata
 import io.taig.otter.codec.JsonTextDecoder
 import io.taig.otter.component.JsonComponent.*
 
@@ -65,6 +64,9 @@ object Personal:
   /** The keyword a personal value's JSON Schema is marked with, naming its subject's tag type. */
   private[grimm] val Keyword: String = "x-grimm-subject"
 
+  /** What a personal value's schema holds its subject under, which a [[Survey]] finds it by. */
+  private val Key: Metadata.Key[Subject[?, ?]] = Metadata.Key("grimm-subject")
+
   /** The schema of a value of `subject` written through `schema`. The subject is written as its tag, which reads back
     * without a key, and the value only if it is revealed.
     */
@@ -92,52 +94,53 @@ object Personal:
     ).toRecord
       .to[Personal[Id, A]]
       .attr(JsonSchemaKeys.keywords, CirceJson.obj(Keyword -> CirceJson.fromString(subject.name)))
+      .attr(Key, subject)
 
-  /** What a schema says about personal values, from the JSON Schema it renders: the subjects of the personal values it
-    * holds, the subjects of those it holds inside another one, and whether a field of its own is named [[Field]].
+  /** What a schema says about personal values: the `subjects` of those it holds, the subjects of those it holds inside
+    * another one, which are `nested`, and whether a field of its own is named [[Field]], which is `reserved`.
     */
-  final private[grimm] case class Survey(subjects: Set[String], nested: Set[String], reserved: Boolean):
+  final private[grimm] case class Survey(
+      subjects: List[Subject[?, ?]],
+      nested: List[Subject[?, ?]],
+      reserved: Boolean
+  ):
     def ++(other: Survey): Survey =
       Survey(subjects ++ other.subjects, nested ++ other.nested, reserved || other.reserved)
 
   private[grimm] object Survey:
-    val empty: Survey = Survey(Set.empty, Set.empty, reserved = false)
+    val empty: Survey = Survey(subjects = Nil, nested = Nil, reserved = false)
 
-    /** The survey of what `schema` writes. */
-    def writer(schema: Json.Writer[?]): Survey =
-      apply(JsonSchemaRenderer.writer(JsonSchemaProfile.Draft202012).render(schema).value)
+    /** Walks `schema` from its root, going into each node once per path, so a recursive schema ends. */
+    def apply(schema: Json.Node[?, ?]): Survey =
+      def walk(node: Json.Node[?, ?], inside: Boolean, above: List[Json.Node[?, ?]]): Survey =
+        if above.exists(_ eq node) then empty
+        else
+          val subject = Json.metadata(node).get(Metadata.Namespace.Global, Key)
+          val own = Survey(
+            subjects = subject.toList,
+            nested = subject.filter(_ => inside).toList,
+            reserved = subject.isEmpty && fields(node).exists(_.name == Field)
+          )
+          children(node).map(walk(_, inside || subject.isDefined, node :: above)).foldLeft(own)(_ ++ _)
 
-    /** The survey of what `schema` reads. */
-    def reader(schema: Json.Reader[?]): Survey =
-      apply(JsonSchemaRenderer.reader(JsonSchemaProfile.Draft202012).render(schema).value)
+      walk(schema, inside = false, above = Nil)
 
-    /** Walks `document` from its root, following each reference into `$defs` once per path, so a recursive schema ends.
-      * A value is never a schema, so `const`, `default`, `enum` and `examples` are left out.
-      */
-    private def apply(document: CirceJson): Survey =
-      val definitions = document.hcursor.downField("$defs").focus.flatMap(_.asObject)
-      val values = Set("$defs", "const", "default", "enum", "examples")
+    /** The fields of `node`, if it is a record. */
+    private def fields(node: Json.Node[?, ?]): List[io.taig.otter.Field[Json.Node, ?, ?]] = node match
+      case Json.Record.Schema(record) => record.self.fields.toList.map(_.value.self.self)
+      case _                          => Nil
 
-      def walk(json: CirceJson, inside: Option[String], followed: Set[String]): Survey =
-        json.arrayOrObject(
-          empty,
-          _.map(walk(_, inside, followed)).foldLeft(empty)(_ ++ _),
-          node =>
-            val subject = node(Keyword).flatMap(_.asString)
-            val own = subject match
-              case Some(subject) => Survey(Set(subject), inside.map(_ => subject).toSet, reserved = false)
-              case None          =>
-                Survey(Set.empty, Set.empty, node("properties").flatMap(_.asObject).exists(_.contains(Field)))
-            val referenced = node("$ref")
-              .flatMap(_.asString)
-              .map(_.stripPrefix("#/$defs/"))
-              .filterNot(followed.contains)
-              .flatMap(name => definitions.flatMap(_(name)).map(name -> _))
-              .fold(empty)((name, definition) => walk(definition, inside, followed + name))
-            node.toList
-              .filterNot((key, _) => values.contains(key))
-              .map((_, child) => walk(child, subject.orElse(inside), followed))
-              .foldLeft(own ++ referenced)(_ ++ _)
-        )
-
-      walk(document, inside = None, followed = Set.empty)
+    /** The schemas `node` is made of. */
+    private def children(node: Json.Node[?, ?]): List[Json.Node[?, ?]] = node match
+      case Json.Coerce.Schema(coerce)           => List(coerce.self.schema.value)
+      case Json.Collection.Schema(collection)   => List(collection.self.schema.value)
+      case Json.Constant.Schema(constant)       => List(constant.self.schema.value)
+      case Json.Dictionary.Schema(dictionary)   => List(dictionary.self.key.value, dictionary.self.schema.value)
+      case Json.Enumeration.Schema(enumeration) => List(enumeration.self.schema.value)
+      case Json.Optional.Schema(optional)       => List(optional.self.schema.value)
+      case Json.Record.Schema(_)                => fields(node).map(_.schema.value)
+      case Json.Tuple.Schema(tuple)             => tuple.self.schemas.toList.map(_.value)
+      case Json.Union.Schema(union) => union.self.branches.toNonEmptyList.toList.map(_.value.self.self.schema.value)
+      case Json.Dynamic.Schema(_) | Json.Primitive.Boolean.Schema(_) | Json.Primitive.Number.Schema(_) |
+          Json.Primitive.Text.Schema(_) =>
+        Nil

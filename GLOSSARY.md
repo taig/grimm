@@ -27,7 +27,7 @@ A tag type, with a value unless the tag type is bare, attached to an event to na
 _Avoid_: Stream, stream id, label, aggregate id
 
 **Tag Type**:
-The name that classifies a tag and fixes what its values are, or that it has no values, such as `Organization`. An event type declares which tag types it carries.
+The name that classifies a tag and fixes what its values are, or that it has no values, such as `Organization`. Throughout an event model, a name stands for one tag type. An event type declares which tag types it carries.
 _Avoid_: Tag kind, tag key
 
 **Bare Tag**:
