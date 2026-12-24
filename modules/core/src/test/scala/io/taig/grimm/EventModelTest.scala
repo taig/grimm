@@ -555,4 +555,126 @@ object EventModelTest extends ZIOSpecDefault:
         texts(constrained, constrained).validate ==
           List(Violation.DuplicateTagType("Plain", List(List("eventType:Written"), List("eventType:Read"))))
       )
+    ,
+    test("a command emits the event type of the event set, not another one of its name"):
+      import JsonComponent.*
+      // Carries no tag, so nothing that is kept by the member would find what the command emits
+      val untagged = event("Joined")(field("member", memberId).toRecord.to[Joined])
+      val enrol = command("Enrol", input = field("member", memberId).toRecord.to[Joined])
+        .emits(untagged)
+        .decide((input, _, _, _) => Right(Accept(List(untagged(input)), ())))
+      // Emits either, so it refers to both
+      val both = command("Both", input = field("member", memberId).toRecord.to[Joined])
+        .emits(joined, untagged)
+        .decide((input, _, _, _) => Right(Accept(List(joined(input), untagged(input)), ())))
+      val violation = Violation.DuplicateEventType("Joined", List(List("events"), List("command:Enrol")))
+      assertTrue(
+        EventModel("Library")(events, commands = (borrow, enrol)).validate == List(violation),
+        EventModel("Library")(events, commands = both).validate ==
+          List(Violation.DuplicateEventType("Joined", List(List("events", "command:Both"), List("command:Both")))),
+        violation.message == "Different event types are named Joined, one in events, another in command:Enrol: " +
+          "declare it once and refer to that one"
+      )
+    ,
+    test("a projection handles the event types of the event set, whatever reads it"):
+      import JsonComponent.*
+      // Reads another text as the shelf, and is upcast from another first version
+      val rebuilt = event("Placed", version = 2)(field("place", shelfId).toRecord.to[Placed])
+        .tags(event => Shelf.of(event.shelf))
+        .upcastFrom(1, location)(version1 => Placed(version1.shelf))
+      val Placing = projection("Placing", by = Shelf)(0).on(placed)((count, _) => count + 1)
+      val Rebuilding = projection("Rebuilding", by = Shelf)(0).on(rebuilt)((count, _) => count + 1)
+      val Totals = projection("Totals", global)(0).on(rebuilt)((count, _) => count + 1)
+      // Reads one of them through the model it nests alone
+      val Nested =
+        decisionModel("Nested", (shelf = Shelf)).reads(parameters => (built = Rebuilding.of(parameters.shelf)))
+      val Both = decisionModel("Both", (shelf = Shelf)).reads(parameters =>
+        (placed = Placing.of(parameters.shelf), nested = Nested((shelf = parameters.shelf)))
+      )
+      val inspect = command("Inspect", input = borrowInput)
+        .reads(Both)(input => (shelf = input.shelf))
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val model = EventModel("Library")(
+        Events(placed),
+        constraints = EmptyTuple,
+        commands = inspect,
+        readModels = readModel(Totals, int, version = 1, Async)
+      )
+      assertTrue(
+        model.validate == List(
+          Violation.DuplicateEventType(
+            "Placed",
+            List(List("events", "projection:Placing"), List("projection:Rebuilding", "projection:Totals"))
+          )
+        )
+      )
+    ,
+    test("a constraint is claimed and released by the event types of the event set, registered or only read"):
+      import Lockers.*
+      val taken = event("LockerTaken")(taking).tags(event => (Locker.of(event.locker), Member.of(event.member)))
+      val left = event("MemberLeft")(taking).tags(event => Member.of(event.member))
+      val renting = unique("Renting", value = Locker, holder = Member)
+        .claimedBy(taken)(value = _.locker, holder = _.member)
+        .releasedBy(lockerFreed)(value = _.locker, holder = _.member)
+        .releasedBy(left)(holder = _.member)
+        .rejects("Rented")
+      val rent = command("Rent", input = taking)
+        .reads(input => (holder = renting.holder.of(input.locker)))
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val registered = EventModel("Lockers")(events, constraints = (Occupancy, renting), commands = take)
+      val read = EventModel("Lockers")(events, constraints = Occupancy, commands = rent)
+      assertTrue(
+        registered.validate == List(
+          Violation.DuplicateEventType(
+            "LockerTaken",
+            List(List("events", "command:Take", "constraint:Occupancy"), List("constraint:Renting"))
+          ),
+          Violation.DuplicateEventType(
+            "MemberLeft",
+            List(List("events", "constraint:Occupancy"), List("constraint:Renting"))
+          )
+        ),
+        read.validate == List(
+          Violation.DuplicateEventType(
+            "LockerTaken",
+            List(List("events", "constraint:Occupancy"), List("constraint:Renting"))
+          ),
+          Violation.DuplicateEventType(
+            "MemberLeft",
+            List(List("events", "constraint:Occupancy"), List("constraint:Renting"))
+          ),
+          Violation.UnregisteredConstraint("constraint:Renting")
+        )
+      )
+    ,
+    test("an automation is triggered by the event types of the event set"):
+      import Noticing.*
+      val lent = event("Borrowed")(borrowInput).tags(event => Member.of(event.member))
+      val ringLent = automation("RingLent").triggeredBy((joined, lent)).calls(Bell)((_, _) => None)
+      val model = EventModel("Noticing")(events, EmptyTuple, EmptyTuple, EmptyTuple, (ringLoans, ringLent))
+      assertTrue(
+        model.validate == List(
+          Violation.DuplicateEventType(
+            "Borrowed",
+            List(List("events", "automation:RingLoans"), List("automation:RingLent"))
+          )
+        )
+      )
+    ,
+    test("an event type is the one it was declared as, so whatever is declared on it afterwards makes another one"):
+      import JsonComponent.*
+      def declared = event("Joined")(field("member", memberId).toRecord.to[Joined])
+        .tags(event => Member.of(event.member))
+      def enrolling(eventType: EventType["Joined", Joined, "Member"]) =
+        val enrol = command("Enrol", input = field("member", memberId).toRecord.to[Joined])
+          .emits(eventType)
+          .decide((input, _, _, _) => Right(Accept(List(eventType(input)), ())))
+        EventModel("Library")(Events(joined), commands = enrol).validate
+      val violation = Violation.DuplicateEventType("Joined", List(List("events"), List("command:Enrol")))
+      assertTrue(
+        enrolling(joined).isEmpty,
+        enrolling(declared) == List(violation),
+        enrolling(joined.description("A member joined")) == List(violation),
+        enrolling(joined.erases(Member)) == List(violation)
+      )
   )

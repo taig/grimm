@@ -87,36 +87,66 @@ final class EventModel[
     val foreign = events.types
       .filter(_.upcasts.exists(_.metadata.exists(_ ne events.metadata)))
       .map(eventType => EventModel.Violation.ForeignMetadata(s"eventType:${eventType.name}"))
-    names ++ clashing ++ consumed ++ foreign ++ events.types.flatMap(personal) ++ metadata ++
-      readModels.flatMap(revealing) ++ constraints.flatMap(claiming) ++ unregistered ++ commands.flatMap(ambiguous) ++
-      automations.flatMap(reacting)
+    names ++ clashingTagTypes ++ clashingEventTypes ++ consumed ++ foreign ++ events.types.flatMap(personal) ++
+      metadata ++ readModels.flatMap(revealing) ++ constraints.flatMap(claiming) ++ unregistered ++
+      commands.flatMap(ambiguous) ++ automations.flatMap(reacting)
 
   /** The names that different tag types share. A tag is stored under its tag type's name alone, so what one of them
     * wrote is read by the other.
     */
-  private def clashing: List[EventModel.Violation] =
-    val references = referring.flatMap((element, tagTypes) => tagTypes.map(tagType => (tagType, element)))
-    references
-      .map((tagType, _) => tagType.name)
+  private def clashingTagTypes: List[EventModel.Violation] =
+    clashing(tagTypeReferences)(_.name).map(EventModel.Violation.DuplicateTagType(_, _))
+
+  /** The names that different event types share. An event is stored and found under its event type's name alone, so
+    * what one of them wrote is read as the other, which may have other data or other tags.
+    *
+    * Unlike a tag type, an event type is only the same as itself: its upcasters, and what converts a record to its
+    * data, are functions, so nothing else could tell that two of them agree (ADR 0042).
+    */
+  private def clashingEventTypes: List[EventModel.Violation] =
+    clashing(eventTypeReferences)(_.name).map(EventModel.Violation.DuplicateEventType(_, _))
+
+  /** The names that several different ones of the things `references` holds share, each with the elements that refer to
+    * each of those. `references` holds elements, by their ids, with what each refers to, and `name` names that.
+    */
+  private def clashing[A](references: List[(String, List[A])])(name: A => String): List[(String, List[List[String]])] =
+    val referred = references.flatMap((element, things) => things.map(thing => (thing, element)))
+    referred
+      .map((thing, _) => name(thing))
       .distinct
-      .map(name => name -> references.filter((tagType, _) => tagType.name == name))
-      .flatMap: (name, references) =>
-        val elements = references
-          .map((tagType, _) => tagType)
+      .map: shared =>
+        val named = referred.filter((thing, _) => name(thing) == shared)
+        shared -> named
+          .map((thing, _) => thing)
           .distinct
-          .map(tagType => references.collect { case (`tagType`, element) => element }.distinct)
-        Option.when(elements.sizeIs > 1)(EventModel.Violation.DuplicateTagType(name, elements))
+          .map(different => named.collect { case (thing, element) if thing == different => element }.distinct)
+      .filter((_, elements) => elements.sizeIs > 1)
+
+  /** Every element that refers to event types, by its id, with the ones it refers to: the event set, as `events`, by
+    * those it holds, a command by those it emits, a constraint by those that claim and release its values, a projection
+    * by those it handles, and an automation by those that trigger it.
+    */
+  private def eventTypeReferences: List[(String, List[EventType[?, ?, ?]])] =
+    val emitting = commands.map(command => s"command:${command.name}" -> command.emits)
+    val constrained = reachedConstraints
+      .map(constraint => s"constraint:${constraint.name}" -> constraint.edges.map(_.eventType))
+    val projected = projections.map(projection => s"projection:${projection.name}" -> projection.eventTypes)
+    val triggered = automations.map(automation => s"automation:${automation.name}" -> automation.triggers)
+    ("events" -> events.types) :: emitting ++ constrained ++ projected ++ triggered
+
+  /** Every constraint the model registers, and then every one a decision model reads the holders of, once. */
+  private def reachedConstraints: List[Constraint[?, ?, ?, ?, ?, ?]] =
+    once(constraints ++ decisionModels.flatMap(_.constraints))
 
   /** Every element that refers to tag types, by its id, with the ones it refers to: an event type by its tags, the
     * subjects it erases and those of its personal values, and a read model by those of its rows. What a command takes
     * and answers isn't kept, so a personal value in it is left out.
     */
-  private def referring: List[(String, List[TagType.Reference])] =
+  private def tagTypeReferences: List[(String, List[TagType.Reference])] =
     val tagged = events.types.map: eventType =>
       val subjects = eventType.erased ++ survey(eventType).subjects
       s"eventType:${eventType.name}" -> (eventType.selectors.map(_.reference) ++ subjects.map(_.reference))
-    val constrained = once(constraints ++ decisionModels.flatMap(_.constraints))
-      .map(constraint => s"constraint:${constraint.name}" -> constraint.tagTypes)
+    val constrained = reachedConstraints.map(constraint => s"constraint:${constraint.name}" -> constraint.tagTypes)
     val deciding = decisionModels.map: decisionModel =>
       s"decisionModel:${decisionModel.name}" -> decisionModel.parameters.map((_, taken) => taken.tagType.reference)
     val projected =
@@ -347,6 +377,12 @@ object EventModel:
       */
     case DuplicateTagType(tagType: String, elements: List[List[String]])
 
+    /** Different event types share the name `eventType`: `elements` holds, for each of them, the elements that refer to
+      * it, where `events` is the event set. An event is stored and found by that name alone, so what one of them writes
+      * is read as another.
+      */
+    case DuplicateEventType(eventType: String, elements: List[List[String]])
+
     /** `element` consumes `eventType`, which the event set doesn't contain. */
     case UnknownEventType(element: String, eventType: String)
 
@@ -396,8 +432,10 @@ object EventModel:
     def message: String = this match
       case DuplicateName(element)              => s"Two different declarations are named $element"
       case DuplicateTagType(tagType, elements) =>
-        val uses = elements.map(_.mkString("in ", ", ", "")).mkString("one ", ", another ", "")
-        s"Different tag types are named $tagType, $uses: declare it once, with one schema, and refer to that one"
+        s"Different tag types are named $tagType, ${uses(elements)}: declare it once, with one schema, and refer to " +
+          "that one"
+      case DuplicateEventType(eventType, elements) =>
+        s"Different event types are named $eventType, ${uses(elements)}: declare it once and refer to that one"
       case UnknownEventType(element, eventType) => s"$element consumes $eventType, which isn't in the event set"
       case ForeignMetadata(element)             =>
         s"An upcaster of $element reads metadata other than the event set's, declared under another given Metadata"
@@ -420,6 +458,10 @@ object EventModel:
         s"$element issues the command $command, which the event model doesn't declare"
       case UnreturnedRejection(element, command, rejection) =>
         s"$element drops the rejection $rejection, which its command $command can't return"
+
+    /** Where each of several things of one name is referred to, `elements` holding the elements that refer to it. */
+    private def uses(elements: List[List[String]]): String =
+      elements.map(_.mkString("in ", ", ", "")).mkString("one ", ", another ", "")
 
   /** Fails to compile unless every command of `Cs` only emits event types named in `Names`. Checked one command at a
     * time: a union over all of them doesn't reduce once a command that emits nothing contributes `Nothing`.

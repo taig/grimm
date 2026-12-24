@@ -11,7 +11,7 @@ An immutable fact that happened in the domain, made of an event id, an event typ
 _Avoid_: Message, change, record
 
 **Event Type**:
-The permanent name that classifies an event and selects the shape of its data. It stays the same across every version of that data.
+The permanent name that classifies an event and selects the shape of its data. It stays the same across every version of that data. Throughout an event model, a name stands for one event type, which is declared once.
 _Avoid_: Kind, event name, discriminator
 
 **Version**:
