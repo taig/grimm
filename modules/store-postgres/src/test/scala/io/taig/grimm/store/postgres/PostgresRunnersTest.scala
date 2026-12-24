@@ -7,6 +7,7 @@ import io.taig.grimm.scenario.Conformance.accepted
 import io.taig.grimm.scenario.Conformance.takingAt
 import io.taig.grimm.scenario.Deliveries
 import io.taig.grimm.scenario.Deliveries.*
+import io.taig.grimm.scenario.Forwarding
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.store.Store
 import zio.*
@@ -16,6 +17,7 @@ import zio.test.*
 import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.FiniteDuration
 
 /** A store's runners over Postgres on the live clock, end to end: they catch a read model up, and their lock changes
   * hands. When they run is tested on the in-memory store under a test clock, which a database's I/O would race (ADR
@@ -45,10 +47,17 @@ object PostgresRunnersTest extends ZIOSpecDefault:
           factory = PostgresBackend.factory[Task](config)
           held <- Ref.make(Option.empty[(UUID, Instant)])
           taken <- Ref.make(Option.empty[(UUID, Instant)])
-          // The holder's lease outlasts every wait here, so the standby can only take the lock once it is released,
-          // and the standby's short one has it try every 100 ms
+          refused <- Promise.make[Nothing, Unit]
+          // The standby's short lease has it try every 100 ms, but it takes the lock for as long as the holder does: a
+          // lock it had to renew within 300 ms would expire whenever the machine pauses for longer, and its status
+          // would then name no holder
+          trying = factory.map: backend =>
+            new Forwarding(backend):
+              override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): Task[Boolean] =
+                super.takeRunnerLock(node, at, settings.lease).tap(free => refused.succeed(()).unless(free))
+          // The holder's lease outlasts every wait here, so the standby can only take the lock once it is released
           holding = Store[Task](Deliveries.model, factory, settings, takingAt(held))
-          standingBy = Store[Task](Deliveries.model, factory, settings.copy(lease = 300.milliseconds), takingAt(taken))
+          standingBy = Store[Task](Deliveries.model, trying, settings.copy(lease = 300.milliseconds), takingAt(taken))
           (before, after, lock) <- (holding, standingBy).tupled.use: (holder, standby) =>
             for
               (_, stop) <- holder.runners.allocated
@@ -56,6 +65,10 @@ object PostgresRunnersTest extends ZIOSpecDefault:
               before <- holder.await(AllMoves, first.position)
               (after, lock) <- standby.runners.surround:
                 for
+                  // Released only once the standby was refused the lock, so it has to try again to take it
+                  _ <- refused.await.timeoutFail(IllegalStateException("The standby was never refused the lock"))(
+                    zio.Duration.fromScala(settings.timeout)
+                  )
                   _ <- stop
                   second <- holder.execute(Inventory.limitedMove)(move.copy(from = back, to = front), author).accepted
                   after <- standby.await(AllMoves, second.position)
