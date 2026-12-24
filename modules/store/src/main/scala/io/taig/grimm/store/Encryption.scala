@@ -9,7 +9,7 @@ import fs2.Chunk
 import io.circe.Json
 import io.circe.JsonObject
 import io.circe.parser
-import io.taig.grimm.KeyOrder
+import io.taig.grimm.NormalForm
 import io.taig.grimm.Personal
 import io.taig.grimm.Tag
 
@@ -146,7 +146,7 @@ private[grimm] object Encryption:
         case _ => None
     yield kept
 
-  /** The envelope a store keeps of `kept`, its keys in [[KeyOrder]] like those of every object a store keeps. */
+  /** The envelope a store keeps of `kept`, in its [[NormalForm]] like all JSON a store keeps. */
   private def stored(kept: Kept): Json =
     val encoder = Base64.getEncoder
     val (subject, encrypted) = kept match
@@ -157,7 +157,7 @@ private[grimm] object Encryption:
         )
       case Kept.Shredded(subject) => subject -> Nil
     val fields = List("format" -> Json.fromInt(Format), "subject" -> Json.fromString(subject.show)) ++ encrypted
-    KeyOrder(Json.obj(Personal.Field -> Json.fromFields(fields)))
+    NormalForm(Json.obj(Personal.Field -> Json.fromFields(fields)))
 
   /** What a ciphertext is bound to: the event it is written in and the subject it belongs to. */
   private def associated(id: UUID, subject: Tag): Array[Byte] =

@@ -84,7 +84,7 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
 
       Reaction.step(automation, events.last)(read, answer, execute) match
         case Right(reaction) =>
-          Encode.reaction(reaction, automation, Right(_)).fold(Result.Invalid(_), compare(scenario.expected, _))
+          Encode.reaction(reaction, automation, Right(_)).fold(Result.Invalid(_), Result.compare(scenario.expected, _))
         case Left(unreactable: Unreactable) => Result.unreactable(unreactable)
         // What `execute` raises passes through the step as it is, and so through the runner, as the command's throws do
         case Left(error) => throw error
@@ -97,7 +97,7 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
       _ <- Resolve.decode(model, scenario)
       (emitted, _) <- Decode.event(model.events, model.events.metadata, scenario.stored)
     yield Outcome.Decoded(Encode.data(emitted))
-    observed.fold(Result.Invalid(_), compare(scenario.expected, _))
+    observed.fold(Result.Invalid(_), Result.compare(scenario.expected, _))
 
   private def command[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, Meta](
       command: Command[N, I, Rep, S, E, Rej, Sup, Meta],
@@ -115,7 +115,7 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
         val stamped = Encode(command.metadata.schema, metadata)
         Outcome.Accepted(accept.events.map(Encode.event(_, stamped)), Encode(command.reply, accept.reply))
 
-    observed.fold(Result.Invalid(_), compare(scenario.expected, _))
+    observed.fold(Result.Invalid(_), Result.compare(scenario.expected, _))
 
   /** `history` and then the events `after` it, as the interpreter receives them, with the personal values of every
     * subject that an erasure event of `history` erases shredded throughout.
@@ -139,9 +139,6 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
   private def erased(history: List[Event[Any, ?]]): Set[Tag] =
     val erasing = model.erasing
     history.flatMap(event => event.tags.filter(tag => erasing.get(event.eventType).exists(_(tag.tagType)))).toSet
-
-  private def compare(expected: Outcome, actual: Outcome): Result =
-    if actual == expected then Result.Passed else Result.Failed(expected, actual)
 
   /** An event of the history as the interpreter receives it: read through its event type at the version it is stored
     * in, upcast to the current one, with tags derived from the current data. Positions follow the history's order.

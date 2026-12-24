@@ -8,8 +8,8 @@ import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
 import io.taig.grimm.Inline
-import io.taig.grimm.KeyOrder
 import io.taig.grimm.Metadata
+import io.taig.grimm.NormalForm
 import io.taig.grimm.Personal
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Position
@@ -165,7 +165,7 @@ object KeyOrders:
               read.map(event => event.data.hcursor.downField("entries").keys.map(_.toList)) ==
                 List.fill(4)(Some(ordered.map(_._1))),
               // Everything a store holds is in this order, an encrypted value's envelope included
-              read.flatMap(event => List(event.data, event.metadata)).forall(json => same(json, KeyOrder(json))),
+              read.flatMap(event => List(event.data, event.metadata)).forall(json => same(json, NormalForm(json))),
               recalled.map(_.map(_.reply)) == List(Right(ordered), Right(ordered)),
               appended == List.fill(2)(Listing(ordered, ordered, firsts = List(""))),
               caughtUp == appended,

@@ -92,6 +92,7 @@ object Conformance:
       Lengths(database),
       Roundtrips(database),
       KeyOrders(database),
+      NumberForms(database),
       Encrypted(database),
       Erased(database),
       signals(database),

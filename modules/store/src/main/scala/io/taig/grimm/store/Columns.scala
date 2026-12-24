@@ -5,6 +5,7 @@ import io.circe.Json
 import io.taig.grimm.Circle
 import io.taig.grimm.Cursor
 import io.taig.grimm.Lookup
+import io.taig.grimm.NormalForm
 import io.taig.grimm.Point
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Storable
@@ -124,12 +125,12 @@ private[store] object Columns:
           Option.when(start < end)(Json.obj("start" -> Json.fromString(start), "end" -> Json.fromString(end)))
     case _ => canonical(holds, value).map(Some(_))
 
-  /** `value` of a column of `holds` as every backend compares it: a date-time as its canonical text. It fails outside
-    * what every store holds, and for a number longer than an index holds. A number that isn't finite is outside as
-    * well, which its schema writes as text.
+  /** `value` of a column of `holds` as every backend compares it: a date-time as its canonical text, and anything else
+    * in its [[NormalForm]], as a row's state is. It fails outside what every store holds, and for a number longer than
+    * an index holds. A number that isn't finite is outside as well, which its schema writes as text.
     */
   private def canonical(holds: Backend.Holds, value: Json): Either[String, Json] =
-    def stored = Storable.json(value).leftMap(held => s"it holds $held, which no store holds")
+    def stored = Storable.json(value).bimap(held => s"it holds $held, which no store holds", NormalForm(_))
     holds match
       case Backend.Holds.Instant                  => instant(Some(value)).map(Json.fromString)
       case Backend.Holds.Number if value.isString => Left("it is a number that isn't finite, which no store holds")

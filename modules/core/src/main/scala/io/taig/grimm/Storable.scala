@@ -1,6 +1,7 @@
 package io.taig.grimm
 
 import io.circe.Json
+import io.circe.JsonNumber
 
 import scala.util.Try
 
@@ -26,6 +27,12 @@ private[grimm] object Storable:
   def number(number: BigDecimal): Either[String, BigDecimal] =
     Either.cond(number.scale <= 16383 && number.precision.toLong - number.scale <= 131072, number, tooLong)
 
+  /** `number` as it is written, unless no store holds it. The zeros after its decimal point count, which circe's own
+    * conversion drops. One whose exponent the JVM can't read has more digits than any store holds as well.
+    */
+  def number(number: JsonNumber): Either[String, BigDecimal] =
+    Try(BigDecimal(number.toString)).toOption.toRight(tooLong).flatMap(Storable.number)
+
   /** `json`, unless a text, an object's key or a number somewhere in it isn't held. */
   def json(json: Json): Either[String, Json] = refusal(json).toLeft(json)
 
@@ -35,9 +42,7 @@ private[grimm] object Storable:
   private def refusal(json: Json): Option[String] = json.fold(
     None,
     _ => None,
-    // As it is written, since the zeros after its decimal point count, which circe's own conversion drops. One whose
-    // exponent the JVM can't read has more digits than any store holds as well
-    written => Try(BigDecimal(written.toString)).toOption.toRight(tooLong).flatMap(number).left.toOption,
+    number(_).left.toOption,
     text(_).left.toOption,
     _.iterator.flatMap(refusal).nextOption(),
     _.toIterable.iterator.flatMap((key, value) => text(key).left.toOption.orElse(refusal(value))).nextOption()
