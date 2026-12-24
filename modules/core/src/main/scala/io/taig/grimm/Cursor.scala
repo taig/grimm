@@ -32,17 +32,19 @@ object Cursor:
   /** The cursor at a row with the ordering's value `ordering` and the key `key`. */
   private[grimm] def apply(ordering: Option[Value], key: List[String]): Cursor = At(ordering, key)
 
-  /** The cursor `text` is the printed form of, if it is one, and points where a row can be: a value that Postgres can't
-    * hold doesn't read, since it would fail the statement that seeks past it.
+  /** The cursor `text` is the printed form of, if it is one, and points where a row can be: a value that no store holds
+    * doesn't read, since no row has it (ADR 0037).
     */
   def parse(text: String): Option[Cursor] =
-    text.split("\\.", -1).toList.traverse(decoded(_).filterNot(_.contains('\u0000'))) match
+    text.split("\\.", -1).toList.traverse(decoded(_).flatMap(Storable.text(_).toOption)) match
       case Some(ordering :: key) =>
         val value = ordering match
           case ""          => Some(None)
           case s"t$text"   => Some(Some(Value.Text(text)))
           case s"n$number" =>
-            Try(BigDecimal(number)).toOption.filter(isNumeric).map(number => Some(Value.Number(number)))
+            Try(BigDecimal(number)).toOption
+              .flatMap(Storable.number(_).toOption)
+              .map(number => Some(Value.Number(number)))
           case "btrue"      => Some(Some(Value.Boolean(true)))
           case "bfalse"     => Some(Some(Value.Boolean(false)))
           case s"i$instant" =>
@@ -75,12 +77,6 @@ object Cursor:
 
     /** The key of the row the cursor points at, one printed value per kept-by tag type. */
     private[grimm] def key: List[String] = cursor.key
-
-  /** Whether `number` is one of Postgres's `numeric`s, which have up to 131072 digits before the decimal point and up
-    * to 16383 after it.
-    */
-  private def isNumeric(number: BigDecimal): scala.Boolean =
-    number.scale <= 16383 && number.precision.toLong - number.scale <= 131072
 
   /** `text` as URL-safe base64 of its UTF-8 bytes, without padding. */
   private def encoded(text: String): String =

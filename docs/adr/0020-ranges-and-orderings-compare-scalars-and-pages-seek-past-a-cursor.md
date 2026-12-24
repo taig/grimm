@@ -1,6 +1,6 @@
 # Ranges and orderings compare scalars, and pages seek past a cursor
 
-Amends ADR 0019. Amended by ADR 0021: a date-time is its own scalar, a `timestamptz` in Postgres, compared chronologically to the microsecond rather than as text. Amended by ADR 0022: `Near` is an ordering that takes an argument, and lookups over nearness or overlap get a GiST index. Amended by ADR 0023: Grimm no longer creates `btree_gin`, it refuses a database that lacks it.
+Amends ADR 0019. Amended by ADR 0021: a date-time is its own scalar, a `timestamptz` in Postgres, compared chronologically to the microsecond rather than as text. Amended by ADR 0022: `Near` is an ordering that takes an argument, and lookups over nearness or overlap get a GiST index. Amended by ADR 0023: Grimm no longer creates `btree_gin`, it refuses a database that lacks it. Extended by ADR 0037: a store refuses everywhere what `Cursor.parse` doesn't read.
 
 Implements orderings and paging (#66) for the closed set of ADR 0011, amending how #65 stored derived columns: every column was `jsonb`, and now a column whose schema writes a scalar has that scalar's SQL type. Every part, filter or ordering, names its schema as ADR 0019 has filters do, and a list answers in its ordering's order, then its keys', where ADR 0019 had it answer by its keys alone.
 

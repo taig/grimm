@@ -88,6 +88,7 @@ object Conformance:
       versions(database),
       catchUps(database),
       Fetches(database),
+      Refusals(database),
       Encrypted(database),
       Erased(database),
       signals(database),
