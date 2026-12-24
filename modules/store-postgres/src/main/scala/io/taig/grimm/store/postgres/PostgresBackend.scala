@@ -45,8 +45,8 @@ import scala.concurrent.duration.FiniteDuration
   * every checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031). A version's table has
   * a column per path its lookups use, named after the path and written with the row: of the scalar its schema writes, a
   * `cube` of a point's unit vector, a `tstzrange` of a span, or `jsonb`. It has an index per lookup and index method,
-  * created before the version is made current, which holds a text by its first characters and `jsonb` by its hash, so
-  * a value of any length fits it (ADR 0039).
+  * created before the version is made current, which holds a text by its first characters and `jsonb` by its hash, so a
+  * value of any length fits it (ADR 0039).
   *
   * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
   * its read models' indexes or columns need.
@@ -692,8 +692,8 @@ object PostgresBackend:
     if indexed(holds, column) == column then whole
     else s"(${indexed(holds, column)} $operator ${indexed(holds, value)} AND $whole)"
 
-  /** The bytes a value of a column that holds `holds` takes at most in an entry of an index, aligned and with the header
-    * of one whose length varies.
+  /** The bytes a value of a column that holds `holds` takes at most in an entry of an index, aligned and with the
+    * header of one whose length varies.
     */
   private def width(holds: Backend.Holds): Int = holds match
     case Backend.Holds.Text | Backend.Holds.Number => Limits.bytes + 8

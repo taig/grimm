@@ -125,8 +125,8 @@ private[store] object Columns:
     case _ => canonical(holds, value).map(Some(_))
 
   /** `value` of a column of `holds` as every backend compares it: a date-time as its canonical text. It fails outside
-    * what every store holds, and for a number longer than an index holds. A number that isn't finite is outside as well,
-    * which its schema writes as text.
+    * what every store holds, and for a number longer than an index holds. A number that isn't finite is outside as
+    * well, which its schema writes as text.
     */
   private def canonical(holds: Backend.Holds, value: Json): Either[String, Json] =
     def stored = Storable.json(value).leftMap(held => s"it holds $held, which no store holds")

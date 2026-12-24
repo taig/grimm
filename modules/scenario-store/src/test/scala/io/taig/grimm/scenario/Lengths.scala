@@ -204,17 +204,16 @@ object Lengths:
           fetched.forall(_.title == "taken"),
           several.keySet == longest.toSet,
           pages == longest
-        )
-      ,
+        ),
       on("a text of any length is found, ranged over and ordered by all of it"): store =>
         val long = letters(seed = 4, size = 10000)
         val far = wide(seed = 5, size = 3000)
         // In the order of their code points: most agree in more than an index holds of them
         val titles = List(long.take(127), long.take(128), long.take(129), long, long + "a", long + "b", far, far + "a")
         for
-          _ <- store.seed("ada")(titles.zipWithIndex.reverse.map((title, index) =>
-            noted(plain.copy(note = s"$index", title = title))
-          )*)
+          _ <- store.seed("ada")(
+            titles.zipWithIndex.reverse.map((title, index) => noted(plain.copy(note = s"$index", title = title)))*
+          )
           found <- ZIO.foreach(titles)(store.lookup(Notes.byTitle)(_))
           missing <- store.lookup(Notes.byTitle)(long + "c")
           between <- store.lookup(Notes.titleWithin)(Bounds.between(long, long + "b"))
@@ -250,9 +249,9 @@ object Lengths:
         val numbers = scales.map(BigDecimal(integer, _)) :+ BigDecimal(integer + 1) :+ BigDecimal(integer, -5001)
         val whole = scales.size - 1
         for
-          _ <- store.seed("ada")(numbers.zipWithIndex.map((number, index) =>
-            noted(plain.copy(note = s"$index", amount = number))
-          )*)
+          _ <- store.seed("ada")(
+            numbers.zipWithIndex.map((number, index) => noted(plain.copy(note = s"$index", amount = number)))*
+          )
           found <- ZIO.foreach(numbers)(store.lookup(Notes.byAmount)(_))
           within <- store.lookup(Notes.amountWithin)(Bounds.above(BigDecimal(integer)))
           pages <- paged(store.lookup(Notes.amountAscending)((), _))

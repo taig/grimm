@@ -26,15 +26,16 @@ object Defect:
       ids.find(id => stored(id) || ids.toList.count(_ == id) > 1).map(DuplicateId(_))
 
   /** An event of the type `eventType` holds `held` in its data, its metadata or its tags, which no store holds (ADR
-    * 0037), such as a tag whose value is longer than an index holds (ADR 0039). A personal value is held to it as well, although it is stored encrypted, since a read model stores it
-    * revealed. Nothing was appended. What the event holds is never shown.
+    * 0037), such as a tag whose value is longer than an index holds (ADR 0039). A personal value is held to it as well,
+    * although it is stored encrypted, since a read model stores it revealed. Nothing was appended. What the event holds
+    * is never shown.
     */
   final case class Unstorable(eventType: String, held: String)
       extends Defect(s"An event of $eventType holds $held, which no store holds")
 
   /** The store was asked for the row at a key, or for the events a decision is made on, by a value of the tag type
-    * `tagType` that holds `held`, which no store holds (ADR 0037), or that is longer than an index holds (ADR 0039),
-    * so no event carries it. The value is never shown.
+    * `tagType` that holds `held`, which no store holds (ADR 0037), or that is longer than an index holds (ADR 0039), so
+    * no event carries it. The value is never shown.
     */
   final case class Untaggable(tagType: String, held: String)
       extends Defect(s"The store was asked for a value of $tagType with $held, which no store holds")
