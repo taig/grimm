@@ -87,8 +87,51 @@ final class EventModel[
     val foreign = events.types
       .filter(_.upcasts.exists(_.metadata.exists(_ ne events.metadata)))
       .map(eventType => EventModel.Violation.ForeignMetadata(s"eventType:${eventType.name}"))
-    names ++ consumed ++ foreign ++ events.types.flatMap(personal) ++ metadata ++ readModels.flatMap(revealing) ++
-      constraints.flatMap(claiming) ++ unregistered ++ commands.flatMap(ambiguous) ++ automations.flatMap(reacting)
+    names ++ clashing ++ consumed ++ foreign ++ events.types.flatMap(personal) ++ metadata ++
+      readModels.flatMap(revealing) ++ constraints.flatMap(claiming) ++ unregistered ++ commands.flatMap(ambiguous) ++
+      automations.flatMap(reacting)
+
+  /** The names that different tag types share. A tag is stored under its tag type's name alone, so what one of them
+    * wrote is read by the other.
+    */
+  private def clashing: List[EventModel.Violation] =
+    val references = referring.flatMap((element, tagTypes) => tagTypes.map(tagType => (tagType, element)))
+    references
+      .map((tagType, _) => tagType.name)
+      .distinct
+      .map(name => name -> references.filter((tagType, _) => tagType.name == name))
+      .flatMap: (name, references) =>
+        val elements = references
+          .map((tagType, _) => tagType)
+          .distinct
+          .map(tagType => references.collect { case (`tagType`, element) => element }.distinct)
+        Option.when(elements.sizeIs > 1)(EventModel.Violation.DuplicateTagType(name, elements))
+
+  /** Every element that refers to tag types, by its id, with the ones it refers to: an event type by its tags, the
+    * subjects it erases and those of its personal values, and a read model by those of its rows. What a command takes
+    * and answers isn't kept, so a personal value in it is left out.
+    */
+  private def referring: List[(String, List[TagType.Reference])] =
+    val tagged = events.types.map: eventType =>
+      val subjects = eventType.erased ++ survey(eventType).subjects
+      s"eventType:${eventType.name}" -> (eventType.selectors.map(_.reference) ++ subjects.map(_.reference))
+    val constrained = once(constraints ++ decisionModels.flatMap(_.constraints))
+      .map(constraint => s"constraint:${constraint.name}" -> constraint.tagTypes)
+    val deciding = decisionModels.map: decisionModel =>
+      s"decisionModel:${decisionModel.name}" -> decisionModel.parameters.map((_, taken) => taken.tagType.reference)
+    val projected =
+      projections.map(projection => s"projection:${projection.name}" -> projection.keptBy.map(_.reference))
+    val kept = readModels.map: readModel =>
+      s"readModel:${readModel.name}" -> Personal.Survey(readModel.schema).subjects.map(_.reference)
+    val triggered =
+      automations.map(automation => s"automation:${automation.name}" -> automation.narrowedBy.map(_.reference))
+    tagged ++ constrained ++ deciding ++ projected ++ kept ++ triggered
+
+  /** What the schemas of every version of `eventType` say about personal values. */
+  private def survey(eventType: EventType[?, ?, ?]): Personal.Survey =
+    eventType.upcasts
+      .map(upcast => Personal.Survey(upcast.reader))
+      .foldLeft(Personal.Survey(eventType.schema))(_ ++ _)
 
   /** What breaks the rules of personal values in `eventType`'s data, in any of its versions: one whose subject it
     * doesn't carry as a tag, one inside another, or a field named [[Personal.Field]]. It erases only subjects it
@@ -96,14 +139,15 @@ final class EventModel[
     */
   private def personal(eventType: EventType[?, ?, ?]): List[EventModel.Violation] =
     val element = s"eventType:${eventType.name}"
-    val survey = eventType.upcasts
-      .map(upcast => Personal.Survey.reader(upcast.reader))
-      .foldLeft(Personal.Survey.writer(eventType.schema))(_ ++ _)
+    val survey = this.survey(eventType)
     val carried = eventType.selectors.map(_.tagType: String).toSet
-    survey.subjects.toList.sorted.filterNot(carried.contains).map(EventModel.Violation.UncarriedSubject(element, _)) ++
-      survey.nested.toList.sorted.map(EventModel.Violation.NestedPersonal(element, _)) ++
+    named(survey.subjects).filterNot(carried.contains).map(EventModel.Violation.UncarriedSubject(element, _)) ++
+      named(survey.nested).map(EventModel.Violation.NestedPersonal(element, _)) ++
       Option.when(survey.reserved)(EventModel.Violation.ReservedField(element)) ++
       eventType.erasing.filterNot(carried.contains).map(EventModel.Violation.UncarriedErasure(element, _))
+
+  /** The names of `subjects`, each once and in order. */
+  private def named(subjects: List[Subject[?, ?]]): List[String] = subjects.map(_.name: String).distinct.sorted
 
   /** The parts of `readModel`'s lookups that read a personal value as it is written, rather than through
     * [[Path.revealed]], so a shredded one would still be compared, and ordered, as something.
@@ -111,14 +155,14 @@ final class EventModel[
   private def revealing(readModel: ReadModel[?, ?, ?, ?, ?, ?]): List[EventModel.Violation] =
     readModel.lookups.flatMap: lookup =>
       lookup.parts
-        .filter(part => Personal.Survey.writer(part.column.schema).subjects.nonEmpty)
+        .filter(part => Personal.Survey(part.column.schema).subjects.nonEmpty)
         .map(part =>
           EventModel.Violation.PersonalLookup(s"readModel:${readModel.name}/lookup:${lookup.name}", part.path)
         )
 
   /** What breaks the rules of personal values in the metadata: it holds none, nor a field named [[Personal.Field]]. */
   private def metadata: List[EventModel.Violation] =
-    val survey = Personal.Survey.writer(events.metadata.schema)
+    val survey = Personal.Survey(events.metadata.schema)
     Option.when(survey.subjects.nonEmpty)(EventModel.Violation.PersonalMetadata("metadata")).toList ++
       Option.when(survey.reserved)(EventModel.Violation.ReservedField("metadata"))
 
@@ -298,6 +342,11 @@ object EventModel:
     /** Two different declarations of one kind share the id `element`. */
     case DuplicateName(element: String)
 
+    /** Different tag types share the name `tagType`: `elements` holds, for each of them, the elements that refer to it.
+      * What one of them writes, another may refuse or never match.
+      */
+    case DuplicateTagType(tagType: String, elements: List[List[String]])
+
     /** `element` consumes `eventType`, which the event set doesn't contain. */
     case UnknownEventType(element: String, eventType: String)
 
@@ -345,7 +394,10 @@ object EventModel:
 
     /** The violation as a reader would want it explained. */
     def message: String = this match
-      case DuplicateName(element)               => s"Two different declarations are named $element"
+      case DuplicateName(element)              => s"Two different declarations are named $element"
+      case DuplicateTagType(tagType, elements) =>
+        val uses = elements.map(_.mkString("in ", ", ", "")).mkString("one ", ", another ", "")
+        s"Different tag types are named $tagType, $uses: declare it once, with one schema, and refer to that one"
       case UnknownEventType(element, eventType) => s"$element consumes $eventType, which isn't in the event set"
       case ForeignMetadata(element)             =>
         s"An upcaster of $element reads metadata other than the event set's, declared under another given Metadata"

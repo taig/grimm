@@ -38,7 +38,7 @@ inline def tagType[N <: String & Singleton](name: N): BareTagType[N] =
 
 /** An event type at version 1, whose data round trips through `schema`. */
 def event[N <: String & Singleton, A](name: N)(schema: Json[A]): EventType[N, A, Nothing] =
-  EventType(name, version = 1, schema, upcasts = Nil, selectors = Nil, description = None, erasing = Nil)
+  EventType(name, version = 1, schema, upcasts = Nil, selectors = Nil, description = None, erased = Nil)
 
 /** An event type at the current version `version`, a positive literal, whose data round trips through `schema`. Above
   * version 1, it is usable once every older version is declared with `upcastFrom`, newest first, down to 1.
@@ -50,7 +50,7 @@ def event[N <: String & Singleton, V <: Int & Singleton, A](name: N, version: V)
   // `Upcasting` is an `EventType` exactly when `version` is 1, which is the case the condition picks
   val declared =
     if version == 1 then
-      EventType(name, version, schema, upcasts = Nil, selectors = Nil, description = None, erasing = Nil)
+      EventType(name, version, schema, upcasts = Nil, selectors = Nil, description = None, erased = Nil)
     else EventType.Evolving[N, A, Nothing, V, A](name, version, schema, upcasts = Nil, selectors = Nil, None)
   declared.asInstanceOf[EventType.Upcasting[N, A, Nothing, V, A]]
 

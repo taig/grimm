@@ -12,7 +12,7 @@ import scala.compiletime.ops.any.ToString
 
 /** An event type: a permanent literal name `N`, the current version's round-tripping schema for its data `A`, the
   * readers and upcasters of every older version, the tags derived from the data, whose tag type names are the union
-  * `T`, and the names of the subjects it is `erasing`, if its events are erasure events.
+  * `T`, and the subjects it erases, if its events are erasure events.
   *
   * Events are always written in the current version. One stored in an older version stays as it was written and is read
   * by its version's reader, then upcast one version at a time to the current one, so nothing past decoding ever sees an
@@ -26,8 +26,11 @@ final class EventType[N <: String, A, T] private[grimm] (
     private[grimm] val upcasts: List[EventType.Upcast],
     private[grimm] val selectors: List[TagSelector[A, ?]],
     val description: Option[String],
-    val erasing: List[String]
+    private[grimm] val erased: List[Subject[?, ?]]
 ):
+  /** The names of the subjects this event type erases, if its events are erasure events. */
+  def erasing: List[String] = erased.map(_.name: String).distinct
+
   /** Declares the tags every event of this type carries, each derived from its data by a field path:
     * `.tags(event => (Session.of(event.session), Voucher.optional(event.voucher), Administrator.always))`. They are
     * derived from the current version, so they are the same for every version.
@@ -35,17 +38,17 @@ final class EventType[N <: String, A, T] private[grimm] (
   def tags[X](selectors: Path[A, A] => X)(using
       several: Several[X, TagSelector[A, ?]]
   ): EventType[N, A, TagSelector.Names[X]] =
-    EventType(name, version, schema, upcasts, several.toList(selectors(Path.root)), description, erasing)
+    EventType(name, version, schema, upcasts, several.toList(selectors(Path.root)), description, erased)
 
   def description(text: String): EventType[N, A, T] =
-    EventType(name, version, schema, upcasts, selectors, Some(text), erasing)
+    EventType(name, version, schema, upcasts, selectors, Some(text), erased)
 
   /** Declares every event of this type an erasure event of `subject`: once one is appended, the erasure runner destroys
     * the key of each of the subject's values among its tags, so their personal values read shredded from then on, and
     * rebuilds every read model row that held them. Compiles only if this event type carries `subject` as a tag.
     */
   def erases[S <: String](subject: Subject[S, ?])(using @unused carried: EventType.Carries[T, S]): EventType[N, A, T] =
-    EventType(name, version, schema, upcasts, selectors, description, (erasing :+ subject.name).distinct)
+    EventType(name, version, schema, upcasts, selectors, description, erased :+ subject)
 
   /** The tags of an event holding `data`, in declaration order, each once. */
   def tagsOf(data: A): List[Tag] = selectors.flatMap(_.derive(data)).distinct
@@ -149,7 +152,7 @@ object EventType:
       val all = upcasts :+ Upcast(olderVersion, reader, upcaster.asInstanceOf[(Any, Recorded[Any]) => Any], reads)
       // `Upcasting` is an `EventType` exactly when `olderVersion` is 1, which is the case the condition picks
       val declared =
-        if olderVersion == 1 then EventType(name, version, schema, all, selectors, description, erasing = Nil)
+        if olderVersion == 1 then EventType(name, version, schema, all, selectors, description, erased = Nil)
         else Evolving[N, A, T, K, P](name, version, schema, all, selectors, description)
       declared.asInstanceOf[Upcasting[N, A, T, K, P]]
 

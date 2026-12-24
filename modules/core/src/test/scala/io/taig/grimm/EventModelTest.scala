@@ -3,6 +3,8 @@ package io.taig.grimm
 import io.taig.grimm.EventModel.Violation
 import io.taig.grimm.Fixture.{*, given}
 import io.taig.otter.component.JsonComponent
+import io.taig.otter.component.JsonComponent.to
+import io.taig.validation.std
 import zio.test.*
 
 object EventModelTest extends ZIOSpecDefault:
@@ -11,7 +13,16 @@ object EventModelTest extends ZIOSpecDefault:
   final case class Vouched(member: MemberId, note: Personal[MemberId, Personal[MemberId, String]])
   final case class Departed(member: MemberId, shelf: ShelfId)
 
+  final case class Renamed(member: MemberId, name: Personal[MemberId, String])
+  final case class Nesting(shelf: ShelfId, few: Option[ShelfId], many: Set[ShelfId])
+
   val library = EventModel("Library")(events, commands = (borrow, move, peek))
+
+  /** Another tag type of the name of `Shelf`, which reads fewer texts. */
+  val Occupied = tagType("Shelf", JsonComponent.string(std.text.required).to[ShelfId])
+
+  val placed = event("Placed")(JsonComponent.field("shelf", shelfId).toRecord.to[Placed])
+    .tags(event => Shelf.of(event.shelf))
 
   override def spec: Spec[TestEnvironment, Any] = suite("EventModelTest")(
     test("the decision models and projections are reached through the commands, each once, in declaration order"):
@@ -339,5 +350,209 @@ object EventModelTest extends ZIOSpecDefault:
         twice.validate.isEmpty,
         twice.ports.map(_.name) == List("Bell"),
         clash.validate == List(Violation.DuplicateName("port:Bell"))
+      )
+    ,
+    test("a read model is kept by the tag type its events are tagged with, not by another one of its name"):
+      import JsonComponent.*
+      val Placing = projection("Placing", by = Occupied)(0).on(placed)((count, _) => count + 1)
+      val model = EventModel("Library")(
+        Events(placed),
+        constraints = EmptyTuple,
+        commands = EmptyTuple,
+        readModels = readModel(Placing, int, version = 1, Async)
+      )
+      val violation = Violation.DuplicateTagType("Shelf", List(List("eventType:Placed"), List("projection:Placing")))
+      assertTrue(
+        model.validate == List(violation),
+        violation.message == "Different tag types are named Shelf, one in eventType:Placed, another in " +
+          "projection:Placing: declare it once, with one schema, and refer to that one"
+      )
+    ,
+    test("event types that carry a tag type of one name carry the same one"):
+      val filled = event("Filled")(location).tags(event => Occupied.of(event.shelf))
+      val model = EventModel("Library")(Events(placed, filled, shelfBuilt), commands = EmptyTuple)
+      assertTrue(
+        model.validate == List(
+          Violation.DuplicateTagType(
+            "Shelf",
+            List(List("eventType:Placed", "eventType:ShelfBuilt"), List("eventType:Filled"))
+          )
+        )
+      )
+    ,
+    test("a decision model takes parameters of the tag type its events are tagged with, however many it takes"):
+      val Placing = projection("Placing", by = Shelf)(0).on(placed)((count, _) => count + 1)
+      val One = decisionModel("One", (shelf = Occupied)).reads(parameters => (placed = Placing.of(parameters.shelf)))
+      val Optional =
+        decisionModel("Optional", (shelf = Occupied.optional)).reads(parameters =>
+          (placed = Placing.of(parameters.shelf))
+        )
+      val Each =
+        decisionModel("Each", (shelf = Occupied.each)).reads(parameters => (placed = Placing.of(parameters.shelf)))
+      // Nests the others, which are reached through it alone
+      val All = decisionModel("All", (shelf = Shelf, few = Shelf.optional, many = Shelf.each)).reads(parameters =>
+        (
+          one = One((shelf = parameters.shelf)),
+          optional = Optional((shelf = parameters.few)),
+          each = Each((shelf = parameters.many))
+        )
+      )
+      val inspect = command("Inspect", input = borrowInput)
+        .reads(input => (loans = Placing.of(input.shelf)))
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val nesting = {
+        import JsonComponent.*
+        val many = collection.list(shelfId).to[Set[ShelfId]]
+        (field("shelf", shelfId) :* field("few", shelfId).nullable :* field("many", many)).to[Nesting]
+      }
+      val nest = command("Nest", input = nesting)
+        .reads(All)(input => (shelf = input.shelf, few = input.few, many = input.many))
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val model = EventModel("Library")(Events(placed), commands = (inspect, nest))
+      assertTrue(
+        model.validate == List(
+          Violation.DuplicateTagType(
+            "Shelf",
+            List(
+              List("eventType:Placed", "decisionModel:Inspect", "decisionModel:All", "projection:Placing"),
+              List("decisionModel:One", "decisionModel:Optional", "decisionModel:Each")
+            )
+          )
+        )
+      )
+    ,
+    test("a constraint is over the values and the holders its events are tagged with"):
+      import JsonComponent.*
+      import Lockers.*
+      val Numbered = tagType("Locker", string(std.text.required).to[LockerId])
+      val Known = subject("Member", string(std.text.required).to[MemberId])
+      val renting = unique("Renting", value = Numbered, holder = Known)
+        .claimedBy(lockerTaken)(value = _.locker, holder = _.member)
+        .rejects("Rented")
+      // Reads the holders of a constraint that the event model doesn't register
+      val claim = command("Claim", input = taking)
+        .reads(input => (holder = renting.holder.of(input.locker)))
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val registered = EventModel("Lockers")(Events(lockerTaken), constraints = renting, commands = take)
+      val read = EventModel("Lockers")(Events(lockerTaken), commands = claim)
+      assertTrue(
+        registered.validate == List(
+          Violation.DuplicateTagType("Locker", List(List("eventType:LockerTaken"), List("constraint:Renting"))),
+          Violation.DuplicateTagType("Member", List(List("eventType:LockerTaken"), List("constraint:Renting")))
+        ),
+        read.validate == List(
+          Violation.DuplicateTagType(
+            "Locker",
+            List(List("eventType:LockerTaken"), List("constraint:Renting", "decisionModel:Claim"))
+          ),
+          Violation.DuplicateTagType("Member", List(List("eventType:LockerTaken"), List("constraint:Renting"))),
+          Violation.UnregisteredConstraint("constraint:Renting")
+        )
+      )
+    ,
+    test("a personal value belongs to the subject its event is tagged with, in every version and every row"):
+      import JsonComponent.*
+      val Known = subject("Member", string(std.text.required).to[MemberId])
+      val renamed = event("Renamed")(
+        (field("member", memberId) :* field("name", personal(Known, string))).to[Renamed]
+      ).tags(event => Member.of(event.member))
+      // Held names in its first version only, somewhere within its data
+      val left = event("Left", version = 2)(field("member", memberId).toRecord.to[Joined])
+        .tags(event => Member.of(event.member))
+        .upcastFrom(1, field("names", collection.list(personal(Known, string).nullable)).toRecord)(_ =>
+          Joined(MemberId("ada"))
+        )
+      val Names = projection("Names", by = Member)(Option.empty[Personal[MemberId, String]])
+        .on(introduced)((_, event) => Some(event.data.profile.name))
+      val names = readModel(Names, personal(Known, string).nullable, version = 1, Inline)
+      val departed = event("Departed")((field("member", memberId) :* field("shelf", shelfId)).to[Departed])
+        .tags(event => Member.of(event.member))
+        .erases(Known)
+      val model = EventModel("Library")(
+        Events(introduced, renamed, left, departed),
+        constraints = EmptyTuple,
+        commands = EmptyTuple,
+        readModels = names
+      )
+      assertTrue(
+        model.validate == List(
+          Violation.DuplicateTagType(
+            "Member",
+            List(
+              List(
+                "eventType:Introduced",
+                "eventType:Renamed",
+                "eventType:Left",
+                "eventType:Departed",
+                "projection:Names"
+              ),
+              List("eventType:Renamed", "eventType:Left", "eventType:Departed", "readModel:Names")
+            )
+          )
+        )
+      )
+    ,
+    test("a tag type with values isn't the bare one of its name"):
+      import Noticing.*
+      val Scarce = tagType("Rare", shelfId)
+      val Counting = projection("Counting", by = Scarce)(0).on(donated)((count, _) => count + 1)
+      val bestowed = event("Bestowed")(location).tags(event => Scarce.of(event.shelf))
+      // No event it is triggered by carries the bare tag, only one with a value
+      val ringRare = automation("RingRare").triggeredBy(bestowed, Rare).calls(Bell)((_, _) => None)
+      val keeping = EventModel("Library")(
+        Events(donated),
+        constraints = EmptyTuple,
+        commands = EmptyTuple,
+        readModels = readModel(Counting, JsonComponent.int, version = 1, Async)
+      )
+      val ringing = EventModel("Library")(Events(bestowed), EmptyTuple, EmptyTuple, EmptyTuple, ringRare)
+      assertTrue(
+        keeping.validate ==
+          List(Violation.DuplicateTagType("Rare", List(List("eventType:Donated"), List("projection:Counting")))),
+        ringing.validate ==
+          List(Violation.DuplicateTagType("Rare", List(List("eventType:Bestowed"), List("automation:RingRare"))))
+      )
+    ,
+    test("a bare value is of the tag type its events are tagged with, not of one with values of its name"):
+      import Staff.*
+      val Employed = tagType("Librarian", memberId)
+      val hired = event("Hired")(hiring).tags(event => (Member.of(event.member), Employed.of(event.member)))
+      val staffing = atMostOne("Staffing", value = Librarian, holder = Member)
+        .claimedBy(hired)(holder = _.member)
+        .rejects("Staffed")
+      val model = EventModel("Staff")(Events(hired), constraints = staffing, commands = EmptyTuple)
+      assertTrue(
+        model.validate ==
+          List(Violation.DuplicateTagType("Librarian", List(List("eventType:Hired"), List("constraint:Staffing"))))
+      )
+    ,
+    test("a tag type is the same one however often it is declared, as long as its schema is"):
+      import JsonComponent.*
+      def shelf = tagType("Shelf", shelfId)
+      def counting(tagType: TagType["Shelf", ShelfId]) =
+        val Placing = projection("Placing", by = tagType)(0).on(placed)((count, _) => count + 1)
+        EventModel("Library")(
+          Events(placed),
+          constraints = EmptyTuple,
+          commands = EmptyTuple,
+          readModels = readModel(Placing, int, version = 1, Async)
+        )
+      // otter builds a text that nothing constrains anew each time, but always the same
+      def plain = tagType("Plain", string)
+      def constrained = tagType("Plain", string(std.text.required))
+      def texts(first: TagType["Plain", String], second: TagType["Plain", String]) =
+        val written = event("Written")(string).tags(text => first.of(text))
+        val read = event("Read")(string).tags(text => second.of(text))
+        EventModel("Texts")(Events(written, read), commands = EmptyTuple)
+      val once = constrained
+      assertTrue(
+        counting(shelf).validate.isEmpty,
+        counting(Shelf.description("Where books are")).validate.isEmpty,
+        counting(subject("Shelf", shelfId)).validate.isEmpty,
+        texts(plain, plain).validate.isEmpty,
+        texts(once, once).validate.isEmpty,
+        // Functions can't be compared, so what may differ is taken to differ
+        texts(constrained, constrained).validate ==
+          List(Violation.DuplicateTagType("Plain", List(List("eventType:Written"), List("eventType:Read"))))
       )
   )

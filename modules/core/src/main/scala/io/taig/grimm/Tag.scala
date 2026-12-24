@@ -71,7 +71,18 @@ sealed class TagType[N <: String, V] @publicInBinary private[grimm] (
 
   def description(text: String): TagType[N, V] = TagType(name, schema, Some(text))
 
+  private[grimm] def reference: TagType.Reference = TagType.Reference(name, Some(schema))
+
 object TagType:
+  /** A tag type as an element of an event model refers to it: its name, and the schema its values are printed and read
+    * through, which a bare one has none of.
+    *
+    * Two that are equal are the same tag type, however often it is declared, and whether or not each is described or a
+    * subject, since only the name and the schema say what a tag is written as and read as. Schemas are equal if they
+    * are made of the same parts, and a function in one only equals itself (ADR 0041).
+    */
+  final private[grimm] case class Reference(name: String, schema: Option[Json.Primitive.Text.Reader[?]])
+
   /** A parameter of the tag type `tagType` that takes at most one value. */
   final class Optional[N <: String, V] private[grimm] (val tagType: TagType[N, V])
 
@@ -108,6 +119,8 @@ final class BareTagType[N <: String] @publicInBinary private[grimm] (val name: N
 
   def description(text: String): BareTagType[N] = BareTagType(name, Some(text))
 
+  private[grimm] def reference: TagType.Reference = TagType.Reference(name, schema = None)
+
 object BareTagType:
   /** The name of a bare tag type. */
   type Name[X] <: String = X match
@@ -122,7 +135,8 @@ final class TagSelector[-R, N <: String] private[grimm] (
     val cardinality: TagSelector.Cardinality,
     private[grimm] val schema: Option[Json.Primitive.Text.Reader[?]],
     private[grimm] val derive: R => List[Tag]
-)
+):
+  private[grimm] def reference: TagType.Reference = TagType.Reference(tagType, schema)
 
 object TagSelector:
   /** How many tags a selector derives from the field at its path. */
