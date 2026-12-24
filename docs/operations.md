@@ -70,3 +70,19 @@ connections before anything else connects. Postgres allows 100 by default.
 
 Count the nodes as they run during a deploy. Old and new nodes don't overlap, so a deploy needs no more connections than
 the larger of the two versions.
+
+## Finding out why a statement failed
+
+A statement that fails on Postgres raises a `StatementFailure`. It names Postgres's error code, the constraint, column
+and table concerned, and the statement, but no value (ADR 0036), so it can go to a log or an error tracker as it is.
+Postgres's message and its `DETAIL` may quote events, rows and keys, so the store drops them.
+
+They are in Postgres's own log, which by default holds the message, `DETAIL`, `CONTEXT` and the statement of every error.
+Treat that log as you treat the data. To keep values out of it as far as Postgres can:
+
+- Set `log_error_verbosity = terse`, which leaves out `DETAIL`, `HINT`, `QUERY` and `CONTEXT`. The message itself stays,
+  and can quote a value.
+- Leave `log_parameter_max_length_on_error` at `0`, its default. Any other value adds the arguments of a failed
+  statement.
+- Leave `log_statement` and `log_min_duration_statement` off, their defaults, or set `log_parameter_max_length = 0`
+  beside them. Otherwise they log the arguments of statements that succeed.
