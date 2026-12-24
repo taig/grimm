@@ -20,6 +20,9 @@ private[store] object DateTime:
   /** The latest instant whose canonical text keeps four year digits. */
   val latest: Instant = Instant.parse("9999-12-31T23:59:59.999999Z")
 
+  /** `instant` as every store keeps it: truncated to the microsecond. */
+  def truncated(instant: Instant): Instant = instant.truncatedTo(ChronoUnit.MICROS)
+
   private val format: DateTimeFormatter =
     DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSSSS'Z'").withZone(ZoneOffset.UTC)
 
@@ -32,10 +35,10 @@ private[store] object DateTime:
 
   /** The canonical text of `instant`, truncated to the microsecond, unless it lies outside what every store holds. */
   def print(instant: Instant): Either[String, String] =
-    val truncated = instant.truncatedTo(ChronoUnit.MICROS)
+    val kept = truncated(instant)
     Either.cond(
-      !truncated.isBefore(earliest) && !truncated.isAfter(latest),
-      format.format(truncated),
+      !kept.isBefore(earliest) && !kept.isAfter(latest),
+      format.format(kept),
       s"The date-time $instant lies outside $earliest through $latest"
     )
 

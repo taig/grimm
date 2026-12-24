@@ -1,6 +1,6 @@
 # Date-times compare chronologically to the microsecond
 
-Amends ADR 0020. Extended by ADR 0037: text and numbers that Postgres can't hold are refused as well.
+Amends ADR 0020. Extended by ADR 0037: text and numbers that Postgres can't hold are refused as well. Extended by ADR 0038: the time an event was recorded is truncated to the microsecond too.
 
 ADR 0020 left a value written as a JSON Schema `date-time`, such as otter's `Instant`, as text: a `text COLLATE "C"` column that `Range`, `Ascending` and `Descending` compare by its ISO-8601 text. Both stores agreed, but not chronologically, since `Instant` writes zero, three, six or nine fraction digits, so `10:00:00.5Z` sorted before `10:00:00Z`. Ordering by a start time is common, so date-times get their own scalar.
 
