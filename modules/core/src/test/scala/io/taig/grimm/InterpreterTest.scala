@@ -2,7 +2,7 @@ package io.taig.grimm
 
 import cats.data.NonEmptyList
 import cats.data.NonEmptySet
-import io.taig.grimm.Fixture.*
+import io.taig.grimm.Fixture.{*, given}
 import zio.test.*
 
 import java.time.Instant
@@ -219,4 +219,24 @@ object InterpreterTest extends ZIOSpecDefault:
         borrowed(Borrowed(alice, BookId("2"), Location(back)))
       )
       assertTrue(full == Left(ShelfFull), busy == Left(TooManyLoans(2)))
+    ,
+    test("a decision returns events of the event set's own event types, not of others that share their names"):
+      import Lockers.*
+      // Lists the event type of the event set, which is all that the event model and the compiler see
+      def taking(eventType: EventType["LockerTaken", LockerTaken, ?]) =
+        val take = command("Take", input = Lockers.taking)
+          .emits(lockerTaken)
+          .decide: (input, _, _, _) =>
+            val taken = LockerTaken(input.locker, input.member)
+            Right(Accept(List(lockerTaken(taken), eventType(taken)), ()))
+        val model = EventModel("Lockers")(Lockers.events, constraints = Occupancy, commands = take)
+        val decided = scala.util.Try:
+          Interpreter.decide(model)(take)(Take(LockerId("blue"), alice), NamedTuple.Empty, Author(None), Nil)
+        (model.validate, decided.toEither.map(_.map(_.events.size)))
+      // Carries no tags, so nobody would find the locker taken
+      val untagged = event("LockerTaken")(lockerTaken.schema)
+      assertTrue(
+        taking(lockerTaken) == (Nil, Right(Right(2))),
+        taking(untagged) == (Nil, Left(ForeignEvent("LockerTaken")))
+      )
   )

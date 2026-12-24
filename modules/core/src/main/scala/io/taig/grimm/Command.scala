@@ -62,7 +62,10 @@ object Command:
       rejects: List[Rejection[?]],
       supplies: List[(String, Supply[?])]
   ):
-    /** The event types `decide` may emit: `.emits(registered, voucherRedeemed)`. */
+    /** The event types `decide` may emit: `.emits(registered, voucherRedeemed)`. The compiler holds `decide` to their
+      * names, and the interpreter to the event types themselves: an event of another one of the same name is a
+      * [[ForeignEvent]].
+      */
     def emits[X](types: X)(using
         several: Several[X, EventType[?, ?, ?]]
     ): Builder[N, I, Rep, S, EventType.Names[X], Rej, Sup, M] =

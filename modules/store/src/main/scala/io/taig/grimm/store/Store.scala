@@ -86,8 +86,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * the command and conflicts are values; only infrastructure failures and [[Defect]]s are raised in `F`. An event
     * that holds text, a number or a tag no store does is one, a [[Defect.Unstorable]], and so is an event that its
     * event type, the metadata's schema or the tag type of one of its tags wouldn't read again, a [[Defect.Unreadable]],
-    * and a decision model or a constraint read by a tag no store holds, a [[Defect.Untaggable]]. The envelopes it
-    * answers with hold the data and metadata as every read of them does.
+    * and a decision model or a constraint read by a tag no store holds, a [[Defect.Untaggable]]. What the command's
+    * decision throws fails `F` as it is, and so does an event it returns of another event type than the event set's one
+    * of its name, a [[io.taig.grimm.ForeignEvent]]. The envelopes it answers with hold the data and metadata as every
+    * read of them does.
     */
   def execute[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[N, I, Rep, S, E, Rej, Sup, M]
@@ -643,7 +645,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     def attempt(number: Int): F[Either[Rej | EventModel.Refusals[X, E] | Conflict, Accepted[Rep, M]]] =
       for
         head <- backend.head
-        decided <- Interpreter.execute(model)(command)(input, supplied, metadata)(reading(command.metadata, head))
+        // `flatMap` alone may turn what the command throws into something `F` can't handle, such as a defect of ZIO's
+        decided <- Interpreter.execute(model)(command)(input, supplied, metadata)(reading(command.metadata, head)):
+          [Y] => (value: () => Y) => F.catchNonFatal(value())
         result <- decided match
           case Left(rejection)                                => F.pure(Left(rejection))
           case Right(Interpreter.Decision(accept, condition)) =>
@@ -663,7 +667,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     attempt(number = 1)
 
   /** Appends `events` of the event model's event set with `metadata`, as one unconditional batch that no decision
-    * guards: the history a test starts from. They are encoded, tagged and stamped like every other append.
+    * guards: the history a test starts from. They are encoded, tagged and stamped like every other append. One of
+    * another event type than the event set's one of its name is a [[io.taig.grimm.ForeignEvent]], and nothing is
+    * appended.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   def seed(metadata: EventModel.Meta[X])(events: Emitted[EventModel.EventTypeNames[X] & String]*): F[Unit] =
@@ -672,8 +678,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   /** Appends `events`, each with its own metadata, as one unconditional batch. */
   private def seed[M](schema: Metadata[M], events: List[(Emitted[String], M)]): F[Unit] =
-    // An empty append never reaches the backend
-    NonEmptyList
+    // The interpreter checks what a decision returns, which these events don't come from
+    model.events.foreign(events.map(_._1)).traverse_(F.raiseError[Unit]) *> NonEmptyList
+      // An empty append never reaches the backend
       .fromList(events)
       .traverse_ : batch =>
         batch

@@ -23,4 +23,4 @@ We chose this over:
 ## Consequences
 
 - **An event type is declared once, as a `val`, and everything refers to that one.** One that a `def` declares, or a class that is instantiated twice, is refused once two elements refer to it.
-- **What a `decide` emits is still checked by its name alone.** `validate` sees the event types a command lists with `emits`, but not into the function, which may return an event of another one of that name. The same goes for the events a store is seeded with and those a scenario is given.
+- **What a `decide` returns is out of sight for `validate`,** which sees the event types a command lists with `emits`, but not into the function. The interpreter checks the events as they are returned (ADR 0043).

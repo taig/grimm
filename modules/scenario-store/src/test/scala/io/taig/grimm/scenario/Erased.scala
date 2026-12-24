@@ -145,7 +145,7 @@ object Erased:
           destroyed <- Ref.make(0)
           counted = Backend.Factory(factory.keys.map(recording(_, _ => destroyed.update(_ + 1))), factory.open)
           before <- Store[Task](unerasing, counted).use: store =>
-            store.seed(author)(introduce(ada, "Ada"), memberErased(MemberErased(ada))) *> store.settle *>
+            store.seed(author)(introduce(ada, "Ada"), unerasedMember(MemberErased(ada))) *> store.settle *>
               store.get(Directory, ada)
           unerased <- erasures
           after <- Store[Task](model, counted).use(store => store.settle *> store.get(Directory, ada))

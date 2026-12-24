@@ -463,6 +463,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
     )
 
   def automations: Spec[Any, Throwable] =
+    import io.taig.grimm.Fixture.BookId
     import io.taig.grimm.Fixture.Joined
     import io.taig.grimm.Fixture.joined
     import io.taig.grimm.Noticing
@@ -515,6 +516,41 @@ object RunnerTimingTest extends ZIOSpecDefault:
           ,
           resumed.runners.forall(_.state == Status.State.Running),
           notices == 2
+        )
+      ,
+      test("an automation whose command throws as it decides backs off, and every other runner goes on"):
+        def state(status: Status, automation: String) =
+          status.runners.find(_.runner == RunnerId.Automation(automation)).map(_.state)
+        def backingOff(status: Status, automation: String) = state(status, automation).exists(_ != Status.State.Running)
+        def erasure(status: Status) =
+          status.runners.find(_.runner == ErasureRunner.id(Noticing.broken.erasing))
+        for
+          database <- MemoryDatabase.empty[Task]
+          (loan, stopped) <- database
+            .store(Noticing.broken)
+            .use: store =>
+              for
+                _ <- store.seed(automaton)(lend(alice, "1"))
+                loan <- store.status.map(_.head)
+                stopped <- store
+                  .runners((Bell = (_: BookId) => ZIO.unit))
+                  .surround:
+                    for
+                      _ <- until("Both automations backing off")(
+                        store.status.map(status => List("NoticeSnapped", "RingBroken").forall(backingOff(status, _)))
+                      )
+                      _ <- store.seed(automaton)(joined(Joined(alice)))
+                      _ <- until("The erasure runner reaching the new head")(
+                        store.status.map(status => erasure(status).exists(_.checkpoint == status.head))
+                      )
+                      stopped <- store.status
+                    yield stopped
+              yield (loan, stopped)
+          exception = classOf[IllegalStateException].getName
+        yield assertTrue(
+          // What a command throws names no event, so the automation is shown at the checkpoint it stays at
+          state(stopped, "NoticeSnapped") == Some(Status.State.BackingOff(Position.start, exception)),
+          state(stopped, "RingBroken") == Some(Status.State.BackingOff(loan, exception))
         )
     )
 
