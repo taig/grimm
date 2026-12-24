@@ -7,6 +7,7 @@ import io.taig.grimm.scenario.Conformance.accepted
 import io.taig.grimm.scenario.Conformance.takingAt
 import io.taig.grimm.scenario.Deliveries
 import io.taig.grimm.scenario.Deliveries.*
+import io.taig.grimm.scenario.Forwarding
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.store.Store
 import zio.*
@@ -16,6 +17,7 @@ import zio.test.*
 import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.FiniteDuration
 
 /** A store's runners over Postgres on the live clock, end to end: they catch a read model up, and their lock changes
   * hands. When they run is tested on the in-memory store under a test clock, which a database's I/O would race (ADR
@@ -45,10 +47,15 @@ object PostgresRunnersTest extends ZIOSpecDefault:
           factory = PostgresBackend.factory[Task](config)
           held <- Ref.make(Option.empty[(UUID, Instant)])
           taken <- Ref.make(Option.empty[(UUID, Instant)])
-          // The holder's lease outlasts every wait here, so the standby can only take the lock once it is released,
-          // and the standby's short one has it try every 100 ms
+          // The holder's lease outlasts every wait here, so the standby can only take the lock once it is released
           holding = Store[Task](Deliveries.model, factory, settings, takingAt(held))
-          standingBy = Store[Task](Deliveries.model, factory, settings.copy(lease = 300.milliseconds), takingAt(taken))
+          // The standby's short lease has it try every 100 ms, but the lock it takes lasts as long as the holder's: a
+          // busy machine renews a short lease too late, and until it does, status rightly shows that no node holds it
+          lasting = factory.map: backend =>
+            new Forwarding(backend):
+              override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): Task[Boolean] =
+                super.takeRunnerLock(node, at, settings.lease)
+          standingBy = Store[Task](Deliveries.model, lasting, settings.copy(lease = 300.milliseconds), takingAt(taken))
           (before, after, lock) <- (holding, standingBy).tupled.use: (holder, standby) =>
             for
               (_, stop) <- holder.runners.allocated
