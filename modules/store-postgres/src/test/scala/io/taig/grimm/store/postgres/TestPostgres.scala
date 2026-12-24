@@ -7,8 +7,9 @@ import zio.ZIO
 
 import java.util.UUID
 
-/** The one PostGIS container every Postgres suite of a test run shares, started on first use. Testcontainers removes it
-  * when the JVM exits. There is no tag for PostgreSQL 18 alone, so the PostGIS version is pinned alongside it.
+/** The one PostGIS container every Postgres suite of a module's test run shares, started on first use. Testcontainers
+  * removes it when the JVM exits, so the build runs these tests in a JVM of their own: the sbt server's outlives the
+  * run. There is no tag for PostgreSQL 18 alone, so the PostGIS version is pinned alongside it.
   *
   * Its database has every extension a lookup kind needs, created once, as an operator creates them: Grimm never does.
   */

@@ -26,6 +26,17 @@ def module(identifier: Option[String], jvmOnly: Boolean = false): CrossProject =
   if (jvmOnly) project else project.jsSettings(scalaJSLinkerConfig ~= { _.withBatchMode(ci) })
 }
 
+/** The tests of a module that uses the shared Postgres container, run in a JVM of their own
+  *
+  * Testcontainers removes a container once the JVM that started it is gone, and the sbt server outlives its test runs.
+  * sbt splits a forked module's suites over two JVMs unless told otherwise, which would start a container each. Within
+  * the one JVM, suites still run in parallel.
+  */
+val forkedTests: Seq[Def.Setting[?]] = Def.settings(
+  Test / fork := true,
+  Test / testTopology := TestTopology.subprojectSplit(1)
+)
+
 // A linker holds the IR of its entire classpath. Two at once is what a runner with two cores would otherwise attempt,
 // and one is what it can afford.
 Global / concurrentRestrictions ++= (if (ci) Tags.limitAll(1) :: Nil else Nil)
@@ -121,6 +132,7 @@ lazy val storeMemory = module(identifier = Some("store-memory"), jvmOnly = true)
   * lookup answers as the in-memory backend
   */
 lazy val storePostgres = module(identifier = Some("store-postgres"), jvmOnly = true)
+  .settings(forkedTests)
   .settings(
     libraryDependencies ++=
       "org.tpolecat" %% "skunk-circe" % Version.Skunk ::
@@ -169,6 +181,7 @@ lazy val scenarioZioTest = module(identifier = Some("scenario-zio-test"), jvmOnl
 /** A conference, modelled with every feature Grimm has. Published nowhere. */
 lazy val sample = module(identifier = Some("sample"), jvmOnly = true)
   .settings(noPublishSettings)
+  .settings(forkedTests)
   // Its scenarios round-trip through JSON text
   .settings(libraryDependencies += "io.circe" %% "circe-parser" % Version.Circe % Test)
   .dependsOn(
