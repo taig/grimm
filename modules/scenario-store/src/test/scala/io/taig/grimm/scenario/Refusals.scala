@@ -126,11 +126,15 @@ object Refusals:
 
   final case class Weight(value: Double)
 
+  /** Writes any number as text, and reads it again even if it isn't finite, which a lookup's number can't be. */
+  val weight: Json.Primitive.Text[Double] =
+    codec("weight", text => text.toDoubleOption.toRight(s"$text isn't a weight"), _.toString)
+
   /** Starts at a weight whose square is more than a `Double` holds, so weighing a note once makes it infinite. */
   val Weighing = projection("Weighing", by = NoteId)(Weight(1e200))
     .on(weighed)((weight, _) => Weight(weight.value * weight.value))
 
-  val Weights = readModel(Weighing, field("value", double).toRecord.to[Weight], version = 1, Inline)
+  val Weights = readModel(Weighing, field("value", weight).toRecord.to[Weight], version = 1, Inline)
     .lookup("byWeight")(state => Equal(state.value, double))
     .list
     .lookup("weightWithin")(state => Range(state.value, double))

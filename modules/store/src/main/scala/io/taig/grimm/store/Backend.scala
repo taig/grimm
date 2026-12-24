@@ -5,6 +5,7 @@ import cats.effect.Resource
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.Json
+import io.taig.grimm.CodePoints
 import io.taig.grimm.Delivery
 import io.taig.grimm.Position
 import io.taig.grimm.Query
@@ -12,7 +13,6 @@ import io.taig.grimm.ReadModel
 
 import java.time.Instant
 import java.util.UUID
-import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements, storage only (ADR 0032): events as JSON, in one total order, the rows of the
@@ -22,7 +22,8 @@ import scala.concurrent.duration.FiniteDuration
   * store holds, in an event, a row, a key, a query or a lookup's argument (ADR 0037), nor a tag's value, a key or a
   * number to compare that is longer than [[Limits]] says (ADR 0039): the store refuses those, so that every backend
   * answers alike. A text or JSON to compare has any length. Nor does it receive a time finer than a microsecond (ADR
-  * 0038).
+  * 0038). The keys of every object in the events and rows it receives are in one order, [[KeyOrder]], and it gives them
+  * back in that order (ADR 0040).
   *
   * Only an [[appending]] transaction can insert events, and it holds the store-wide lock, so positions are commit
   * order: once [[head]] returns `p`, no event at or below `p` ever appears.
@@ -202,6 +203,21 @@ object Backend:
   /** Why stepping a row with an event failed, as `reason` says, and what was thrown, if anything was. */
   final case class Unstepped(reason: String, cause: Option[Throwable] = None)
 
+  /** A row's state after an event was folded into it: the `state` that every read of the row answers, the `json` it is
+    * stored as, and its derived `columns`.
+    */
+  final private[grimm] case class Stepped[S](state: S, json: Json, columns: Map[List[String], Json])
+
+  /** How a read model steps its rows, whose states are `S`s, which only the store that derives it from the declaration
+    * knows.
+    */
+  private[grimm] trait Stepping[S]:
+    /** The state of a row stored as `json`. */
+    def read(json: Json): Either[Unstepped, S]
+
+    /** Folds `event` into the row at `key`, whose state is `state`, or the initial one if there is no row yet. */
+    def step(state: Option[S], event: StoredEvent, key: List[String]): Either[Unstepped, Stepped[S]]
+
   /** A read model version as a backend stores it: its `fingerprint`, and whether it is the `current` one of its name,
     * which at most one version is. Its checkpoint is its registration in the registry.
     */
@@ -303,35 +319,23 @@ object Backend:
     */
   val values: Ordering[Json] = (left, right) =>
     (left.asString, right.asString) match
-      case (Some(left), Some(right)) => text.compare(left, right)
+      case (Some(left), Some(right)) => CodePoints.compare(left, right)
       case _                         =>
         (left.asNumber.flatMap(_.toBigDecimal), right.asNumber.flatMap(_.toBigDecimal)) match
           case (Some(left), Some(right)) => left.compare(right)
           case _ => java.lang.Boolean.compare(left.asBoolean.contains(true), right.asBoolean.contains(true))
 
-  /** Text compared code point by code point, as Postgres compares it in the `C` collation. */
-  private val text: Ordering[String] = (left, right) =>
-    @tailrec
-    def compare(leftIndex: Int, rightIndex: Int): Int =
-      if leftIndex >= left.length || rightIndex >= right.length then
-        java.lang.Boolean.compare(leftIndex < left.length, rightIndex < right.length)
-      else
-        val (leftCodePoint, rightCodePoint) = (left.codePointAt(leftIndex), right.codePointAt(rightIndex))
-        if leftCodePoint != rightCodePoint then Integer.compare(leftCodePoint, rightCodePoint)
-        else compare(leftIndex + Character.charCount(leftCodePoint), rightIndex + Character.charCount(rightCodePoint))
-    compare(0, 0)
-
   /** The order of rows by their keys: value by value, each code point by code point, as Postgres compares text in the
     * `C` collation.
     */
-  val keys: Ordering[List[String]] = Ordering.Implicits.seqOrdering(using text)
+  val keys: Ordering[List[String]] = Ordering.Implicits.seqOrdering(using CodePoints)
 
   /** A read model as a backend keeps it: the rows of its `id`, keyed by one text value per tag type in `keys` (none for
     * a global projection's single row), maintained by its `delivery`, and the [[Fingerprint]] of its declaration. Its
     * `lookups` filter on and order by its derived `columns`, each named by its path into the state.
     *
     * The store derives it from the declaration, so folding it never needs a typed value: it asks which rows an event
-    * routes to, and steps a row's JSON state with an event, which also writes the row's columns.
+    * routes to, and steps a row's state with an event through its `stepping`, which also writes the row's columns.
     */
   final class ReadModel private[grimm] (
       val id: io.taig.grimm.ReadModel.Id,
@@ -342,7 +346,7 @@ object Backend:
       val columns: List[Column],
       val lookups: List[Lookup],
       route: StoredEvent => List[List[String]],
-      step: (Option[Json], StoredEvent, List[String]) => Either[Backend.Unstepped, (Json, Map[List[String], Json])]
+      stepping: Stepping[?]
   ):
     /** The keys of the rows `event` folds into: none unless the read model handles its event type. */
     def routes(event: StoredEvent): List[List[String]] = if handled(event) then route(event) else Nil
@@ -354,29 +358,46 @@ object Backend:
       * changed, with its columns. A row missing from `rows` starts at the projection's initial state.
       *
       * The fold-once rule holds: an event is only folded into a row whose position is below the event's. A failing
-      * handler or a row that doesn't decode fails the whole fold, naming the read model's version and the event's
-      * position.
+      * handler, a row that doesn't decode, or one that wouldn't decode again once it is written, fails the whole fold,
+      * naming the read model's version and the event's position.
       */
     def fold(
         rows: List[Row],
         events: Iterable[StoredEvent],
         within: List[String] => Boolean = _ => true
+    ): Either[Defect.Unfoldable, List[Folded]] = folding(stepping, rows, events, within)
+
+    /** Folds as [[fold]] says, stepping each row with the state that the event before left it in, read back already, so
+      * only a row's first event decodes what was stored.
+      */
+    private def folding[S](
+        stepping: Stepping[S],
+        rows: List[Row],
+        events: Iterable[StoredEvent],
+        within: List[String] => Boolean
     ): Either[Defect.Unfoldable, List[Folded]] =
-      val start = (rows.map(row => row.key -> Folded(row, Map.empty)).toMap, List.empty[List[String]])
+      val stored = rows.map(row => row.key -> row).toMap
+      val start = (Map.empty[List[String], (Folded, S)], List.empty[List[String]])
       events.toList
         .foldLeftM(start): (folded, event) =>
           routes(event)
             .filter(within)
             .foldLeftM(folded):
               case ((current, changed), key) =>
-                val row = current.get(key).map(_.row)
+                val row = current.get(key).map(_._1.row).orElse(stored.get(key))
                 if row.exists(_.position >= event.position) then Right((current, changed))
                 else
-                  step(row.map(_.state), event, key)
+                  current
+                    .get(key)
+                    .map((_, state) => Right(state))
+                    .orElse(row.map(row => stepping.read(row.state)))
+                    .sequence
+                    .flatMap(stepping.step(_, event, key))
                     .leftMap(failed => Defect.Unfoldable(id, event.position, failed.reason)(failed.cause))
-                    .map: (state, columns) =>
-                      (current.updated(key, Folded(Row(key, state, event.position), columns)), key :: changed)
-        .map((current, changed) => changed.distinct.reverse.flatMap(current.get))
+                    .map: stepped =>
+                      val folded = Folded(Row(key, stepped.json, event.position), stepped.columns)
+                      (current.updated(key, (folded, stepped.state)), key :: changed)
+        .map((current, changed) => changed.distinct.reverse.flatMap(current.get).map(_._1))
 
     /** The lookup named `name`, if this read model declares one. */
     def lookup(name: String): Option[Lookup] = lookups.find(_.name == name)

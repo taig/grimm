@@ -16,6 +16,7 @@ import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
 import io.taig.grimm.Events
 import io.taig.grimm.Interpreter
+import io.taig.grimm.KeyOrder
 import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
 import io.taig.grimm.Page
@@ -84,8 +85,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * Compiles only for a command of this store's event model. Rejections, the rejections of the constraints that guard
     * the command and conflicts are values; only infrastructure failures and [[Defect]]s are raised in `F`. An event
     * that holds text, a number or a tag no store does is one, a [[Defect.Unstorable]], and so is an event that its
-    * event type or the metadata's schema wouldn't read again, a [[Defect.Unreadable]], and a decision model or a
-    * constraint read by a tag no store holds, a [[Defect.Untaggable]].
+    * event type, the metadata's schema or the tag type of one of its tags wouldn't read again, a [[Defect.Unreadable]],
+    * and a decision model or a constraint read by a tag no store holds, a [[Defect.Untaggable]]. The envelopes it
+    * answers with hold the data and metadata as every read of them does.
     */
   def execute[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[N, I, Rep, S, E, Rej, Sup, M]
@@ -675,14 +677,15 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .fromList(events)
       .traverse_ : batch =>
         batch
-          .traverse((event, metadata) => stamp(schema, metadata, event))
+          .traverse((event, metadata) => stamp(schema, metadata, event).map(_.event))
           .flatMap(seal)
           .flatMap(commits.append(_, condition = None))
 
   /** Appends `events` as the releases that wrote them stored them, as one unconditional batch: a scenario's history,
     * possibly at older versions. Each is read through its event type and upcast to the current version only to derive
-    * its tags; its data, metadata, version and id are stored as they are, and its time recorded to the microsecond.
-    * Refuses the batch, appending nothing, if one of them doesn't decode against the event model.
+    * its tags; its data and metadata are stored as they are but for the order of their keys, its version and id as they
+    * are, and its time recorded to the microsecond. Refuses the batch, appending nothing, if one of them doesn't decode
+    * against the event model, or has a tag that its tag type doesn't read again.
     */
   private[grimm] def seed(events: List[Store.Stored]): F[Either[String, Unit]] =
     events
@@ -695,21 +698,16 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   private def tagged[A](eventType: EventType[?, A, ?], event: Store.Stored): Either[String, NewEvent] =
     val recorded = DateTime.truncated(event.recorded)
-    Store
-      .upcast(eventType, model.events.metadata, event.version, event.data, event.metadata, event.id, recorded)
-      .map: (data, _) =>
-        NewEvent(
-          event.id,
-          event.eventType,
-          event.version,
-          eventType.tagsOf(data),
-          event.data,
-          event.metadata,
-          recorded
-        )
+    val (data, metadata) = (KeyOrder(event.data), KeyOrder(event.metadata))
+    for
+      (current, _) <- Store
+        .upcast(eventType, model.events.metadata, event.version, data, metadata, event.id, recorded)
+      tags <- Store.tags(eventType, current)
+    yield NewEvent(event.id, event.eventType, event.version, tags, data, metadata, recorded)
 
   /** Encodes `events` through their event types, stamps each with an id, the time recorded and `metadata`, encrypts
-    * their personal values and appends them on `condition`, returning their envelopes.
+    * their personal values and appends them on `condition`, returning their envelopes, with the data and metadata as
+    * every read of them answers.
     */
   private def append[M](
       schema: Metadata[M],
@@ -720,29 +718,26 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     events
       .traverse(stamp(schema, metadata, _))
       .flatMap: stamped =>
-        seal(stamped)
+        seal(stamped.map(_.event))
           .flatMap(commits.append(_, condition))
-          .map(_.map: positions =>
-            events.zip(stamped).zip(positions).map { case ((event, row), position) =>
-              Event(row.id, row.eventType, event.data, row.tags, position, row.recorded, metadata)
-            })
+          .map(_.map(stamped.zip(_).map((stamped, position) => stamped.at(position))))
 
   /** `event` as it is appended with `metadata`: encoded, with a new id and the time it is recorded. One that its event
-    * type or the metadata's `schema` wouldn't read again is a [[Defect.Unreadable]].
+    * type, the metadata's `schema` or the tag type of one of its tags wouldn't read again is a [[Defect.Unreadable]].
     */
-  private def stamp[M](schema: Metadata[M], metadata: M, event: Emitted[String]): F[NewEvent] =
-    (ids.next, now)
-      .mapN: (id, recorded) =>
-        NewEvent(
-          id = id,
-          eventType = event.eventType.name,
-          version = event.eventType.version,
-          tags = event.tags,
-          data = JsonCirce.encoder(event.eventType.schema)(event.data),
-          metadata = JsonCirce.encoder(schema.schema)(metadata),
-          recorded = recorded
-        )
-      .flatTap(stamped => Store.readable(event.eventType.schema, schema.schema, stamped).liftTo[F])
+  private def stamp[M](schema: Metadata[M], metadata: M, event: Emitted[String]): F[Store.Stamped[M]] =
+    (ids.next, now).flatMapN: (id, recorded) =>
+      val eventType = event.eventType
+      val stamped = for
+        data <- Store.kept(eventType.schema, event.data).leftMap(broken => s"its data breaks $broken")
+        metadata <- Store.kept(schema.schema, metadata).leftMap(broken => s"its metadata breaks $broken")
+        tags <- Store.tags(eventType, event.data)
+      yield Store.Stamped(
+        NewEvent(id, eventType.name, eventType.version, tags, data.json, metadata.json, recorded),
+        data.value,
+        metadata.value
+      )
+      stamped.leftMap(Defect.Unreadable(eventType.name, _)).liftTo[F]
 
   /** The clock's time, truncated to the microsecond, which is as fine as Postgres keeps when an event was recorded.
     * `Clock#realTimeInstant` exists on the JVM only.
@@ -778,29 +773,48 @@ object Store:
         tag.value.traverse_(Limits.tag).leftMap(held => s"a value of ${tag.tagType} with $held")
     (tags *> List(event.data, event.metadata).traverse_(Storable.json)).leftMap(Defect.Unstorable(event.eventType, _))
 
-  /** Refuses `event`, encoded a moment ago, if the schemas of its `data` and `metadata` don't read what they wrote:
-    * otter's encoder writes a value that its decoder refuses, such as a `Double` that isn't finite, or one that breaks
-    * a constraint the schema declares (ADR 0038).
+  /** An event about to be appended: as a backend stores it, but for its personal values, which are encrypted next, and
+    * its data and metadata as every read of it answers them.
     */
-  private def readable(
-      data: io.taig.otter.Json.Reader[?],
-      metadata: io.taig.otter.Json.Reader[?],
-      event: NewEvent
-  ): Either[Defect.Unreadable, Unit] =
-    def read(part: String, reader: io.taig.otter.Json.Reader[?], json: io.circe.Json): Either[String, Unit] =
-      JsonCirceDecoder
-        .decode(reader, json)
-        .toEither
-        .bimap(violations => s"its $part breaks ${broken(violations).distinct.mkString(", ")}", _ => ())
-    (read("data", data, event.data) *> read("metadata", metadata, event.metadata))
-      .leftMap(Defect.Unreadable(event.eventType, _))
+  final private case class Stamped[M](event: NewEvent, data: Any, metadata: M):
+    /** The envelope of this event, stored at `position`. */
+    def at(position: Position): Event[Any, M] =
+      Event(event.id, event.eventType, data, event.tags, position, event.recorded, metadata)
+
+  /** What a store keeps of a value, its `json`, and the `value` that every read of it answers. */
+  final private case class Kept[A](json: io.circe.Json, value: A)
+
+  /** `value` as a store keeps it through `schema`, or the constraints it breaks, if the schema doesn't read what it
+    * wrote: otter's encoder writes a value that its decoder refuses, such as a `Double` that isn't finite, or one that
+    * breaks a constraint the schema declares (ADR 0038). It is read as every later read will find it, with the keys of
+    * its objects in the order every store keeps them in (ADR 0040).
+    */
+  private def kept[A](schema: io.taig.otter.Json[A], value: A): Either[String, Kept[A]] =
+    val json = KeyOrder(JsonCirce.encoder(schema)(value))
+    JsonCirceDecoder.decode(schema, json).toEither.bimap(broken, Kept(json, _))
+
+  /** The tags of an event of `eventType` that holds `data`, or the constraints that the value of one breaks, if its tag
+    * type doesn't read it again, as every fold of a row kept by it does.
+    */
+  private def tags[A](eventType: EventType[?, A, ?], data: A): Either[String, List[Tag]] =
+    eventType.selectors
+      .traverse_ : selector =>
+        selector.schema.traverse_ : schema =>
+          selector
+            .derive(data)
+            .flatMap(_.value)
+            .traverse_(value => JsonTextDecoder.decode(schema, value).toEither)
+            .leftMap(violations => s"its tag ${selector.tagType} breaks ${broken(violations)}")
+      .as(eventType.tagsOf(data))
 
   /** The constraints `violations` report, as their schema declares them. Neither what broke them, nor a parser's words
     * for it, nor where it was found, since an object's keys may be personal as well.
     */
-  private def broken(violations: Violations): List[String] = violations match
-    case Violations.Root(values, found) => found.toList.map(_.constraint.show) ++ values.values.flatMap(broken)
-    case Violations.Namespace(values)   => values.toSortedMap.values.toList.flatMap(broken)
+  private def broken(violations: Violations): String =
+    def constraints(violations: Violations): List[String] = violations match
+      case Violations.Root(values, found) => found.toList.map(_.constraint.show) ++ values.values.flatMap(constraints)
+      case Violations.Namespace(values)   => values.toSortedMap.values.toList.flatMap(constraints)
+    constraints(violations).distinct.mkString(", ")
 
   /** Refuses `tag`, which a read is by, if no store holds its value. */
   private def taggable(tag: Tag): Either[Defect.Untaggable, Unit] =
@@ -853,7 +867,8 @@ object Store:
 
   /** The read models of `model` as a backend keeps them: each routes an event to every combination of its values of the
     * projection's kept-by tag types, or to the one row of a global projection, and steps a row by decoding the event
-    * and the row, folding, and encoding the state again, unless it holds what no store does.
+    * and the row, folding, and encoding the state again, unless its schema wouldn't read it again (ADR 0040) or it
+    * holds what no store does.
     */
   private[grimm] def readModels[M](model: EventModel[?, ?, ?, ?, ?, ?, M]): List[Backend.ReadModel] =
     model.readModels.map(backend(model.events, model.events.metadata, _))
@@ -875,24 +890,32 @@ object Store:
       Columns.backend(readModel),
       readModel.lookups.map(lookup => Backend.Lookup(lookup.name, lookup.filters.map(part), lookup.ordering.map(part))),
       event => projection.keys(event.tags),
-      (row, stored, key) =>
-        for
-          event <- decode(events, metadata)(stored).leftMap(defect => Backend.Unstepped(defect.getMessage))
-          typed <- projection.key(key).leftMap(Backend.Unstepped(_))
-          current <- row.fold(Right(projection.initial))(
-            Store.row(readModel, _).leftMap(reason => Backend.Unstepped(s"The row doesn't decode: $reason"))
-          )
-          folded <- Either
-            .catchNonFatal(projection.fold(current, event, typed))
-            .leftMap(error => Backend.Unstepped(s"The handler failed: $error", Some(error)))
-          state <- Storable
-            .json(JsonCirce.encoder(readModel.schema)(folded))
-            .leftMap(held => Backend.Unstepped(s"The row holds $held, which no store holds"))
-          written <- Either
-            .catchNonFatal(Columns.write(columns, folded))
-            .leftMap(error => Backend.Unstepped(s"A column failed: $error", Some(error)))
-            .flatMap(_.leftMap(reason => Backend.Unstepped(s"A column failed: $reason")))
-        yield (state, written)
+      new Backend.Stepping[S]:
+        override def read(json: io.circe.Json): Either[Backend.Unstepped, S] =
+          Store.row(readModel, json).leftMap(reason => Backend.Unstepped(s"The row doesn't decode: $reason"))
+
+        override def step(
+            state: Option[S],
+            stored: StoredEvent,
+            key: List[String]
+        ): Either[Backend.Unstepped, Backend.Stepped[S]] =
+          for
+            event <- decode(events, metadata)(stored).leftMap(defect => Backend.Unstepped(defect.getMessage))
+            typed <- projection.key(key).leftMap(Backend.Unstepped(_))
+            folded <- Either
+              .catchNonFatal(projection.fold(state.getOrElse(projection.initial), event, typed))
+              .leftMap(error => Backend.Unstepped(s"The handler failed: $error", Some(error)))
+            row <- kept(readModel.schema, folded)
+              .leftMap(broken => Backend.Unstepped(s"The row wouldn't be read again: it breaks $broken"))
+            _ <- Storable
+              .json(row.json)
+              .leftMap(held => Backend.Unstepped(s"The row holds $held, which no store holds"))
+            // From the state as it is read again, which is what a lookup answers with
+            written <- Either
+              .catchNonFatal(Columns.write(columns, row.value))
+              .leftMap(error => Backend.Unstepped(s"A column failed: $error", Some(error)))
+              .flatMap(_.leftMap(reason => Backend.Unstepped(s"A column failed: $reason")))
+          yield Backend.Stepped(row.value, row.json, written)
     )
 
   /** `row` of `readModel` with its key and state decoded, or a [[Defect.UndecodableRow]]. */

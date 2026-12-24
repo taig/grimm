@@ -33,9 +33,10 @@ object Defect:
   final case class Unstorable(eventType: String, held: String)
       extends Defect(s"An event of $eventType holds $held, which no store holds")
 
-  /** An event of the type `eventType` was to be appended whose data or metadata its own schema doesn't read again, as
-    * `reason` says, so every read, runner and rebuild over it would fail for good (ADR 0038). Nothing was appended.
-    * `reason` names what the schemas ask for, never what the event holds, which may be personal.
+  /** An event of the type `eventType` was to be appended whose data or metadata its own schema doesn't read again, or
+    * one of whose tags its tag type doesn't, as `reason` says, so every read, runner and rebuild over it would fail for
+    * good (ADR 0038, ADR 0040). Nothing was appended. `reason` names what the schemas ask for, never what the event
+    * holds, which may be personal.
     */
   final case class Unreadable(eventType: String, reason: String)
       extends Defect(s"An event of $eventType wouldn't be read again: $reason")
@@ -67,8 +68,9 @@ object Defect:
       extends Defect(s"The event at position ${position.value} doesn't decode: $reason")
 
   /** Folding the event at `position` into a row of the read model `readModel` failed: its handler failed, the row's
-    * state doesn't decode, or the event doesn't. The append that wrote the event rolled back. `cause` is what the
-    * handler or a column threw, if anything did, which a runner records as the failure's class.
+    * state doesn't decode, or wouldn't once it was written (ADR 0040), or the event doesn't. The append that wrote the
+    * event rolled back. `cause` is what the handler or a column threw, if anything did, which a runner records as the
+    * failure's class.
     */
   final case class Unfoldable(readModel: ReadModel.Id, position: Position, reason: String)(
       val cause: Option[Throwable] = None

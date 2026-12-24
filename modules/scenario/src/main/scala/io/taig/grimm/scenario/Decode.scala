@@ -5,6 +5,7 @@ import io.taig.grimm.Command
 import io.taig.grimm.Emitted
 import io.taig.grimm.EventType
 import io.taig.grimm.Events
+import io.taig.grimm.KeyOrder
 import io.taig.grimm.Metadata
 import io.taig.grimm.Recorded
 import io.taig.otter.JsonCirce
@@ -20,12 +21,13 @@ private object Decode:
     JsonCirce.decoder(schema).decodeJson(json).leftMap(failure => s"Can't decode the $what: ${failure.getMessage}")
 
   /** A stored event as its event type in `events` reads it: by the reader of the version it is stored in, then upcast
-    * to the current version, with the metadata it is stored with.
+    * to the current version, with the metadata it is stored with, both with the keys of their objects in the order
+    * every store keeps them in (ADR 0040).
     */
   def event[M](events: Events[?, ?], metadata: Metadata[M], event: Given): Either[String, (Emitted[String], M)] =
     for
       eventType <- eventType(events, event.eventType, event.version)
-      decodedMetadata <- Decode(metadata.schema, event.metadata, s"metadata of ${event.eventType}")
+      decodedMetadata <- Decode(metadata.schema, KeyOrder(event.metadata), s"metadata of ${event.eventType}")
       emitted <- current(eventType, event, decodedMetadata)
     yield (emitted, decodedMetadata)
 
@@ -37,9 +39,10 @@ private object Decode:
     yield eventType
 
   private def current[A](eventType: EventType[?, A, ?], event: Given, metadata: Any): Either[String, Emitted[String]] =
-    val data: [S] => io.taig.otter.Json.Reader[S] => Either[String, S] =
-      [S] => (reader: io.taig.otter.Json.Reader[S]) => Decode(reader, event.data, event.eventType)
-    eventType.read(event.version, Recorded(event.id, event.recorded, metadata))(data).map(Emitted(eventType, _))
+    val data = KeyOrder(event.data)
+    val decode: [S] => io.taig.otter.Json.Reader[S] => Either[String, S] =
+      [S] => (reader: io.taig.otter.Json.Reader[S]) => Decode(reader, data, event.eventType)
+    eventType.read(event.version, Recorded(event.id, event.recorded, metadata))(decode).map(Emitted(eventType, _))
 
   /** The supplied values as the named tuple `decide` receives, in the order the command declares them. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
