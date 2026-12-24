@@ -54,8 +54,9 @@ object ConstraintTest extends ZIOSpecDefault:
         input,
         NamedTuple.Empty,
         author
-      ): items =>
-        stored(history*).filter(event => items.exists(_.matches(event.eventType, event.tags)))
+      )(items => stored(history*).filter(event => items.exists(_.matches(event.eventType, event.tags))))(
+        Interpreter.pure
+      )
       .toOption
       .flatMap(_.condition)
 

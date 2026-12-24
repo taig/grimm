@@ -21,6 +21,7 @@ import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.otter.JsonCirce
+import zio.Cause
 import zio.Exit
 import zio.Ref
 import zio.Task
@@ -82,12 +83,9 @@ object Automations:
           .exit
           .map(exit =>
             assertTrue(exit match
-              // Whether `F` holds it as a failure or a defect is the effect's own business
-              case Exit.Failure(cause) =>
-                cause.squash match
-                  case thrown: IllegalStateException => thrown.getMessage == "The notice's pen snapped"
-                  case _                             => false
-              case Exit.Success(_) => false)
+              case Exit.Failure(Cause.Fail(thrown: IllegalStateException, _)) =>
+                thrown.getMessage == "The notice's pen snapped"
+              case _ => false)
           )
       ,
       on("an automation ignores the events appended before it was first registered"): factory =>

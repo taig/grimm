@@ -1,6 +1,7 @@
 package io.taig.grimm
 
 import cats.Id
+import cats.data.NonEmptyList
 import cats.data.NonEmptySet
 import io.taig.grimm.Clubs.*
 import io.taig.grimm.Fixture.{*, given}
@@ -42,14 +43,15 @@ object StepsTest extends ZIOSpecDefault:
       history: List[Event[Any, Author]]
   ): (reads: List[Set[QueryItem]], condition: Set[QueryItem]) =
     val reads = ListBuffer.empty[Set[QueryItem]]
+    def read(items: NonEmptyList[QueryItem]): List[Event[Any, Author]] =
+      reads += items.toList.toSet
+      history.filter(event => items.exists(_.matches(event.eventType, event.tags)))
     val decision = Interpreter
       .execute[Id, model.type, I, Unit, S, E, Rej, NamedTuple.Empty, Author](model)(command)(
         input,
         NamedTuple.Empty,
         Author(member = None)
-      ): items =>
-        reads += items.toList.toSet
-        history.filter(event => items.exists(_.matches(event.eventType, event.tags)))
+      )(read)(Interpreter.pure)
     val condition = decision.toOption
       .flatMap(_.condition)
       .fold(Set.empty[QueryItem]):

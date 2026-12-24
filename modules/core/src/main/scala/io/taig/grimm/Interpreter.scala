@@ -32,7 +32,8 @@ object Interpreter:
       metadata: M,
       events: Iterable[Event[Any, M]]
   ): Either[Rej | EventModel.Refusals[X, E], Accept[E, Rep]] =
-    execute[Id, X, I, Rep, S, E, Rej, Sup, M](model)(command)(input, supplied, metadata)(from(events)).map(_.accept)
+    execute[Id, X, I, Rep, S, E, Rej, Sup, M](model)(command)(input, supplied, metadata)(from(events))(pure)
+      .map(_.accept)
 
   /** Decides `command` of `model` and guards the model's constraints, reading every event through `read`, which selects
     * the events any of the items it is given selects, all up to one head and in position order.
@@ -40,27 +41,42 @@ object Interpreter:
     * It reads the decision model's query, step by step as far as it reaches, and decides. If it accepts, the guard
     * reads the holders of every value the decision can take out of a constraint's bound, except what the model already
     * read, at the same head.
+    *
+    * Folding, deciding and guarding, the declarations' own work, run through `evaluate`, so that `F` can raise what
+    * they throw. A decision that returns an event of another event type than the event set's one of its name throws a
+    * [[ForeignEvent]], before anything reads the event's data.
     */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
   def execute[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
     String
   ], Sup <: AnyNamedTuple, M](
       model: X
   )(command: Command[?, I, Rep, S, E, Rej, Sup, M])(input: I, supplied: Sup, metadata: M)(
       read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]]
-  )(using F: Monad[F]): F[Either[Rej | EventModel.Refusals[X, E], Decision[E, Rep]]] =
-    settle(start(command, input), read, pure).flatMap: decided =>
-      command.decide(input, decided.fold.state, supplied, metadata) match
-        case Left(rejection) => F.pure(Left(rejection))
-        case Right(accept)   =>
-          val targets = Guard.targets(model.constraints, accept.events)
-          settle(Guard.holders[M](targets), beyond(decided, read), pure).map: guarded =>
-            // A fold's last items select what it decided on: a holder's releases matter while it holds the value
-            val model = decided.fold.items
-            val condition = model ++ guarded.fold.items.filterNot(item => model.exists(_.covers(item)))
-            Guard
-              .check(guarded.fold.state, accept.events)
-              .leftMap(refused[X, E])
-              .as(Decision(accept, NonEmptyList.fromList(condition.distinct).map(Query.Items(_))))
+  )(evaluate: Evaluation[F])(using F: Monad[F]): F[Either[Rej | EventModel.Refusals[X, E], Decision[E, Rep]]] =
+    def decide(state: S): Either[Rej, (Accept[E, Rep], Fold[M, List[(Guard.Checked, Vector[Constraint.Holding])]])] =
+      command
+        .decide(input, state, supplied, metadata)
+        .map: accept =>
+          model.events.foreign(accept.events).foreach(foreign => throw foreign)
+          (accept, Guard.holders[M](Guard.targets(model.constraints, accept.events)))
+    for
+      fold <- evaluate(() => start(command, input))
+      decided <- settle(fold, read, evaluate)
+      decision <- evaluate(() => decide(decided.fold.state))
+      result <- decision match
+        case Left(rejection)          => F.pure(Left(rejection))
+        case Right((accept, holders)) =>
+          settle(holders, beyond(decided, read), evaluate).flatMap: guarded =>
+            evaluate[Either[Rej | EventModel.Refusals[X, E], Decision[E, Rep]]]: () =>
+              // A fold's last items select what it decided on: a holder's releases matter while it holds the value
+              val model = decided.fold.items
+              val condition = model ++ guarded.fold.items.filterNot(item => model.exists(_.covers(item)))
+              Guard
+                .check(guarded.fold.state, accept.events)
+                .leftMap(refused[X, E])
+                .as(Decision(accept, NonEmptyList.fromList(condition.distinct).map(Query.Items(_))))
+    yield result
 
   /** The state `automation` reacts to the triggering `event` with: it reads the automation's decision model through
     * `read`, step by step as far as it reaches, unguarded. The port it calls and the command it issues build their
@@ -76,11 +92,11 @@ object Interpreter:
       .flatMap(settle(_, read, evaluate))
       .flatMap(settled => evaluate(() => settled.fold.state))
 
-  /** How a fold's own work, a pure computation that may throw, is run in `F`. */
-  private[grimm] type Evaluation[F[_]] = [X] => (() => X) => F[X]
+  /** How a declaration's own work, a pure computation that may throw, is run in `F`. */
+  type Evaluation[F[_]] = [X] => (() => X) => F[X]
 
-  /** Runs a fold's own work as it is, so that what it throws escapes as it would without `F`. */
-  private def pure[F[_]](using F: Monad[F]): Evaluation[F] = [X] => (value: () => X) => F.pure(value())
+  /** Runs a declaration's own work as it is, so that what it throws escapes as it would without `F`. */
+  private[grimm] def pure[F[_]](using F: Monad[F]): Evaluation[F] = [X] => (value: () => X) => F.pure(value())
 
   /** The state of the command's decision model after `events`, a plain list in position order. */
   def state[I, S, M](command: Command[?, I, ?, S, ?, ?, ?, M])(input: I, events: Iterable[Event[Any, M]]): S =

@@ -8,6 +8,7 @@ import io.taig.grimm.Accept
 import io.taig.grimm.Async
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
+import io.taig.grimm.ForeignEvent
 import io.taig.grimm.Inline
 import io.taig.grimm.Metadata
 import io.taig.grimm.Personal
@@ -91,6 +92,9 @@ object Roundtrips:
   val installed = event("Installed")(field("sensor", string).toRecord.to[Installed])
     .tags(event => Sensor.of(event.sensor))
 
+  /** Another event type of the name of `installed`, which the event set doesn't hold. It leaves out the tag. */
+  val untagged = event("Installed")(installed.schema)
+
   val named = event("Named")(
     (field("sensor", string) :* field("name", string) :* field("place", string)).to[Named]
   ).tags(event => (Sensor.of(event.sensor), Place.of(event.place)))
@@ -139,10 +143,15 @@ object Roundtrips:
     .emits(installed)
     .decide((input, _, _, _) => Right(Accept(List(installed(input)), ())))
 
+  /** Lists the event type of the event set, and returns an event of the other one of its name. */
+  val misplace = command("Misplace", input = installed.schema)
+    .emits(installed)
+    .decide((input, _, _, _) => Right(Accept(List(untagged(input)), ())))
+
   val model = EventModel("Roundtrips")(
     Events(measured, installed, named, renamed),
     constraints = EmptyTuple,
-    commands = (measure, install, rename),
+    commands = (measure, install, misplace, rename),
     readModels = (Measurements, Installations, Names, Renames, Places)
   )
 
@@ -188,6 +197,20 @@ object Roundtrips:
             batch == refused("its data breaks *.type unit"),
             emitted == events.map(_._2),
             anonymous == refused("its metadata breaks primitive.text.minimum > 0 code points"),
+            head == Position.start
+          )
+      ,
+      test("an event of another event type than the event set's one of its name is refused, and nothing is appended"):
+        Conformance.deployed(database, model): (store, backend, _) =>
+          val refused = Exit.fail(ForeignEvent("Installed"))
+          for
+            seeded <- store.seed("ada")(installed(Installed("a")), untagged(Installed("b"))).exit
+            executed <- store.execute(misplace)(Installed("a"), "ada").exit
+            head <- backend.head
+          yield assertTrue(
+            model.validate.isEmpty,
+            seeded == refused,
+            executed == refused,
             head == Position.start
           )
       ,

@@ -15,6 +15,12 @@ final class Events[T <: Tuple, M] @publicInBinary private[grimm] (
 
   def find(name: String): Option[EventType[?, ?, ?]] = types.find(_.name == name)
 
+  /** Why `emitted` can't be stored, if one of them is of an event type that isn't the one this event set holds under
+    * its name. The type of an event only carries the name of its event type, so the compiler can't tell (ADR 0043).
+    */
+  private[grimm] def foreign(emitted: List[Emitted[String]]): Option[ForeignEvent] =
+    emitted.map(_.eventType).find(eventType => !types.exists(_ eq eventType)).map(found => ForeignEvent(found.name))
+
 object Events:
   inline def apply[X, M](types: X)(using
       several: Several[X, EventType[?, ?, ?]],
