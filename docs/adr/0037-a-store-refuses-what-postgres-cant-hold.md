@@ -1,6 +1,6 @@
 # A store refuses what Postgres can't hold
 
-Extends to every value what ADR 0021 does for date-times, and to every store what ADR 0020 has `Cursor.parse` do.
+Extends to every value what ADR 0021 does for date-times, and to every store what ADR 0020 has `Cursor.parse` do. Extended by ADR 0039 to what is too long for an index, which the last consequence leaves open.
 
 Postgres holds less than an application can hand a store:
 

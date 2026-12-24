@@ -125,12 +125,21 @@ private[store] object Columns:
     case _ => canonical(holds, value).map(Some(_))
 
   /** `value` of a column of `holds` as every backend compares it: a date-time as its canonical text. It fails outside
-    * what every store holds. A number that isn't finite is one of those, which its schema writes as text.
+    * what every store holds, and for a number longer than an index holds. A number that isn't finite is outside as
+    * well, which its schema writes as text.
     */
-  private def canonical(holds: Backend.Holds, value: Json): Either[String, Json] = holds match
-    case Backend.Holds.Instant                  => instant(Some(value)).map(Json.fromString)
-    case Backend.Holds.Number if value.isString => Left("it is a number that isn't finite, which no store holds")
-    case _ => Storable.json(value).leftMap(held => s"it holds $held, which no store holds")
+  private def canonical(holds: Backend.Holds, value: Json): Either[String, Json] =
+    def stored = Storable.json(value).leftMap(held => s"it holds $held, which no store holds")
+    holds match
+      case Backend.Holds.Instant                  => instant(Some(value)).map(Json.fromString)
+      case Backend.Holds.Number if value.isString => Left("it is a number that isn't finite, which no store holds")
+      case Backend.Holds.Number                   =>
+        stored.flatMap: number =>
+          number.asNumber
+            .flatMap(_.toBigDecimal)
+            .traverse_(Limits.number)
+            .bimap(held => s"it is $held, which no store compares", _ => number)
+      case _ => stored
 
   /** The canonical text of the date-time `value`, which fails outside what every store holds. */
   private def instant(value: Option[Json]): Either[String, String] =

@@ -185,12 +185,12 @@ object PostgresBackendTest extends ZIOSpecDefault:
         indexes.map((name, definition) => name -> definition.replaceAll(".* USING ", "")) == List(
           "donors_v1_lookup_donated_by_gin" -> "gin (members)",
           "visiting_v1_lookup_by_loans" -> "btree (loans, member COLLATE \"C\")",
-          "visiting_v1_lookup_by_shelf" -> "btree (last_shelf, member COLLATE \"C\")",
-          "visiting_v1_lookup_by_shelf_descending" -> "btree (last_shelf DESC NULLS LAST, member COLLATE \"C\" DESC)",
-          "visiting_v1_lookup_last_at" -> "btree (last_shelf, member COLLATE \"C\")",
+          "visiting_v1_lookup_by_shelf" -> "btree (\"left\"(last_shelf, 128), member COLLATE \"C\")",
+          "visiting_v1_lookup_by_shelf_descending" -> "btree (\"left\"(last_shelf, 128) DESC NULLS LAST, member COLLATE \"C\" DESC)",
+          "visiting_v1_lookup_last_at" -> "btree (\"left\"(last_shelf, 128), member COLLATE \"C\")",
           "visiting_v1_lookup_loans_within" -> "btree (loans, member COLLATE \"C\")",
           "visiting_v1_lookup_most_loans" -> "btree (loans DESC NULLS LAST, member COLLATE \"C\" DESC)",
-          "visiting_v1_lookup_only_at" -> "btree (last_shelf, loans, member COLLATE \"C\")"
+          "visiting_v1_lookup_only_at" -> "btree (\"left\"(last_shelf, 128), loans, member COLLATE \"C\")"
         )
       )
     ,

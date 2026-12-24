@@ -19,8 +19,9 @@ import scala.concurrent.duration.FiniteDuration
   * read models it is built with, every read model version stored with its fingerprint, the registry of every
   * checkpoint, each read model version's among them (ADR 0031), the runner lock, and transactions over them. It folds
   * nothing and reveals nothing: the store does both, over its transactions. It never receives text or a number that no
-  * store holds, in an event, a row, a key, a query or a lookup's argument: the store refuses those, so that every
-  * backend answers alike (ADR 0037).
+  * store holds, in an event, a row, a key, a query or a lookup's argument (ADR 0037), nor a tag's value, a key or a
+  * number to compare that is longer than [[Limits]] says (ADR 0039): the store refuses those, so that every backend
+  * answers alike. A text or JSON to compare has any length.
   *
   * Only an [[appending]] transaction can insert events, and it holds the store-wide lock, so positions are commit
   * order: once [[head]] returns `p`, no event at or below `p` ever appears.
