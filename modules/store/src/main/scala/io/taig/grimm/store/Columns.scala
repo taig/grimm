@@ -7,6 +7,7 @@ import io.taig.grimm.Cursor
 import io.taig.grimm.Lookup
 import io.taig.grimm.Point
 import io.taig.grimm.ReadModel
+import io.taig.grimm.Storable
 import io.taig.otter.JsonCirce
 
 /** The columns a read model derives from its lookups: one per path into the state that a part uses, in the order the
@@ -93,7 +94,7 @@ private[store] object Columns:
 
   /** The columns of a row whose state is `state`, by path: each value its part finds there, as a backend compares it,
     * unless it finds none, it is written as `null`, or it is an empty span, which no argument matches either way. A
-    * date-time outside what every store holds fails.
+    * value outside what every store holds fails.
     */
   def write[S](columns: List[(Lookup.Part[S], Backend.Holds)], state: S): Either[String, Map[List[String], Json]] =
     columns
@@ -101,7 +102,7 @@ private[store] object Columns:
       .map(_.toMap)
 
   /** The value `part`, whose column holds `holds`, finds in `state`, as a backend compares it, unless it finds none, it
-    * is written as `null`, or it is an empty span. A date-time fails outside what every store holds.
+    * is written as `null`, or it is an empty span. It fails outside what every store holds.
     */
   def value[S](part: Lookup.Part[S], holds: Backend.Holds, state: S): Either[String, Option[Json]] =
     written(part, state).flatTraverse(column(holds, _))
@@ -123,10 +124,13 @@ private[store] object Columns:
           Option.when(start < end)(Json.obj("start" -> Json.fromString(start), "end" -> Json.fromString(end)))
     case _ => canonical(holds, value).map(Some(_))
 
-  /** `value` of a column of `holds` as every backend compares it: a date-time as its canonical text. */
+  /** `value` of a column of `holds` as every backend compares it: a date-time as its canonical text. It fails outside
+    * what every store holds. A number that isn't finite is one of those, which its schema writes as text.
+    */
   private def canonical(holds: Backend.Holds, value: Json): Either[String, Json] = holds match
-    case Backend.Holds.Instant => instant(Some(value)).map(Json.fromString)
-    case _                     => Right(value)
+    case Backend.Holds.Instant                  => instant(Some(value)).map(Json.fromString)
+    case Backend.Holds.Number if value.isString => Left("it is a number that isn't finite, which no store holds")
+    case _ => Storable.json(value).leftMap(held => s"it holds $held, which no store holds")
 
   /** The canonical text of the date-time `value`, which fails outside what every store holds. */
   private def instant(value: Option[Json]): Either[String, String] =
@@ -144,7 +148,7 @@ private[store] object Columns:
 
   /** The `arguments` of `lookup` as JSON as a backend receives them: a date-time, or a bound of one, as its canonical
     * text, bounds that an overlap compares with and that hold no instant as two equal, exclusive bounds, and a circle
-    * as [[Sphere.json]] writes it. A date-time outside what every store holds fails.
+    * as [[Sphere.json]] writes it. A value outside what every store holds fails.
     */
   def comparable(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[Json]): Either[String, List[Json]] =
     lookup.filters

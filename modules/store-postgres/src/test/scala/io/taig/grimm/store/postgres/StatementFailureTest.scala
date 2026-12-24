@@ -2,7 +2,6 @@ package io.taig.grimm.store.postgres
 
 import cats.data.NonEmptyList
 import io.circe.Json
-import io.taig.grimm.Fixture.*
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.Tag
@@ -48,6 +47,16 @@ object StatementFailureTest extends ZIOSpecDefault:
   /** Runs `body` on the backend of `config`. */
   def on[A](config: PostgresConfig)(body: Backend[Task] => Task[A]): Task[A] =
     PostgresBackend.factory[Task](config).backend.use(body)
+
+  /** Runs `body` on a backend that keeps `readModels`, registered, on a schema of its own: a store refuses a value that
+    * Postgres can't read before its backend sees it (ADR 0037).
+    */
+  def keeping[A](readModels: List[Backend.ReadModel])(body: Backend[Task] => Task[A]): Task[A] =
+    TestPostgres.fresh.flatMap: config =>
+      PostgresBackend
+        .factory[Task](config)
+        .open(readModels)
+        .use(backend => ZIO.foreachDiscard(readModels)(backend.register) *> body(backend))
 
   /** Everything `task`'s failure shows: its message, its stack trace, every cause's and suppressed one's, and its
     * fields. Fails if `task` succeeds.
@@ -176,18 +185,13 @@ object StatementFailureTest extends ZIOSpecDefault:
       )
     ,
     test("a lookup's argument that Postgres can't read isn't shown"):
-      for
-        config <- TestPostgres.fresh
-        failure <- Store
-          .postgres[Task](Agreement.model, config)
-          .use(store => shown(store.lookup(Agreement.Labelled.byLabel)(s"$secret\u0000")))
+      val argument = Json.fromString(s"$secret\u0000")
+      for failure <- keeping(Store.readModels(Agreement.model)): backend =>
+          shown(backend.lookup(Agreement.Labelled.id, "byLabel", List(argument), after = None, limit = None))
       yield assertTrue(!failure.contains(secret), failure.contains("22P05"), failure.contains("FROM"))
     ,
     test("a key of a row that Postgres can't read isn't shown"):
-      for
-        config <- TestPostgres.fresh
-        failure <- Store
-          .postgres[Task](Inventory.model, config)
-          .use(store => shown(store.get(Inventory.ShelfMentions, ShelfId(s"$secret\u0000"))))
+      for failure <- keeping(Store.readModels(Inventory.model)): backend =>
+          shown(backend.rows(Inventory.ShelfMentions.id, List(List(s"$secret\u0000"))))
       yield assertTrue(!failure.contains(secret), failure.contains("22021"), failure.contains("SELECT"))
   ) @@ TestAspect.tag("postgres") @@ TestAspect.withLiveClock

@@ -29,7 +29,9 @@ import io.taig.grimm.ReadModel
 import io.taig.grimm.Recorded
 import io.taig.grimm.Rejected
 import io.taig.grimm.Several
+import io.taig.grimm.Storable
 import io.taig.grimm.Supply
+import io.taig.grimm.Tag
 import io.taig.grimm.Unreactable
 import io.taig.otter.JsonCirce
 import io.taig.otter.codec.JsonTextDecoder
@@ -66,8 +68,11 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** The erasure runner over this store's keys and the read models it keeps. */
   private val erasure: ErasureRunner[F] = ErasureRunner(backend, commits, keys, model.erasing, readModels)
 
-  /** `events` with their personal values encrypted, as every append stores them. */
-  private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] = Encryption.seal(keys, random)(events)
+  /** `events` with their personal values encrypted, as every append stores them. An event that holds what no store does
+    * is a [[Defect.Unstorable]], raised before anything is encrypted.
+    */
+  private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] =
+    events.traverse_(Store.storable).liftTo[F] *> Encryption.seal(keys, random)(events)
 
   /** Executes `command` with `input` and the caller's `metadata`: reads the command's decision model up to the head,
     * decides, guards the event model's constraints at the same head, and appends on the condition that nothing it or
@@ -75,7 +80,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * with the same supplied values, up to [[Store.Settings.retries]] times.
     *
     * Compiles only for a command of this store's event model. Rejections, the rejections of the constraints that guard
-    * the command and conflicts are values; only infrastructure failures and [[Defect]]s are raised in `F`.
+    * the command and conflicts are values; only infrastructure failures and [[Defect]]s are raised in `F`. An event
+    * that holds text or a number no store does is one, a [[Defect.Unstorable]], and so is a decision model or a
+    * constraint read by a tag of such a value, a [[Defect.Untaggable]].
     */
   def execute[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[N, I, Rep, S, E, Rej, Sup, M]
@@ -87,7 +94,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** The state of `readModel`'s row for `key`, a value of the tag type its projection is kept by: the projection's
     * initial state if no event was folded into it. An inline read model reflects every command that returned before.
     *
-    * Compiles only for a read model of this store's event model. A row that doesn't decode is a [[Defect]].
+    * Compiles only for a read model of this store's event model. A row that doesn't decode is a [[Defect]], and so is a
+    * key that no store holds, a [[Defect.Untaggable]].
     */
   def get[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple](readModel: ReadModel[N, S, K, D, M, L], key: K)(using
       Store.Reads[X, ReadModel[N, S, K, D, M, L]]
@@ -103,8 +111,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * many keys there are, so the rows of an inline read model that one command changed are read all changed or all
     * unchanged.
     *
-    * Compiles only for a read model of this store's event model. A row that doesn't decode is a [[Defect]], and fails
-    * the whole read.
+    * Compiles only for a read model of this store's event model. A row that doesn't decode is a [[Defect]], and so is a
+    * key that no store holds, a [[Defect.Untaggable]]: either fails the whole read.
     */
   def getAll[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple](
       readModel: ReadModel[N, S, K, D, M, L],
@@ -119,7 +127,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * inline read model reflects every command that returned before.
     *
     * Compiles only for a lookup of a read model of this store's event model. A row that doesn't decode is a [[Defect]],
-    * and so is a date-time argument before the year 1 or after 9999, a [[Defect.Incomparable]].
+    * and so is an argument that no two stores compare alike, a [[Defect.Incomparable]].
     */
   def lookup[N <: String, K, S, A, Q[_]](lookup: Lookup[N, K, S, A, Q])(using
       Store.Looks[X, N, S, K],
@@ -131,8 +139,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * at its last row if more rows follow, which the next page starts after. The rows of a cursor's page that changed
     * since are where they are now: a row that moved to before the cursor is skipped, one that moved past it comes
     * again. A page of fewer than one row is a [[Defect.Unpageable]], a cursor that doesn't point into this lookup's
-    * rows a [[Defect.ForeignCursor]], and a date-time argument before the year 1 or after 9999 a
-    * [[Defect.Incomparable]].
+    * rows a [[Defect.ForeignCursor]], and an argument that no two stores compare alike a [[Defect.Incomparable]].
     */
   def lookup[N <: String, K, S, A](lookup: Lookup[N, K, S, A, Paged])(using
       Store.Looks[X, N, S, K]
@@ -164,8 +171,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         .traverse(Columns.after(lookup, _))
         .liftTo[F](Defect.ForeignCursor(lookup.readModel.id, lookup.name))
         .flatMap: after =>
-          // One more row than the page holds tells whether another page follows
-          found(lookup, arguments, after, limit = Some(page.size + 1)).flatMap: found =>
+          // One more row than the page holds tells whether another page follows, but for the largest page, which holds
+          // every row there can be
+          val limit = Option.when(page.size < Int.MaxValue)(page.size + 1)
+          found(lookup, arguments, after, limit).flatMap: found =>
             val (rows, rest) = found.splitAt(page.size)
             Option
               .when(rest.nonEmpty)(rows.lastOption)
@@ -204,7 +213,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       readModel: ReadModel[?, S, ?, ?, ?, ?],
       keys: List[List[String]]
   ): F[List[String] => S] =
-    backend
+    val names = readModel.projection.keptBy.map(_.name)
+    val tags = keys.flatMap(names.zip(_)).map((name, value) => Tag(name, value))
+    tags.traverse_(Store.taggable).liftTo[F] *> backend
       .rows(readModel.id, keys)
       .flatMap: rows =>
         rows
@@ -600,9 +611,11 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .map(_.get(RunnerId.Automation(name)).map(_.checkpoint))
       .flatMap(_.liftTo[F](IllegalStateException(s"The automation $name isn't registered")))
 
-  /** Reads the events that any of `items` selects up to `head`, decoded with the metadata `schema`. */
+  /** Reads the events that any of `items` selects up to `head`, decoded with the metadata `schema`. A tag whose value
+    * no store holds is a [[Defect.Untaggable]].
+    */
   private def reading[M](schema: Metadata[M], head: Position)(items: NonEmptyList[QueryItem]): F[List[Event[Any, M]]] =
-    backend
+    items.traverse_(_.tags.toList.traverse_(Store.taggable)).liftTo[F] *> backend
       .read(Query.Items(items), after = Position.start, upTo = head)
       .chunks
       .evalMap(reveal)
@@ -747,6 +760,15 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .map(values => Tuple.fromArray(values.toArray[Any]).asInstanceOf[Sup])
 
 object Store:
+  /** Refuses `event` if it holds what no store does, in its data, its metadata or its tags. */
+  private def storable(event: NewEvent): Either[Defect.Unstorable, Unit] =
+    (event.tags.traverse_(tag => Storable.text(tag.show)) *> List(event.data, event.metadata).traverse_(Storable.json))
+      .leftMap(Defect.Unstorable(event.eventType, _))
+
+  /** Refuses `tag`, which a read is by, if no store holds its value. */
+  private def taggable(tag: Tag): Either[Defect.Untaggable, Unit] =
+    tag.value.traverse_(Storable.text).leftMap(Defect.Untaggable(tag.tagType, _))
+
   /** An event as a release of the application stored it: its event type, the version its data is written in, the data
     * and metadata as JSON, its id and the time it was recorded.
     */
@@ -792,7 +814,7 @@ object Store:
 
   /** The read models of `model` as a backend keeps them: each routes an event to every combination of its values of the
     * projection's kept-by tag types, or to the one row of a global projection, and steps a row by decoding the event
-    * and the row, folding, and encoding the state again.
+    * and the row, folding, and encoding the state again, unless it holds what no store does.
     */
   private[grimm] def readModels[M](model: EventModel[?, ?, ?, ?, ?, ?, M]): List[Backend.ReadModel] =
     model.readModels.map(backend(model.events, model.events.metadata, _))
@@ -818,17 +840,20 @@ object Store:
         for
           event <- decode(events, metadata)(stored).leftMap(defect => Backend.Unstepped(defect.getMessage))
           typed <- projection.key(key).leftMap(Backend.Unstepped(_))
-          state <- row.fold(Right(projection.initial))(
+          current <- row.fold(Right(projection.initial))(
             Store.row(readModel, _).leftMap(reason => Backend.Unstepped(s"The row doesn't decode: $reason"))
           )
           folded <- Either
-            .catchNonFatal(projection.fold(state, event, typed))
+            .catchNonFatal(projection.fold(current, event, typed))
             .leftMap(error => Backend.Unstepped(s"The handler failed: $error", Some(error)))
+          state <- Storable
+            .json(JsonCirce.encoder(readModel.schema)(folded))
+            .leftMap(held => Backend.Unstepped(s"The row holds $held, which no store holds"))
           written <- Either
             .catchNonFatal(Columns.write(columns, folded))
             .leftMap(error => Backend.Unstepped(s"A column failed: $error", Some(error)))
             .flatMap(_.leftMap(reason => Backend.Unstepped(s"A column failed: $reason")))
-        yield (JsonCirce.encoder(readModel.schema)(folded), written)
+        yield (state, written)
     )
 
   /** `row` of `readModel` with its key and state decoded, or a [[Defect.UndecodableRow]]. */
