@@ -47,6 +47,7 @@ object PostgresRunnersTest extends ZIOSpecDefault:
           factory = PostgresBackend.factory[Task](config)
           held <- Ref.make(Option.empty[(UUID, Instant)])
           taken <- Ref.make(Option.empty[(UUID, Instant)])
+          refused <- Promise.make[Nothing, Unit]
           // The holder's lease outlasts every wait here, so the standby can only take the lock once it is released
           holding = Store[Task](Deliveries.model, factory, settings, takingAt(held))
           // The standby's short lease has it try every 100 ms, but the lock it takes lasts as long as the holder's: a
@@ -54,25 +55,28 @@ object PostgresRunnersTest extends ZIOSpecDefault:
           lasting = factory.map: backend =>
             new Forwarding(backend):
               override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): Task[Boolean] =
-                super.takeRunnerLock(node, at, settings.lease)
+                super.takeRunnerLock(node, at, settings.lease).tap(holds => refused.succeed(()).unless(holds))
           standingBy = Store[Task](Deliveries.model, lasting, settings.copy(lease = 300.milliseconds), takingAt(taken))
-          (before, after, lock) <- (holding, standingBy).tupled.use: (holder, standby) =>
+          (before, stoodBy, after, lock) <- (holding, standingBy).tupled.use: (holder, standby) =>
             for
               (_, stop) <- holder.runners.allocated
               first <- holder.execute(Inventory.limitedMove)(move, author).accepted
               before <- holder.await(AllMoves, first.position)
-              (after, lock) <- standby.runners.surround:
+              (stoodBy, after, lock) <- standby.runners.surround:
                 for
+                  // Released only once the standby was refused the lock, so it has to try again to take it
+                  stoodBy <- refused.await.timeout(zio.Duration.fromScala(settings.timeout))
                   _ <- stop
                   second <- holder.execute(Inventory.limitedMove)(move.copy(from = back, to = front), author).accepted
                   after <- standby.await(AllMoves, second.position)
                   lock <- standby.status.map(_.runnerLock)
-                yield (after, lock)
-            yield (before, after, lock)
+                yield (stoodBy, after, lock)
+            yield (before, stoodBy, after, lock)
           holder <- held.get.map(_.map(_._1))
           standby <- taken.get.map(_.map(_._1))
         yield assertTrue(
           before == Right(()),
+          stoodBy.isDefined,
           after == Right(()),
           holder.isDefined,
           standby.isDefined,
