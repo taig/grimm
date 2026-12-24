@@ -41,6 +41,10 @@ final class Constraint[N <: String, X, H, C <: Tuple, R <: String, M] private[gr
   /** Every claim and release, each naming its event type and the paths it selects through. */
   private[grimm] def edges: List[Constraint.Edge] = claims ++ releases
 
+  /** The tag types of its values and of its holders, a bare one as its claims and releases select it. */
+  private[grimm] def tagTypes: List[TagType.Reference] =
+    ((keys :+ holderType).map(_.reference) ++ edges.flatMap(_.value.toList.flatten).map(_.tagType)).distinct
+
   /** The claims or releases whose event types can break the bound: the claims of an at-most-one value, the releases of
     * an at-least-one value.
     */
@@ -216,13 +220,13 @@ object Constraint:
       * carried through any selector of it.
       */
     def selected: List[(String, Option[List[String]])] =
-      value.toList.flatten.map(part => (part.tagType, part.path)) :+ (holder.tagType.name, Some(holder.path))
+      value.toList.flatten.map(part => (part.tagType.name, part.path)) :+ (holder.tagType.name, Some(holder.path))
 
   /** One part of a value that a claim or release selects in an event's data, as its tag and its typed component: a
     * valued tag through a path, or a bare tag, which it selects only if the event carries it.
     */
   final private[grimm] class Part(
-      val tagType: String,
+      val tagType: TagType.Reference,
       val path: Option[List[String]],
       val select: Any => Option[(Tag, Any)]
   )
@@ -231,14 +235,14 @@ object Constraint:
     /** The value of `tagType` at `path`, which every event of the claim or release selects. */
     def valued(tagType: TagType[?, ?], path: Path[?, ?]): Part =
       val selected = Selected(tagType, path)
-      Part(tagType.name, Some(selected.path), data => Some((selected.tag(data), selected.read(data))))
+      Part(tagType.reference, Some(selected.path), data => Some((selected.tag(data), selected.read(data))))
 
     /** The one value of the bare `tagType`, which an event of `eventType` selects if it carries the tag. */
     // The data is the event type's own, which the claim or release is declared on
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     def bare(tagType: BareTagType[?], eventType: EventType[?, ?, ?]): Part =
       val carried = eventType.asInstanceOf[EventType[?, Any, ?]]
-      Part(tagType.name, None, data => Option.when(carried.tagsOf(data).contains(tagType.tag))((tagType.tag, ())))
+      Part(tagType.reference, None, data => Option.when(carried.tagsOf(data).contains(tagType.tag))((tagType.tag, ())))
 
   /** A path into an event's data that selects a value of `tagType`, read with `read`. */
   final private[grimm] class Selected(val tagType: TagType[?, ?], val path: List[String], val read: Any => Any):
