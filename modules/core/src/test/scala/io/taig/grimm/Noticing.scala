@@ -33,7 +33,7 @@ object Noticing:
   val AlreadyNoticed = rejection("AlreadyNoticed")
   val NoMember = rejection("NoMember", memberId)
 
-  val noticing = command("Notice", input = notice)
+  val noticing = command[Notice]("Notice")
     .reads(input => (notices = Notices.of(input.member), joined = Membership.of(input.member)))
     .emits(noticed)
     .rejects(AlreadyNoticed, NoMember)
@@ -91,7 +91,7 @@ object Noticing:
 
   /** Notices a member of a book through a decision that throws: a defect of the command, not of an automation. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
-  val snap = command("Snap", input = notice)
+  val snap = command[Notice]("Snap")
     .emits(noticed)
     .decide((_, _, _, _) => throw IllegalStateException("The notice's pen snapped"))
 

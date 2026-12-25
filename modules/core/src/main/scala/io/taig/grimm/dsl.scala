@@ -106,14 +106,11 @@ inline def decisionModel[N <: String & Singleton, Ns <: Tuple, Vs <: Tuple, M](
   val declarations = Several.named(parameters).map((name, parameter) => name -> Parameter.declaration(parameter))
   DecisionModel.Builder(name, declarations)
 
-def command[N <: String & Singleton, I, Rep, M](name: N, input: Json[I], reply: Json[Rep])(using
-    metadata: Metadata[M]
-): Command.Named[N, I, Rep, M] = Command.Named(name, input, reply, metadata)
-
-/** A command whose reply is `Unit`. */
-def command[N <: String & Singleton, I, M](name: N, input: Json[I])(using
-    Metadata[M]
-): Command.Named[N, I, Unit, M] = command(name, input, JsonComponent.RNil)
+/** A command that takes an `I`, declared in order: `command[CreateConference]("CreateConference").reads(…).emits(…)
+  * .rejects(…).supplies(…).decide(…)`, of which all but `decide` may be left out. The type of its reply follows from
+  * `decide`. A command that has scenarios ends with the [[Command.schemas]] of its input and its reply.
+  */
+def command[I]: Command.Unnamed[I] = Command.Unnamed()
 
 /** An automation, a reaction to the events that trigger it, declared in order:
   * `automation("TranslateAbstract").triggeredBy(…).reads(…).thenReads(…).calls(…)(…).issues(…)(…).drops(…).metadata(…)`.

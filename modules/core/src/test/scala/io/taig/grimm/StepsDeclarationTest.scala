@@ -16,10 +16,10 @@ import scala.compiletime.testing.typeCheckErrors
   */
 object StepsDeclarationTest extends ZIOSpecDefault:
   /** Commands, models and automations that have read their first steps, for the snippets to go on from. */
-  val quitting = command("Quitting", input = field("member", memberId).toRecord.to[Quit])
+  val quitting = command[Quit]("Quitting")
   val member = quitting.reads(input => (member = Belongings.of(input.member)))
   val clubs = member.thenReads(state => (clubs = Rosters.of(state.member.clubs)))
-  val named = command("Lending", input = field("book", bookId).toRecord.to[StepsTest.Located])
+  val named = command[StepsTest.Located]("Lending")
     .reads(Sharing)(input => (book = input.book))
   val sharing = decisionModel("Sharing", (book = Book))
   val owner = sharing.reads(parameters => (book = Owners.of(parameters.book)))

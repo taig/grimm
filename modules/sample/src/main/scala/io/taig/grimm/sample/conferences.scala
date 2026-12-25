@@ -142,27 +142,31 @@ val Organizing = decisionModel("Organizing", (conference = Conference))
   )
 
 val NotSignedIn = rejection("NotSignedIn")
-val ConferenceNotFound = rejection("ConferenceNotFound")
-val NotChair = rejection("NotChair")
 
-/** The chair of a conference that exists: the author of the command, if they chair it. */
-def chairing(
-    view: (status: ConferenceStatusState, chair: Option[UserId]),
-    author: Author
-): Either[Rejection.Plain["ConferenceNotFound"] | Rejection.Plain["NotChair"], (Slug, UserId)] =
-  for
-    slug <- view.status.slug.toRight(ConferenceNotFound)
-    chair <- view.chair.filter(author.user.contains).toRight(NotChair)
-  yield (slug, chair)
+/** The check every organizer's command makes: the conference exists, and the author of the command chairs it. The
+  * commands list what it refuses as one group.
+  */
+object Chairing:
+  val ConferenceNotFound = rejection("ConferenceNotFound")
+  val NotChair = rejection("NotChair")
+
+  val refusals = (ConferenceNotFound, NotChair)
+  type Refusals = Rejection.Values[refusals.type]
+
+  /** The conference's slug and its chair, who is the `author`. */
+  def check(
+      view: (status: ConferenceStatusState, chair: Option[UserId]),
+      author: Author
+  ): Either[Refusals, (Slug, UserId)] =
+    for
+      slug <- view.status.slug.toRight(ConferenceNotFound)
+      chair <- view.chair.filter(author.user.contains).toRight(NotChair)
+    yield (slug, chair)
 
 final case class CreateConference(title: String, base: BaseSlug)
 
 /** Creates a conference under the first free ordinal of its slug base, chaired by its author. Replies with its id. */
-val createConference = command(
-  "CreateConference",
-  input = (field("title", string) :* field("base", BaseSlug.schema)).to[CreateConference],
-  reply = ConferenceId.schema
-)
+val createConference = command[CreateConference]("CreateConference")
   .reads(input => (ordinals = TakenOrdinals.of(input.base)))
   .emits(conferenceCreated, chairAppointed)
   .rejects(NotSignedIn)
@@ -178,33 +182,37 @@ val createConference = command(
         ),
         supplied.conference
       )
+  .schemas(
+    input = (field("title", string) :* field("base", BaseSlug.schema)).to[CreateConference],
+    reply = ConferenceId.schema
+  )
 
 final case class RenameConference(conference: ConferenceId, to: Slug)
 
 /** Gives the conference the slug `to`, which the chair picks. The slug constraint rejects one that another conference
   * holds.
   */
-val renameConference = command(
-  "RenameConference",
-  input = (field("conference", ConferenceId.schema) :* field("to", Slug.schema)).to[RenameConference]
-)
+val renameConference = command[RenameConference]("RenameConference")
   .reads(Organizing)(input => (conference = input.conference))
   .emits(conferenceRenamed)
-  .rejects(ConferenceNotFound, NotChair)
+  .rejects(Chairing.refusals)
   .decide: (input, state, _, author) =>
-    chairing(state, author).map: (slug, _) =>
-      Accept(List(conferenceRenamed(ConferenceRenamed(input.conference, slug, input.to))), ())
+    Chairing
+      .check(state, author)
+      .map: (slug, _) =>
+        Accept(List(conferenceRenamed(ConferenceRenamed(input.conference, slug, input.to))), ())
+  .schemas(input = (field("conference", ConferenceId.schema) :* field("to", Slug.schema)).to[RenameConference])
 
 final case class HandOverChair(conference: ConferenceId, to: UserId)
 
 /** The chair hands the conference over to another user, who then chairs it alone. */
-val handOverChair = command(
-  "HandOverChair",
-  input = (field("conference", ConferenceId.schema) :* field("to", UserId.schema)).to[HandOverChair]
-)
+val handOverChair = command[HandOverChair]("HandOverChair")
   .reads(Organizing)(input => (conference = input.conference))
   .emits(chairHandedOver)
-  .rejects(ConferenceNotFound, NotChair)
+  .rejects(Chairing.refusals)
   .decide: (input, state, _, author) =>
-    chairing(state, author).map: (_, chair) =>
-      Accept(List(chairHandedOver(ChairHandedOver(input.conference, chair, input.to))), ())
+    Chairing
+      .check(state, author)
+      .map: (_, chair) =>
+        Accept(List(chairHandedOver(ChairHandedOver(input.conference, chair, input.to))), ())
+  .schemas(input = (field("conference", ConferenceId.schema) :* field("to", UserId.schema)).to[HandOverChair])

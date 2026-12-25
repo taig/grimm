@@ -33,7 +33,7 @@ object StoreRunnerTest extends ZIOSpecDefault:
     ,
     test("an invalid event model fails the run before any scenario is run"):
       // Reads `Stock`, which consumes `BookMoved`, an event type the event set doesn't contain
-      val count = command("Count", input = borrowInput)
+      val count = command[Borrow]("Count")
         .reads(input => (stock = Stock.of(input.shelf)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val invalid = EventModel("Library")(Events(shelfBuilt, borrowed, returned), commands = (borrow, count))

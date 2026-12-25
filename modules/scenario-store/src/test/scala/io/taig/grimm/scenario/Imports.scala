@@ -119,7 +119,7 @@ object Imports:
   val otherJoined = event("Joined")(joined.schema)
 
   /** Emits the other `Joined`, so an event model that declares it isn't valid. */
-  val misnamed = command("Misname", input = joined.schema)
+  val misnamed = command[Joined]("Misname")
     .emits(otherJoined)
     .decide((input, _, _, _) => Right(Accept(List(otherJoined(input)), ())))
 

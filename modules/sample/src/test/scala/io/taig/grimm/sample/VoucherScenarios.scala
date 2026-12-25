@@ -35,7 +35,7 @@ object VoucherScenarios:
     scenario(issueVoucher, "Only the chair issues vouchers")
       .givenEvents(chaired*)
       .when(IssueVoucher(devconf, summer), byGrace, (voucher = voucher))
-      .thenRejected(NotChair)
+      .thenRejected(Chairing.NotChair)
   )
 
   /** DevConf published, with the keynote. */

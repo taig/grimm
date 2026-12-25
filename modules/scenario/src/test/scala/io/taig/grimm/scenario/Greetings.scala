@@ -28,9 +28,10 @@ object Greetings:
     .on(introduced)((_, event) => Some(event.data.profile.name))
 
   /** Replies with the member's name, as a decision reads it. */
-  val greet = command("Greet", input = memberId, reply = personal(Member, string).nullable)
+  val greet = command[MemberId]("Greet")
     .reads(member => (named = Named.of(member)))
     .decide((_, state, _, _) => Right(Accept(Nil, state.named)))
+    .schemas(input = memberId, reply = personal(Member, string).nullable)
 
   val model = EventModel("Greetings")(Events(introduced, memberErased), commands = greet)
 

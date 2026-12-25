@@ -136,7 +136,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
     Store.Stored(event.eventType, event.version, event.data, event.metadata, event.id, event.recorded)
 
   private def command[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
-      command: Command[N, I, Rep, S, E, Rej, Sup, M],
+      command: Command.WithSchemas[N, I, Rep, S, E, Rej, Sup, M],
       scenario: Scenario.Command
   ): F[Result] =
     val decoded = for

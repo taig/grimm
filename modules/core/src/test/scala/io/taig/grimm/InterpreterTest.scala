@@ -224,7 +224,7 @@ object InterpreterTest extends ZIOSpecDefault:
       import Lockers.*
       // Lists the event type of the event set, which is all that the event model and the compiler see
       def taking(eventType: EventType["LockerTaken", LockerTaken, ?]) =
-        val take = command("Take", input = Lockers.taking)
+        val take = command[Take]("Take")
           .emits(lockerTaken)
           .decide: (input, _, _, _) =>
             val taken = LockerTaken(input.locker, input.member)

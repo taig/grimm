@@ -112,12 +112,12 @@ object NumberForms:
 
   val CaughtUpMeasurements = readModel(CaughtUp, state, version = 1, Async)
 
-  val measure = command("Measure", input = measured.schema)
+  val measure = command[Measured]("Measure")
     .emits(measured)
     .decide((input, _, _, _) => Right(Accept(List(measured(input)), ())))
 
   /** Answers with what the folds of an item printed, and prints what a decision reads. */
-  val recall = command("Recall", input = string, reply = collection.list(string))
+  val recall = command[String]("Recall")
     .reads(item => (appended = Appended.of(item)))
     .decide: (_, state, _, _) =>
       Right(Accept(Nil, state.appended.printed :+ print(state.appended.double, state.appended.decimal)))
