@@ -290,6 +290,32 @@ object PostgresBackendTest extends ZIOSpecDefault:
             yield (without = without, filtered = filtered)
       yield assertTrue(answers.without.map(_.key) == List("a"), answers.filtered.isLeft)
     ,
+    test("membership among texts, numbers or booleans is tested once, and among any other elements twice"):
+      import io.taig.grimm.scenario.Memberships
+      import io.taig.grimm.scenario.Memberships.Boxes
+      for
+        config <- TestPostgres.counting
+        _ <- Store
+          .postgres[Task](Memberships.model, config)
+          .use: store =>
+            store.lookup(Boxes.byText)("a") *>
+              store.lookup(Boxes.byNumber)(BigDecimal(1)) *>
+              store.lookup(Boxes.byBoolean)(true) *>
+              store.lookup(Boxes.byLabel)("a") *>
+              store.lookup(Boxes.byNote)(Some("a")) *>
+              store.lookup(Boxes.byThing)(Memberships.Thing("a", note = None)) *>
+              store.lookup(Boxes.byMixed)(Memberships.Mixed.Text("a")) *>
+              store.lookup(Boxes.byTree)(Memberships.Tree.Leaf("a"))
+        statements <- TestPostgres.statements(config)
+      yield
+        /** Whether each statement that tests membership in `column` compares every element as well. */
+        def compares(column: String): List[Boolean] =
+          statements.filter(_.contains(s"\"$column\" @>")).map(_.contains("jsonb_array_elements"))
+        assertTrue(
+          List("texts", "numbers", "booleans", "labels").map(compares) == List.fill(4)(List(false)),
+          List("notes", "things", "mixed", "trees").map(compares) == List.fill(4)(List(true))
+        )
+    ,
     test("the B-tree of a lookup holds its orderings, each in its direction, and the key in the last one's"):
       import io.taig.grimm.scenario.Orderings
       for
