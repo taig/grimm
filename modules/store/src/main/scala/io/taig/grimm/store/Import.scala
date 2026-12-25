@@ -34,7 +34,8 @@ object Import:
     *
     * Refuses a store that holds events or was opened before, as a [[Defect.Unimportable]], and an event model that
     * [[EventModel#validate]] finds violations in, as a [[Defect.InvalidModel]]. It refuses an event as an open store
-    * does. A store that is opened while the import runs waits for it to end, whether it succeeds or fails.
+    * does. A store that is opened while the import runs waits for it to end, whether it succeeds or fails. One that is
+    * opened afterwards is held to the tags that `model` declares, as if it had been started with it.
     *
     * `since` is as far back as the history goes, such as the day the old application went live. An event recorded
     * before it, or after the moment it is imported, is a [[Defect.Untimely]]: old tables hold dates that stand for no
@@ -65,7 +66,9 @@ object Import:
                 .evalMap(stamp(model, since, Ids(random), _).flatMap(Store.seal(keys, random)))
                 .evalMap(transaction.insert(_, condition = None))
                 .compile
-                .drain
+                .drain *>
+              // So that the first store opened on these events is held to the tags they were given (ADR 0048)
+              transaction.record(Tagging.of(model))
 
   /** Raises a [[Defect.Unimportable]] unless the store was never opened and holds no event. Opening a store registers
     * its erasure runner, whatever else its event model declares, so only one that was never opened has an empty
