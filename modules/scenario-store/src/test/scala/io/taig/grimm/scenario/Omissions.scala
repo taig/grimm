@@ -149,7 +149,7 @@ object Omissions:
     .lookup("filtered")(state => (Equal(state.room, string).optional, Equal(state.size, int).optional))
     .single
 
-  val plan = command("Plan", input = talk)
+  val plan = command[Talk]("Plan")
     .emits(planned)
     .decide((input, _, _, _) => Right(Accept(List(planned(input)), ())))
 
