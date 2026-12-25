@@ -207,7 +207,7 @@ object PureTest extends ZIOSpecDefault:
     ,
     test("emitted events are compared in order"):
       val wide = io.taig.grimm
-        .command("BorrowTwo", input = io.taig.grimm.Fixture.borrow.input)
+        .command[Borrow]("BorrowTwo")
         .emits(borrowed)
         .decide: (input, _, _, _) =>
           Right(
@@ -219,6 +219,7 @@ object PureTest extends ZIOSpecDefault:
               ()
             )
           )
+        .schemas(input = borrowInput)
       val pure = Pure(EventModel("Library")(events, commands = wide))
       val inOrder = scenario(wide, "In order")
         .when(Borrow(alice, BookId("1"), front), librarian)
@@ -277,7 +278,7 @@ object PureTest extends ZIOSpecDefault:
     test("an invalid event model fails the run before any scenario is decided"):
       // Reads `Stock`, which consumes `BookMoved`, an event type the event set doesn't contain
       val count = io.taig.grimm
-        .command("Count", input = borrowInput)
+        .command[Borrow]("Count")
         .reads(input => (stock = Stock.of(input.shelf)))
         .decide((_, _, _, _) => Right(io.taig.grimm.Accept(Nil, ())))
       val invalid = Pure(EventModel("Library")(Events(shelfBuilt, borrowed, returned), commands = (borrow, count)))

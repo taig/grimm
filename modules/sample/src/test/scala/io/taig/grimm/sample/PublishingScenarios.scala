@@ -41,5 +41,5 @@ object PublishingScenarios:
     scenario(publishConference, "Only the chair publishes a conference")
       .givenEvents(planned*)
       .when(publish, byGrace)
-      .thenRejected(NotChair)
+      .thenRejected(Chairing.NotChair)
   )

@@ -43,12 +43,12 @@ object EventModelTest extends ZIOSpecDefault:
     test("two different decision models reached only through nesting can't share a name"):
       val first = decisionModel("Inner", (member = Member)).reads(parameters => (loans = Loans.of(parameters.member)))
       val second = decisionModel("Inner", (shelf = Shelf)).reads(parameters => (shelf = Shelves.of(parameters.shelf)))
-      val left = command("Left", input = borrowInput)
+      val left = command[Borrow]("Left")
         .reads(
           decisionModel("Left", (member = Member)).reads(parameters => (inner = first((member = parameters.member))))
         )(input => (member = input.member))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
-      val right = command("Right", input = borrowInput)
+      val right = command[Borrow]("Right")
         .reads(
           decisionModel("Right", (shelf = Shelf)).reads(parameters => (inner = second((shelf = parameters.shelf))))
         )(input => (shelf = input.shelf))
@@ -64,7 +64,7 @@ object EventModelTest extends ZIOSpecDefault:
     ,
     test("two different decision models can't share a name"):
       // Declares its model inline, which is named after the command and so clashes with the named model `Lending`
-      val lending = command("Lending", input = borrowInput)
+      val lending = command[Borrow]("Lending")
         .reads(input => (loans = Loans.of(input.member)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(events, commands = (borrow, lending))
@@ -72,7 +72,7 @@ object EventModelTest extends ZIOSpecDefault:
     ,
     test("two different projections can't share a name"):
       val other = projection("Loans", by = Member)(0).on(joined)((count, _) => count + 1)
-      val inspect = command("Inspect", input = borrowInput)
+      val inspect = command[Borrow]("Inspect")
         .reads(input => (loans = other.of(input.member)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(events, commands = (borrow, inspect))
@@ -113,11 +113,11 @@ object EventModelTest extends ZIOSpecDefault:
       val reserved = event("Reserved")(field("$personal", string).toRecord)
       val personalMetadata =
         given Metadata[Personal[MemberId, String]] = metadata(personal(Member, string))
-        val doNothing = command("Noop", input = borrowInput).decide((_, _, _, _) => Right(Accept(Nil, ())))
+        val doNothing = command[Borrow]("Noop").decide((_, _, _, _) => Right(Accept(Nil, ())))
         EventModel("Library")(Events(joined), commands = doNothing)
       val reservedMetadata =
         given Metadata[String] = metadata(field("$personal", string).toRecord)
-        val doNothing = command("Noop", input = borrowInput).decide((_, _, _, _) => Right(Accept(Nil, ())))
+        val doNothing = command[Borrow]("Noop").decide((_, _, _, _) => Right(Accept(Nil, ())))
         EventModel("Library")(Events(joined), commands = doNothing)
       assertTrue(
         EventModel("Library")(events ++ Events(reserved), commands = borrow).validate ==
@@ -161,7 +161,7 @@ object EventModelTest extends ZIOSpecDefault:
     ,
     test("a projection only consumes event types of the event set"):
       // Reads `Stock`, which consumes `BookMoved`, without emitting it
-      val count = command("Count", input = borrowInput)
+      val count = command[Borrow]("Count")
         .reads(input => (stock = Stock.of(input.shelf)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(Events(shelfBuilt, borrowed, joined, returned), commands = (borrow, count))
@@ -227,7 +227,6 @@ object EventModelTest extends ZIOSpecDefault:
     ,
     test("what a further step reads belongs to the event model, as what the first one reads does"):
       import Clubs.{events as _, *}
-      import JsonComponent.*
       val Keeping = decisionModel("Keeping", (shelf = Shelf))
         .reads(parameters => (club = Reservations.holder.of(parameters.shelf)))
         .thenReads(state => (roster = Rosters.of(state.club)))
@@ -235,7 +234,7 @@ object EventModelTest extends ZIOSpecDefault:
         .reads(parameters => (member = Belongings.of(parameters.member)))
         .thenReads(state => (clubs = Rosters.of(state.member.clubs)))
         .thenReads(state => (keeping = Keeping((shelf = state.clubs.each.shelf))))
-      val visit = command("Visit", input = field("member", memberId).toRecord.to[Quit])
+      val visit = command[Quit]("Visit")
         .reads(Visiting)(input => (member = input.member))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val unregistered = EventModel("Clubs")(Clubs.events, commands = visit)
@@ -287,7 +286,7 @@ object EventModelTest extends ZIOSpecDefault:
     ,
     test("the constraints that guard a command add their rejections to its own, and no two share a name"):
       import Lockers.*
-      val clashing = command("Clash", input = taking)
+      val clashing = command[Take]("Clash")
         .emits(lockerTaken)
         .rejects(rejection("LockerOccupied"))
         .decide((input, _, _, _) => Right(Accept(List(lockerTaken(LockerTaken(input.locker, input.member))), ())))
@@ -298,6 +297,34 @@ object EventModelTest extends ZIOSpecDefault:
         Lockers.model.rejections(label).map(_.name) == List("LabelTaken"),
         model.validate == List(Violation.DuplicateName("command:Clash/rejection:LockerOccupied"))
       )
+    ,
+    test("a command lists the rejections of its groups in order, and one that two of them share once"):
+      import Checks.*
+      val visit = command[Borrow]("Visit")
+        .rejects(visiting, ShelfPresence.refusals, TooManyLoans, Banned)
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val model = EventModel("Library")(events, commands = visit)
+      assertTrue(
+        visit.rejects ==
+          List(
+            MemberPresence.Unknown,
+            MemberPresence.Suspended,
+            ShelfPresence.Unknown,
+            ShelfFull,
+            Banned,
+            TooManyLoans
+          ),
+        model.validate.isEmpty
+      )
+    ,
+    test("no two different rejections of a command share a name, in different groups either"):
+      import Checks.*
+      val doors = (rejection("ShelfFull"), rejection("DoorClosed"))
+      val visit = command[Borrow]("Visit")
+        .rejects(MemberPresence.refusals, ShelfPresence.refusals, (doors, Banned))
+        .decide((_, _, _, _) => Right(Accept(Nil, ())))
+      val model = EventModel("Library")(events, commands = visit)
+      assertTrue(model.validate == List(Violation.DuplicateName("command:Visit/rejection:ShelfFull")))
     ,
     test("the decision models and projections are reached through the automations too, after the commands'"):
       import Noticing.*
@@ -397,15 +424,10 @@ object EventModelTest extends ZIOSpecDefault:
           each = Each((shelf = parameters.many))
         )
       )
-      val inspect = command("Inspect", input = borrowInput)
+      val inspect = command[Borrow]("Inspect")
         .reads(input => (loans = Placing.of(input.shelf)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
-      val nesting = {
-        import JsonComponent.*
-        val many = collection.list(shelfId).to[Set[ShelfId]]
-        (field("shelf", shelfId) :* field("few", shelfId).nullable :* field("many", many)).to[Nesting]
-      }
-      val nest = command("Nest", input = nesting)
+      val nest = command[Nesting]("Nest")
         .reads(All)(input => (shelf = input.shelf, few = input.few, many = input.many))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(Events(placed), commands = (inspect, nest))
@@ -430,7 +452,7 @@ object EventModelTest extends ZIOSpecDefault:
         .claimedBy(lockerTaken)(value = _.locker, holder = _.member)
         .rejects("Rented")
       // Reads the holders of a constraint that the event model doesn't register
-      val claim = command("Claim", input = taking)
+      val claim = command[Take]("Claim")
         .reads(input => (holder = renting.holder.of(input.locker)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val registered = EventModel("Lockers")(Events(lockerTaken), constraints = renting, commands = take)
@@ -560,11 +582,11 @@ object EventModelTest extends ZIOSpecDefault:
       import JsonComponent.*
       // Carries no tag, so nothing that is kept by the member would find what the command emits
       val untagged = event("Joined")(field("member", memberId).toRecord.to[Joined])
-      val enrol = command("Enrol", input = field("member", memberId).toRecord.to[Joined])
+      val enrol = command[Joined]("Enrol")
         .emits(untagged)
         .decide((input, _, _, _) => Right(Accept(List(untagged(input)), ())))
       // Emits either, so it refers to both
-      val both = command("Both", input = field("member", memberId).toRecord.to[Joined])
+      val both = command[Joined]("Both")
         .emits(joined, untagged)
         .decide((input, _, _, _) => Right(Accept(List(joined(input), untagged(input)), ())))
       val violation = Violation.DuplicateEventType("Joined", List(List("events"), List("command:Enrol")))
@@ -591,7 +613,7 @@ object EventModelTest extends ZIOSpecDefault:
       val Both = decisionModel("Both", (shelf = Shelf)).reads(parameters =>
         (placed = Placing.of(parameters.shelf), nested = Nested((shelf = parameters.shelf)))
       )
-      val inspect = command("Inspect", input = borrowInput)
+      val inspect = command[Borrow]("Inspect")
         .reads(Both)(input => (shelf = input.shelf))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val model = EventModel("Library")(
@@ -618,7 +640,7 @@ object EventModelTest extends ZIOSpecDefault:
         .releasedBy(lockerFreed)(value = _.locker, holder = _.member)
         .releasedBy(left)(holder = _.member)
         .rejects("Rented")
-      val rent = command("Rent", input = taking)
+      val rent = command[Take]("Rent")
         .reads(input => (holder = renting.holder.of(input.locker)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val registered = EventModel("Lockers")(events, constraints = (Occupancy, renting), commands = take)
@@ -666,7 +688,7 @@ object EventModelTest extends ZIOSpecDefault:
       def declared = event("Joined")(field("member", memberId).toRecord.to[Joined])
         .tags(event => Member.of(event.member))
       def enrolling(eventType: EventType["Joined", Joined, "Member"]) =
-        val enrol = command("Enrol", input = field("member", memberId).toRecord.to[Joined])
+        val enrol = command[Joined]("Enrol")
           .emits(eventType)
           .decide((input, _, _, _) => Right(Accept(List(eventType(input)), ())))
         EventModel("Library")(Events(joined), commands = enrol).validate

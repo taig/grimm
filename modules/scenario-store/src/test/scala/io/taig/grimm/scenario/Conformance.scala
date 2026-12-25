@@ -82,6 +82,7 @@ object Conformance:
       transactions(database),
       scenarios(database),
       constraints(database),
+      WithoutSchemas(database),
       Steps(database),
       readModels(database),
       lookups(database),
@@ -1792,10 +1793,7 @@ object Inventory:
   val TooManyMoves = rejection("TooManyMoves")
 
   /** Moves a book, but only two books in all. */
-  val limitedMove = command(
-    "LimitedMove",
-    input = (field("book", bookId) :* field("from", shelfId) :* field("to", shelfId)).to[Move]
-  )
+  val limitedMove = command[Move]("LimitedMove")
     .reads(_ => (moves = Moves))
     .emits(bookMoved)
     .rejects(TooManyMoves)

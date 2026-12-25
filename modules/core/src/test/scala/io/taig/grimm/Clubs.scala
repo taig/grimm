@@ -127,7 +127,7 @@ object Clubs:
   val ClubGone = rejection("ClubGone")
 
   /** A member joins a club, or founds it as its first one, unless it was dissolved. */
-  val join = command("Join", input = clubJoined.schema)
+  val join = command[ClubJoined]("Join")
     .reads(input => (dissolved = Dissolutions.of(input.club)))
     .emits(clubJoined)
     .rejects(ClubGone)
@@ -144,7 +144,7 @@ object Clubs:
   /** A member leaves the library, which dissolves their clubs: only if nobody else is in one, and no book is out from a
     * shelf one reserved. Reads the member, then their clubs, then the shelves of those that have one.
     */
-  val quit = command("Quit", input = field("member", memberId).toRecord.to[Quit])
+  val quit = command[Quit]("Quit")
     .reads(input => (member = Belongings.of(input.member)))
     .thenReads(state => (clubs = Rosters.of(state.member.clubs)))
     .thenReads(state => (shelves = Shelves.of(state.clubs.each.shelf)))
@@ -157,6 +157,7 @@ object Clubs:
         case None                                             =>
           val dissolved = state.member.clubs.toList.map(club => clubDissolved(ClubDissolved(club)))
           Right(Accept(dissolved :+ libraryLeft(LibraryLeft(input.member)), ()))
+    .schemas(input = field("member", memberId).toRecord.to[Quit])
 
   /** What lending a club's book needs: the club that owns it, if any, then that club's shelf, if it reserved one, with
     * the club that has it now, and its memberships, then how many books each of their members has out.
@@ -186,7 +187,7 @@ object Clubs:
 
   /** Lends a club's book to one of its members, who may have as many books out together as the club's shelf has places.
     */
-  val lend = command("Lend", input = (field("book", bookId) :* field("member", memberId)).to[Lend])
+  val lend = command[Lend]("Lend")
     .reads(Sharing)(input => (book = input.book))
     .emits(borrowed)
     .rejects(NotShared, NotInClub, LimitReached)
@@ -197,6 +198,7 @@ object Clubs:
         limit = state.shelf.fold(0)(_.capacity)
         _ <- Either.cond(loans.values.sum < limit, (), LimitReached(limit))
       yield Accept(List(borrowed(Borrowed(input.member, input.book, Location(shelf)))), ())
+    .schemas(input = (field("book", bookId) :* field("member", memberId)).to[Lend])
 
   /** What a club keeps its books on: its shelf, if it reserved one. */
   val Keeping = decisionModel("Keeping", (club = Club))
@@ -215,7 +217,7 @@ object Clubs:
   /** Hands a club's book over to a club of `member` whose shelf has a place free, unless a book is still out from the
     * shelf it leaves.
     */
-  val handOver = command("HandOver", input = (field("book", bookId) :* field("member", memberId)).to[HandOver])
+  val handOver = command[HandOver]("HandOver")
     .reads(Handing)(input => (book = input.book, member = input.member))
     .emits(bookTakenBack, bookGiven)
     .rejects(NotShared, BooksOut, ShelfFull)

@@ -128,6 +128,10 @@ _Avoid_: Action, request, mutation
 A named reason, from a command's closed set, for which the command refuses to change the domain.
 _Avoid_: Error, failure, exception, validation error
 
+**Rejection Group**:
+The rejections that one check leads to, which every command that makes the check lists as one. It may hold further groups. A rejection that several groups of a command hold counts once.
+_Avoid_: Error type, rejection set, rejection enum
+
 **Reply**:
 The value an accepted command answers its caller with, such as the id of the user it created or found.
 _Avoid_: Return value, response, command result
@@ -221,7 +225,7 @@ The complete declaration of one bounded context (its events, tags, commands, dec
 _Avoid_: Domain declaration, schema, blueprint
 
 **Scenario**:
-One example of the domain's behaviour, written as data and tied to exactly one command, automation, read model or event type: given these events (or stored data), when this happens, then this is the outcome.
+One example of the domain's behaviour, written as data and tied to exactly one command, automation, read model or event type: given these events (or stored data), when this happens, then this is the outcome. It holds a command's input and reply as JSON, so only a command that is given the schemas of both has scenarios.
 _Avoid_: Test case, specification, fixture
 
 **Port Table**:

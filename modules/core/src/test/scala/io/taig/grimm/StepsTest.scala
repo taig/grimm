@@ -6,7 +6,6 @@ import cats.data.NonEmptySet
 import io.taig.grimm.Clubs.*
 import io.taig.grimm.Fixture.{*, given}
 import io.taig.grimm.Lockers.Book
-import io.taig.otter.component.JsonComponent.*
 import zio.test.*
 
 import java.time.Instant
@@ -162,14 +161,14 @@ object StepsTest extends ZIOSpecDefault:
       )
     ,
     test("the holders of a constraint's value are read in a step for one key, an optional one and each of several"):
-      val holding = command("Holding", input = field("member", memberId).toRecord.to[Quit])
+      val holding = command[Quit]("Holding")
         .reads(input => (member = Belongings.of(input.member)))
         .thenReads(state => (clubs = Rosters.of(state.member.clubs)))
         // Which club holds each shelf, and then that club's roster, for the shelves some club holds
         .thenReads(state => (holders = Reservations.holder.of(state.clubs.each.shelf)))
         .thenReads(state => (rosters = Rosters.of(state.holders.each)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
-      val shelving = command("Shelving", input = field("book", bookId).toRecord.to[Located])
+      val shelving = command[Located]("Shelving")
         .reads(input => (book = Owners.of(input.book)))
         .thenReads(state => (club = Rosters.of(state.book.club)))
         .thenReads(state => (holder = Reservations.holder.of(state.club.present.shelf)))
@@ -213,10 +212,10 @@ object StepsTest extends ZIOSpecDefault:
         .reads(parameters => (member = Belongings.of(parameters.member)))
         .thenReads(state => (keeping = Keeping((club = state.member.clubs))))
         .thenReads(state => (again = Shelves.of(state.keeping.each.roster.each.shelf)))
-      val ofBook = command("OfBook", input = field("book", bookId).toRecord.to[Located])
+      val ofBook = command[Located]("OfBook")
         .reads(OfBook)(input => (book = input.book))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
-      val ofMember = command("OfMember", input = field("member", memberId).toRecord.to[Quit])
+      val ofMember = command[Quit]("OfMember")
         .reads(OfMember)(input => (member = input.member))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val history = stored(
@@ -247,7 +246,7 @@ object StepsTest extends ZIOSpecDefault:
       val Meetings = decisionModel("Meetings", (book = Book, member = Member))
         .reads(parameters => (book = Owners.of(parameters.book), member = Belongings.of(parameters.member)))
         .thenReads(state => (meetings = Meeting(host = state.book.club, guest = state.member.clubs)))
-      val meet = command("Meet", input = (field("book", bookId) :* field("member", memberId)).to[Lend])
+      val meet = command[Lend]("Meet")
         .reads(Meetings)(input => (book = input.book, member = input.member))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val history = stored(
@@ -285,7 +284,7 @@ object StepsTest extends ZIOSpecDefault:
         // Read as it is, as a step reads a global projection by nothing it found
         .thenReads(_ => (enrolled = Enrolled))
         .thenReads(state => (reading = Reading(shelf = state.club.present.shelf, members = state.enrolled.each.member)))
-      val ofBook = command("OfBook", input = field("book", bookId).toRecord.to[Located])
+      val ofBook = command[Located]("OfBook")
         .reads(OfBook)(input => (book = input.book))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val state = Interpreter.state(ofBook)(Located(BookId("1")), history)
@@ -297,7 +296,7 @@ object StepsTest extends ZIOSpecDefault:
       )
     ,
     test("a step folds what it reads from the first event on, never the part of it that an earlier step read"):
-      val collecting = command("Collecting", input = field("book", bookId).toRecord.to[Located])
+      val collecting = command[Located]("Collecting")
         .reads(input => (book = Owners.of(input.book)))
         .thenReads(state => (collection = Collections.of(state.book.club)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
@@ -344,7 +343,7 @@ object StepsTest extends ZIOSpecDefault:
       val OfMember = decisionModel("OfMember", (member = Member))
         .reads(parameters => (member = Belongings.of(parameters.member)))
         .thenReads(state => (placing = Placing((club = state.member.clubs))))
-      val ofMember = command("OfMember", input = field("member", memberId).toRecord.to[Quit])
+      val ofMember = command[Quit]("OfMember")
         .reads(OfMember)(input => (member = input.member))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val history = stored(joining(alice, chess), shelfReserved(ShelfReserved(front, chess)))
@@ -364,10 +363,10 @@ object StepsTest extends ZIOSpecDefault:
       val Borrowing = decisionModel("Borrowing", (member = Member))
         .reads(parameters => (book = Borrowings.of(parameters.member)))
         .thenReads(state => (housing = Housing((book = state.book))))
-      val nested = command("Borrowing", input = field("member", memberId).toRecord.to[Quit])
+      val nested = command[Quit]("Borrowing")
         .reads(Borrowing)(input => (member = input.member))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
-      val alone = command("Housing", input = field("book", bookId).toRecord.to[Located])
+      val alone = command[Located]("Housing")
         .reads(Housing)(input => (book = input.book))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val history = stored(

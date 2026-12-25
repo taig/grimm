@@ -51,7 +51,7 @@ object CancellationScenarios:
     scenario(cancelSession, "Only the chair cancels a session")
       .givenEvents(booked*)
       .when(cancel, byGrace, (now = dayBefore))
-      .thenRejected(NotChair),
+      .thenRejected(Chairing.NotChair),
     scenario(cancelSession, "A session cancelled already can't be cancelled again")
       .givenEvents(booked*)
       .givenEvents(sessionCancelled(cancelled))

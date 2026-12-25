@@ -45,7 +45,7 @@ object StoreTest extends ZIOSpecDefault:
   /** Records every loan id it is supplied, and borrows like `borrow`. */
   val supplied: scala.collection.mutable.ListBuffer[UUID] = scala.collection.mutable.ListBuffer.empty
 
-  val recording = command("Recording", input = borrowInput, reply = uuid)
+  val recording = command[Borrow]("Recording")
     .reads(input => (shelf = Shelves.of(input.shelf)))
     .emits(borrowed)
     .rejects(ShelfFull)
@@ -62,7 +62,7 @@ object StoreTest extends ZIOSpecDefault:
     seen += event
     count + 1
 
-  val inspect = command("Inspect", input = borrowInput)
+  val inspect = command[Borrow]("Inspect")
     .reads(input => (seen = Seen.of(input.shelf)))
     .decide: (_, _, _, metadata) =>
       seen += metadata
@@ -200,7 +200,7 @@ object StoreTest extends ZIOSpecDefault:
     ,
     test("acquiring a store refuses an invalid event model"):
       // Reads `Stock`, which consumes `BookMoved`, an event type the event set doesn't contain
-      val count = command("Count", input = borrowInput)
+      val count = command[Borrow]("Count")
         .reads(input => (stock = Stock.of(input.shelf)))
         .decide((_, _, _, _) => Right(Accept(Nil, ())))
       val invalid = EventModel("Library")(Events(shelfBuilt, borrowed), commands = count)

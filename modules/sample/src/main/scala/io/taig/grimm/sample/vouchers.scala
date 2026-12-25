@@ -28,18 +28,20 @@ val VoucherCodes = unique("VoucherCodes", value = (VoucherCode, Conference), hol
 final case class IssueVoucher(conference: ConferenceId, code: RedemptionCode)
 
 /** The chair issues a voucher with `code`. Replies with the voucher's id. */
-val issueVoucher = command(
-  "IssueVoucher",
-  input = (field("conference", ConferenceId.schema) :* field("code", RedemptionCode.schema)).to[IssueVoucher],
-  reply = VoucherId.schema
-)
+val issueVoucher = command[IssueVoucher]("IssueVoucher")
   .reads(Organizing)(input => (conference = input.conference))
   .emits(voucherIssued)
-  .rejects(ConferenceNotFound, NotChair)
+  .rejects(Chairing.refusals)
   .supplies((voucher = fresh(VoucherId.schema)))
   .decide: (input, state, supplied, author) =>
-    chairing(state, author).map: _ =>
-      Accept(List(voucherIssued(VoucherIssued(supplied.voucher, input.conference, input.code))), supplied.voucher)
+    Chairing
+      .check(state, author)
+      .map: _ =>
+        Accept(List(voucherIssued(VoucherIssued(supplied.voucher, input.conference, input.code))), supplied.voucher)
+  .schemas(
+    input = (field("conference", ConferenceId.schema) :* field("code", RedemptionCode.schema)).to[IssueVoucher],
+    reply = VoucherId.schema
+  )
 
 /** The conference a voucher was issued for, once it is issued. */
 val VoucherTerms = projection("VoucherTerms", by = Voucher)(Option.empty[ConferenceId])

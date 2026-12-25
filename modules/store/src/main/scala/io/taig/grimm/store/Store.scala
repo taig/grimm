@@ -1156,12 +1156,15 @@ object Store:
     given Whole[List]:
       override def of[X](rows: List[X]): List[X] = rows
 
-  /** Proof that `C` is one of the commands of the event model `X`. */
+  /** Proof that `C`, a command without its schemas, is one of the commands of the event model `X`, whether that one is
+    * given its schemas or not.
+    */
   @implicitNotFound("${C} isn't a command of the event model ${X}")
   sealed trait Executes[X, C]
 
   object Executes:
-    given [X, C] => (C <:< Tuple.Union[EventModel.Commands[X]]) => Executes[X, C] = new Executes[X, C] {}
+    given [X, C] => (C <:< Tuple.Union[Tuple.Map[EventModel.Commands[X], Command.Executable]]) => Executes[X, C] =
+      new Executes[X, C] {}
 
   /** Proof that the event model `X` has a read model named `N` whose state is `S` and whose key is `K`: its lookups are
     * among those a store of `X` answers. Read model names are unique within an event model.
