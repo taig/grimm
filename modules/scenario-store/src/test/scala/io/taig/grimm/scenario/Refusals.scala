@@ -184,6 +184,17 @@ object Refusals:
               Option.unless(cause.failureOption.contains(defect))(name -> cause.squash.toString)
         .map(_.flatten)
 
+    /** The case `name` of a lookup that finds rows, and the one of the same lookup that counts them, both refused as
+      * `defect`.
+      */
+    def alike(
+        name: String,
+        found: Task[?],
+        counted: Task[?],
+        defect: Defect
+    ): List[(String, Task[?], Defect)] =
+      List((name, found, defect), (s"a count, $name", counted, defect))
+
     suite("Values no store holds")(
       test("an event is refused wherever it holds one, a personal value included, and nothing is appended"):
         Conformance.deployed(database, model): (store, backend, _) =>
@@ -252,36 +263,61 @@ object Refusals:
             ("get", store.get(Notes, text), Defect.Untaggable("Note", held)),
             ("getAll", store.getAll(Notes, List("a", text)), Defect.Untaggable("Note", held))
           )).map(unrefused => assertTrue(unrefused.isEmpty)),
-      on("a lookup's argument is refused, whatever its filter's kind"): store =>
+      on("a lookup's argument is refused, whatever holds it, and in a count of its rows alike"): store =>
         def refused(lookup: String, held: String): Defect =
           Defect.Incomparable(Notes.id, lookup, s"it holds $held, which no store holds")
         val byText = texts.flatMap: (text, held) =>
+          val (above, below, labels) = (Bounds.atLeast(text), Bounds.below(text), List(text -> "value"))
           List(
-            ("byTitle", store.lookup(Notes.byTitle)(text), refused("byTitle", held)),
-            ("a lower bound", store.lookup(Notes.titleWithin)(Bounds.atLeast(text)), refused("titleWithin", held)),
-            ("an upper bound", store.lookup(Notes.titleWithin)(Bounds.below(text)), refused("titleWithin", held)),
-            ("byLabels", store.lookup(Notes.byLabels)(List(text -> "value")), refused("byLabels", held)),
-            ("worded", store.lookup(Notes.worded)(text), refused("worded", held))
-          )
+            ("byTitle", store.lookup(Notes.byTitle)(text), store.count(Notes.byTitle)(text), "byTitle"),
+            (
+              "a lower bound",
+              store.lookup(Notes.titleWithin)(above),
+              store.count(Notes.titleWithin)(above),
+              "titleWithin"
+            ),
+            (
+              "an upper bound",
+              store.lookup(Notes.titleWithin)(below),
+              store.count(Notes.titleWithin)(below),
+              "titleWithin"
+            ),
+            ("byLabels", store.lookup(Notes.byLabels)(labels), store.count(Notes.byLabels)(labels), "byLabels"),
+            ("worded", store.lookup(Notes.worded)(text), store.count(Notes.worded)(text), "worded")
+          ).flatMap((name, found, counted, lookup) => alike(name, found, counted, refused(lookup, held)))
         val byNumber = numbers.flatMap: (number, held) =>
-          List(
-            ("byAmount", store.lookup(Notes.byAmount)(number), refused("byAmount", held)),
-            ("amountWithin", store.lookup(Notes.amountWithin)(Bounds.atMost(number)), refused("amountWithin", held))
-          )
+          val bounds = Bounds.atMost(number)
+          alike(
+            "byAmount",
+            store.lookup(Notes.byAmount)(number),
+            store.count(Notes.byAmount)(number),
+            refused("byAmount", held)
+          ) ++
+            alike(
+              "amountWithin",
+              store.lookup(Notes.amountWithin)(bounds),
+              store.count(Notes.amountWithin)(bounds),
+              refused("amountWithin", held)
+            )
         unrefused(byText ++ byNumber).map(unrefused => assertTrue(unrefused.isEmpty))
       ,
-      on("a number that isn't finite is refused as a lookup's argument"): store =>
+      on("a number that isn't finite is refused as a lookup's argument, and in a count of its rows alike"): store =>
         def refused(lookup: String): Defect =
           Defect.Incomparable(Weights.id, lookup, "it is a number that isn't finite, which no store holds")
         unrefused(List(Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity).flatMap: number =>
-          List(
-            (s"byWeight $number", store.lookup(Weights.byWeight)(number), refused("byWeight")),
-            (
+          val bounds = Bounds.atMost(number)
+          alike(
+            s"byWeight $number",
+            store.lookup(Weights.byWeight)(number),
+            store.count(Weights.byWeight)(number),
+            refused("byWeight")
+          ) ++
+            alike(
               s"weightWithin $number",
-              store.lookup(Weights.weightWithin)(Bounds.atMost(number)),
+              store.lookup(Weights.weightWithin)(bounds),
+              store.count(Weights.weightWithin)(bounds),
               refused("weightWithin")
-            )
-          )).map(unrefused => assertTrue(unrefused.isEmpty))
+            )).map(unrefused => assertTrue(unrefused.isEmpty))
       ,
       on("what lies just within is stored, read back, found, and paged past with a cursor that reads back"): store =>
         val texts = List("", "\u0001", "\u007f", "\ud7ff", "\ue000", "\uffff", "\ud83d\ude00")

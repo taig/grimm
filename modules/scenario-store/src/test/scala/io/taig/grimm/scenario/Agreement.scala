@@ -232,12 +232,12 @@ object Agreement:
   /** Text that sorts one way by UTF-16 code unit and another by code point: `ﬁ` is U+FB01, above the surrogates that
     * encode `😀`, U+1F600.
     */
-  private val texts: List[String] = List("a", "B", "b", "é", "ﬁ", "😀", "a😀", "aﬁ", "")
+  val texts: List[String] = List("a", "B", "b", "é", "ﬁ", "😀", "a😀", "aﬁ", "")
 
-  private val sizes: List[Int] = List(0, 1, 2)
+  val sizes: List[Int] = List(0, 1, 2)
 
   /** What tags may begin with: nothing, no text, one, or several, which one tag may all begin with. */
-  private val beginnings: List[List[String]] =
+  val beginnings: List[List[String]] =
     Nil :: List("") :: List("absent") :: texts
       .map(List(_)) ++ List(List("a", "b"), List("a😀", "a"), List("", "B", "B"))
 
@@ -283,7 +283,7 @@ object Agreement:
       List(-1.0, 0.0, 55597.5, 5_000_000.0, 10_007_543.4, 20_015_086.8, 30_000_000.0)
     ).mapN(Circle(_, _))
 
-  private val labelling: Gen[Any, Label] =
+  val labelling: Gen[Any, Label] =
     for
       item <- Gen.listOfBounded(1, 2)(Gen.elements(texts*)).map(_.mkString)
       label <- Gen.option(Gen.elements(texts*))
@@ -297,7 +297,7 @@ object Agreement:
     yield Label(item, label, size, tags, flagged, groups, start, place, slot)
 
   /** Every bounds over `values`: unbounded, or bounded at each value, inclusive or exclusive, on either side. */
-  private def bounds[A](values: List[A]): List[Bounds[A]] =
+  def bounds[A](values: List[A]): List[Bounds[A]] =
     val sides = None :: values.flatMap(value => List(Some(Bound.inclusive(value)), Some(Bound.exclusive(value))))
     (sides, sides).mapN(Bounds(_, _))
 

@@ -304,6 +304,7 @@ object Beginnings:
             refused <- store.seed(())(filed(Document("a", "", tooMany))).exit
             head <- backend.head
             asked <- store.lookup(Searched.byWords)(tooMany).exit
+            counted <- store.count(Searched.byWords)(tooMany).exit
             // What counts is what each text begins with, once
             _ <- seed(store)(List(Document("a", "", most ++ wide(2044).map(_ + "e"))))
             first <- store.lookup(Searched.byWords)(most.take(1))
@@ -317,6 +318,7 @@ object Beginnings:
               .contains((Searched.id, s"A column failed: $held")),
             head == Position.start,
             asked == Exit.fail(Defect.Incomparable(Searched.id, "byWords", held)),
+            counted == asked,
             keys(first) == List("a"),
             keys(last) == List("a"),
             keys(all) == List("a"),

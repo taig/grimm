@@ -61,7 +61,7 @@ object Scenario:
         .to[Scenario.Decode]
 
   /** A scenario of the read model named `readModel`: the events before it, and, once they are folded in, the state its
-    * row for a key holds or the rows one of its lookups finds.
+    * row for a key holds, the rows one of its lookups finds, or how many it matches.
     */
   final case class Read(readModel: String, title: String, history: List[Given], expected: Outcome.Read)
       extends Scenario:
@@ -175,7 +175,7 @@ sealed trait Outcome:
     case Outcome.Decoded(data)                    => Outcome.Decoded(NormalForm(data))
     case Outcome.Fetched(key, state)              => Outcome.Fetched(key, NormalForm(state))
     case Outcome.Found(lookup, arguments, states) => Outcome.Found(lookup, arguments, states.map(NormalForm(_)))
-    case _: Outcome.Rejected | _: Outcome.Reacted => this
+    case _: Outcome.Counted | _: Outcome.Rejected | _: Outcome.Reacted => this
 
 object Outcome:
   /** What a command was decided as. */
@@ -260,6 +260,17 @@ object Outcome:
         field("arguments", collection.list(payload)) :*
         field("states", collection.list(payload))).to[Outcome.Found]
 
+  /** How many rows the read model's lookup named `lookup` matches with `arguments`, one per filter, whatever it answers
+    * with. A `single` lookup may match more than one, although finding them is a defect. The arguments are written as
+    * those of [[Found]] are.
+    */
+  final case class Counted(lookup: String, arguments: List[Json], count: Long) extends Read
+
+  object Counted:
+    val schema: otter.Json.Record[Outcome.Counted] =
+      (field("lookup", string) :* field("arguments", collection.list(payload)) :* field("count", long))
+        .to[Outcome.Counted]
+
   /** An emitted event, with the tags derived from its data and the metadata it was stamped with. */
   final case class Event(eventType: String, data: Json, tags: List[String], metadata: Json):
     /** This event with its data and metadata in the [[NormalForm]] a store keeps them in. */
@@ -283,9 +294,13 @@ object Outcome:
   private val tag = JsonDiscriminator.Merged("outcome")
 
   object Read:
-    /** Flat and tagged: `{"outcome": "fetched", "key": […], "state": …}` or `{"outcome": "found", …}`. */
+    /** Flat and tagged: `{"outcome": "fetched", "key": […], "state": …}`, `{"outcome": "found", …}` or `{"outcome":
+      * "counted", …}`.
+      */
     val schema: otter.Json.Union[Outcome.Read] =
-      (branch.merged("fetched", Fetched.schema, tag) :+ branch.merged("found", Found.schema, tag)).to[Outcome.Read]
+      (branch.merged("fetched", Fetched.schema, tag) :+
+        branch.merged("found", Found.schema, tag) :+
+        branch.merged("counted", Counted.schema, tag)).to[Outcome.Read]
 
   /** The request a step made of its port, omitted if it made none. */
   private val requested = field("request", payload).optional(otter.Field.Presence.Omitted)

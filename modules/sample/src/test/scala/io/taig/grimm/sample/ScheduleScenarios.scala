@@ -73,6 +73,9 @@ object ScheduleScenarios:
           ScheduleEntry(Some(devconf), Some(lateMorning))
         )
       ),
+    scenario(PublicSchedule, "A conference's sessions are counted, and those of another one aren't among them")
+      .givenEvents(byAda)(scheduled*)
+      .thenCounted(PublicSchedule.byConference)(devconf, 2),
     scenario(PublicSchedule, "What is happening at an instant are the sessions of the conference whose slot holds it")
       .givenEvents(byAda)(scheduled*)
       .thenFound(PublicSchedule.happeningAt)(

@@ -166,6 +166,20 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   )(arguments: A, page: Page): F[Paged[Lookup.Row[K, S]]] =
     this.page(lookup, Columns.arguments(lookup, arguments), page)
 
+  /** How many rows of `lookup`'s read model it matches with `arguments`, which are the ones it is looked up with,
+    * whether it answers with one row, every row or pages of them: zero if it matches none. Two rows that a `single`
+    * lookup matches are two here, and no defect. An inline read model reflects every command that returned before.
+    *
+    * It reads no row's state, so a row that wouldn't decode counts as well. It takes longer the more rows match, and is
+    * as of a moment of its own, so it may differ from what a lookup before or after it finds.
+    *
+    * Compiles only for a lookup of a read model of this store's event model. An argument that no two stores compare
+    * alike is a [[Defect.Incomparable]].
+    */
+  def count[N <: String, K, S, A, Q[_]](lookup: Lookup[N, K, S, A, Q])(using
+      Store.Looks[X, N, S, K]
+  )(arguments: A): F[Long] = counted(lookup, Columns.arguments(lookup, arguments))
+
   /** The rows `lookup` matches with `arguments` as JSON, as a scenario holds them, in the order it answers with them.
     */
   private[grimm] def rows[K, S](
@@ -207,6 +221,22 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
                   .liftTo[F]
               .map(Paged(rows.map(_._2), _))
 
+  /** How many rows `lookup` matches with `arguments` as JSON, as a scenario holds them. */
+  private[grimm] def counted(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[io.circe.Json]): F[Long] =
+    comparable(lookup, arguments).flatMap(backend.count(lookup.readModel.id, lookup.name, _))
+
+  /** The `arguments` of `lookup` as the backend compares them, `None` for a filter that is left out. One that no two
+    * stores compare alike is a [[Defect.Incomparable]].
+    */
+  private def comparable(
+      lookup: Lookup[?, ?, ?, ?, ?],
+      arguments: List[io.circe.Json]
+  ): F[List[Option[io.circe.Json]]] =
+    Columns
+      .comparable(lookup, arguments)
+      .leftMap(Defect.Incomparable(lookup.readModel.id, lookup.name, _))
+      .liftTo[F]
+
   /** The rows `lookup` matches, each as the backend answered it and decoded. */
   private def found[K, S](
       lookup: Lookup[?, K, S, ?, ?],
@@ -215,10 +245,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       limit: Option[Int]
   ): F[List[(Backend.Row, Lookup.Row[K, S])]] =
     val readModel = lookup.readModel
-    Columns
-      .comparable(lookup, arguments)
-      .leftMap(Defect.Incomparable(readModel.id, lookup.name, _))
-      .liftTo[F]
+    comparable(lookup, arguments)
       .flatMap(backend.lookup(readModel.id, lookup.name, _, after, limit))
       .flatMap(_.traverse(row => F.fromEither(Store.decoded(readModel, row)).tupleLeft(row)))
 

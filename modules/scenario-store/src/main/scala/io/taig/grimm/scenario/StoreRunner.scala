@@ -79,9 +79,9 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
             case unreactable: Unreactable => Result.unreactable(unreactable)
     )
 
-  /** Seeds the history and settles every async read model to the head, then fetches the row the scenario names, or runs
-    * its lookup. A paged lookup is read page by page, a row at a time, so every cursor is followed. Its rows are
-    * compared in order if the lookup orders them, and as a set if it doesn't.
+  /** Seeds the history and settles every async read model to the head, then fetches the row the scenario names, runs
+    * its lookup, or counts the rows it matches. A paged lookup is read page by page, a row at a time, so every cursor
+    * is followed. Its rows are compared in order if the lookup orders them, and as a set if it doesn't.
     */
   private def read[S](readModel: ReadModel[?, S, ?, ?, ?, ?], scenario: Scenario.Read): F[Result] =
     /** Runs `answer` after the history and compares it with the expected outcome, both as `normal` leaves them. */
@@ -94,36 +94,37 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
           case Left(reason)  => Result.Invalid(reason)
           case Right(actual) => compare(normal(scenario.expected), Right(normal(actual)))
 
+    /** Runs `run` with the lookup of the read model named `name`, unless it doesn't take `arguments`. */
+    def looked(name: String, arguments: List[io.circe.Json])(run: Lookup[?, ?, S, ?, ?] => F[Result]): F[Result] =
+      Resolve.lookup(readModel, name, arguments).fold(reason => F.pure(Result.Invalid(reason)), run)
+
     scenario.expected match
       case Outcome.Fetched(key, _) =>
         val fetched = (store: Store[F, X]) =>
           store.fetch(readModel, key).map(state => Outcome.Fetched(key, Encode(readModel.schema, state)))
         observe(fetched, identity)
       case Outcome.Found(name, arguments, _) =>
-        Resolve
-          .lookup(readModel, name, arguments)
-          .fold(
-            reason => F.pure(Result.Invalid(reason)),
-            lookup =>
-              def found(states: List[S]): Outcome.Found =
-                Outcome.Found(name, arguments, states.map(Encode(readModel.schema, _)))
-              def pages(store: Store[F, X], after: Option[Cursor]): F[List[S]] =
-                store
-                  .page(lookup, arguments, Page(size = 1, after))
-                  .flatMap: page =>
-                    val states = page.rows.map(_.state)
-                    page.next.fold(F.pure(states))(next => pages(store, Some(next)).map(states ++ _))
-              val answer =
-                if lookup.answer == Lookup.Answer.Pages then
-                  (store: Store[F, X]) => pages(store, after = None).map(found)
-                else (store: Store[F, X]) => store.rows(lookup, arguments).map(rows => found(rows.map(_.state)))
-              val normal: Outcome.Read => Outcome.Read =
-                if lookup.orderings.nonEmpty then identity
-                else
-                  case found: Outcome.Found => found.unordered
-                  case outcome              => outcome
-              observe(answer, normal)
-          )
+        looked(name, arguments): lookup =>
+          def found(states: List[S]): Outcome.Found =
+            Outcome.Found(name, arguments, states.map(Encode(readModel.schema, _)))
+          def pages(store: Store[F, X], after: Option[Cursor]): F[List[S]] =
+            store
+              .page(lookup, arguments, Page(size = 1, after))
+              .flatMap: page =>
+                val states = page.rows.map(_.state)
+                page.next.fold(F.pure(states))(next => pages(store, Some(next)).map(states ++ _))
+          val answer =
+            if lookup.answer == Lookup.Answer.Pages then (store: Store[F, X]) => pages(store, after = None).map(found)
+            else (store: Store[F, X]) => store.rows(lookup, arguments).map(rows => found(rows.map(_.state)))
+          val normal: Outcome.Read => Outcome.Read =
+            if lookup.orderings.nonEmpty then identity
+            else
+              case found: Outcome.Found => found.unordered
+              case outcome              => outcome
+          observe(answer, normal)
+      case Outcome.Counted(name, arguments, _) =>
+        looked(name, arguments): lookup =>
+          observe(_.counted(lookup, arguments).map(Outcome.Counted(name, arguments, _)), identity)
 
   /** The events of a scenario's history, stored as the scenario holds them, at their versions, so that the store reads
     * and upcasts them.

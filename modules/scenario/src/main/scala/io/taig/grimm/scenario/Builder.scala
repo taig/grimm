@@ -248,6 +248,17 @@ object ReadScenario:
         )
       )
 
+    /** `lookup` of this read model matches `count` rows with `arguments`, whatever it answers with: for a `single`
+      * lookup it may be more than one.
+      */
+    def thenCounted[A, Q[_]](lookup: Lookup[N, K, S, A, Q])(arguments: A, count: Long): Scenario.Read =
+      Scenario.Read(
+        readModel.name,
+        title,
+        history,
+        Outcome.Counted(lookup.name, Encode.arguments(lookup, arguments), count)
+      )
+
 /** The typed builder of a reaction scenario. The events, the trigger, the port table, the request made and what the
   * command emits are checked against the declarations at compile time.
   */

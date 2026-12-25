@@ -273,6 +273,7 @@ object Lengths:
             head <- backend.head
             found <- store.lookup(Notes.byAmount)(long).exit
             within <- store.lookup(Notes.amountWithin)(Bounds.atMost(long)).exit
+            counted <- store.count(Notes.byAmount)(long).exit
             _ <- store.seed("ada")(Refusals.rescaled(Refusals.Scaled("a", long)))
             _ <- store.settle
             amount <- store.get(Refusals.Amounts, "a")
@@ -284,6 +285,7 @@ object Lengths:
             head == Position.start,
             found == Exit.fail(Defect.Incomparable(Notes.id, "byAmount", refused)),
             within == Exit.fail(Defect.Incomparable(Notes.id, "amountWithin", refused)),
+            counted == Exit.fail(Defect.Incomparable(Notes.id, "byAmount", refused)),
             // What a fold multiplies is rounded
             amount == BigDecimal(1) * long
           )

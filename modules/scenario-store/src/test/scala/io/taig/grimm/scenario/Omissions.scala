@@ -292,7 +292,9 @@ object Omissions:
               keys(both) == List("a")
             )
       ,
-      test("whichever filters are left out, the rows are those that the others find, each declared on its own"):
+      test(
+        "whichever filters are left out, the rows are those that the others find, each declared on its own, and as many are counted"
+      ):
         always: (store, arguments) =>
           for
             everything <- store.lookup(Planned.everything)(())
@@ -305,17 +307,20 @@ object Omissions:
             compared <- ZIO.foreach(combinations): (room, start, topic, slot) =>
               val others = List(room -> inRoom, start -> started, topic -> about, slot -> during)
                 .collect { case (true, found) => found }
-              store
-                .lookup(Planned.filtered)(
-                  (
-                    Option.when(room)(arguments.room),
-                    Option.when(start)(arguments.start),
-                    Option.when(topic)(arguments.topic),
-                    Option.when(slot)(arguments.slot)
-                  )
-                )
-                .map(found => found -> everything.filter(row => others.forall(_.contains(row))))
-          yield assertTrue(compared.size == 16, compared.forall((found, expected) => found == expected))
+              val chosen = (
+                Option.when(room)(arguments.room),
+                Option.when(start)(arguments.start),
+                Option.when(topic)(arguments.topic),
+                Option.when(slot)(arguments.slot)
+              )
+              val expected = everything.filter(row => others.forall(_.contains(row)))
+              (store.lookup(Planned.filtered)(chosen) <*> store.count(Planned.filtered)(chosen))
+                .map((found, counted) => (found = found, counted = counted, expected = expected))
+          yield assertTrue(
+            compared.size == 16,
+            compared.forall(answer => answer.found == answer.expected),
+            compared.forall(answer => answer.counted == answer.expected.size.toLong)
+          )
       ,
       test("a paged lookup answers with the pages, and their cursors, of one declared without what is left out"):
         always: (store, arguments) =>
@@ -376,7 +381,10 @@ object Omissions:
             .thenFound(Planned.filtered)((None, None, None, None), List(inHall, anywhere)),
           scenario(Planned, "The talks in the hall with an unnamed topic are found")
             .givenEvents(())(planned(inHall), planned(anywhere))
-            .thenFound(Planned.filtered)((Some("hall"), None, Some(None), None), List(inHall))
+            .thenFound(Planned.filtered)((Some("hall"), None, Some(None), None), List(inHall)),
+          scenario(Planned, "The talks in the hall are counted")
+            .givenEvents(())(planned(inHall), planned(anywhere))
+            .thenCounted(Planned.filtered)((Some("hall"), None, Some(None), None), 1)
         )
         val written = scenarios.map(JsonCirce.encoder(Scenario.schema)(_))
         val needed = Scenario.Read(
@@ -389,10 +397,11 @@ object Omissions:
           results <- ZIO.foreach(scenarios)(runner.run)
           refused <- runner.run(needed)
         yield assertTrue(
-          results == List(Result.Passed, Result.Passed),
+          results == List(Result.Passed, Result.Passed, Result.Passed),
           written.map(Scenario.decoder(model).decodeJson) == scenarios.map(Right(_)),
-          written.last.hcursor.downField("then").downField("arguments").focus.map(_.noSpaces) ==
-            Some("""[{"value":"hall"},null,{"value":null},null]"""),
+          // The one that finds rows and the one that counts them
+          written.drop(1).map(_.hcursor.downField("then").downField("arguments").focus.map(_.noSpaces)) ==
+            List.fill(2)(Some("""[{"value":"hall"},null,{"value":null},null]""")),
           refused match
             case Result.Invalid(reason) => reason.startsWith("Can't decode the argument of inRoom")
             case _                      => false
