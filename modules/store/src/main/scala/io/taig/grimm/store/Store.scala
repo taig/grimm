@@ -69,6 +69,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 )(using F: Async[F]):
   private val ids: Ids[F] = Ids(random)
 
+  /** The clock's time, truncated to the microsecond, which is as fine as Postgres keeps when an event was recorded. */
+  private val now: F[Instant] = DateTime.now[F]
+
   /** The erasure runner over this store's keys and the read models it keeps. */
   private val erasure: ErasureRunner[F] = ErasureRunner(backend, commits, keys, model.erasing, readModels)
 
@@ -730,9 +733,6 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** `event` as it is appended with `metadata`: stamped with a new id and the time it is recorded, which is now. */
   private def stamp[M](schema: Metadata[M], metadata: M, event: Emitted[String]): F[Store.Stamped[M]] =
     (ids.next, now).flatMapN((id, recorded) => Store.stamp(schema, metadata, event, id, recorded).liftTo[F])
-
-  /** The clock's time, truncated to the microsecond, which is as fine as Postgres keeps when an event was recorded. */
-  private def now: F[Instant] = DateTime.now[F]
 
   /** The values the runtime supplies to `command`, minted once per execution so every retry decides with the same. A
     * command an automation issues for a `trigger`, the event's id and the automation's name, is supplied `fresh` values
