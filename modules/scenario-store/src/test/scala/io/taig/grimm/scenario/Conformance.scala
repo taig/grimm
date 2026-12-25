@@ -86,6 +86,7 @@ object Conformance:
       Steps(database),
       readModels(database),
       lookups(database),
+      Orderings(database),
       versions(database),
       Taggings(database),
       catchUps(database),
@@ -102,6 +103,20 @@ object Conformance:
       Imports(database),
       Ports(database)
     )
+
+  /** The keys of the rows of a paged `lookup`, `size` rows at a time, each page past the cursor of the one before,
+    * printed and parsed.
+    */
+  def walked[S](lookup: Page => Task[Paged[Lookup.Row[String, S]]], size: Int = 1): Task[List[String]] =
+    def from(after: Option[Cursor]): Task[List[String]] =
+      lookup(Page(size, after)).flatMap: page =>
+        val keys = page.rows.map(_.key)
+        page.next.fold(ZIO.succeed(keys)): next =>
+          ZIO
+            .fromOption(Cursor.parse(next.print))
+            .orElseFail(IllegalStateException("A cursor doesn't read back"))
+            .flatMap(cursor => from(Some(cursor)).map(keys ++ _))
+    from(after = None)
 
   /** A store of `model` over a fresh database from `database`. */
   def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](

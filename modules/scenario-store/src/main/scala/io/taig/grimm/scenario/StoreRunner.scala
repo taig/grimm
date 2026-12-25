@@ -119,7 +119,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
                   (store: Store[F, X]) => pages(store, after = None).map(found)
                 else (store: Store[F, X]) => store.rows(lookup, arguments).map(rows => found(rows.map(_.state)))
               val normal: Outcome.Read => Outcome.Read =
-                if lookup.ordering.isDefined then identity
+                if lookup.orderings.nonEmpty then identity
                 else
                   case found: Outcome.Found => found.unordered
                   case outcome              => outcome

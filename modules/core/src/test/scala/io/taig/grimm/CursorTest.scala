@@ -13,7 +13,7 @@ object CursorTest extends ZIOSpecDefault:
   def refused(cursor: Cursor): Boolean = Cursor.parse(cursor.print).isEmpty
 
   /** A cursor whose ordering's value is the number `number`. */
-  def at(number: String): Cursor = Cursor(Some(Cursor.Value.Number(BigDecimal(number))), List("a"))
+  def at(number: String): Cursor = Cursor(List(Some(Cursor.Value.Number(BigDecimal(number)))), List("a"))
 
   /** Text a store holds: any but the one that holds U+0000, or half a surrogate pair, which isn't text in UTF-8. */
   val text: Gen[Any, String] =
@@ -33,23 +33,41 @@ object CursorTest extends ZIOSpecDefault:
 
   override val spec: Spec[TestEnvironment, Any] = suite("CursorTest")(
     test("every cursor at a row a store holds reads back as it was printed"):
-      check(Gen.option(value), Gen.listOfBounded(0, 3)(text)): (ordering, key) =>
-        assertTrue(reads(Cursor(ordering, key)))
+      check(Gen.listOfBounded(0, 3)(Gen.option(value)), Gen.listOfBounded(0, 3)(text)): (orderings, key) =>
+        assertTrue(reads(Cursor(orderings, key)))
+    ,
+    test("a cursor prints as text that a URL holds as it is"):
+      check(Gen.listOfBounded(0, 3)(Gen.option(value)), Gen.listOfBounded(0, 3)(text)): (orderings, key) =>
+        assertTrue(Cursor(orderings, key).print.matches("[A-Za-z0-9._~-]*"))
+    ,
+    test("text that no cursor prints doesn't read"):
+      val cursor = Cursor(List(None, Some(Cursor.Value.Text("a"))), List("b", "c"))
+      val printed = cursor.print.split('.').toList
+      assertTrue(
+        printed.size == 4,
+        // A key before an ordering's value
+        Cursor.parse(printed.reverse.mkString(".")).isEmpty,
+        Cursor.parse(printed.mkString("", ".", ".")).isEmpty,
+        Cursor.parse(printed.mkString(".", ".", "")).isEmpty,
+        Cursor.parse("a").isEmpty,
+        Cursor.parse("%").isEmpty
+      )
     ,
     test("a cursor at a point reads back as it was printed"):
-      assertTrue(reads(Cursor(Some(Cursor.Value.Point(Point(52.390569, -0.1))), List("a"))))
+      assertTrue(reads(Cursor(List(Some(Cursor.Value.Point(Point(52.390569, -0.1)))), List("a"))))
     ,
     test("a cursor at a point that isn't finite doesn't read, since no row is there"):
       val points = List(Point(Double.NaN, 0), Point(0, Double.PositiveInfinity), Point(Double.NegativeInfinity, 0))
-      assertTrue(points.forall(point => refused(Cursor(Some(Cursor.Value.Point(point)), List("a")))))
+      assertTrue(points.forall(point => refused(Cursor(List(Some(Cursor.Value.Point(point))), List("a")))))
     ,
     test("a cursor whose ordering's value or whose key holds U+0000 doesn't read, since no text in Postgres does"):
       val texts = List("\u0000", "a\u0000", "\u0000a", "a\u0000b")
       assertTrue(
-        texts.forall(text => refused(Cursor(Some(Cursor.Value.Text(text)), List("a")))),
-        texts.forall(text => refused(Cursor(None, List(text)))),
-        texts.forall(text => refused(Cursor(None, List("a", text)))),
-        texts.forall(text => refused(Cursor(Some(Cursor.Value.Boolean(true)), List(text, "a"))))
+        texts.forall(text => refused(Cursor(List(Some(Cursor.Value.Text(text))), List("a")))),
+        texts.forall(text => refused(Cursor(List(None, Some(Cursor.Value.Text(text))), List("a")))),
+        texts.forall(text => refused(Cursor(Nil, List(text)))),
+        texts.forall(text => refused(Cursor(List(None), List("a", text)))),
+        texts.forall(text => refused(Cursor(List(Some(Cursor.Value.Boolean(true))), List(text, "a"))))
       )
     ,
     test("a cursor at a number with more digits than Postgres holds doesn't read"):

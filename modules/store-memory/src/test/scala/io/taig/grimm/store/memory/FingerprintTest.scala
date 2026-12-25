@@ -1,0 +1,47 @@
+package io.taig.grimm.store.memory
+
+import io.taig.grimm.Ascending
+import io.taig.grimm.Descending
+import io.taig.grimm.Inline
+import io.taig.grimm.readModel
+import io.taig.grimm.scenario.Agreement
+import io.taig.grimm.scenario.Agreement.*
+import io.taig.grimm.scenario.Visitors
+import io.taig.grimm.store.Fingerprint
+import io.taig.grimm.store.Store
+import io.taig.otter.component.JsonComponent.*
+import zio.test.*
+
+/** What a read model's fingerprint is, which a stored version is compared with on every deploy. */
+object FingerprintTest extends ZIOSpecDefault:
+  override val spec: Spec[TestEnvironment, Any] = suite("FingerprintTest")(
+    test("a read model whose lookups have at most one ordering keeps the fingerprint it always had"):
+      val fingerprints = List(Store.readModels(Visitors.model), Store.readModels(Agreement.model)).flatten
+        .filter(_.lookups.forall(_.orderings.sizeIs <= 1))
+        .map(readModel => readModel.id.show -> readModel.fingerprint.value)
+      assertTrue(
+        fingerprints == List(
+          "Visiting v1" -> "7ec319ea331cb6fd",
+          "Donors v1" -> "7452ee24e1e3819d",
+          "Tally v1" -> "45f28e8f8f7a9376",
+          "Labelling v1" -> "82efecc14552af7f",
+          "Placing v1" -> "f4acc422c2287806"
+        )
+      )
+    ,
+    test("every ordering of a lookup, its direction and its place among them are part of the fingerprint"):
+      val declared = readModel(Labelling, labels, version = 1, Inline)
+      val fingerprints = List(
+        Fingerprint(declared.lookup("sorted")(state => Ascending(state.size, int)).list),
+        Fingerprint(
+          declared.lookup("sorted")(state => (Ascending(state.size, int), Ascending(state.label, string))).list
+        ),
+        Fingerprint(
+          declared.lookup("sorted")(state => (Ascending(state.size, int), Descending(state.label, string))).list
+        ),
+        Fingerprint(
+          declared.lookup("sorted")(state => (Ascending(state.label, string), Ascending(state.size, int))).list
+        )
+      )
+      assertTrue(fingerprints.distinct == fingerprints)
+  )

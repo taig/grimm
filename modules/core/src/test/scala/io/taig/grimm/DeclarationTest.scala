@@ -838,7 +838,7 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(typed.isEmpty, element.nonEmpty)
     ,
-    test("an ordering takes no argument, and a lookup has at most one"):
+    test("an ordering takes no argument, and a lookup has any number of them, between its filters or after them"):
       val ordered = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
@@ -850,13 +850,24 @@ object DeclarationTest extends ZIOSpecDefault:
         val at: Lookup["Visiting", MemberId, Visits, ShelfId, List] = Visited.atByLoans
         val shelf: Lookup["Visiting", MemberId, Visits, Bounds[Int], Paged] = Visited.byShelf
       """)
-      val twice = typeCheckErrors("""
+      val several = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
-        readModel(Visiting, visits, version = 1, Inline)
-          .lookup("twice")(state => (Ascending(state.loans, int), Descending(state.last.present.shelf, shelfId))).list
+        val Visited = readModel(Visiting, visits, version = 1, Inline)
+          .lookup("sorted")(state => (Ascending(state.loans, int), Descending(state.last.present.shelf, shelfId))).list
+          .lookup("sortedWithin")(state =>
+            (
+              Descending(state.loans, int),
+              Range(state.loans, int),
+              Ascending(state.last.present.shelf, shelfId),
+              Equal(state.last.present.shelf, shelfId),
+              Ascending(state.loans, int)
+            )
+          ).paged
+        val sorted: Lookup["Visiting", MemberId, Visits, Unit, List] = Visited.sorted
+        val within: Lookup["Visiting", MemberId, Visits, (Bounds[Int], ShelfId), Paged] = Visited.sortedWithin
       """)
-      assertTrue(ordered.isEmpty, messages(twice) == "The lookup twice orders its rows more than once")
+      assertTrue(ordered.isEmpty, several.isEmpty)
     ,
     test("a nearness lookup orders by distance, so it takes no other ordering, and takes its circle as an argument"):
       val near = typeCheckErrors("""
@@ -869,6 +880,24 @@ object DeclarationTest extends ZIOSpecDefault:
           .lookup("near")(state => (Equal(state.loans, int), Near(state.place))).paged
         val arguments: Lookup.Arguments[(Equal[Spot, Int], Near[Spot])] = (1, Circle(Point(52.5, 13.4), 1000))
       """)
+      val before = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        final case class Spot(loans: Int, place: Option[Point])
+        val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
+        val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
+        readModel(Spots, spot, version = 1, Inline)
+          .lookup("mixed")(state => (Near(state.place), Ascending(state.loans, int))).list
+      """)
+      val after = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        final case class Spot(loans: Int, place: Option[Point])
+        val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
+        val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
+        readModel(Spots, spot, version = 1, Inline)
+          .lookup("mixed")(state => (Descending(state.loans, int), Equal(state.loans, int), Near(state.place))).paged
+      """)
       val twice = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
@@ -876,9 +905,11 @@ object DeclarationTest extends ZIOSpecDefault:
         val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
         val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
         readModel(Spots, spot, version = 1, Inline)
-          .lookup("twice")(state => (Near(state.place), Ascending(state.loans, int))).list
+          .lookup("mixed")(state => (Near(state.place), Near(state.place))).list
       """)
-      assertTrue(near.isEmpty, messages(twice) == "The lookup twice orders its rows more than once")
+      val refused =
+        "The lookup mixed has a Near, which orders its rows by distance alone, so it takes no other ordering"
+      assertTrue(near.isEmpty, messages(before) == refused, messages(after) == refused, messages(twice) == refused)
     ,
     test("no two lookups of a read model share a name, nor take one of its members"):
       val distinct = typeCheckErrors("""
