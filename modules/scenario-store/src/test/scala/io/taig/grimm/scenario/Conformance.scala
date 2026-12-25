@@ -280,30 +280,45 @@ object Conformance:
         )
     )
 
-  /** What the store relies on a backend's transactions for that no append, catch-up or rebuild shows (ADR 0032), on a
-    * backend that keeps the inventory's mentions, registered.
+  /** What the store relies on a backend's transactions for that no append, catch-up or rebuild shows (ADR 0032): on a
+    * backend that keeps the inventory's mentions, and, for what takes several read models at once (ADR 0045), on one
+    * that keeps four read models of returns, all registered.
     */
   def transactions(database: Database): Spec[Any, Throwable] =
     val mentions = Store.readModels(Inventory.model).find(_.id.name == "Mentions").get
     val id = RunnerId.ReadModel(mentions.id)
 
-    def on(name: String)(body: Backend[Task] => Task[TestResult]) =
+    val Seq(shelved, brought, returning, seen) =
+      Seq(Returns.ShelfReturns.id, Returns.MemberReturns.id, Returns.AllReturns.id, Returns.LastShelves.id)
+        .map(id => Store.readModels(Returns.eight).find(_.id == id).get): @unchecked
+
+    /** On a backend that keeps `readModels`, registered. */
+    def keeping(readModels: Backend.ReadModel*)(name: String)(body: Backend[Task] => Task[TestResult]) =
       test(name):
         Resource
           .eval(database)
-          .flatMap(_.open(List(mentions)))
-          .evalTap(_.register(mentions))
+          .flatMap(_.open(readModels.toList))
+          .evalTap(backend => readModels.toList.traverse_(backend.register))
           .use(body)
 
-    /** A row of mentions at `shelf`, counting `count`, folded up to `position`. */
-    def row(shelf: String, count: Int, position: Long): Backend.Folded =
-      Backend.Folded(Backend.Row(List(shelf), Json.fromInt(count), Position(position)), Map.empty)
+    def on(name: String) = keeping(mentions)(name)
+
+    /** On a backend that keeps read models of returns by shelf, by member, globally and by member again. */
+    def onSeveral(name: String) = keeping(shelved, brought, returning, seen)(name)
+
+    /** A row at `key`, a shelf or a member, counting `count`, folded up to `position`. */
+    def row(key: String, count: Int, position: Long): Backend.Folded =
+      Backend.Folded(Backend.Row(List(key), Json.fromInt(count), Position(position)), Map.empty)
+
+    /** The one row of a global read model, counting `count`, folded up to `position`. */
+    def everywhere(count: Int, position: Long): Backend.Folded =
+      Backend.Folded(Backend.Row(Nil, Json.fromInt(count), Position(position)), Map.empty)
 
     /** The rows of mentions at the front, at the back and in the attic, those that exist, by their keys. */
     def shelves(transaction: Backend.Transaction[Task]): Task[Map[List[String], Backend.Row]] =
       transaction
-        .rows(mentions, List(List("front"), List("back"), List("attic")))
-        .map(_.map(row => row.key -> row).toMap)
+        .rows(NonEmptyList.one(mentions -> List(List("front"), List("back"), List("attic"))))
+        .map(_.getOrElse(mentions.id, Nil).map(row => row.key -> row).toMap)
 
     val failing = ZIO.fail(IllegalStateException("Failing on purpose"))
     val failure = Backend.Failure(Position(3), "java.lang.ArithmeticException")
@@ -316,14 +331,16 @@ object Conformance:
             .transaction: transaction =>
               transaction.write(mentions, List(row("front", 1, 2)), overwrite = false) *>
                 transaction.move(mentions, Position.start, Position(4)) *>
-                transaction.advance(mentions, Position(6)) *>
+                transaction.advance(NonEmptyList.one(mentions -> List(row("back", 1, 6))), Position(6)) *>
                 failing
             .exit
           front <- stateOf(backend, mentions.id, "front")
+          back <- stateOf(backend, mentions.id, "back")
           registry <- backend.registry
         yield assertTrue(
           failed.isFailure,
           front.isEmpty,
+          back.isEmpty,
           registry == Map(id -> Backend.Registration(Position.start, Some(failure)))
         ),
       on("an appending transaction that fails leaves nothing it inserted, wrote or advanced"): backend =>
@@ -331,8 +348,7 @@ object Conformance:
           failed <- backend
             .appending: transaction =>
               transaction.insert(NonEmptyList.of(event(1, "A")), condition = None) *>
-                transaction.write(mentions, List(row("front", 1, 2)), overwrite = false) *>
-                transaction.advance(mentions, Position(6)) *>
+                transaction.advance(NonEmptyList.one(mentions -> List(row("front", 1, 2))), Position(6)) *>
                 failing
             .exit
           head <- backend.head
@@ -418,11 +434,98 @@ object Conformance:
         ),
       on("an advance moves a checkpoint forward, and never back"): backend =>
         for
-          _ <- backend.transaction(_.advance(mentions, Position(6)))
+          _ <- backend.transaction(_.advance(NonEmptyList.one(mentions -> Nil), Position(6)))
           forward <- checkpointOf(backend, mentions.id)
-          _ <- backend.transaction(_.advance(mentions, Position(4)))
+          _ <- backend.transaction(_.advance(NonEmptyList.one(mentions -> Nil), Position(4)))
           back <- checkpointOf(backend, mentions.id)
         yield assertTrue(forward.contains(Position(6)), back.contains(Position(6))),
+      onSeveral("one read answers the rows of several read models, each at its own keys, a global one's included"):
+        backend =>
+          for
+            _ <- backend.transaction(_.write(shelved, List(row("front", 1, 2), row("back", 2, 4)), overwrite = false))
+            // A member named like a shelf, so a row of one read model shows if it is taken for another's
+            _ <- backend.transaction(_.write(brought, List(row("front", 3, 6)), overwrite = false))
+            _ <- backend.transaction(_.write(returning, List(everywhere(4, 8)), overwrite = false))
+            all <- backend.transaction(
+              _.rows(
+                NonEmptyList.of(
+                  shelved -> List(List("back"), List("front"), List("back"), List("attic")),
+                  returning -> List(Nil),
+                  brought -> List(List("front"))
+                )
+              )
+            )
+            some <- backend.transaction(
+              _.rows(NonEmptyList.of(shelved -> Nil, returning -> List(Nil), brought -> List(List("ada"))))
+            )
+            none <- backend.transaction(_.rows(NonEmptyList.of(shelved -> Nil, returning -> Nil)))
+          yield assertTrue(
+            all.view.mapValues(_.toSet).toMap == Map(
+              shelved.id -> Set(row("front", 1, 2).row, row("back", 2, 4).row),
+              returning.id -> Set(everywhere(4, 8).row),
+              brought.id -> Set(row("front", 3, 6).row)
+            ),
+            all.get(shelved.id).map(_.size) == Some(2),
+            some == Map(returning.id -> List(everywhere(4, 8).row)),
+            none.isEmpty
+          )
+      ,
+      onSeveral(
+        "one advance writes the rows of several read models and moves all their checkpoints, one's without a row too"
+      ): backend =>
+        for
+          _ <- backend.transaction(
+            _.advance(
+              NonEmptyList.of(
+                shelved -> List(row("front", 1, 2), row("back", 2, 4)),
+                brought -> Nil,
+                returning -> List(everywhere(3, 4))
+              ),
+              Position(6)
+            )
+          )
+          front <- stateOf(backend, shelved.id, "front")
+          back <- stateOf(backend, shelved.id, "back")
+          anywhere <- stateOf(backend, returning.id)
+          registry <- backend.registry
+        yield assertTrue(
+          front.contains(Json.fromInt(1)),
+          back.contains(Json.fromInt(2)),
+          anywhere.contains(Json.fromInt(3)),
+          registry.view.mapValues(_.checkpoint).toMap == Map(
+            RunnerId.ReadModel(shelved.id) -> Position(6),
+            RunnerId.ReadModel(brought.id) -> Position(6),
+            RunnerId.ReadModel(returning.id) -> Position(6),
+            // Not among those it advanced
+            RunnerId.ReadModel(seen.id) -> Position.start
+          )
+        ),
+      onSeveral("an advance judges each row and each checkpoint alone: one behind what is stored stays, others move"):
+        backend =>
+          for
+            _ <- backend.transaction(_.advance(NonEmptyList.one(shelved -> List(row("front", 1, 4))), Position(8)))
+            _ <- backend.transaction(
+              _.advance(
+                NonEmptyList.of(
+                  shelved -> List(row("front", 2, 4), row("back", 2, 2)),
+                  returning -> List(everywhere(2, 2))
+                ),
+                Position(6)
+              )
+            )
+            front <- stateOf(backend, shelved.id, "front")
+            back <- stateOf(backend, shelved.id, "back")
+            anywhere <- stateOf(backend, returning.id)
+            ahead <- checkpointOf(backend, shelved.id)
+            moved <- checkpointOf(backend, returning.id)
+          yield assertTrue(
+            front.contains(Json.fromInt(1)),
+            back.contains(Json.fromInt(2)),
+            anywhere.contains(Json.fromInt(2)),
+            ahead.contains(Position(8)),
+            moved.contains(Position(6))
+          )
+      ,
       on("a runner lock taken while a transaction of either kind runs survives its commit"): backend =>
         val (ada, bob) = (UUID(1, 1), UUID(1, 2))
         val at = Instant.parse("2000-01-01T00:00:00Z")
@@ -723,6 +826,40 @@ object Conformance:
           second.isRight,
           after == 2
         )
+      ,
+      test("one append updates read models of any keys, and moves the checkpoint of one it folds into no row"):
+        import Returns.{AllReturns, LastShelf, LastShelves, MemberReturns, ShelfReturners, ShelfReturns, bring}
+        import Visitors.ada
+        deployed(database, Returns.eight): (store, backend, _) =>
+          val ids = Store.readModels(Returns.eight).map(_.id)
+          for
+            // Through the drop box, so nothing is folded for a member
+            _ <- store.seed(author)(bring(front, member = None))
+            first <- backend.head
+            before <- backend.registry
+            nobody <- stateOf(backend, MemberReturns.id, "ada")
+            _ <- store.seed(author)(bring(front, Some(ada)), bring(back, Some(ada)))
+            second <- backend.head
+            after <- backend.registry
+            atShelves <- store.getAll(ShelfReturns, List(front, back))
+            byAda <- store.get(MemberReturns, ada)
+            anywhere <- store.get(AllReturns)
+            last <- store.get(LastShelf)
+            lastOfAda <- store.get(LastShelves, ada)
+            visits <- store.get(Visitors.Visited, ada)
+            broughtByAda <- store.lookup(ShelfReturners.broughtBy)(ada)
+          yield assertTrue(
+            ids.map(id => before.get(RunnerId.ReadModel(id)).map(_.checkpoint)).toSet == Set(Some(first)),
+            nobody.isEmpty,
+            ids.map(id => after.get(RunnerId.ReadModel(id)).map(_.checkpoint)).toSet == Set(Some(second)),
+            atShelves == Map(front -> 2, back -> 1),
+            byAda == 2,
+            anywhere == 3,
+            last == Location(back),
+            lastOfAda == Location(back),
+            visits == Visits(loans = 0, last = Some(Location(back))),
+            broughtByAda.map(_.key).toSet == Set(front, back)
+          )
       ,
       on("each event folds exactly once into each row it routes to, within one append and across appends"): store =>
         for

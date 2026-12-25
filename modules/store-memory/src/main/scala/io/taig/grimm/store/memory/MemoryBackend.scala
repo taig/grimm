@@ -197,20 +197,37 @@ object MemoryBackend:
         val selected = state.events(query, after, upTo)
         limit.fold(selected)(selected.take).toList
 
-    override def rows(readModel: Backend.ReadModel, keys: List[List[String]]): F[List[Backend.Row]] =
-      inspect(_.rows(readModel.id, keys))
+    override def rows(
+        selections: NonEmptyList[(Backend.ReadModel, List[List[String]])]
+    ): F[Map[ReadModel.Id, List[Backend.Row]]] =
+      inspect: state =>
+        selections.toList
+          .map((readModel, keys) => readModel.id -> state.rows(readModel.id, keys))
+          .filter((_, rows) => rows.nonEmpty)
+          .toMap
 
     override def write(readModel: Backend.ReadModel, rows: List[Backend.Folded], overwrite: Boolean): F[Unit] =
-      decide: state =>
-        val stored = state.rows(readModel.id, rows.map(_.row.key)).map(row => row.key -> row.position).toMap
-        // The fold-once rule: a row is only written over one whose position is below its own
-        val written = rows.filter(folded => overwrite || stored.get(folded.row.key).forall(_ < folded.row.position))
-        Right(Decision.changing(_.version(readModel.id)(_.folded(written))))
+      decide(state => Right(Decision.changing(writing(state, readModel, rows, overwrite))))
 
-    override def advance(readModel: Backend.ReadModel, to: Position): F[Unit] =
-      decide: _ =>
-        Right(Decision.changing(_.registration(readModel.id): registration =>
-          if registration.checkpoint >= to then registration else registration.copy(checkpoint = to)))
+    override def advance(folded: NonEmptyList[(Backend.ReadModel, List[Backend.Folded])], to: Position): F[Unit] =
+      decide: state =>
+        val changes = folded.map: (readModel, rows) =>
+          writing(state, readModel, rows, overwrite = false).andThen(_.registration(readModel.id): registration =>
+            if registration.checkpoint >= to then registration else registration.copy(checkpoint = to))
+        Right(Decision.changing(changes.reduceLeft(_ andThen _)))
+
+    /** The change that writes `rows` of `readModel` over those that `state` holds: unless they `overwrite` them, only
+      * over one whose position is below its own, the fold-once rule.
+      */
+    private def writing(
+        state: MemoryDatabase.State,
+        readModel: Backend.ReadModel,
+        rows: List[Backend.Folded],
+        overwrite: Boolean
+    ): MemoryDatabase.State => MemoryDatabase.State =
+      val stored = state.rows(readModel.id, rows.map(_.row.key)).map(row => row.key -> row.position).toMap
+      val written = rows.filter(folded => overwrite || stored.get(folded.row.key).forall(_ < folded.row.position))
+      _.version(readModel.id)(_.folded(written))
 
     override def move(readModel: Backend.ReadModel, from: Position, to: Position): F[Boolean] =
       decide: state =>
