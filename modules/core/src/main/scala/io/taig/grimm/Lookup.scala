@@ -32,7 +32,7 @@ final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     val answer: Lookup.Answer[Q]
 ):
   /** Every part, the filters and then the ordering, unless it is one of them, as [[Near]] is. */
-  def parts: List[Lookup.Part[S]] = filters ++ ordering.filterNot(ordering => filters.exists(_ eq ordering))
+  val parts: List[Lookup.Part[S]] = filters ++ ordering.filterNot(ordering => filters.exists(_ eq ordering))
 
   /** The arguments, one per filter in the order the filters are declared, each written by `write` through its filter's
     * argument schema.
@@ -180,8 +180,8 @@ object Lookup:
   */
 final class Equal[S, A] private (val path: List[String], private[grimm] val column: Lookup.Column[S, A])
     extends Lookup.Filter[S, A]:
-  override def kind: Lookup.Kind = Lookup.Kind.Equal
-  override def argument: Json[A] = column.schema
+  override val kind: Lookup.Kind = Lookup.Kind.Equal
+  override val argument: Json[A] = column.schema
 
 object Equal:
   /** Rows whose value at `path` equals the argument, written through `schema`. */
@@ -200,7 +200,7 @@ object Equal:
   */
 final class Range[S, A] private (val path: List[String], private[grimm] val column: Lookup.Column[S, A])
     extends Lookup.Filter[S, Bounds[A]]:
-  override def kind: Lookup.Kind = Lookup.Kind.Range
+  override val kind: Lookup.Kind = Lookup.Kind.Range
   override val argument: Json[Bounds[A]] = Bounds.schema(column.schema)
 
 object Range:
@@ -221,7 +221,7 @@ final class Contains[S, A] private (
     override val argument: Json[A],
     private[grimm] val column: Lookup.Column[S, List[A]]
 ) extends Lookup.Filter[S, A]:
-  override def kind: Lookup.Kind = Lookup.Kind.Contains
+  override val kind: Lookup.Kind = Lookup.Kind.Contains
 
 object Contains:
   /** Rows whose collection at `path` holds the argument, an element written through `schema`. */
@@ -242,7 +242,7 @@ object Contains:
   */
 final class Ascending[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, ?])
     extends Lookup.Ordering[S]:
-  override def kind: Lookup.Kind = Lookup.Kind.Ascending
+  override val kind: Lookup.Kind = Lookup.Kind.Ascending
 
 object Ascending:
   /** Rows in the ascending order of their value at `path`, written through `schema`. */
@@ -259,7 +259,7 @@ object Ascending:
   */
 final class Descending[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, ?])
     extends Lookup.Ordering[S]:
-  override def kind: Lookup.Kind = Lookup.Kind.Descending
+  override val kind: Lookup.Kind = Lookup.Kind.Descending
 
 object Descending:
   /** Rows in the descending order of their value at `path`, written through `schema`. */
@@ -279,8 +279,8 @@ object Descending:
 final class Near[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, Point])
     extends Lookup.Filter[S, Circle],
       Lookup.Ordering[S]:
-  override def kind: Lookup.Kind = Lookup.Kind.Near
-  override def argument: Json[Circle] = Circle.schema
+  override val kind: Lookup.Kind = Lookup.Kind.Near
+  override val argument: Json[Circle] = Circle.schema
 
 object Near:
   /** Rows whose point at `path` lies within the argument, nearest first. */
@@ -298,7 +298,7 @@ object Near:
   */
 final class Overlaps[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, Lookup.Span])
     extends Lookup.Filter[S, Bounds[Instant]]:
-  override def kind: Lookup.Kind = Lookup.Kind.Overlaps
+  override val kind: Lookup.Kind = Lookup.Kind.Overlaps
   override val argument: Json[Bounds[Instant]] =
     Bounds.schema(Lookup.instant)
 

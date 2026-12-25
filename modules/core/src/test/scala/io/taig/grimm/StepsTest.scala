@@ -97,7 +97,7 @@ object StepsTest extends ZIOSpecDefault:
         case Some(books) => Some(books + event.data.book)
         case None        => throw IllegalStateException(s"No club ${event.data.club} yet")
 
-  override def spec: Spec[TestEnvironment, Any] = suite("StepsTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("StepsTest")(
     test("each step reads by what the steps before it found, and the state holds what all of them read"):
       val state = Interpreter.state(quit)(
         Quit(alice),

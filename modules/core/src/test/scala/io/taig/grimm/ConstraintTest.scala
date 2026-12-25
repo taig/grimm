@@ -69,7 +69,7 @@ object ConstraintTest extends ZIOSpecDefault:
     Set(Tag("Locker", "blue"))
   )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("ConstraintTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("ConstraintTest")(
     test("a free value is claimed"):
       assertTrue(taking(blue, alice).isRight, taking(blue, alice, lockerTaken(LockerTaken(red, bob))).isRight)
     ,

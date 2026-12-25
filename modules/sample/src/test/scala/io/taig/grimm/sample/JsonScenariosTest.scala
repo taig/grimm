@@ -12,7 +12,7 @@ object JsonScenariosTest extends ZIOSpecDefault:
   val decoded: List[Either[io.circe.Error, Scenario]] = SampleScenarios.all.map: scenario =>
     parse(JsonCirce.encoder(Scenario.schema)(scenario).spaces2).flatMap(Scenario.decoder(conferenceModel).decodeJson)
 
-  override def spec: Spec[TestEnvironment, Any] = suite("JsonScenariosTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("JsonScenariosTest")(
     test("the sample's scenarios survive a JSON round trip"):
       assertTrue(decoded == SampleScenarios.all.map(Right(_)))
     ,

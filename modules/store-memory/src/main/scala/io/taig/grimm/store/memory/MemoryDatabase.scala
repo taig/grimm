@@ -79,7 +79,7 @@ object MemoryDatabase:
       runnerLock: Option[(UUID, Instant)]
   ):
     /** The position of the last event, or the start while there is none. */
-    def head: Position = events.lastOption.fold(Position.start)(_.position)
+    val head: Position = events.lastOption.fold(Position.start)(_.position)
 
     /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order. */
     def events(query: Query, after: Position, upTo: Position): Vector[StoredEvent] =

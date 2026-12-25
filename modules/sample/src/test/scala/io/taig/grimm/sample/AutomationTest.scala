@@ -143,7 +143,7 @@ object AutomationTest extends ZIOSpecDefault:
           )
     )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("AutomationTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("AutomationTest")(
     suite("memory")(automations(Store.memory[Task](conferenceModel))),
     suite("postgres")(automations(Resource.eval(TestPostgres.fresh).flatMap(Store.postgres[Task](conferenceModel, _))))
       @@ TestAspect.tag("postgres") @@ TestAspect.withLiveClock

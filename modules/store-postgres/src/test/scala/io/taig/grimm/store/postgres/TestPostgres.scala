@@ -50,8 +50,20 @@ object TestPostgres:
     val result = container.execInContainer("psql", "-U", container.getUsername, "-d", database, "-tAc", sql)
     if result.getExitCode == 0 then result.getStdout.trim else throw new IllegalStateException(result.getStderr)
 
+  /** Settings for a schema no other case uses, on the shared container. */
+  val fresh: Task[PostgresConfig] = container.map: container =>
+    PostgresConfig(
+      host = container.getHost,
+      port = container.getMappedPort(5432),
+      database = container.getDatabaseName,
+      user = container.getUsername,
+      password = container.getPassword,
+      schema = "grimm_" + UUID.randomUUID().toString.replace("-", ""),
+      poolSize = 4
+    )
+
   /** Settings for a database of its own on the shared container, which has no extension. */
-  def bare: Task[PostgresConfig] =
+  val bare: Task[PostgresConfig] =
     for
       config <- fresh
       container <- container
@@ -59,7 +71,7 @@ object TestPostgres:
     yield config.copy(database = config.schema)
 
   /** Settings for a database of its own, as [[bare]] ones are, in which Postgres counts the statements it executes. */
-  def counting: Task[PostgresConfig] =
+  val counting: Task[PostgresConfig] =
     for
       config <- bare
       container <- container
@@ -83,15 +95,3 @@ object TestPostgres:
               JOIN pg_database ON pg_database.oid = dbid
               WHERE datname = '${config.database}' AND query LIKE '%"${config.schema}".%'"""
         ).toInt
-
-  /** Settings for a schema no other case uses, on the shared container. */
-  val fresh: Task[PostgresConfig] = container.map: container =>
-    PostgresConfig(
-      host = container.getHost,
-      port = container.getMappedPort(5432),
-      database = container.getDatabaseName,
-      user = container.getUsername,
-      password = container.getPassword,
-      schema = "grimm_" + UUID.randomUUID().toString.replace("-", ""),
-      poolSize = 4
-    )

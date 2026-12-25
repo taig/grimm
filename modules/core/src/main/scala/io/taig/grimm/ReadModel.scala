@@ -26,10 +26,10 @@ final class ReadModel[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple] p
   type Fields = L
 
   /** The name, its projection's. */
-  def name: N = projection.name
+  val name: N = projection.name
 
   /** The name and version, which identify the stored rows. */
-  def id: ReadModel.Id = ReadModel.Id(name, version)
+  val id: ReadModel.Id = ReadModel.Id(name, version)
 
   /** The lookup named `name`, which `Fields` only offers for a lookup this read model declares. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
@@ -51,7 +51,7 @@ object ReadModel:
   /** A read model's identity: its name and version. */
   final case class Id(name: String, version: Int):
     /** Shown as `Agenda v1`. */
-    def show: String = s"$name v$version"
+    val show: String = s"$name v$version"
 
   /** The name of a read model, from its type. */
   type Name[X] <: String = X match

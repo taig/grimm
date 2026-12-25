@@ -17,7 +17,7 @@ object PersonalTest extends ZIOSpecDefault:
 
   val Household = subject("Household", JsonComponent.string)
 
-  override def spec: Spec[TestEnvironment, Any] = suite("PersonalTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("PersonalTest")(
     test("map reshapes a revealed value and leaves a shredded one shredded, naming the same subject"):
       val revealed: Personal[MemberId, String] = Revealed(ada, "Ada Lovelace")
       val shredded: Personal[MemberId, String] = Shredded(ada)

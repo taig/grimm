@@ -49,7 +49,7 @@ final private[grimm] class Commits[F[_]](
     * append does, and reads the head while it holds it. Every append that revealed a personal value before this was
     * called is at or below it.
     */
-  def committedHead: F[Position] = backend.appending(_.head)
+  val committedHead: F[Position] = backend.appending(_.head)
 
   /** Folds the rows of `readModel` at `keys` again, from the projection's initial state, and overwrites them, leaving
     * the checkpoint as it is. It folds the events that carry each key's value for every kept-by tag type, of the types

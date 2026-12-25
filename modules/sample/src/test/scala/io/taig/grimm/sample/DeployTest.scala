@@ -62,7 +62,7 @@ object DeployTest extends ZIOSpecDefault:
       reported.contains(Signal.Startup.Built(MyAgenda.id))
     )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("DeployTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("DeployTest")(
     test("a read model added over existing events is built when the store is acquired, on the memory store"):
       MemoryDatabase
         .empty[Task]

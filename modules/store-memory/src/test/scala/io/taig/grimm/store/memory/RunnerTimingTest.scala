@@ -75,10 +75,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
     task.fork.flatMap: fiber =>
       until(what)(fiber.poll.map(_.isDefined)).onError(_ => fiber.interrupt) *> fiber.join
 
-  override def spec: Spec[TestEnvironment, Any] =
-    suite("RunnerTimingTest")(runners, signals, erasure, automations, ports)
-
-  def runners: Spec[Any, Throwable] =
+  val runners: Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
     import Deliveries.*
 
@@ -126,8 +123,8 @@ object RunnerTimingTest extends ZIOSpecDefault:
           .flatMap: database =>
             (database.store(fragility.model), database.factory.open(Store.readModels(fragility.model))).tupled.use:
               (store, other) =>
-                def registration = other.registry.map(_.get(RunnerId.ReadModel(Fragile.id)))
-                def failure = registration.map(_.flatMap(_.failure))
+                val registration = other.registry.map(_.get(RunnerId.ReadModel(Fragile.id)))
+                val failure = registration.map(_.flatMap(_.failure))
                 store.runners.surround:
                   for
                     _ <- ZIO.succeed(failing.set(true))
@@ -247,7 +244,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
                 )
     )
 
-  def signals: Spec[Any, Throwable] =
+  val signals: Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
     import Inventory.*
 
@@ -408,7 +405,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
         yield assertTrue(stolen == Some(true), status.runnerLock.contains(thief))
     )
 
-  def erasure: Spec[Any, Throwable] =
+  val erasure: Spec[Any, Throwable] =
     import Erasing.*
     import io.taig.grimm.Fixture.Profile
     import io.taig.grimm.Personal.Shredded
@@ -462,7 +459,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
         )
     )
 
-  def automations: Spec[Any, Throwable] =
+  val automations: Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.BookId
     import io.taig.grimm.Fixture.Joined
     import io.taig.grimm.Fixture.joined
@@ -554,7 +551,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
         )
     )
 
-  def ports: Spec[Any, Throwable] =
+  val ports: Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.BookId
     import io.taig.grimm.Noticing.automaton
     import io.taig.grimm.scenario.NoticingScenarios.*
@@ -657,3 +654,6 @@ object RunnerTimingTest extends ZIOSpecDefault:
           status.runners.find(_.runner == runner).map(_.checkpoint) == Some(Position.start)
         )
     )
+
+  override val spec: Spec[TestEnvironment, Any] =
+    suite("RunnerTimingTest")(runners, signals, erasure, automations, ports)

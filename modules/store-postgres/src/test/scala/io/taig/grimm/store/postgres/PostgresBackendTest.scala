@@ -90,7 +90,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         )
       )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("PostgresBackendTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("PostgresBackendTest")(
     test("the key store creates, gets and destroys keys while another transaction holds the store-wide lock"):
       val ada = io.taig.grimm.Tag("Member", "ada")
       for

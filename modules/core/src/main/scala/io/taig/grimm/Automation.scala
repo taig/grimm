@@ -47,23 +47,23 @@ final class Automation[
 ):
   /** What triggers this automation: an event of one of its event types that carries every bare tag it is narrowed by.
     */
-  def trigger: QueryItem =
+  val trigger: QueryItem =
     QueryItem(NonEmptySet.fromSetUnsafe(SortedSet.from(triggers.map(_.name))), narrowedBy.map(_.tag).toSet)
 
   /** The port this automation calls, if it calls one. */
-  def port: Option[Port[?, ?, ?]] = call.map(_.port)
+  val port: Option[Port[?, ?, ?]] = call.map(_.port)
 
   /** The command this automation issues, if it issues one. */
-  def command: Option[Command[?, I, ?, ?, E, ?, Sup, M]] = issue.map(_.command)
+  val command: Option[Command[?, I, ?, ?, E, ?, Sup, M]] = issue.map(_.command)
 
   /** What this automation drops of what its command can return: nothing if it issues no command. */
-  def drops: List[Rejection[?] | Conflict.type] = issue.fold(Nil)(_.drops)
+  val drops: List[Rejection[?] | Conflict.type] = issue.fold(Nil)(_.drops)
 
   /** Whether this automation drops `outcome` of its command, so it moves on past the event. */
   def dropping(outcome: Rejected[String] | Conflict): Boolean = dropped.contains(Automation.named(outcome))
 
   /** The names of what this automation drops: the rejections it lists, and `Conflict` if it lists that. */
-  def dropped: List[String] = drops.map:
+  val dropped: List[String] = drops.map:
     case rejection: Rejection[?] => rejection.name
     case Conflict                => Automation.conflict
 

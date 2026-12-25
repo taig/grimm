@@ -14,7 +14,7 @@ import scala.compiletime.testing.typeCheckErrors
 object DeclarationTest extends ZIOSpecDefault:
   def messages(errors: List[Error]): String = errors.map(_.message).mkString("\n")
 
-  override def spec: Spec[TestEnvironment, Any] = suite("DeclarationTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("DeclarationTest")(
     test("decide may only return a listed rejection"):
       val listed = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}

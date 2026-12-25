@@ -23,3 +23,20 @@ when nothing more specific fits, name the value after its type (`event`, `schema
 Words that are already words stay as they are: `id`, `json`, `sql`, `uuid`. A value used once and named by its context
 may stay `_`. Type parameters (`A`, `N`, `T`), type-level pattern variables and a given named after the effect it
 constrains (`using F: Async[F]`, then `F.delay`) follow Scala convention and stay short.
+
+### Vals over defs
+
+Declare what takes no parameters as a `val`, members and locals alike, in main code and tests. An effect is no exception:
+an `F[A]` only describes what runs, so one value can run any number of times and reads the clock anew each time. A `val`
+is set in the order it is written, so it goes below everything it reads.
+
+It stays a `def` where a `val` would be wrong or wasteful:
+
+- **An abstract member, or one of a trait, an enum or an open class.** A `val` there runs before the subclass or the case
+  is initialized, and a `def` can't override it.
+- **An extension method,** which can't be a `val`.
+- **What has to be new each time,** such as two declarations of the same tag type in a test.
+- **What contains itself,** such as a local effect that repeats itself, or a copy of the instance it is a member of.
+- **What reads a schema while its model is declared.** A recursive schema may refer to something that isn't set yet.
+- **What would often be computed for nothing:** on every event or row that is read, or in a builder that ends in one of
+  several results.
