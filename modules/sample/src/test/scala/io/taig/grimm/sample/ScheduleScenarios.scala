@@ -48,7 +48,7 @@ object ScheduleScenarios:
     scenario(scheduleSession, "Only the chair schedules a session")
       .givenEvents(organizing*)
       .when(ScheduleSession(devconf, early, capacity = 100), byGrace, (session = opening))
-      .thenRejected(NotChair),
+      .thenRejected(Chairing.NotChair),
     scenario(eraseSpeaker, "A speaker is erased at their request")
       .givenEvents(sessionScheduled(withLinus))
       .when(SpeakerErased(SessionScenarios.linus), byAda)

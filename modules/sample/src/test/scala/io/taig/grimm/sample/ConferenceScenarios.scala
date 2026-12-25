@@ -90,7 +90,7 @@ object ConferenceScenarios:
     scenario(renameConference, "Only the chair renames a conference")
       .givenEvents(conferenceCreated(created), chairAppointed(ChairAppointed(devconf, ada)))
       .when(RenameConference(devconf, slug("kotlinconf")), byGrace)
-      .thenRejected(NotChair),
+      .thenRejected(Chairing.NotChair),
     scenario(handOverChair, "The chair hands the conference over to another user")
       .givenEvents(conferenceCreated(created), chairAppointed(ChairAppointed(devconf, ada)))
       .when(HandOverChair(devconf, grace), byAda)
@@ -102,7 +102,7 @@ object ConferenceScenarios:
         chairHandedOver(ChairHandedOver(devconf, ada, grace))
       )
       .when(HandOverChair(devconf, carol), byAda)
-      .thenRejected(NotChair),
+      .thenRejected(Chairing.NotChair),
     scenario(handOverChair, "The new chair hands the conference over in turn")
       .givenEvents(
         conferenceCreated(created),
@@ -121,5 +121,5 @@ object ConferenceScenarios:
       .thenRejected(Chair)(devconf, grace),
     scenario(handOverChair, "A conference that doesn't exist isn't found")
       .when(HandOverChair(devconf, grace), byAda)
-      .thenRejected(ConferenceNotFound)
+      .thenRejected(Chairing.ConferenceNotFound)
   )

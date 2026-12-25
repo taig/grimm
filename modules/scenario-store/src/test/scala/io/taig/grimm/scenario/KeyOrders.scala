@@ -97,14 +97,15 @@ object KeyOrders:
 
   val CaughtUpListings = readModel(CaughtUp, state, version = 1, Async)
 
-  val list = command("List", input = listing)
+  val list = command[Listed]("List")
     .emits(listed)
     .decide((input, _, _, _) => Right(Accept(List(listed(input)), ())))
 
   /** Answers with the keys an item listed last, in the order a decision reads them in. */
-  val recall = command("Recall", input = string, reply = keys)
+  val recall = command[String]("Recall")
     .reads(item => (appended = Appended.of(item)))
     .decide((_, state, _, _) => Right(Accept(Nil, state.appended.entries)))
+    .schemas(input = string, reply = keys)
 
   val model = EventModel("KeyOrders")(
     Events(listed),

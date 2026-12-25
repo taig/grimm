@@ -109,15 +109,21 @@ private object Resolve:
   def decode(model: EventModel[?, ?, ?, ?, ?, ?, ?], scenario: Scenario.Decode): Either[String, EventType[?, ?, ?]] =
     Decode.eventType(model.events, scenario.stored.eventType, scenario.stored.version)
 
-  /** The command of `model` that `scenario` is tied to, once every name the scenario holds resolves. */
+  /** The command of `model` that `scenario` is tied to, once every name the scenario holds resolves, if it is given the
+    * schemas that the scenario's input and reply are read and written through.
+    */
   def command[M](
       model: EventModel[?, ?, ?, ?, ?, ?, M],
       scenario: Scenario.Command
-  ): Either[String, Command[?, ?, ?, ?, ?, ?, ?, M]] =
+  ): Either[String, Command.WithSchemas[?, ?, ?, ?, ?, ?, ?, M]] =
     for
-      command <- model
+      declared <- model
         .command(scenario.command)
         .toRight(s"The event model ${model.name} has no command ${scenario.command}")
+      command <- declared match
+        case command: Command.WithSchemas[?, ?, ?, ?, ?, ?, ?, M] => Right(command)
+        case _                                                    =>
+          Left(s"${declared.name} isn't given the schemas of its input and its reply, so it has no scenarios")
       _ <- scenario.history.traverse_(event => Decode.eventType(model.events, event.eventType, event.version))
       _ <- scenario.when.supplied.keys.toList.traverse_ : name =>
         Either.cond(command.supplies.exists(_._1 == name), (), s"${command.name} is supplied no $name")

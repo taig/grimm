@@ -63,18 +63,20 @@ object Lockers:
   val taking: Json.Record[Take] = (field("locker", lockerId) :* field("member", memberId)).to[Take]
 
   /** Claims the locker without reading anything, so only the guard keeps it to one member. */
-  val take = command("Take", input = taking)
+  val take = command[Take]("Take")
     .emits(lockerTaken)
     .decide((input, _, _, _) => Right(Accept(List(lockerTaken(LockerTaken(input.locker, input.member))), ())))
+    .schemas(input = taking)
 
   /** Finds the member holding the locker, and claims it only if nobody does. Replies with the holder. */
-  val claim = command("Claim", input = taking, reply = memberId)
+  val claim = command[Take]("Claim")
     .reads(input => (holder = Occupancy.holder.of(input.locker)))
     .emits(lockerTaken)
     .decide: (input, state, _, _) =>
       state.holder match
         case Some(holder) => Right(Accept(Nil, holder))
         case None         => Right(Accept(List(lockerTaken(LockerTaken(input.locker, input.member))), input.member))
+    .schemas(input = taking, reply = memberId)
 
   final case class Swap(locker: LockerId, from: MemberId, to: MemberId, freeFirst: Boolean)
 
@@ -83,34 +85,30 @@ object Lockers:
       .to[Swap]
 
   /** Hands the locker over in two events, freeing it first or taking it first. */
-  val swap = command("Swap", input = swapping)
+  val swap = command[Swap]("Swap")
     .emits(lockerFreed, lockerTaken)
     .decide: (input, _, _, _) =>
       val freed = lockerFreed(LockerFreed(input.locker, input.from))
       val taken = lockerTaken(LockerTaken(input.locker, input.to))
       Right(Accept(if input.freeFirst then List(freed, taken) else List(taken, freed), ()))
+    .schemas(input = swapping)
 
   final case class HandOver(locker: LockerId, from: MemberId, to: MemberId)
 
-  val handOver = command(
-    "HandOver",
-    input = (field("locker", lockerId) :* field("from", memberId) :* field("to", memberId)).to[HandOver]
-  )
+  val handOver = command[HandOver]("HandOver")
     .emits(lockerHandedOver)
     .decide((input, _, _, _) =>
       Right(Accept(List(lockerHandedOver(LockerHandedOver(input.locker, input.from, input.to))), ()))
     )
 
-  val leave = command("Leave", input = field("member", memberId).toRecord.to[MemberLeft])
+  val leave = command[MemberLeft]("Leave")
     .emits(memberLeft)
     .decide((input, _, _, _) => Right(Accept(List(memberLeft(input)), ())))
 
-  val label = command(
-    "Label",
-    input = (field("book", bookId) :* field("shelf", shelfId) :* field("label", labelText)).to[BookLabelled]
-  )
+  val label = command[BookLabelled]("Label")
     .emits(bookLabelled)
     .decide((input, _, _, _) => Right(Accept(List(bookLabelled(input)), ())))
+    .schemas(input = (field("book", bookId) :* field("shelf", shelfId) :* field("label", labelText)).to[BookLabelled])
 
   val model = EventModel("Lockers")(
     events,

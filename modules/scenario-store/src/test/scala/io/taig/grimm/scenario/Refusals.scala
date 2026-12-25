@@ -141,7 +141,7 @@ object Refusals:
     .list
 
   /** Takes a note, reading the one there is by its key. */
-  val take = command("Take", input = noted.schema)
+  val take = command[Noted]("Take")
     .reads(input => (noting = Noting.of(input.note)))
     .emits(noted)
     .decide((input, _, _, _) => Right(Accept(List(noted(input)), ())))

@@ -38,11 +38,7 @@ final case class SignIn(identity: IdentityId, name: String, email: String)
 /** Create-or-find: replies with the user that holds the identity, appending nothing, or signs a new user up. Two first
   * sign-ins of one identity both claim it, so one of them is decided again and finds the other's user.
   */
-val signIn = command(
-  "SignIn",
-  input = (field("identity", IdentityId.schema) :* field("name", string) :* field("email", string)).to[SignIn],
-  reply = UserId.schema
-)
+val signIn = command[SignIn]("SignIn")
   .reads(input => (existing = UserIdentity.holder.of(input.identity)))
   .emits(userSignedUp)
   .supplies((user = fresh(UserId.schema)))
@@ -53,6 +49,10 @@ val signIn = command(
         val user = supplied.user
         val signedUp = UserSignedUp(user, input.identity, Revealed(user, input.name), Revealed(user, input.email))
         Right(Accept(List(userSignedUp(signedUp)), user))
+  .schemas(
+    input = (field("identity", IdentityId.schema) :* field("name", string) :* field("email", string)).to[SignIn],
+    reply = UserId.schema
+  )
 
 // Administrators: there is always at least one, so nobody can revoke or erase the last.
 
@@ -88,16 +88,19 @@ val LastAdministrator = atLeastOne("LastAdministrator", value = Administrator, h
   .rejects("LastAdministrator")
 
 /** Makes the user an administrator. Granting it twice changes nothing. */
-val grantAdministrator = command("GrantAdministrator", input = administering.to[AdministratorGranted])
+val grantAdministrator = command[AdministratorGranted]("GrantAdministrator")
   .emits(administratorGranted)
   .decide((input, _, _, _) => Right(Accept(List(administratorGranted(input)), ())))
+  .schemas(input = administering.to[AdministratorGranted])
 
 /** Takes administration away from the user, unless they are the last administrator. */
-val revokeAdministrator = command("RevokeAdministrator", input = administering.to[AdministratorRevoked])
+val revokeAdministrator = command[AdministratorRevoked]("RevokeAdministrator")
   .emits(administratorRevoked)
   .decide((input, _, _, _) => Right(Accept(List(administratorRevoked(input)), ())))
+  .schemas(input = administering.to[AdministratorRevoked])
 
 /** Erases the user, unless they are the last administrator. It reads nothing: only the constraint guards it. */
-val eraseUser = command("EraseUser", input = administering.to[UserErased])
+val eraseUser = command[UserErased]("EraseUser")
   .emits(userErased)
   .decide((input, _, _, _) => Right(Accept(List(userErased(input)), ())))
+  .schemas(input = administering.to[UserErased])

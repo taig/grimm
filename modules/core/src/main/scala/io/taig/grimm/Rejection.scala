@@ -2,6 +2,8 @@ package io.taig.grimm
 
 import io.taig.otter.Json
 
+import scala.annotation.implicitNotFound
+
 /** A rejection as `decide` returns it: a named reason, with data if its declaration carries a schema. */
 sealed trait Rejected[+N <: String]:
   def rejection: Rejection[? <: N]
@@ -36,10 +38,32 @@ object Rejection:
 
     override val toString: String = name
 
-  /** What `decide` returns for a single declared rejection or a tuple of them, as a union. */
+  /** What `decide` returns for a single declared rejection or a group of them, a tuple of rejections and of further
+    * groups, as a union. A group shared between commands gives the checks that lead to it their type:
+    * `type Refusals = Rejection.Values[refusals.type]`.
+    */
   type Values[X] <: Rejected[String] = X match
-    case Plain[n]      => Plain[n]
-    case Of[n, a]      => Rejected.Of[n, a]
-    case EmptyTuple    => Nothing
-    case Plain[n] *: t => Plain[n] | Values[t]
-    case Of[n, a] *: t => Rejected.Of[n, a] | Values[t]
+    case Plain[n]   => Plain[n]
+    case Of[n, a]   => Rejected.Of[n, a]
+    case EmptyTuple => Nothing
+    case h *: t     => Values[h] | Values[t]
+
+  /** Evidence that `X` is a single declared rejection or a group of them: a tuple of rejections and of further groups,
+    * in groups as deep as wanted.
+    */
+  @implicitNotFound(
+    "${X} is neither a rejection nor a group of rejections, a tuple of rejections and of further groups"
+  )
+  sealed trait Group[-X]:
+    /** Every rejection of `group`, in order, as often as it is in there. */
+    def toList(group: X): List[Rejection[?]]
+
+  object Group:
+    given one: Group[Rejection[?]]:
+      override def toList(rejection: Rejection[?]): List[Rejection[?]] = List(rejection)
+
+    given empty: Group[EmptyTuple]:
+      override def toList(group: EmptyTuple): List[Rejection[?]] = Nil
+
+    given several: [H, T <: Tuple] => (head: Group[H], tail: Group[T]) => Group[H *: T]:
+      override def toList(group: H *: T): List[Rejection[?]] = head.toList(group.head) ++ tail.toList(group.tail)
