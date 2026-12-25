@@ -178,7 +178,7 @@ object MemoryBackend:
         .rethrow
 
     /** What `inspection` finds on the copy, changing nothing. */
-    private def inspect[A](inspection: MemoryDatabase.State => A): F[A] =
+    protected def inspect[A](inspection: MemoryDatabase.State => A): F[A] =
       working.get.map(current => inspection(current.state))
 
     override def head: F[Position] = inspect(_.head)
@@ -215,6 +215,9 @@ object MemoryBackend:
   final private class Appending[F[_]](working: Ref[F, Working])(using MonadCancelThrow[F])
       extends Transaction[F](working)
       with Backend.Appending[F]:
+    /** Whatever changes the registry takes the store-wide lock, which this transaction holds. */
+    override def registry: F[Map[RunnerId, Backend.Registration]] = inspect(_.registry)
+
     override def insert(
         events: NonEmptyList[NewEvent],
         condition: Option[AppendCondition]

@@ -128,6 +128,12 @@ final private class PostgresBackend[F[_]](
 
   /** A transaction on `session` that holds the store-wide lock, so it can insert events. */
   private class Appending(session: Session[F]) extends Transaction(session) with Backend.Appending[F]:
+    /** Locks `checkpoint` against every write until the transaction ends, and only then reads it, so what another one
+      * registered before the lock was taken is in it. Reads of it go on.
+      */
+    override def registry: F[Map[RunnerId, Backend.Registration]] =
+      session.execute(sql"LOCK TABLE #$checkpoints IN SHARE MODE".command) *> registrations(session)
+
     /** One statement, which finds the ids stored already as it inserts, and inserts nothing if it finds any, so the
       * database transaction is never aborted by the unique id, and sees what this one inserted before.
       */
@@ -254,13 +260,12 @@ final private class PostgresBackend[F[_]](
             .whenA(inserted == Completion.Insert(1))
         yield ()
 
-  override def registry: F[Map[RunnerId, Backend.Registration]] =
-    sessions
-      .use(
-        _.execute(
-          sql"SELECT kind, name, version, position, failed_position, failure FROM #$checkpoints".query(registered)
-        )
-      )
+  override def registry: F[Map[RunnerId, Backend.Registration]] = sessions.use(registrations)
+
+  /** Every registration in the registry: one statement on `session`. */
+  private def registrations(session: Session[F]): F[Map[RunnerId, Backend.Registration]] =
+    session
+      .execute(sql"SELECT kind, name, version, position, failed_position, failure FROM #$checkpoints".query(registered))
       .map(_.toMap)
 
   /** One statement: an insert that does nothing on a registration, or an update or delete conditioned on the

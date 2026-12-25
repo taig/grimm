@@ -25,10 +25,10 @@ object Defect:
     def among(ids: NonEmptyList[UUID], stored: UUID => Boolean): Option[DuplicateId] =
       ids.find(id => stored(id) || ids.toList.count(_ == id) > 1).map(DuplicateId(_))
 
-  /** An event of the type `eventType` holds `held` in its data, its metadata or its tags, which no store holds (ADR
-    * 0037), such as a tag whose value is longer than an index holds (ADR 0039). A personal value is held to it as well,
-    * although it is stored encrypted, since a read model stores it revealed. Nothing was appended. What the event holds
-    * is never shown.
+  /** An event of the type `eventType` holds `held` in its data, its metadata or its tags, or as the time it was
+    * recorded, which no store holds (ADR 0037, ADR 0044), such as a tag whose value is longer than an index holds (ADR
+    * 0039). A personal value is held to it as well, although it is stored encrypted, since a read model stores it
+    * revealed. Nothing was appended. What the event holds is never shown.
     */
   final case class Unstorable(eventType: String, held: String)
       extends Defect(s"An event of $eventType holds $held, which no store holds")
@@ -47,6 +47,12 @@ object Defect:
     */
   final case class Untaggable(tagType: String, held: String)
       extends Defect(s"The store was asked for a value of $tagType with $held, which no store holds")
+
+  /** A history was to be imported into a store that isn't a new one, as `reason` says: it holds events, or it was
+    * opened before, so read models, automations and the erasure runner may be registered with it already (ADR 0044).
+    * Nothing was appended.
+    */
+  final case class Unimportable(reason: String) extends Defect(s"A history can't be imported into the store: $reason")
 
   /** An append waited longer than `timeout` for the store-wide lock. Never retried: a store that can't take its lock in
     * time is overloaded, or something holds the lock, and a retry would only add to the queue.

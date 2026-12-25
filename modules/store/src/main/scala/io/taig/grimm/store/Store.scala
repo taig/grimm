@@ -3,6 +3,7 @@ package io.taig.grimm.store
 import cats.data.NonEmptyList
 import cats.effect.Async
 import cats.effect.Resource
+import cats.effect.Sync
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import io.taig.grimm.Automation
@@ -71,11 +72,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** The erasure runner over this store's keys and the read models it keeps. */
   private val erasure: ErasureRunner[F] = ErasureRunner(backend, commits, keys, model.erasing, readModels)
 
-  /** `events` with their personal values encrypted, as every append stores them. An event that holds what no store does
-    * is a [[Defect.Unstorable]], raised before anything is encrypted.
-    */
-  private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] =
-    events.traverse_(Store.storable).liftTo[F] *> Encryption.seal(keys, random)(events)
+  /** `events` as every append stores them, sealed under this store's keys. */
+  private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] = Store.seal(keys, random)(events)
 
   /** Executes `command` with `input` and the caller's `metadata`: reads the command's decision model up to the head,
     * decides, guards the event model's constraints at the same head, and appends on the condition that nothing it or
@@ -729,22 +727,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
           .flatMap(commits.append(_, condition))
           .map(_.map(stamped.zip(_).map((stamped, position) => stamped.at(position))))
 
-  /** `event` as it is appended with `metadata`: encoded, with a new id and the time it is recorded. One that its event
-    * type, the metadata's `schema` or the tag type of one of its tags wouldn't read again is a [[Defect.Unreadable]].
-    */
+  /** `event` as it is appended with `metadata`: stamped with a new id and the time it is recorded, which is now. */
   private def stamp[M](schema: Metadata[M], metadata: M, event: Emitted[String]): F[Store.Stamped[M]] =
-    (ids.next, now).flatMapN: (id, recorded) =>
-      val eventType = event.eventType
-      val stamped = for
-        data <- Store.kept(eventType.schema, event.data).leftMap(broken => s"its data breaks $broken")
-        metadata <- Store.kept(schema.schema, metadata).leftMap(broken => s"its metadata breaks $broken")
-        tags <- Store.tags(eventType, event.data)
-      yield Store.Stamped(
-        NewEvent(id, eventType.name, eventType.version, tags, data.json, metadata.json, recorded),
-        data.value,
-        metadata.value
-      )
-      stamped.leftMap(Defect.Unreadable(eventType.name, _)).liftTo[F]
+    (ids.next, now).flatMapN((id, recorded) => Store.stamp(schema, metadata, event, id, recorded).liftTo[F])
 
   /** The clock's time, truncated to the microsecond, which is as fine as Postgres keeps when an event was recorded.
     * `Clock#realTimeInstant` exists on the JVM only.
@@ -773,17 +758,51 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .map(values => Tuple.fromArray(values.toArray[Any]).asInstanceOf[Sup])
 
 object Store:
-  /** Refuses `event` if it holds what no store does, in its data, its metadata or its tags. */
+  /** Refuses `event` if it holds what no store does, in its data, its metadata, its tags or the time it was recorded.
+    */
   private def storable(event: NewEvent): Either[Defect.Unstorable, Unit] =
+    val recorded = Either.cond(DateTime.held(event.recorded), (), "a time before the year 1 or after the year 9999")
     val tags = event.tags.traverse_ : tag =>
       Storable.text(tag.show) *>
         tag.value.traverse_(Limits.tag).leftMap(held => s"a value of ${tag.tagType} with $held")
-    (tags *> List(event.data, event.metadata).traverse_(Storable.json)).leftMap(Defect.Unstorable(event.eventType, _))
+    (recorded *> tags *> List(event.data, event.metadata).traverse_(Storable.json))
+      .leftMap(Defect.Unstorable(event.eventType, _))
+
+  /** `events` with their personal values encrypted under `keys`, as a store appends them. An event that holds what no
+    * store does is a [[Defect.Unstorable]], raised before anything is encrypted.
+    */
+  private[store] def seal[F[_]](keys: KeyStore[F], random: SecureRandom[F])(events: NonEmptyList[NewEvent])(using
+      F: Sync[F]
+  ): F[NonEmptyList[NewEvent]] =
+    events.traverse_(storable).liftTo[F] *> Encryption.seal(keys, random)(events)
+
+  /** `event` as it is appended with `metadata`: encoded, with the `id` and the time `recorded` it is given. One that
+    * its event type, the metadata's `schema` or the tag type of one of its tags wouldn't read again is a
+    * [[Defect.Unreadable]].
+    */
+  private[store] def stamp[M](
+      schema: Metadata[M],
+      metadata: M,
+      event: Emitted[String],
+      id: UUID,
+      recorded: Instant
+  ): Either[Defect.Unreadable, Stamped[M]] =
+    val eventType = event.eventType
+    val stamped = for
+      data <- kept(eventType.schema, event.data).leftMap(broken => s"its data breaks $broken")
+      metadata <- kept(schema.schema, metadata).leftMap(broken => s"its metadata breaks $broken")
+      tags <- tags(eventType, event.data)
+    yield Stamped(
+      NewEvent(id, eventType.name, eventType.version, tags, data.json, metadata.json, recorded),
+      data.value,
+      metadata.value
+    )
+    stamped.leftMap(Defect.Unreadable(eventType.name, _))
 
   /** An event about to be appended: as a backend stores it, but for its personal values, which are encrypted next, and
     * its data and metadata as every read of it answers them.
     */
-  final private case class Stamped[M](event: NewEvent, data: Any, metadata: M):
+  final private[store] case class Stamped[M](event: NewEvent, data: Any, metadata: M):
     /** The envelope of this event, stored at `position`. */
     def at(position: Position): Event[Any, M] =
       Event(event.id, event.eventType, data, event.tags, position, event.recorded, metadata)
@@ -1117,13 +1136,16 @@ object Store:
       _ <- stored.keys.toList
         .filterNot(id => declared.exists(_.id.name == id.name))
         .traverse_(id => signal(Signal.Startup.Undeclared(id)))
-      head <- backend.head
       current = (readModel: Backend.ReadModel) => stored.get(readModel.id).exists(_.current)
       _ <- declared.traverse_ : readModel =>
-        val progress = (reached: Position) =>
-          signal(Signal.Startup.BuildProgress(readModel.id, reached, head)).unlessA(current(readModel))
-        backend.register(readModel).unlessA(stored.contains(readModel.id)) *>
-          commits.catchUpTo(readModel, head, settings.batch, progress)
+        for
+          _ <- backend.register(readModel).unlessA(stored.contains(readModel.id))
+          // Only once it is registered, which waits for an import that isn't finished, so the head is after its events
+          head <- backend.head
+          progress = (reached: Position) =>
+            signal(Signal.Startup.BuildProgress(readModel.id, reached, head)).unlessA(current(readModel))
+          _ <- commits.catchUpTo(readModel, head, settings.batch, progress)
+        yield ()
       // Only once every version is built, so a failing build replaces nothing. A failing replacement leaves the read
       // models replaced before it current: each one's replacement is atomic, acquire as a whole isn't
       _ <- declared.traverse_ : readModel =>

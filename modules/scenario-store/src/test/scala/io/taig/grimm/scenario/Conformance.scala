@@ -97,6 +97,7 @@ object Conformance:
       Erased(database),
       signals(database),
       Automations(database),
+      Imports(database),
       Ports(database)
     )
 

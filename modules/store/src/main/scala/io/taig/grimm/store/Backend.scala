@@ -175,6 +175,11 @@ object Backend:
 
   /** A transaction that holds the store-wide lock, which alone can insert events. */
   trait Appending[F[_]] extends Transaction[F]:
+    /** Every registration in the registry, as [[Backend.registry]] answers them, which stays as it is until this
+      * transaction ends: what others insert, change or delete meanwhile waits for it.
+      */
+    def registry: F[Map[RunnerId, Registration]]
+
     /** Inserts `events` in order, after every event stored, and returns them at their positions, unless `condition`
       * selects an event: then it inserts nothing and returns [[Backend.Conflict]]. Without a condition, it always
       * inserts. Both see the events this transaction inserted before. An id that is stored already, or that occurs
