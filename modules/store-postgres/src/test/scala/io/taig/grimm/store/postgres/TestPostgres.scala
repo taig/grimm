@@ -85,13 +85,25 @@ object TestPostgres:
     yield config
 
   /** How many statements on the tables of `config`'s schema Postgres executed so far, in a [[counting]] database. */
-  def executed(config: PostgresConfig): Task[Int] =
+  def executed(config: PostgresConfig): Task[Int] = summarized(config, "coalesce(sum(calls), 0)").map(_.toInt)
+
+  /** The statements on the tables of `config`'s schema that Postgres executed so far, in a [[counting]] database, each
+    * once.
+    */
+  def statements(config: PostgresConfig): Task[List[String]] =
+    summarized(config, "coalesce(json_agg(query), '[]')").flatMap: queries =>
+      ZIO.fromEither(io.circe.parser.decode[List[String]](queries))
+
+  /** The `aggregate`, an SQL expression over `pg_stat_statements`, of the statements on the tables of `config`'s schema
+    * that Postgres executed so far, in a [[counting]] database.
+    */
+  private def summarized(config: PostgresConfig, aggregate: String): Task[String] =
     container.flatMap: container =>
       ZIO.attemptBlocking:
         psql(
           container,
           config.database,
-          s"""SELECT coalesce(sum(calls), 0) FROM pg_stat_statements
+          s"""SELECT $aggregate FROM pg_stat_statements
               JOIN pg_database ON pg_database.oid = dbid
               WHERE datname = '${config.database}' AND query LIKE '%"${config.schema}".%'"""
-        ).toInt
+        )
