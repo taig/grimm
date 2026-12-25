@@ -34,12 +34,17 @@ object Fingerprint:
       "state" := render(readModel.schema),
       "initial" := JsonCirce.encoder(readModel.schema)(projection.initial),
       "lookups" := readModel.lookups.map: lookup =>
-        Json.obj(
-          "name" := lookup.name,
-          "answer" := lookup.answer.toString,
-          "filters" := lookup.filters.map(part),
-          "ordering" := lookup.ordering.map(part)
-        ),
+        // The orderings after the first only where there are any, so every other fingerprint stays as it was
+        val further = lookup.orderings.drop(1)
+        Json.fromFields(
+          List(
+            "name" := lookup.name,
+            "answer" := lookup.answer.toString,
+            "filters" := lookup.filters.map(part),
+            "ordering" := lookup.orderings.headOption.map(part)
+          ) ++ Option.when(further.nonEmpty)("thenBy" := further.map(part))
+        )
+      ,
       "columns" := Columns(readModel).map: part =>
         // The paths within the value only for a column that reads them, so every other fingerprint stays as it was
         val inner = Option.when(part.column.inner.nonEmpty)("inner" := part.column.inner)

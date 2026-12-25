@@ -90,6 +90,21 @@ object PostgresBackendTest extends ZIOSpecDefault:
         )
       )
 
+  /** The indexes of `config`'s schema whose names are `LIKE` `pattern`, by name, each as its method and columns. */
+  def definitions(config: PostgresConfig, pattern: String): Task[List[(String, String)]] =
+    PostgresBackend
+      .pool[Task](config, config.poolSize)
+      .use(
+        _.use(
+          _.execute(
+            sql"""SELECT indexname::text, indexdef FROM pg_indexes
+                  WHERE schemaname = ${skunk.codec.all.text} AND indexname LIKE ${skunk.codec.all.text}
+                  ORDER BY indexname""".query(skunk.codec.all.text *: skunk.codec.all.text)
+          )((config.schema, pattern))
+        )
+      )
+      .map(_.map((name, definition) => name -> definition.replaceAll(".* USING ", "")))
+
   override val spec: Spec[TestEnvironment, Any] = suite("PostgresBackendTest")(
     test("the key store creates, gets and destroys keys while another transaction holds the store-wide lock"):
       val ada = io.taig.grimm.Tag("Member", "ada")
@@ -257,6 +272,77 @@ object PostgresBackendTest extends ZIOSpecDefault:
           "placing_v1_lookup_nearby_within" -> "btree (size, item COLLATE \"C\")",
           "placing_v1_lookup_nearby_within_gist" -> "gist (place)"
         )
+      )
+    ,
+    test("a filter that is left out is no part of the statement, which then reads nothing of the filter's column"):
+      import io.taig.grimm.scenario.Omissions
+      import io.taig.grimm.scenario.Omissions.{Planned, Talk, planned}
+      for
+        config <- TestPostgres.fresh
+        answers <- Store
+          .postgres[Task](Omissions.model, config)
+          .use: store =>
+            for
+              _ <- store.seed(())(planned(Talk("a", Some("hall"), 1, List(Some("scala")))))
+              _ <- execute(config)(s"ALTER TABLE ${config.schema}.planning_v1 RENAME COLUMN topics TO renamed")
+              without <- store.lookup(Planned.filtered)((Some("hall"), None, None, None))
+              filtered <- store.lookup(Planned.filtered)((Some("hall"), None, Some(Some("scala")), None)).either
+            yield (without = without, filtered = filtered)
+      yield assertTrue(answers.without.map(_.key) == List("a"), answers.filtered.isLeft)
+    ,
+    test("the B-tree of a lookup holds its orderings, each in its direction, and the key in the last one's"):
+      import io.taig.grimm.scenario.Orderings
+      for
+        config <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Orderings.model, config).use_
+        indexes <- definitions(config, "ranking_v1_lookup_%")
+      yield assertTrue(
+        indexes.filter((name, _) => name.contains("by_topic") || name.endsWith("down_up_down")) == List(
+          "ranking_v1_lookup_by_topic" ->
+            "btree (rating DESC NULLS LAST, \"left\"(title, 128), song COLLATE \"C\")",
+          "ranking_v1_lookup_by_topic_gin" -> "gin (topics)",
+          "ranking_v1_lookup_down_up_down" ->
+            "btree (rating DESC NULLS LAST, \"left\"(title, 128), released DESC NULLS LAST, song COLLATE \"C\" DESC)"
+        )
+      )
+    ,
+    test("the B-tree of a lookup holds the first of its orderings, as many as fit an entry"):
+      import io.taig.grimm.scenario.Lengths
+      for
+        config <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Lengths.leaves, config).use_
+        indexes <- definitions(config, "turning_v1_lookup_sorted")
+      yield assertTrue(
+        indexes == List(
+          "turning_v1_lookup_sorted" -> List(
+            "\"left\"(title, 128)",
+            "\"left\"(genre, 128) DESC NULLS LAST",
+            "\"left\"(author, 128)",
+            "\"left\"(editor, 128) DESC NULLS LAST",
+            "\"left\"(printer, 128)"
+          ).mkString("btree (", ", ", ")")
+        )
+      )
+    ,
+    test("the B-tree of a lookup holds a column once, though filters and orderings share it, and no more than 32"):
+      import Switches.*
+      for
+        config <- TestPostgres.fresh
+        found <- Store
+          .postgres[Task](model, config)
+          .use: store =>
+            store.seed("ada")(switched(at("a", last = false)), switched(at("b", last = true))) *>
+              store.lookup(Switched.sorted)(()) <*> store.lookup(Switched.repeated)(false)
+        indexes <- definitions(config, "switching_v1_lookup_%")
+      yield assertTrue(
+        indexes == List(
+          "switching_v1_lookup_repeated" -> "btree (first_one, first_two DESC NULLS LAST, board COLLATE \"C\")",
+          "switching_v1_lookup_sorted" -> List("first", "second", "third", "fourth")
+            .flatMap(row => List("one", "two", "three", "four", "five", "six", "seven", "eight").map(row + "_" + _))
+            .mkString("btree (", ", ", ")")
+        ),
+        found._1.map(_.key) == List("b", "a"),
+        found._2.map(_.key) == List("a", "b")
       )
     ,
     test("a store refuses a database that lacks an extension its lookups need, naming the statements that create it"):

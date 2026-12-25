@@ -5,6 +5,7 @@ import io.taig.otter.component.JavaTimeComponent
 import io.taig.otter.component.JsonComponent.:*
 import io.taig.otter.component.JsonComponent.collection
 import io.taig.otter.component.JsonComponent.field
+import io.taig.otter.component.JsonComponent.nullable
 import io.taig.otter.component.JsonComponent.to
 
 import java.time.Instant
@@ -12,27 +13,28 @@ import scala.annotation.targetName
 import scala.compiletime.ops.int.S as Succ
 
 /** A named read of the read model named `N`, declared with it: filters over its state `S` that must all hold, taking
-  * the arguments `A`, and at most one ordering, answered by `Q` of rows: [[Option]] for a `single` lookup, [[List]] for
-  * a `list`, and [[Paged]] for a `paged` one. A row is its key `K` and its state.
+  * the arguments `A`, and any number of orderings, answered by `Q` of rows: [[Option]] for a `single` lookup, [[List]]
+  * for a `list`, and [[Paged]] for a `paged` one. A row is its key `K` and its state.
   *
-  * Rows come in the order of the ordering's value, rows without one last, and then of the rows' keys in the ordering's
-  * direction: for [[Near]], in the order of their distance from its argument's center. Without an ordering, they come
-  * in the order of the rows' keys.
+  * Rows come in the order of the first ordering's value, rows without one last, those that tie in it in the order of
+  * the next one's, and those that tie in all of them in the order of their keys, in the last ordering's direction.
+  * [[Near]] takes no other ordering: its rows come in the order of their distance from its argument's center. Without
+  * an ordering, rows come in the order of their keys.
   *
   * A store exposes it as a function, `store.lookup(Directory.bySlug)(slug)`, whose arguments are one value per filter,
-  * in the order they are declared: the value itself for one filter, a tuple of them for several, and `()` for none. An
-  * ordering takes no argument, unless it is a filter as well, as [[Near]] is. A paged lookup takes the [[Page]] it
-  * answers with besides.
+  * in the order they are declared: the value itself for one filter, a tuple of them for several, and `()` for none. A
+  * filter that can be left out takes an option of its value. An ordering takes no argument, unless it is a filter as
+  * well, as [[Near]] is. A paged lookup takes the [[Page]] it answers with besides.
   */
 final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     val name: String,
     val readModel: ReadModel[N, S, K, ?, ?, ?],
     val filters: List[Lookup.Filter[S, ?]],
-    val ordering: Option[Lookup.Ordering[S]],
+    val orderings: List[Lookup.Ordering[S]],
     val answer: Lookup.Answer[Q]
 ):
-  /** Every part, the filters and then the ordering, unless it is one of them, as [[Near]] is. */
-  val parts: List[Lookup.Part[S]] = filters ++ ordering.filterNot(ordering => filters.exists(_ eq ordering))
+  /** Every part, the filters and then the orderings, but for one that is a filter as well, as [[Near]] is. */
+  val parts: List[Lookup.Part[S]] = filters ++ orderings.filterNot(ordering => filters.exists(_ eq ordering))
 
   /** The arguments, one per filter in the order the filters are declared, each written by `write` through its filter's
     * argument schema.
@@ -78,6 +80,12 @@ object Lookup:
     case Ordering[?] *: t  => Succ[Orderings[t]]
     case Filter[?, ?] *: t => Orderings[t]
 
+  /** Whether [[Near]] is among the parts `T`, which takes no other ordering. */
+  type Nearness[T <: Tuple] <: Boolean = T match
+    case EmptyTuple   => false
+    case Near[?] *: t => true
+    case ? *: t       => Nearness[t]
+
   /** What a scenario expects a lookup answered by `Q` to find: the states of every page, in order, for a paged one. */
   type Expected[Q[_], X] = Q[X] match
     case Paged[x] => List[x]
@@ -95,6 +103,27 @@ object Lookup:
   /** A part that rows must match, taking an argument of type `A`, written through `argument`. */
   sealed trait Filter[S, A] extends Part[S]:
     def argument: Json[A]
+
+  /** A filter that does nothing but narrow the rows down, so a lookup can do without it. [[Near]] isn't one, as its
+    * argument also says what to order by.
+    */
+  sealed trait Narrowing[S, A] extends Filter[S, A]:
+    /** This filter, which a caller may leave out: `Contains(state.topics, string).optional`. */
+    final def optional: Optional[S, A] = Optional(this)
+
+  /** `filter`, which a caller may leave out: it takes `Some` of the filter's argument, or `None`, with which it narrows
+    * nothing. The lookup then answers as if it were declared without the filter, with rows that have no value at its
+    * path as well. What the store keeps for the lookup is the same either way.
+    */
+  final class Optional[S, A] private[grimm] (val filter: Narrowing[S, A]) extends Filter[S, Option[A]]:
+    override val kind: Kind = filter.kind
+    override val path: List[String] = filter.path
+    override private[grimm] val column: Column[S, ?] = filter.column
+
+    /** `{"value": …}`, the filter's argument, or `null` if it is left out, which an argument that is itself written as
+      * `null` stays apart from.
+      */
+    override val argument: Json[Option[A]] = field("value", filter.argument).toRecord.nullable
 
   /** A part that orders rows by the value at its path: taking no argument, unless it is a filter as well, as [[Near]]
     * is, which orders by the distance from its argument.
@@ -130,10 +159,10 @@ object Lookup:
     /** A row matches if its collection at the path holds an element equal to the argument. */
     case Contains
 
-    /** Rows come in the ascending order of their values at the path. */
+    /** Rows that tie in the orderings before come in the ascending order of their values at the path. */
     case Ascending
 
-    /** Rows come in the descending order of their values at the path. */
+    /** Rows that tie in the orderings before come in the descending order of their values at the path. */
     case Descending
 
     /** A row matches if its point at the path lies within the argument's [[Circle]], and rows come in the order of
@@ -179,7 +208,7 @@ object Lookup:
   * `argument`. A JSON Schema `date-time` equals one that names the same instant, truncated to the microsecond.
   */
 final class Equal[S, A] private (val path: List[String], private[grimm] val column: Lookup.Column[S, A])
-    extends Lookup.Filter[S, A]:
+    extends Lookup.Narrowing[S, A]:
   override val kind: Lookup.Kind = Lookup.Kind.Equal
   override val argument: Json[A] = column.schema
 
@@ -199,7 +228,7 @@ object Equal:
   * as anything else, and a date-time before the year 1 or after 9999.
   */
 final class Range[S, A] private (val path: List[String], private[grimm] val column: Lookup.Column[S, A])
-    extends Lookup.Filter[S, Bounds[A]]:
+    extends Lookup.Narrowing[S, Bounds[A]]:
   override val kind: Lookup.Kind = Lookup.Kind.Range
   override val argument: Json[Bounds[A]] = Bounds.schema(column.schema)
 
@@ -220,7 +249,7 @@ final class Contains[S, A] private (
     val path: List[String],
     override val argument: Json[A],
     private[grimm] val column: Lookup.Column[S, List[A]]
-) extends Lookup.Filter[S, A]:
+) extends Lookup.Narrowing[S, A]:
   override val kind: Lookup.Kind = Lookup.Kind.Contains
 
 object Contains:
@@ -237,8 +266,9 @@ object Contains:
   def apply[S, C, A](path: Path[S, Option[C]], schema: Json[A])(using elements: C <:< Iterable[A]): Contains[S, A] =
     new Contains(path.names, schema, Lookup.Column(collection.list(schema), path.read(_).map(elements(_).toList)))
 
-/** The ascending ordering: rows come in the ascending order of the value at `path` in their state, those without one
-  * last, and rows with equal values in the ascending order of their keys. Values compare as for [[Range]].
+/** The ascending ordering: rows that tie in the orderings before it, or all of them if it is the first, come in the
+  * ascending order of the value at `path` in their state, those without one last. After the last ordering, rows that
+  * tie come in the ascending order of their keys. Values compare as for [[Range]].
   */
 final class Ascending[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, ?])
     extends Lookup.Ordering[S]:
@@ -254,8 +284,9 @@ object Ascending:
   def apply[S, A](path: Path[S, Option[A]], schema: Json[A]): Ascending[S] =
     new Ascending(path.names, Lookup.Column.through(path, schema))
 
-/** The descending ordering: rows come in the descending order of the value at `path` in their state, those without one
-  * last, and rows with equal values in the descending order of their keys. Values compare as for [[Range]].
+/** The descending ordering: rows that tie in the orderings before it, or all of them if it is the first, come in the
+  * descending order of the value at `path` in their state, those without one last. After the last ordering, rows that
+  * tie come in the descending order of their keys. Values compare as for [[Range]].
   */
 final class Descending[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, ?])
     extends Lookup.Ordering[S]:
@@ -297,7 +328,7 @@ object Near:
   * year 1 or after 9999.
   */
 final class Overlaps[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, Lookup.Span])
-    extends Lookup.Filter[S, Bounds[Instant]]:
+    extends Lookup.Narrowing[S, Bounds[Instant]]:
   override val kind: Lookup.Kind = Lookup.Kind.Overlaps
   override val argument: Json[Bounds[Instant]] =
     Bounds.schema(Lookup.instant)

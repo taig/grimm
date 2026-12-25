@@ -228,8 +228,8 @@ object Defect:
       extends Defect(s"The lookup $lookup of the read model ${readModel.show} can't compare its argument: $reason")
 
   /** The lookup `lookup` of the read model `readModel` was given a cursor that doesn't point into its rows: one with
-    * another number of key values than its keys, or with an ordering's value its ordering can't hold. Each store would
-    * seek past it differently, so neither does.
+    * another number of key values than its keys, or of orderings' values than its orderings, or with a value that its
+    * ordering can't hold. Each store would seek past it differently, so neither does.
     */
   final case class ForeignCursor(readModel: ReadModel.Id, lookup: String)
       extends Defect(s"The lookup $lookup of the read model ${readModel.show} was given a cursor of another lookup")

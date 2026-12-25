@@ -12,7 +12,7 @@ import scala.compiletime.error
   * what it is fetched by: a value of the kept-by tag type, or `Unit` for a global projection.
   *
   * A row is its key, the state as JSON through `schema`, and the position of the last event folded into it. Every
-  * change to the declaration is a new `version`.
+  * change to the declaration is a new `version`, but for its delivery and for which filters of a lookup are optional.
   *
   * Its lookups `L` are its members, each under its name: `Directory.bySlug`.
   */
@@ -37,8 +37,8 @@ final class ReadModel[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple] p
     lookups.find(_.name == name).getOrElse(throw new NoSuchElementException(s"${this.name} has no lookup $name"))
 
   /** Declares the lookup `name`, unique among this read model's lookups and none of its other members:
-    * `.lookup("bySlug")(state => Equal(state.slug, Slug.schema)).single`, or `.lookup("byTitle")(state =>
-    * (Equal(state.published, boolean), Ascending(state.title, string))).paged`.
+    * `.lookup("bySlug")(state => Equal(state.slug, Slug.schema)).single`, or `.lookup("byRating")(state =>
+    * (Equal(state.published, boolean), Descending(state.rating, int), Ascending(state.title, string))).paged`.
     */
   inline def lookup[LN <: String & Singleton](name: LN): ReadModel.Declaring[N, S, K, D, M, L, LN] =
     inline if constValue[Tuple.Contains[NamedTuple.Names[L], LN]] then
@@ -97,14 +97,18 @@ object ReadModel:
       readModel: ReadModel[N, S, K, D, M, L],
       name: LN
   ):
-    /** Its parts, from the state's root: one filter or ordering, or a tuple of them. Every filter must hold, and at
-      * most one part orders the rows.
+    /** Its parts, from the state's root: one filter or ordering, or a tuple of them. Every filter must hold, and each
+      * ordering decides between the rows that tie in those written before it. [[Near]] takes no other ordering.
       */
     inline def apply[P](parts: Path[S, S] => P)(using
         several: Several[P, Lookup.Part[S]]
     ): Filtered[N, S, K, D, M, L, LN, Lookup.Arguments[P]] =
-      inline if constValue[Lookup.Orderings[Several.Tupled[P]]] > 1 then
-        error("The lookup " + constValue[LN] + " orders its rows more than once")
+      inline if constValue[Lookup.Nearness[Several.Tupled[P]]] && constValue[Lookup.Orderings[Several.Tupled[P]]] > 1
+      then
+        error(
+          "The lookup " + constValue[LN] +
+            " has a Near, which orders its rows by distance alone, so it takes no other ordering"
+        )
       else Filtered(readModel, name, several.toList(parts(Path.root[S])))
 
   /** A lookup named `LN` of `readModel` with its parts, taking the arguments `A`, before its answer. */
@@ -133,13 +137,13 @@ object ReadModel:
 
     private def answer[Q[_]](answer: Lookup.Answer[Q]): ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, Q]]] =
       val filters = parts.collect { case filter: Lookup.Filter[S, ?] => filter }
-      val ordering = parts.collectFirst { case ordering: Lookup.Ordering[S] => ordering }
+      val orderings = parts.collect { case ordering: Lookup.Ordering[S] => ordering }
       ReadModel(
         readModel.projection,
         readModel.schema,
         readModel.version,
         readModel.delivery,
-        readModel.lookups :+ Lookup(name, readModel, filters, ordering, answer)
+        readModel.lookups :+ Lookup(name, readModel, filters, orderings, answer)
       )
 
   /** The lookups `L` and one more, `X` named `LN`. */

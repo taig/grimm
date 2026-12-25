@@ -141,9 +141,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     states(readModel, entries.map(_._2)).map(stateAt => entries.map((key, printed) => key -> stateAt(printed)).toMap)
 
   /** The rows of `lookup`'s read model that it matches with `arguments`, one per filter: the value itself for one
-    * filter, a tuple of them for several, `()` for none. A `single` lookup answers with the one row it matches, if any,
-    * and two rows are a [[Defect.Ambiguous]]. A `list` answers with every row it matches, in the lookup's order. An
-    * inline read model reflects every command that returned before.
+    * filter, a tuple of them for several, `()` for none. `None` leaves out a filter that is declared
+    * [[Lookup.Optional]], so it narrows nothing. A `single` lookup answers with the one row it matches, if any, and two
+    * rows are a [[Defect.Ambiguous]]. A `list` answers with every row it matches, in the lookup's order. An inline read
+    * model reflects every command that returned before.
     *
     * Compiles only for a lookup of a read model of this store's event model. A row that doesn't decode is a [[Defect]],
     * and so is an argument that no two stores compare alike, a [[Defect.Incomparable]].
@@ -184,7 +185,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       arguments: List[io.circe.Json],
       page: Page
   ): F[Paged[Lookup.Row[K, S]]] =
-    val ordering = lookup.ordering.map(ordering => ordering -> Columns.holds(ordering))
+    val orderings = lookup.orderings.map(ordering => ordering -> Columns.holds(ordering))
     F.raiseWhen(page.size < 1)(Defect.Unpageable(page.size)) *>
       page.after
         .traverse(Columns.after(lookup, _))
@@ -199,8 +200,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
               .when(rest.nonEmpty)(rows.lastOption)
               .flatten
               .traverse: (row, decoded) =>
-                ordering
-                  .flatTraverse((ordering, holds) => Columns.cursor(ordering, holds, decoded.state))
+                orderings
+                  .traverse((ordering, holds) => Columns.cursor(ordering, holds, decoded.state))
                   .map(Cursor(_, row.key))
                   .leftMap(Defect.UndecodableRow(lookup.readModel.id, row.key, _))
                   .liftTo[F]
@@ -947,7 +948,9 @@ object Store:
       projection.keptBy.map(_.name),
       projection.handles,
       Columns.backend(readModel),
-      readModel.lookups.map(lookup => Backend.Lookup(lookup.name, lookup.filters.map(part), lookup.ordering.map(part))),
+      readModel.lookups.map(lookup =>
+        Backend.Lookup(lookup.name, lookup.filters.map(part), lookup.orderings.map(part))
+      ),
       event => projection.keys(event.tags),
       new Backend.Stepping[S]:
         override def read(json: io.circe.Json): Either[Backend.Unstepped, S] =

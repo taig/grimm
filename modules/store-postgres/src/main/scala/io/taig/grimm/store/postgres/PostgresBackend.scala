@@ -214,14 +214,14 @@ final private class PostgresBackend[F[_]](
         sessions.use(select(_, NonEmptyList.one(readModel -> keys))).map(_.getOrElse(id, Nil))
 
   /** One statement: the rows that match every filter, each comparing the filter's column with its argument, the `n`th
-    * element of one `jsonb` array, past the cursor `after`, in the lookup's order. Keys compare in the `C` collation,
-    * as text columns are declared, which compares code points as [[Backend.keys]] does. `NULL` matches nothing and
-    * sorts last in either direction.
+    * element of one `jsonb` array, past the cursor `after`, in the lookup's order. A filter that is left out is no part
+    * of the statement, so Postgres plans without it. Keys compare in the `C` collation, as text columns are declared,
+    * which compares code points as [[Backend.keys]] does. `NULL` matches nothing and sorts last in either direction.
     */
   override def lookup(
       id: ReadModel.Id,
       lookup: String,
-      arguments: List[Json],
+      arguments: List[Option[Json]],
       after: Option[Backend.After],
       limit: Option[Int]
   ): F[List[Backend.Row]] =
@@ -230,8 +230,11 @@ final private class PostgresBackend[F[_]](
       .flatMap(readModel => readModel.lookup(lookup).tupleLeft(readModel))
       .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
       .flatMap: (readModel, lookup) =>
-        val conditions = lookup.filters.zipWithIndex.map: (filter, index) =>
-          matches(readModel, filter, s"(request.arguments -> $index)")
+        val conditions = lookup.filters
+          .zip(arguments)
+          .zipWithIndex
+          .collect:
+            case ((filter, Some(_)), index) => matches(readModel, filter, s"(request.arguments -> $index)")
         val seek = after.map(PostgresBackend.seek(readModel, lookup, _))
         // A global read model's one row has no key to order by
         val ordered = order(readModel, lookup)
@@ -242,9 +245,9 @@ final private class PostgresBackend[F[_]](
                 #${if ordered.isEmpty then "" else ordered.mkString("ORDER BY ", ", ", "")}
                 #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(
             (
-              Json.arr(arguments*),
+              Json.fromValues(arguments.map(_.getOrElse(Json.Null))),
               Json.obj(
-                "ordering" -> after.flatMap(_.ordering).getOrElse(Json.Null),
+                "orderings" -> Json.fromValues(after.toList.flatMap(_.orderings).map(_.getOrElse(Json.Null))),
                 "key" -> Json.fromValues(after.toList.flatMap(_.key).map(Json.fromString))
               )
             )
@@ -559,12 +562,16 @@ object PostgresBackend:
     val Append: Int = 0x6772696d
     val Ddl: Int = 0x6772696e
 
-  /** The bytes an entry of an index has for its columns, besides its own header of up to 16: a B-tree takes entries of
-    * up to 2704, and a GiST page of 8152 has to hold two, each with its points or spans besides.
+  /** What an entry of an index has room for: the bytes of its columns, besides its own header of up to 16, and how many
+    * columns there are. A B-tree takes entries of up to 2704 bytes, and a GiST page of 8152 has to hold two, each with
+    * its points or spans besides.
     */
   private object Room:
     val Btree: Int = 2704 - 16
     val Gist: Int = 8152 / 2 - 16 - 128
+
+    /** How many columns Postgres lets an index have. */
+    val Columns: Int = 32
 
   private val configure: skunk.Query[String, (String, String)] =
     sql"SELECT set_config('lock_timeout', $text, true), set_config('plan_cache_mode', 'force_custom_plan', true)"
@@ -758,12 +765,13 @@ object PostgresBackend:
     case Backend.Holds.Text | Backend.Holds.Number => Limits.bytes + 8
     case _                                         => 8
 
-  /** The first of `columns`, each with the bytes it takes at most, that fit `room` bytes together: an index over them
-    * holds every row, however long its values are, and only narrows the rows down, so the rest needn't be in it.
+  /** The first of `columns`, each with the bytes it takes at most, that fit `room` bytes together and that one index
+    * takes: an index over them holds every row, however long its values are, and only narrows the rows down, or gives
+    * the first part of their order, so the rest needn't be in it.
     */
   private def fitting(room: Int)(columns: List[(String, Int)]): List[String] =
     val sizes = columns.map(_._2).scanLeft(0)(_ + _).drop(1)
-    columns.zip(sizes).takeWhile(_._2 <= room).map(_._1._1)
+    columns.zip(sizes).takeWhile(_._2 <= room).take(Room.Columns).map(_._1._1)
 
   /** The square of the chord between the `cube` `point` and the center of the `jsonb` circle `circle`, `[x, y, z]`
     * under `center`, computed exactly as [[io.taig.grimm.store.Sphere.chord]] computes it: three differences, three
@@ -782,50 +790,70 @@ object PostgresBackend:
         s"$difference * $difference"
       .mkString("(", " + ", ")")
 
-  /** Whether `ordering` orders descending. */
-  private def descending(ordering: Option[Backend.Part]): Boolean =
-    ordering.exists(_.kind == io.taig.grimm.Lookup.Kind.Descending)
+  /** The direction that `ordering` orders in. */
+  private def direction(ordering: Backend.Part): Direction =
+    if ordering.kind == io.taig.grimm.Lookup.Kind.Descending then Direction.Descending else Direction.Ascending
 
-  /** What a row of `readModel`, aliased `stored`, is ordered by for `lookup`'s ordering, if it has one: its column, or
-    * the chord between its point and the circle a nearness ordering takes as its argument.
+  /** The direction that the keys of `lookup`'s rows are ordered in: its last ordering's, or ascending without one. */
+  private def directionOfKeys(lookup: Backend.Lookup): Direction =
+    lookup.orderings.lastOption.fold(Direction.Ascending)(direction)
+
+  /** The direction rows are ordered in, as an `ORDER BY` and an index name it, and the `operator` that holds between a
+    * value and one that comes before it.
     */
-  private def orderedBy(readModel: Backend.ReadModel, lookup: Backend.Lookup): Option[String] =
-    lookup.ordering.map: ordering =>
-      val column = s"stored.${derived(readModel, ordering.column)._1}"
-      lookup.measuredFrom.fold(column)(index => chord(column, s"(request.arguments -> $index)"))
+  private enum Direction(val sql: String, val operator: String):
+    case Ascending extends Direction("ASC", ">")
+    case Descending extends Direction("DESC", "<")
 
-  /** The order of `readModel`'s rows, aliased `stored`, for `lookup`'s ordering: what it orders by, nulls last, then
-    * the keys, all in its direction. Without an ordering, the keys ascending. A text is ordered by what an index holds
-    * of it before the whole of it, which is the same order, so Postgres reads the rows in the index's order and only
-    * sorts those that agree in what it holds.
+  /** What a row of `readModel`, aliased `stored`, is ordered by for `lookup`'s `ordering`: its column, or the chord
+    * between its point and the circle a nearness ordering takes as its argument.
+    */
+  private def orderedBy(readModel: Backend.ReadModel, lookup: Backend.Lookup, ordering: Backend.Part): String =
+    val column = s"stored.${derived(readModel, ordering.column)._1}"
+    lookup.measuredFrom(ordering).fold(column)(index => chord(column, s"(request.arguments -> $index)"))
+
+  /** The order of `readModel`'s rows, aliased `stored`, for `lookup`'s orderings: what each orders by, nulls last, in
+    * its direction, then the keys in the direction of the last one. Without an ordering, the keys ascending. A text is
+    * ordered by what an index holds of it before the whole of it, which is the same order, so Postgres reads the rows
+    * in the index's order and only sorts those that agree in what it holds.
     */
   private def order(readModel: Backend.ReadModel, lookup: Backend.Lookup): List[String] =
-    val direction = if descending(lookup.ordering) then "DESC" else "ASC"
-    val by = (lookup.ordering, orderedBy(readModel, lookup)).tupled.toList.flatMap: (ordering, whole) =>
+    val orderings = lookup.orderings.flatMap: ordering =>
+      val whole = orderedBy(readModel, lookup, ordering)
       List(indexed(derived(readModel, ordering.column)._2, whole), whole).distinct
-    by.map(by => s"$by $direction NULLS LAST") ++
-      readModel.keys.map(key => s"stored.${quote(snake(key))} COLLATE \"C\" $direction")
+        .map(by => s"$by ${direction(ordering).sql} NULLS LAST")
+    val ofKeys = directionOfKeys(lookup)
+    orderings ++ readModel.keys.map(key => s"stored.${quote(snake(key))} COLLATE \"C\" ${ofKeys.sql}")
 
   /** The condition under which a row of `readModel`, aliased `stored`, comes past `after` in `lookup`'s order, with the
-    * cursor as the `jsonb` `a.seek`. A nearness ordering's cursor is a point, `[x, y, z]`, whose chord from the center
-    * the row's is compared with.
+    * cursor as the `jsonb` `request.seek`: it comes past the cursor's value in an ordering, where no value comes past
+    * every other, or ties with it there and comes past it in what decides next, which is the keys after the last
+    * ordering. A nearness ordering's cursor is a point, `[x, y, z]`, whose chord from the center the row's is compared
+    * with.
     */
   private def seek(readModel: Backend.ReadModel, lookup: Backend.Lookup, after: Backend.After): String =
-    val operator = if descending(lookup.ordering) then "<" else ">"
     val keys =
       if readModel.keys.isEmpty then "FALSE"
       else
         val columns = readModel.keys.map(key => s"stored.${quote(snake(key))} COLLATE \"C\"")
         val values = readModel.keys.indices.map(index => s"(request.seek -> 'key' ->> $index)")
+        val operator = directionOfKeys(lookup).operator
         s"(${columns.mkString(", ")}) $operator (${values.mkString(", ")})"
-    (lookup.ordering, orderedBy(readModel, lookup)) match
-      case (Some(ordering), Some(by)) =>
-        val (name, holds) = derived(readModel, ordering.column)
-        val value = lookup.measuredFrom.fold(cast(holds, "(request.seek -> 'ordering')")): index =>
-          chord(coordinate => s"(request.seek -> 'ordering' ->> $coordinate)::float8", s"(request.arguments -> $index)")
-        if after.ordering.isEmpty then s"(stored.$name IS NULL AND $keys)"
-        else s"($by $operator $value OR ($by = $value AND $keys) OR stored.$name IS NULL)"
-      case _ => keys
+    lookup.orderings
+      .zip(after.orderings)
+      .zipWithIndex
+      .foldRight(keys):
+        case (((ordering, None), _), next) =>
+          s"(stored.${derived(readModel, ordering.column)._1} IS NULL AND $next)"
+        case (((ordering, Some(_)), position), next) =>
+          val (name, holds) = derived(readModel, ordering.column)
+          val sought = s"(request.seek -> 'orderings' -> $position)"
+          val by = orderedBy(readModel, lookup, ordering)
+          val value = lookup
+            .measuredFrom(ordering)
+            .fold(cast(holds, sought)): index =>
+              chord(coordinate => s"($sought ->> $coordinate)::float8", s"(request.arguments -> $index)")
+          s"($by ${direction(ordering).operator} $value OR ($by = $value AND $next) OR stored.$name IS NULL)"
 
   /** The index method that serves `part`. */
   private def method(part: Backend.Part): Names.Method = Names.Method(part.kind)
@@ -981,8 +1009,9 @@ object PostgresBackend:
   /** The statements that create the indexes of each lookup of `readModel` in the schema `schema` if they don't exist,
     * one per index method it needs:
     *
-    *   - a B-tree over its equality columns, its range columns, its scalar ordering's column in its direction with
-    *     nulls last, and then the key columns in the `C` collation its rows are ordered in, in the same direction: as
+    *   - a B-tree over its equality columns, its range columns, the columns of its scalar orderings, each in its
+    *     direction with nulls last, but for those that equality or an ordering before leaves nothing to decide, and
+    *     then the key columns in the `C` collation its rows are ordered in, in the direction of the last ordering: as
     *     many of them as fit an entry, each as an index holds it
     *   - a GIN over its scalar equality columns, through `btree_gin`, and its membership columns
     *   - a GiST over its scalar equality columns, through `btree_gist`, and its nearness and overlap columns
@@ -991,18 +1020,23 @@ object PostgresBackend:
     val table = PostgresBackend.table(schema, readModel)
     readModel.lookups.flatMap: lookup =>
       val names = Names.indexes(readModel, lookup)
-      val direction = if descending(lookup.ordering) then " DESC" else ""
       val (equal, others) =
         lookup.filters.filter(method(_) == Names.Method.Btree).partition(_.kind == io.taig.grimm.Lookup.Kind.Equal)
       def held(part: Backend.Part): (String, Int) =
         val (name, holds) = derived(readModel, part.column)
         (indexed(holds, name), width(holds))
-      val ordering = lookup.ordering.filter(method(_) == Names.Method.Btree).map(held)
-      val btree = fitting(Room.Btree)(
-        (equal ++ others).map(held).distinct ++
-          ordering.map((column, width) => (column + direction + " NULLS LAST", width)) ++
-          readModel.keys.map(key => (quote(snake(key)) + " COLLATE \"C\"" + direction, width(Backend.Holds.Text)))
-      ).mkString(", ")
+      // Rows that agree in a column, by equality or an ordering before, tie in every other ordering over it
+      val orderings = lookup.orderings
+        .filter(method(_) == Names.Method.Btree)
+        .distinctBy(_.column)
+        .filterNot(ordering => equal.exists(_.column == ordering.column))
+        .map: ordering =>
+          val (column, width) = held(ordering)
+          (s"$column ${direction(ordering).sql} NULLS LAST", width)
+      val ofKeys = directionOfKeys(lookup)
+      val keys = readModel.keys.map: key =>
+        (s"${quote(snake(key))} COLLATE \"C\" ${ofKeys.sql}", width(Backend.Holds.Text))
+      val btree = fitting(Room.Btree)((equal ++ others).map(held).distinct ++ orderings ++ keys).mkString(", ")
       def using(name: Option[String], method: Names.Method) = name.map: name =>
         val columns = joined(readModel, lookup, method).mkString(", ")
         s"CREATE INDEX IF NOT EXISTS ${quote(name)} ON $table USING ${method.toString.toLowerCase} ($columns)"
