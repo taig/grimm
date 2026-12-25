@@ -19,22 +19,40 @@ import scala.annotation.tailrec
   */
 private[grimm] object NormalForm:
   /** `json` in this form, but for the numbers in it that no store holds, which stay as they are. */
-  def apply(json: Json): Json = json.fold(
+  def apply(json: Json): Json = written(json, plain)
+
+  /** `json` in this form, but without the zeros that end the decimals of its numbers, which don't tell two numbers
+    * apart: JSON that is equal and that a store holds is the same text in it.
+    */
+  def shortest(json: Json): Json = written(json, number => trimmed(plain(number)))
+
+  /** `json` with the keys of its objects ordered and each of its numbers as `form` writes it. */
+  private def written(json: Json, form: JsonNumber => JsonNumber): Json = json.fold(
     json,
     _ => json,
-    number => Json.fromJsonNumber(plain(number)),
+    number => Json.fromJsonNumber(form(number)),
     _ => json,
-    values => Json.fromValues(values.map(apply)),
-    fields => Json.fromFields(fields.toList.map((key, value) => key -> apply(value)).sortBy(_._1)(using order))
+    values => Json.fromValues(values.map(written(_, form))),
+    fields => Json.fromFields(fields.toList.map((key, value) => key -> written(value, form)).sortBy(_._1)(using order))
   )
+
+  /** `number`, written in plain digits, without the zeros that end its decimals. One in another form stays as it is. */
+  private def trimmed(number: JsonNumber): JsonNumber =
+    val digits = number.toString
+    if digits.contains('.') && !exponential(digits) then
+      parsed(digits.substring(0, digits.lastIndexWhere(_ != '0') + 1).stripSuffix("."))
+    else number
 
   /** `number` in plain digits, unless no store holds it, since its digits might be more than fit into memory. */
   private def plain(number: JsonNumber): JsonNumber =
     val written = number.toString
     // Any other number is written in plain digits already
-    if written.exists(char => char == 'e' || char == 'E') || written.startsWith("-0") then
+    if exponential(written) || written.startsWith("-0") then
       Storable.number(number).fold(_ => number, held => parsed(held.bigDecimal.toPlainString))
     else parsed(written)
+
+  /** Whether `number` is written with an exponent. */
+  private def exponential(number: String): Boolean = number.exists(char => char == 'e' || char == 'E')
 
   /** The number circe's parser reads from `digits`. */
   private def parsed(digits: String): JsonNumber =

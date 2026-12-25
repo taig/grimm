@@ -2,10 +2,16 @@ package io.taig.grimm.store.memory
 
 import io.taig.grimm.Ascending
 import io.taig.grimm.Descending
+import io.taig.grimm.Equal
 import io.taig.grimm.Inline
+import io.taig.grimm.Per
 import io.taig.grimm.readModel
 import io.taig.grimm.scenario.Agreement
 import io.taig.grimm.scenario.Agreement.*
+import io.taig.grimm.scenario.Elements.Scheduling
+import io.taig.grimm.scenario.Elements.instant
+import io.taig.grimm.scenario.Elements.label
+import io.taig.grimm.scenario.Elements.session
 import io.taig.grimm.scenario.Visitors
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Store
@@ -43,6 +49,27 @@ object FingerprintTest extends ZIOSpecDefault:
         Fingerprint(
           declared.lookup("sorted")(state => (Ascending(state.label, string), Ascending(state.size, int))).list
         )
+      )
+      assertTrue(fingerprints.distinct == fingerprints)
+    ,
+    test("a lookup that counts its rows has the same fingerprint every time it is declared"):
+      def declared = readModel(Scheduling, session, version = 1, Inline)
+        .lookup("perTopic")(state => Equal(state.published, boolean))
+        .counted(state => Per(state.topics, string).highest(state.changed, instant))
+      assertTrue(Fingerprint(declared) == Fingerprint(declared))
+    ,
+    test("what a lookup counts its rows by, and finds the highest value of, is part of the fingerprint"):
+      val declared = readModel(Scheduling, session, version = 1, Inline)
+      val lookup = declared.lookup("counted")(state => Equal(state.published, boolean))
+      val fingerprints = List(
+        Fingerprint(declared),
+        Fingerprint(lookup.list),
+        Fingerprint(lookup.counted(state => Per(state.topics, string))),
+        Fingerprint(lookup.counted(state => Per(state.labels, label))),
+        Fingerprint(lookup.counted(state => Per(state.topics, string).highest(state.published, boolean))),
+        Fingerprint(lookup.counted(state => Per(state.topics, string).highest(state.changed, instant))),
+        Fingerprint(lookup.counted(state => Per(state.topics, string).highest(state.size, int))),
+        Fingerprint(declared.lookup("counted")(_ => EmptyTuple).counted(state => Per(state.topics, string)))
       )
       assertTrue(fingerprints.distinct == fingerprints)
   )

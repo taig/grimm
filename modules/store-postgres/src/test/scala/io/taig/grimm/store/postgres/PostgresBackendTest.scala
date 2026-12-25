@@ -376,6 +376,32 @@ object PostgresBackendTest extends ZIOSpecDefault:
         )
       )
     ,
+    test(
+      "a lookup that counts its rows has the indexes of its filters, without keys to order by, and none to count by"
+    ):
+      import io.taig.grimm.scenario.Elements
+      for
+        config <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Elements.model, config).use_
+        scheduling <- definitions(config, "scheduling_v1_lookup_%")
+        narrowing <- definitions(config, "narrowing_v1_lookup_%")
+      yield assertTrue(
+        scheduling == List(
+          "scheduling_v1_lookup_about_gin" -> "gin (topics)",
+          "scheduling_v1_lookup_per_topic" -> "btree (published)"
+        ),
+        narrowing == List(
+          "narrowing_v1_lookup_counts" -> "btree (published, size)",
+          "narrowing_v1_lookup_counts_gin" -> "gin (published, labels, words)",
+          "narrowing_v1_lookup_counts_gist" -> "gist (published, slot)",
+          "narrowing_v1_lookup_counts_near_gist" -> "gist (place)",
+          "narrowing_v1_lookup_rows" -> "btree (published, size, session COLLATE \"C\")",
+          "narrowing_v1_lookup_rows_gin" -> "gin (published, labels, words)",
+          "narrowing_v1_lookup_rows_gist" -> "gist (published, slot)",
+          "narrowing_v1_lookup_rows_near_gist" -> "gist (place)"
+        )
+      )
+    ,
     test("a store refuses a database that lacks an extension its lookups need, naming the statements that create it"):
       import io.taig.grimm.scenario.Agreement
       for

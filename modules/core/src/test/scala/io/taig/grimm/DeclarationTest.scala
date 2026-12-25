@@ -982,6 +982,86 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(searched.isEmpty, numbers.nonEmpty, text.nonEmpty)
     ,
+    test("a lookup counts its rows by the elements of a set, with the highest value beside each count if asked"):
+      val counted = typeCheckErrors("""
+        import Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        final case class Read(topics: Set[String], shelves: Option[Set[ShelfId]], loans: Int, last: Option[ShelfId])
+        val topics = collection.list(string).to[Set[String]]
+        val shelves = collection.list(shelfId).to[Set[ShelfId]]
+        val read = (field("topics", topics) :* field("shelves", shelves).nullable :* field("loans", int) :*
+          field("last", shelfId).nullable).to[Read]
+        val Reading = projection("Reading", by = Member)(Read(Set.empty, None, 0, None)).on(borrowed)((read, _) => read)
+        val Readings = readModel(Reading, read, version = 1, Inline)
+          .lookup("perTopic")(state => Equal(state.loans, int)).counted(state => Per(state.topics, string))
+          .lookup("perShelf")(_ => EmptyTuple).counted(state => Per(state.shelves, shelfId).highest(state.loans, int))
+          .lookup("latest")(state => (Equal(state.loans, int), Contains(state.topics, string).optional))
+          .counted(state => Per(state.topics, string).highest(state.last, shelfId))
+        type Counted[A, E, C] = Lookup["Reading", MemberId, Read, A, Lookup.Counted[E, C]]
+        val perTopic: Counted[Int, String, Long] = Readings.perTopic
+        val perShelf: Counted[Unit, ShelfId, (count: Long, highest: Option[Int])] = Readings.perShelf
+        val latest: Counted[(Int, Option[String]), String, (count: Long, highest: Option[ShelfId])] = Readings.latest
+      """)
+      assertTrue(messages(counted) == "")
+    ,
+    test("a lookup doesn't count by a collection that may repeat elements, nor by two highest values"):
+      val repeating = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        case class Talk(topics: List[String])
+        def counting(state: Path[Talk, Talk]) = Per(state.topics, string)
+      """)
+      val repeatingIfPresent = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        case class Talk(topics: Option[List[String]])
+        def counting(state: Path[Talk, Talk]) = Per(state.topics, string)
+      """)
+      val mistyped = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        case class Talk(topics: Set[String])
+        def counting(state: Path[Talk, Talk]) = Per(state.topics, int)
+      """)
+      val twice = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        case class Talk(topics: Set[String], size: Int)
+        def counting(state: Path[Talk, Talk]) = Per(state.topics, string).highest(state.size, int).highest(state.size, int)
+      """)
+      assertTrue(
+        repeating.nonEmpty,
+        repeatingIfPresent.nonEmpty,
+        mistyped.nonEmpty,
+        messages(twice).contains("value highest is not a member of io.taig.grimm.Per.Highest")
+      )
+    ,
+    test("a lookup that counts its rows takes filters only, nearness among them, and no ordering"):
+      val near = typeCheckErrors("""
+        import Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        final case class Spot(topics: Set[String], place: Option[Point])
+        val topics = collection.list(string).to[Set[String]]
+        val spot = (field("topics", topics) :* field("place", Point.schema).nullable).to[Spot]
+        val Spots = projection("Spots", by = Member)(Spot(Set.empty, None)).on(borrowed)((spot, _) => spot)
+        val Spotted = readModel(Spots, spot, version = 1, Inline)
+          .lookup("perTopicNear")(state => Near(state.place)).counted(state => Per(state.topics, string))
+        val counted: Lookup["Spots", MemberId, Spot, Circle, Lookup.Counted[String, Long]] = Spotted.perTopicNear
+      """)
+      val ordered = typeCheckErrors("""
+        import Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        val Shelved = projection("Shelved", by = Shelf)(Set.empty[MemberId]).on(borrowed)((members, _) => members)
+        readModel(Shelved, memberIds, version = 1, Inline)
+          .lookup("perMember")(state => Ascending(state, memberIds)).counted(state => Per(state, memberId))
+      """)
+      val between = typeCheckErrors("""
+        import Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        val Shelved = projection("Shelved", by = Shelf)(Set.empty[MemberId]).on(borrowed)((members, _) => members)
+        readModel(Shelved, memberIds, version = 1, Inline)
+          .lookup("perMember")(state => (Contains(state, memberId), Descending(state, memberIds), Equal(state, memberIds)))
+          .counted(state => Per(state, memberId))
+      """)
+      val refused = "The lookup perMember counts its rows, so it takes filters only, and no ordering"
+      assertTrue(messages(near) == "", messages(ordered) == refused, messages(between) == refused)
+    ,
     test("no two lookups of a read model share a name, nor take one of its members"):
       val distinct = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}

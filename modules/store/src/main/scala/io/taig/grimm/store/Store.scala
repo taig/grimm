@@ -180,6 +180,20 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       Store.Looks[X, N, S, K]
   )(arguments: A): F[Long] = counted(lookup, Columns.arguments(lookup, arguments))
 
+  /** How many of the rows of `lookup`'s read model that it matches with `arguments` hold each element that it counts
+    * them by, and, if it asks for it, the highest value among those. An element that none of them holds is missing. An
+    * inline read model reflects every command that returned before. Like [[count]], it reads no row's state.
+    *
+    * Compiles only for a lookup of a read model of this store's event model. An argument that no two stores compare
+    * alike is a [[Defect.Incomparable]], and an element or a highest value that doesn't read through its schema a
+    * [[Defect.UndecodableCount]].
+    */
+  def lookup[N <: String, K, S, A, E, C](lookup: Lookup[N, K, S, A, Lookup.Counted[E, C]])(using
+      Store.Looks[X, N, S, K]
+  )(arguments: A): F[Map[E, C]] =
+    lookup.answer match
+      case Lookup.Answer.Counts(counting) => countedPer(lookup, counting, Columns.arguments(lookup, arguments))
+
   /** The rows `lookup` matches with `arguments` as JSON, as a scenario holds them, in the order it answers with them.
     */
   private[grimm] def rows[K, S](
@@ -224,6 +238,22 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** How many rows `lookup` matches with `arguments` as JSON, as a scenario holds them. */
   private[grimm] def counted(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[io.circe.Json]): F[Long] =
     comparable(lookup, arguments).flatMap(backend.count(lookup.readModel.id, lookup.name, _))
+
+  /** What `lookup`, which counts its rows by `counting`, says of each element that the rows it matches with `arguments`
+    * hold, given as JSON, as a scenario holds them.
+    */
+  private[grimm] def countedPer[E, C](
+      lookup: Lookup[?, ?, ?, ?, ?],
+      counting: Lookup.Counting[?, E, C],
+      arguments: List[io.circe.Json]
+  ): F[Map[E, C]] =
+    comparable(lookup, arguments)
+      .flatMap(backend.countPer(lookup.readModel.id, lookup.name, _))
+      .flatMap: counted =>
+        Columns
+          .counts(counting, counted)
+          .leftMap(Defect.UndecodableCount(lookup.readModel.id, lookup.name, _))
+          .liftTo[F]
 
   /** The `arguments` of `lookup` as the backend compares them, `None` for a filter that is left out. One that no two
     * stores compare alike is a [[Defect.Incomparable]].
@@ -976,7 +1006,9 @@ object Store:
       projection.handles,
       Columns.backend(readModel),
       readModel.lookups.map(lookup =>
-        Backend.Lookup(lookup.name, lookup.filters.map(part), lookup.orderings.map(part))
+        val counting =
+          lookup.counting.map(counting => Backend.Counting(counting.per.path, counting.highestAt.map(_.path)))
+        Backend.Lookup(lookup.name, lookup.filters.map(part), lookup.orderings.map(part), counting)
       ),
       event => projection.keys(event.tags),
       new Backend.Stepping[S]:

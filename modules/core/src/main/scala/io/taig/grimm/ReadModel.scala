@@ -102,7 +102,7 @@ object ReadModel:
       */
     inline def apply[P](parts: Path[S, S] => P)(using
         several: Several[P, Lookup.Part[S]]
-    ): Filtered[N, S, K, D, M, L, LN, Lookup.Arguments[P]] =
+    ): Filtered[N, S, K, D, M, L, LN, Lookup.Arguments[P], Several.Tupled[P]] =
       inline if constValue[Lookup.Nearness[Several.Tupled[P]]] && constValue[Lookup.Orderings[Several.Tupled[P]]] > 1
       then
         error(
@@ -111,7 +111,8 @@ object ReadModel:
         )
       else Filtered(readModel, name, several.toList(parts(Path.root[S])))
 
-  /** A lookup named `LN` of `readModel` with its parts, taking the arguments `A`, before its answer. */
+  /** A lookup named `LN` of `readModel` with its parts, of the types `P`, taking the arguments `A`, before its answer.
+    */
   final class Filtered[
       N <: String,
       S,
@@ -120,7 +121,8 @@ object ReadModel:
       M,
       L <: AnyNamedTuple,
       LN <: String,
-      A
+      A,
+      P <: Tuple
   ] @publicInBinary private[ReadModel] (
       readModel: ReadModel[N, S, K, D, M, L],
       name: LN,
@@ -135,7 +137,21 @@ object ReadModel:
     /** Answered by the rows that match, in order, one page at a time. */
     def paged: ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, Paged]]] = answer(Lookup.Answer.Pages)
 
-    private def answer[Q[_]](answer: Lookup.Answer[Q]): ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, Q]]] =
+    /** Answered by how many of the rows that match hold each element of a set, and, if asked, by the highest value
+      * among them: `.counted(state => Per(state.topics, string).highest(state.changed, instant))`. It takes filters
+      * only, as an ordering would decide nothing. [[Near]] is a filter as well, so it may be one of them, though its
+      * rows are counted in no order.
+      */
+    inline def counted[E, C](
+        counting: Path[S, S] => Lookup.Counting[S, E, C]
+    ): ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, Lookup.Counted[E, C]]]] =
+      inline if constValue[Lookup.Ordered[P]] then
+        error("The lookup " + constValue[LN] + " counts its rows, so it takes filters only, and no ordering")
+      else answer(Lookup.Answer.Counts(counting(Path.root[S])))
+
+    @publicInBinary private[grimm] def answer[Q[_]](
+        answer: Lookup.Answer[S, Q]
+    ): ReadModel[N, S, K, D, M, With[L, LN, Lookup[N, K, S, A, Q]]] =
       val filters = parts.collect { case filter: Lookup.Filter[S, ?] => filter }
       val orderings = parts.collect { case ordering: Lookup.Ordering[S] => ordering }
       ReadModel(

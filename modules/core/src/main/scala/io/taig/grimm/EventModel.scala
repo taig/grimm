@@ -179,15 +179,15 @@ final class EventModel[
   /** The names of `subjects`, each once and in order. */
   private def named(subjects: List[Subject[?, ?]]): List[String] = subjects.map(_.name: String).distinct.sorted
 
-  /** The parts of `readModel`'s lookups that read a personal value as it is written, rather than through
-    * [[Path.revealed]], so a shredded one would still be compared, and ordered, as something.
+  /** What `readModel`'s lookups read a personal value by as it is written, rather than through [[Path.revealed]], so a
+    * shredded one would still be compared, ordered and counted as something.
     */
   private def revealing(readModel: ReadModel[?, ?, ?, ?, ?, ?]): List[EventModel.Violation] =
     readModel.lookups.flatMap: lookup =>
-      lookup.parts
-        .filter(part => Personal.Survey(part.column.schema).subjects.nonEmpty)
-        .map(part =>
-          EventModel.Violation.PersonalLookup(s"readModel:${readModel.name}/lookup:${lookup.name}", part.path)
+      lookup.derived
+        .filter(derived => Personal.Survey(derived.column.schema).subjects.nonEmpty)
+        .map(derived =>
+          EventModel.Violation.PersonalLookup(s"readModel:${readModel.name}/lookup:${lookup.name}", derived.path)
         )
 
   /** What breaks the rules of personal values in the metadata: it holds none, nor a field named [[Personal.Field]]. */
@@ -414,8 +414,8 @@ object EventModel:
       */
     case UncarriedErasure(element: String, subject: String)
 
-    /** The lookup `element` reads a personal value at `path` as it is written, so a shredded one would still match and
-      * sort as something. It reads it through `revealed`, which is absent once the value is shredded.
+    /** The lookup `element` reads a personal value at `path` as it is written, so a shredded one would still match,
+      * sort or count as something. It reads it through `revealed`, which is absent once the value is shredded.
       */
     case PersonalLookup(element: String, path: List[String])
 

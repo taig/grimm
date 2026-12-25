@@ -105,6 +105,25 @@ object NormalFormTest extends ZIOSpecDefault:
         val kept = NormalForm(Json.fromDoubleOrNull(double)).asNumber.map(_.toDouble)
         assertTrue(kept.contains(double), kept.forall(kept => kept != 0 || 1 / kept > 0))
     ,
+    test("the shortest form leaves out the zeros that end a number's decimals, so JSON that is equal has one text"):
+      val numbers = List(
+        "1.50" -> "1.5",
+        "-0.50" -> "-0.5",
+        "10.0" -> "10",
+        "100" -> "100",
+        "1E+2" -> "100",
+        "0.00" -> "0",
+        "-0.0" -> "0",
+        "0.050" -> "0.05"
+      )
+      def labels(weight: String) =
+        Json.arr(Json.obj("weight" -> StorableTest.number(weight), "name" -> Json.fromString("1.50")), Json.Null)
+      assertTrue(
+        numbers.map((written, _) => NormalForm.shortest(StorableTest.number(written)).noSpaces) == numbers.map(_._2),
+        NormalForm.shortest(labels("1.50")).noSpaces == """[{"name":"1.50","weight":1.5},null]""",
+        NormalForm.shortest(labels("1.500")).noSpaces == NormalForm.shortest(labels("15e-1")).noSpaces
+      )
+    ,
     test("a number that no store holds stays as it is, however many digits it has"):
       val beyond = List("1e131072", "0e-16384", "1e2147483647", "-1e-2147483647", "1e99999999999999999999")
       assertTrue(beyond.map(text => NormalForm(StorableTest.number(text)).noSpaces) == beyond)

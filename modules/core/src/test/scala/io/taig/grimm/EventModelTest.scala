@@ -14,6 +14,11 @@ object EventModelTest extends ZIOSpecDefault:
   final case class Departed(member: MemberId, shelf: ShelfId)
 
   final case class Renamed(member: MemberId, name: Personal[MemberId, String])
+  final case class Naming(
+      shelves: Set[ShelfId],
+      aliases: Set[Personal[MemberId, String]],
+      latest: Option[Personal[MemberId, String]]
+  )
   final case class Nesting(shelf: ShelfId, few: Option[ShelfId], many: Set[ShelfId])
 
   val library = EventModel("Library")(events, commands = (borrow, move, peek))
@@ -157,6 +162,29 @@ object EventModelTest extends ZIOSpecDefault:
       assertTrue(
         reading.validate.isEmpty,
         keeping.validate == List(Violation.PersonalLookup("readModel:Names/lookup:byName", Nil))
+      )
+    ,
+    test("a lookup counts its rows by a personal value, or finds the highest one, only through revealed as well"):
+      import JsonComponent.*
+      val name = personal(Member, string)
+      val naming = (field("shelves", collection.list(shelfId).to[Set[ShelfId]]) :*
+        field("aliases", collection.list(name).to[Set[Personal[MemberId, String]]]) :*
+        field("latest", name).nullable).to[Naming]
+      val Names = projection("Names", by = Member)(Naming(Set.empty, Set.empty, None))
+        .on(introduced)((naming, event) => naming.copy(latest = Some(event.data.profile.name)))
+      val declared = readModel(Names, naming, version = 1, Inline).lookup("counted")(_ => EmptyTuple)
+      def violations[L <: NamedTuple.AnyNamedTuple](
+          readModel: ReadModel["Names", Naming, MemberId, Delivery.Inline.type, Author, L]
+      ) =
+        EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = readModel).validate
+      def refused(field: String) = List(Violation.PersonalLookup("readModel:Names/lookup:counted", List(field)))
+      assertTrue(
+        violations(
+          declared.counted(state => Per(state.shelves, shelfId).highest(state.latest.revealed, string))
+        ).isEmpty,
+        violations(declared.counted(state => Per(state.aliases, name))) == refused("aliases"),
+        violations(declared.counted(state => Per(state.shelves, shelfId).highest(state.latest, name))) ==
+          refused("latest")
       )
     ,
     test("a projection only consumes event types of the event set"):

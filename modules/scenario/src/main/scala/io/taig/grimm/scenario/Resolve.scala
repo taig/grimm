@@ -83,9 +83,10 @@ private object Resolve:
         .toRight(s"The event model ${model.name} has no read model ${scenario.readModel}")
       _ <- scenario.history.traverse_(event => Decode.eventType(model.events, event.eventType, event.version))
       _ <- scenario.expected match
-        case Outcome.Fetched(key, _)             => readModel.projection.key(key).void
-        case Outcome.Found(name, arguments, _)   => lookup(readModel, name, arguments).void
-        case Outcome.Counted(name, arguments, _) => lookup(readModel, name, arguments).void
+        case Outcome.Fetched(key, _)                => readModel.projection.key(key).void
+        case Outcome.Found(name, arguments, _)      => finding(readModel, name, arguments).void
+        case Outcome.Counted(name, arguments, _)    => lookup(readModel, name, arguments).void
+        case Outcome.CountedPer(name, arguments, _) => counting(readModel, name, arguments).void
     yield readModel
 
   /** The lookup of `readModel` named `name`, if each of its filters reads one of `arguments`. */
@@ -105,6 +106,26 @@ private object Resolve:
         .zip(arguments)
         .traverse_((filter, argument) => Decode(filter.argument, argument, s"argument of $name"))
     yield lookup
+
+  /** [[lookup]], if it answers with rows. */
+  def finding[N <: String, S, K](
+      readModel: ReadModel[N, S, K, ?, ?, ?],
+      name: String,
+      arguments: List[io.circe.Json]
+  ): Either[String, Lookup[N, K, S, ?, ?]] =
+    lookup(readModel, name, arguments).filterOrElse(
+      _.counting.isEmpty,
+      s"The lookup $name answers with counts, not with rows"
+    )
+
+  /** [[lookup]], if it answers with counts, and what it counts its rows by. */
+  def counting[N <: String, S, K](
+      readModel: ReadModel[N, S, K, ?, ?, ?],
+      name: String,
+      arguments: List[io.circe.Json]
+  ): Either[String, (Lookup[N, K, S, ?, ?], Lookup.Counting[?, ?, ?])] =
+    lookup(readModel, name, arguments).flatMap: lookup =>
+      lookup.counting.tupleLeft(lookup).toRight(s"The lookup $name answers with rows, not with counts")
 
   /** The event type of `model` that `scenario` is tied to, if it has the version the scenario's data is stored in. */
   def decode(model: EventModel[?, ?, ?, ?, ?, ?, ?], scenario: Scenario.Decode): Either[String, EventType[?, ?, ?]] =

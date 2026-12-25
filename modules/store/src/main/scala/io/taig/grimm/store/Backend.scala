@@ -103,6 +103,14 @@ trait Backend[F[_]]:
     */
   def count(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Long]
 
+  /** How many of the rows that the lookup named `lookup` of the read model `id` matches with `arguments`, which are
+    * those [[count]] counts, hold each element of the arrays in the column that the lookup counts by, in no particular
+    * order. An element that none of them holds isn't there, and a row whose column holds no value holds none. Elements
+    * are the same if they are equal as JSON, as for [[io.taig.grimm.Lookup.Kind.Contains]], and a row counts once for
+    * an element that its array repeats.
+    */
+  def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[Backend.Counted]]
+
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
 
@@ -288,6 +296,19 @@ object Backend:
       .flatMap(readModel => readModel.lookup(lookup).tupleLeft(readModel))
       .toRight(IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
 
+  /** The one of `readModels` whose id is `id`, with its lookup named `lookup` and what that one counts by, as
+    * [[declared]].
+    */
+  def counting(
+      readModels: List[ReadModel],
+      id: io.taig.grimm.ReadModel.Id,
+      lookup: String
+  ): Either[IllegalStateException, (ReadModel, Lookup, Counting)] =
+    declared(readModels, id, lookup).flatMap: (readModel, declared) =>
+      declared.counting
+        .toRight(IllegalStateException(s"The lookup $lookup of the read model ${id.show} doesn't count by an element"))
+        .map((readModel, declared, _))
+
   /** Why a runner failed, as the registry records it: the `position` of the event it failed at, or its checkpoint if no
     * event is to blame, and the class of the `exception`, never its message, which may hold personal data.
     */
@@ -303,10 +324,11 @@ object Backend:
     */
   final case class Folded(row: Row, columns: Map[List[String], Json])
 
-  /** A lookup as a backend answers it: its `name`, its filters, in the order their arguments come, and its orderings,
-    * in the order they apply. A nearness part is among both, and then the only ordering.
+  /** A lookup as a backend answers it: its `name`, its filters, in the order their arguments come, its orderings, in
+    * the order they apply, and what it counts its rows by, if it answers with counts. A nearness part is among both the
+    * filters and the orderings, and then the only ordering. A lookup that counts has no other ordering.
     */
-  final case class Lookup(name: String, filters: List[Part], orderings: List[Part]):
+  final case class Lookup(name: String, filters: List[Part], orderings: List[Part], counting: Option[Counting]):
     /** The filters and then the orderings, but for one that is a filter as well. */
     val parts: List[Part] = filters ++ orderings.filterNot(filters.contains)
 
@@ -318,6 +340,20 @@ object Backend:
   /** A part of the lookup kind `kind` over the derived column at `column`, the path into the state it is named after.
     */
   final case class Part(kind: io.taig.grimm.Lookup.Kind, column: List[String])
+
+  /** What a lookup counts its rows by: the elements of the arrays in the derived column at `per`, and, if it asks for
+    * the highest value among the rows that hold an element, the derived column at `highest`, which holds scalars.
+    */
+  final case class Counting(per: List[String], highest: Option[List[String]])
+
+  /** How many rows hold `element`, and the `highest` value among them by [[values]] in the column that the lookup asks
+    * for it in, none if no row has one there.
+    *
+    * Numbers that are equal may be written with more or fewer zeros at the end of their decimals. An `element` is given
+    * in the one of its forms that comes first as text, code point by code point, so every backend gives the same one. A
+    * `highest` number may be given in any of its forms.
+    */
+  final case class Counted(element: Json, count: Long, highest: Option[Json])
 
   /** The texts in the array `beginnings`, a value of a column that holds [[Holds.Beginnings]] or the argument of a
     * filter over one.
@@ -395,7 +431,7 @@ object Backend:
 
   /** A read model as a backend keeps it: the rows of its `id`, keyed by one text value per tag type in `keys` (none for
     * a global projection's single row), maintained by its `delivery`, and the [[Fingerprint]] of its declaration. Its
-    * `lookups` filter on and order by its derived `columns`, each named by its path into the state.
+    * `lookups` filter on, order by and count by its derived `columns`, each named by its path into the state.
     *
     * The store derives it from the declaration, so folding it never needs a typed value: it asks which rows an event
     * routes to, and steps a row's state with an event through its `stepping`, which also writes the row's columns.

@@ -1,6 +1,6 @@
 # Near and Overlaps compare what the store writes
 
-Amends ADR 0019: two parts over one path also conflict if they read it as different values. Amends ADR 0020: an ordering takes no argument except `Near`'s, which orders by the distance from its argument, and lookups over nearness or overlap get a GiST index. Amended by ADR 0051: a lookup takes several orderings, but `Near` still takes no other beside it. Extended by ADR 0052: a part by the beginnings of texts conflicts with one of another kind in the same way.
+Amends ADR 0019: two parts over one path also conflict if they read it as different values. Amends ADR 0020: an ordering takes no argument except `Near`'s, which orders by the distance from its argument, and lookups over nearness or overlap get a GiST index. Amended by ADR 0051: a lookup takes several orderings, but `Near` still takes no other beside it. Extended by ADR 0052: a part by the beginnings of texts conflicts with one of another kind in the same way. Extended by ADR 0054: so does what a lookup counts by.
 
 Implements the last two kinds of the closed set of ADR 0011 (#67), replacing #41's PostGIS `geography` templates and the sample's own `HappeningAt` kind.
 

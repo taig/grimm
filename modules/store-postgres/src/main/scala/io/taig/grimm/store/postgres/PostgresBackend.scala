@@ -256,6 +256,31 @@ final private class PostgresBackend[F[_]](
                 WHERE #${matches(readModel, lookup, arguments)}""".query(int8)
         sessions.use(_.unique(statement)(PostgresBackend.encoded(lookup, arguments)))
 
+  /** One statement, over the rows that [[lookup]] would find with the same arguments, which the filters narrow down
+    * before anything is counted. Each row's elements are grouped on their own first, so that one counts once for an
+    * element however often its array repeats it. An element is given in the form that comes first as text, which only
+    * the zeros of its numbers decide between.
+    */
+  override def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[Backend.Counted]] =
+    F.fromEither(Backend.counting(readModels, id, lookup))
+      .flatMap: (readModel, lookup, counting) =>
+        val per = s"stored.${derived(readModel, counting.per)._1}"
+        val highest = counting.highest.fold("NULL::jsonb"): path =>
+          val (name, holds) = derived(readModel, path)
+          PostgresBackend.highest(holds, s"stored.$name")
+        val statement =
+          sql"""SELECT min(held.form)::jsonb, count(*), #$highest
+                FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request, LATERAL (
+                  SELECT element.value, min(element.value::text COLLATE "C") AS form
+                  FROM jsonb_array_elements(#$per) element
+                  GROUP BY element.value
+                ) held
+                WHERE #${matches(readModel, lookup, arguments)}
+                GROUP BY held.value""".query(jsonb *: int8 *: jsonb.opt)
+        sessions
+          .use(_.execute(statement)(PostgresBackend.encoded(lookup, arguments)))
+          .map(_.map(Backend.Counted(_, _, _)))
+
   /** The events `query` selects after `after` and up to `upTo`, in position order, at most `limit` of them: one
     * statement on `session`.
     */
@@ -517,9 +542,10 @@ final private class PostgresBackend[F[_]](
         // Unbounded on both sides, a row without a value still matches nothing
         s"stored.$name IS NOT NULL AND ${bound("lower", ">")} AND ${bound("upper", "<")}"
       case io.taig.grimm.Lookup.Kind.Contains =>
-        // The GIN index serves `@>`, which also holds for an element that merely contains the argument
+        // The GIN index serves `@>`, which also holds for an element that merely contains the argument. An unqualified
+        // `element` would be the column of that name that a read model derives, if it does
         s"(stored.$name @> jsonb_build_array($argument) AND " +
-          s"EXISTS (SELECT FROM jsonb_array_elements(stored.$name) element WHERE element = $argument))"
+          s"EXISTS (SELECT FROM jsonb_array_elements(stored.$name) element WHERE element.value = $argument))"
       // The GIN index serves this, and nothing beyond what it holds counts
       case io.taig.grimm.Lookup.Kind.StartsWith => s"stored.$name @@ ($argument #>> '{}')::tsquery"
       case io.taig.grimm.Lookup.Kind.Near       =>
@@ -760,6 +786,18 @@ object PostgresBackend:
       s"(CASE WHEN $json IS NULL THEN NULL " +
         s"ELSE array_to_tsvector(ARRAY(SELECT jsonb_array_elements_text($json))) END)"
     case Backend.Holds.Document => json
+
+  /** The highest value of the derived column `column`, which holds the scalar `holds`, among the rows of a group, as
+    * the `jsonb` a backend compares, or `NULL` if none of them has one. Text compares in the collation of its column.
+    */
+  private def highest(holds: Backend.Holds, column: String): String = holds match
+    case Backend.Holds.Boolean => s"to_jsonb(bool_or($column))"
+    case Backend.Holds.Instant =>
+      s"to_jsonb(to_char(max($column) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))"
+    // A store refuses to look for the highest of anything that isn't a scalar
+    case Backend.Holds.Text | Backend.Holds.Number | Backend.Holds.Point | Backend.Holds.Span |
+        Backend.Holds.Beginnings | Backend.Holds.Document =>
+      s"to_jsonb(max($column))"
 
   /** The `argument` of `filter` as a statement's parameter holds it, for the filter's condition to read: as the store
     * gives it, but for the beginnings of texts, which are the text of a [[tsquery]].
@@ -1057,9 +1095,13 @@ object PostgresBackend:
     *   - a B-tree over its equality columns, its range columns, the columns of its scalar orderings, each in its
     *     direction with nulls last, but for those that equality or an ordering before leaves nothing to decide, and
     *     then the key columns in the `C` collation its rows are ordered in, in the direction of the last ordering: as
-    *     many of them as fit an entry, each as an index holds it
+    *     many of them as fit an entry, each as an index holds it. One that counts its rows orders none, so it does
+    *     without the key columns
     *   - a GIN over its scalar equality columns, through `btree_gin`, and its membership and beginnings columns
     *   - a GiST over its scalar equality columns, through `btree_gist`, and its nearness and overlap columns
+    *
+    * There is none over what a lookup counts its rows by, or finds the highest value of: it reads every row that
+    * matches either way.
     */
   private def indexes(schema: String, readModel: Backend.ReadModel): List[String] =
     val table = PostgresBackend.table(schema, readModel)
@@ -1079,8 +1121,11 @@ object PostgresBackend:
           val (column, width) = held(ordering)
           (s"$column ${direction(ordering).sql} NULLS LAST", width)
       val ofKeys = directionOfKeys(lookup)
-      val keys = readModel.keys.map: key =>
-        (s"${quote(snake(key))} COLLATE \"C\" ${ofKeys.sql}", width(Backend.Holds.Text))
+      // Rows that are only counted come in no order
+      val keys = if lookup.counting.isDefined then Nil
+      else
+        readModel.keys.map: key =>
+          (s"${quote(snake(key))} COLLATE \"C\" ${ofKeys.sql}", width(Backend.Holds.Text))
       val btree = fitting(Room.Btree)((equal ++ others).map(held).distinct ++ orderings ++ keys).mkString(", ")
       def using(name: Option[String], method: Names.Method) = name.map: name =>
         val columns = joined(readModel, lookup, method).mkString(", ")

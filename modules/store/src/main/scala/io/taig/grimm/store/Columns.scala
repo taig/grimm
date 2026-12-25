@@ -3,17 +3,19 @@ package io.taig.grimm.store
 import cats.syntax.all.*
 import io.circe.Json
 import io.taig.grimm.Circle
+import io.taig.grimm.CodePoints
 import io.taig.grimm.Cursor
 import io.taig.grimm.Lookup
 import io.taig.grimm.NormalForm
+import io.taig.grimm.Per
 import io.taig.grimm.Point
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Storable
 import io.taig.otter.JsonCirce
 
-/** The columns a read model derives from its lookups: one per path into the state that a part uses, in the order the
-  * paths are first used, written through the schema of the part that uses it first. A store writes them with every row
-  * it folds, and never asks the database to compute them.
+/** The columns a read model derives from its lookups: one per path into the state that a part uses, or that a lookup
+  * counts by, in the order the paths are first used, written through the schema of what uses it first. A store writes
+  * them with every row it folds, and never asks the database to compute them.
   *
   * Every value a backend compares is written in the one form every backend compares alike: a date-time column's values,
   * the arguments compared with it and a cursor's value in it as [[DateTime]]'s canonical text, a point as its unit
@@ -21,57 +23,68 @@ import io.taig.otter.JsonCirce
   * beginnings as those beginnings.
   */
 private[store] object Columns:
-  /** The part that derives each column of `readModel`. */
-  def apply[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): List[Lookup.Part[S]] =
-    readModel.lookups.flatMap(_.parts).distinctBy(_.path)
+  /** What derives each column of `readModel`. */
+  def apply[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): List[Lookup.Derived[S]] =
+    readModel.lookups.flatMap(_.derived).distinctBy(_.path)
 
-  /** The part that derives each column of `readModel`, with what the column holds. */
-  def derived[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): List[(Lookup.Part[S], Backend.Holds)] =
-    Columns(readModel).map(part => part -> holds(part))
+  /** What derives each column of `readModel`, with what the column holds. */
+  def derived[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): List[(Lookup.Derived[S], Backend.Holds)] =
+    Columns(readModel).map(derived => derived -> holds(derived))
 
   /** The columns of `readModel` as a backend keeps them. */
   def backend(readModel: ReadModel[?, ?, ?, ?, ?, ?]): List[Backend.Column] =
-    derived(readModel).map((part, holds) => Backend.Column(part.path, holds))
+    derived(readModel).map((derived, holds) => Backend.Column(derived.path, holds))
 
-  /** What the column `part` derives holds: a point for a nearness part, a span for an overlap part, the beginnings of
-    * texts for a part that finds rows by them, and otherwise the scalar its schema writes, or any JSON if it writes
-    * none.
+  /** What the column that `derived` derives holds: a point for a nearness part, a span for an overlap part, the
+    * beginnings of texts for a part that finds rows by them, and otherwise the scalar its schema writes, or any JSON if
+    * it writes none.
     */
-  def holds(part: Lookup.Part[?]): Backend.Holds = part.kind match
-    case Lookup.Kind.Near       => Backend.Holds.Point
-    case Lookup.Kind.Overlaps   => Backend.Holds.Span
-    case Lookup.Kind.StartsWith => Backend.Holds.Beginnings
-    case _                      => scalar(part.column.schema).getOrElse(Backend.Holds.Document)
+  def holds(derived: Lookup.Derived[?]): Backend.Holds =
+    val kind = derived match
+      case part: Lookup.Part[?]                   => Some(part.kind)
+      case _: Per[?, ?] | _: Per.Highest[?, ?, ?] => None
+    kind match
+      case Some(Lookup.Kind.Near)       => Backend.Holds.Point
+      case Some(Lookup.Kind.Overlaps)   => Backend.Holds.Span
+      case Some(Lookup.Kind.StartsWith) => Backend.Holds.Beginnings
+      case _                            => scalar(derived.column.schema).getOrElse(Backend.Holds.Document)
 
-  /** The first path of `readModel` that two of its parts derive different columns from, through different schemas, of
-    * different values or from different paths within the value, so that one part's arguments never match.
+  /** The first path of `readModel` that its lookups derive two different columns from, through different schemas, of
+    * different values or from different paths within the value, so that the arguments for one never match the other.
     */
   def conflict(readModel: ReadModel[?, ?, ?, ?, ?, ?]): Option[Defect.Conflicting] =
     readModel.lookups
-      .flatMap(_.parts)
+      .flatMap(_.derived)
       .groupBy(_.path)
       .collectFirst:
-        case (path, parts) if parts.map(described).distinct.sizeIs > 1 => Defect.Conflicting(readModel.id, path)
+        case (path, derived) if derived.map(described).distinct.sizeIs > 1 => Defect.Conflicting(readModel.id, path)
 
-  /** What tells the column `part` derives apart from another one at its path. */
-  private def described(part: Lookup.Part[?]): (Json, Backend.Holds, List[List[String]]) =
-    (Fingerprint.render(part.column.schema), holds(part), part.column.inner)
+  /** What tells the column that `derived` derives apart from another one at its path. */
+  private def described(derived: Lookup.Derived[?]): (Json, Backend.Holds, List[List[String]]) =
+    (Fingerprint.render(derived.column.schema), holds(derived), derived.column.inner)
 
-  /** The first part of `readModel` that compares values its schema doesn't write as one scalar: a range or an ordering
-    * over text, numbers, booleans or date-times is the same in every store, over anything else it isn't.
+  /** The first path that a lookup of `readModel` compares values at that their schema doesn't write as one scalar: a
+    * range, an ordering or a highest value over text, numbers, booleans or date-times is the same in every store, over
+    * anything else it isn't.
     */
   def unorderable(readModel: ReadModel[?, ?, ?, ?, ?, ?]): Option[Defect.Unorderable] =
     readModel.lookups
-      .flatMap(lookup => lookup.parts.map(lookup.name -> _))
+      .flatMap(lookup => lookup.derived.map(lookup.name -> _))
       .collectFirst:
-        case (lookup, part) if compares(part.kind) && scalar(part.column.schema).isEmpty =>
-          Defect.Unorderable(readModel.id, lookup, part.path)
+        case (lookup, derived) if compares(derived) && scalar(derived.column.schema).isEmpty =>
+          Defect.Unorderable(readModel.id, lookup, derived.path)
 
-  /** Whether a part of the kind `kind` compares values by their scalar order, not only by equality. */
-  private def compares(kind: Lookup.Kind): Boolean = kind match
-    case Lookup.Kind.Range | Lookup.Kind.Ascending | Lookup.Kind.Descending => true
-    case Lookup.Kind.Equal | Lookup.Kind.Contains | Lookup.Kind.StartsWith | Lookup.Kind.Near | Lookup.Kind.Overlaps =>
-      false
+  /** Whether the values in the column that `derived` derives are compared by their scalar order, not only by equality.
+    */
+  private def compares(derived: Lookup.Derived[?]): Boolean = derived match
+    case part: Lookup.Part[?] =>
+      part.kind match
+        case Lookup.Kind.Range | Lookup.Kind.Ascending | Lookup.Kind.Descending => true
+        case Lookup.Kind.Equal | Lookup.Kind.Contains | Lookup.Kind.StartsWith | Lookup.Kind.Near |
+            Lookup.Kind.Overlaps =>
+          false
+    case _: Per.Highest[?, ?, ?] => true
+    case _: Per[?, ?]            => false
 
   /** The scalar `schema` writes, from the JSON Schema it renders: one JSON type with an order, besides `null`, and a
     * date-time if every string it writes has the format `date-time`.
@@ -97,24 +110,25 @@ private[store] object Columns:
       case List("boolean")                                              => Some(Backend.Holds.Boolean)
       case _                                                            => None
 
-  /** The columns of a row whose state is `state`, by path: each value its part finds there, as a backend compares it,
+  /** The columns of a row whose state is `state`, by path: each value that is found there, as a backend compares it,
     * unless it finds none, it is written as `null`, or it is an empty span, which no argument matches either way. A
     * value outside what every store holds fails.
     */
-  def write[S](columns: List[(Lookup.Part[S], Backend.Holds)], state: S): Either[String, Map[List[String], Json]] =
+  def write[S](columns: List[(Lookup.Derived[S], Backend.Holds)], state: S): Either[String, Map[List[String], Json]] =
     columns
-      .flatTraverse((part, holds) => value(part, holds, state).map(_.map(part.path -> _).toList))
+      .flatTraverse((derived, holds) => value(derived, holds, state).map(_.map(derived.path -> _).toList))
       .map(_.toMap)
 
-  /** The value `part`, whose column holds `holds`, finds in `state`, as a backend compares it, unless it finds none, it
-    * is written as `null`, or it is an empty span. It fails outside what every store holds.
+  /** The value that `derived`, whose column holds `holds`, finds in `state`, as a backend compares it, unless it finds
+    * none, it is written as `null`, or it is an empty span. It fails outside what every store holds.
     */
-  def value[S](part: Lookup.Part[S], holds: Backend.Holds, state: S): Either[String, Option[Json]] =
-    written(part, state).flatTraverse(column(holds, _))
+  def value[S](derived: Lookup.Derived[S], holds: Backend.Holds, state: S): Either[String, Option[Json]] =
+    written(derived, state).flatTraverse(column(holds, _))
 
-  /** The value `part` finds in `state`, written through its schema, unless it finds none or it is written as `null`. */
-  private def written[S](part: Lookup.Part[S], state: S): Option[Json] =
-    part.column match
+  /** The value `derived` finds in `state`, written through its schema, unless it finds none or it is written as `null`.
+    */
+  private def written[S](derived: Lookup.Derived[S], state: S): Option[Json] =
+    derived.column match
       case column: Lookup.Column[S, c] =>
         column.read(state).map(JsonCirce.encoder(column.schema)(_)).filterNot(_.isNull)
 
@@ -269,3 +283,32 @@ private[store] object Columns:
               .map(Cursor.Value.Text(_))
               .orElse(value.asNumber.flatMap(_.toBigDecimal).map(Cursor.Value.Number(_)))
               .orElse(value.asBoolean.map(Cursor.Value.Boolean(_)))
+
+  /** What `counting` says of each element that a backend `counted` rows by, unless an element or a highest value
+    * doesn't read through its schema.
+    *
+    * Elements that are told apart as JSON may be equal once they are read, such as texts that compare without their
+    * case. A row's set holds only one of those that are, so each row counts for one, and their counts add up. Of such
+    * elements, the one that comes first as text is kept, in whatever order the backend gives them.
+    *
+    * A highest number is read in its shortest form, so that it is the same whichever row it comes from.
+    */
+  def counts[E, C](
+      counting: Lookup.Counting[?, E, C],
+      counted: List[Backend.Counted]
+  ): Either[String, Map[E, C]] =
+    val read = [X] =>
+      (schema: io.taig.otter.Json[X], json: Json) => JsonCirce.decoder(schema).decodeJson(json).leftMap(_.getMessage)
+    counted
+      .traverse(one => read(counting.per.element, one.element).tupleRight(one))
+      .flatMap: elements =>
+        elements
+          .groupBy((element, _) => element)
+          .values
+          .toList
+          .traverse: same =>
+            val (element, _) = same.minBy((_, one) => one.element.noSpaces)(using CodePoints)
+            val forms = same.map((_, one) => one)
+            val highest = forms.flatMap(_.highest).maxOption(using Backend.values).map(NormalForm.shortest)
+            counting.said(forms.foldMap(_.count), highest)(read).tupleLeft(element)
+      .map(_.toMap)

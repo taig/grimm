@@ -3,6 +3,7 @@ package io.taig.grimm.store
 import io.circe.Json
 import io.circe.Printer
 import io.circe.syntax.*
+import io.taig.grimm.Lookup
 import io.taig.grimm.ReadModel
 import io.taig.otter.JsonCirce
 import io.taig.otter.JsonSchemaProfile
@@ -39,16 +40,16 @@ object Fingerprint:
         Json.fromFields(
           List(
             "name" := lookup.name,
-            "answer" := lookup.answer.toString,
+            "answer" := answer(lookup.answer),
             "filters" := lookup.filters.map(part),
             "ordering" := lookup.orderings.headOption.map(part)
-          ) ++ Option.when(further.nonEmpty)("thenBy" := further.map(part))
+          ) ++ Option.when(further.nonEmpty)("thenBy" := further.map(part)) ++ counting(lookup)
         )
       ,
-      "columns" := Columns(readModel).map: part =>
+      "columns" := Columns(readModel).map: derived =>
         // The paths within the value only for a column that reads them, so every other fingerprint stays as it was
-        val inner = Option.when(part.column.inner.nonEmpty)("inner" := part.column.inner)
-        Json.fromFields(List("path" := part.path, "schema" := render(part.column.schema)) ++ inner)
+        val inner = Option.when(derived.column.inner.nonEmpty)("inner" := derived.column.inner)
+        Json.fromFields(List("path" := derived.path, "schema" := render(derived.column.schema)) ++ inner)
     )
     hash(description.printWith(Printer.noSpacesSortKeys))
 
@@ -60,8 +61,22 @@ object Fingerprint:
     hash(description.printWith(Printer.noSpacesSortKeys))
 
   /** A lookup's part as the fingerprint describes it: its kind and its path. */
-  private def part(part: io.taig.grimm.Lookup.Part[?]): Json =
+  private def part(part: Lookup.Part[?]): Json =
     Json.obj("kind" := part.kind.toString, "path" := part.path)
+
+  /** How a lookup answers, as the fingerprint describes it. */
+  private def answer(answer: Lookup.Answer[?, ?]): String = answer match
+    case Lookup.Answer.Single    => "Single"
+    case Lookup.Answer.Every     => "Every"
+    case Lookup.Answer.Pages     => "Pages"
+    case Lookup.Answer.Counts(_) => "Counts"
+
+  /** The paths of what `lookup` counts its rows by, and of what it finds the highest value of, if it counts any, so
+    * every other fingerprint stays as it was.
+    */
+  private def counting(lookup: Lookup[?, ?, ?, ?, ?]): Option[(String, Json)] =
+    lookup.counting.map: counting =>
+      "counting" := Json.obj("per" := counting.per.path, "highest" := counting.highestAt.map(_.path))
 
   /** `schema` as otter renders it to JSON Schema, which tells two schemas apart. */
   private[store] def render[A](schema: io.taig.otter.Json[A]): Json =
