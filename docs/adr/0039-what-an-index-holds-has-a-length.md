@@ -1,6 +1,6 @@
 # What an index holds has a length
 
-Extends ADR 0037 to what Postgres refuses for its size. Amends ADR 0020: an index holds a text by its first characters, and a number that a lookup compares has at most 1000 significant digits. Extended by ADR 0051 to a lookup with several orderings, whose index holds as many of them as fit an entry.
+Extends ADR 0037 to what Postgres refuses for its size. Amends ADR 0020: an index holds a text by its first characters, and a number that a lookup compares has at most 1000 significant digits. Extended by ADR 0051 to a lookup with several orderings, whose index holds as many of them as fit an entry. Extended by ADR 0052: a text that rows are found by the beginning of counts with its first 128 characters alone.
 
 An entry of a B-tree in Postgres has up to 2704 bytes, for all of its columns together. A GIN takes 2712 per value, and a GiST page has to hold two entries. A longer one fails the statement. Postgres compresses values first, so whether one fits depends on what it says and not only on its length: 2692 random letters fit a primary key, and so do 234525 times the same one. The in-memory store took all of them.
 

@@ -294,13 +294,19 @@ object MemoryBackend:
           .get(filter.column)
           .exists: value =>
             filter.kind match
-              case Lookup.Kind.Equal    => value == argument
-              case Lookup.Kind.Range    => within(value, argument)
-              case Lookup.Kind.Contains => value.asArray.exists(_.contains(argument))
-              case Lookup.Kind.Near     => near(value, argument)
-              case Lookup.Kind.Overlaps => overlaps(value, argument)
+              case Lookup.Kind.Equal      => value == argument
+              case Lookup.Kind.Range      => within(value, argument)
+              case Lookup.Kind.Contains   => value.asArray.exists(_.contains(argument))
+              case Lookup.Kind.StartsWith => startsWith(value, argument)
+              case Lookup.Kind.Near       => near(value, argument)
+              case Lookup.Kind.Overlaps   => overlaps(value, argument)
               // An ordering is never among the filters
               case Lookup.Kind.Ascending | Lookup.Kind.Descending => true
+
+  /** Whether each text in the array `beginnings` begins one of those in the array `value`. */
+  private def startsWith(value: Json, beginnings: Json): Boolean =
+    val held = Backend.texts(value)
+    Backend.texts(beginnings).forall(beginning => held.exists(_.startsWith(beginning)))
 
   /** Whether the point `value`, `[x, y, z]`, lies within `circle`, `{"center": [x, y, z], "within": …}`: its chord from
     * the center is at most the greatest one within. The margin only ever narrows down what an index scans.

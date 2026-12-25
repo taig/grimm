@@ -92,8 +92,8 @@ object Lookup:
     case _        => Q[X]
 
   /** A part of a lookup over the state `S`, made of one lookup kind. Its `path` into the state is a derived column,
-    * named after the path, which the store writes with every row: the value `column` finds there, or none, which no
-    * argument matches and which sorts last.
+    * named after the path, which the store writes with every row: the value `column` finds there, or none, which sorts
+    * last and which no argument matches, but for a [[StartsWith]] argument without a text.
     */
   sealed trait Part[S]:
     def kind: Kind
@@ -148,6 +148,18 @@ object Lookup:
     private[grimm] def through[S, A](path: Path[S, Option[A]], schema: Json[A]): Column[S, A] =
       Column(schema, path.read)
 
+    /** The column of the collection at `path`, each element written through `schema`. */
+    private[grimm] def each[S, C, A](path: Path[S, C], schema: Json[A])(using
+        elements: C <:< Iterable[A]
+    ): Column[S, List[A]] = Column(collection.list(schema), state => Some(elements(path.read(state)).toList))
+
+    /** The column of the collection at `path`, each element written through `schema`, which none is wherever the path
+      * is absent.
+      */
+    private[grimm] def eachThrough[S, C, A](path: Path[S, Option[C]], schema: Json[A])(using
+        elements: C <:< Iterable[A]
+    ): Column[S, List[A]] = Column(collection.list(schema), path.read(_).map(elements(_).toList))
+
   /** A lookup kind, from the closed set Grimm ships with the same behaviour in every store. */
   enum Kind:
     /** A row matches if its value at the path equals the argument. */
@@ -158,6 +170,9 @@ object Lookup:
 
     /** A row matches if its collection at the path holds an element equal to the argument. */
     case Contains
+
+    /** A row matches if each text of the argument begins one of the texts of its collection at the path. */
+    case StartsWith
 
     /** Rows that tie in the orderings before come in the ascending order of their values at the path. */
     case Ascending
@@ -202,7 +217,8 @@ object Lookup:
       case Pages  => states.asInstanceOf[List[X]]
 
 // The lookup kinds, a closed set Grimm ships with the same behaviour in every store (ADR 0011). Each part names the
-// schema of the value at its path (ADR 0019). A value inside an absent `Option` matches no argument and sorts last.
+// schema of the value at its path (ADR 0019). A value inside an absent `Option` sorts last and matches no argument, but
+// for a `StartsWith` argument without a text, which narrows nothing.
 
 /** The equality filter: a row matches if the value at `path` in its state equals the argument, written through
   * `argument`. A JSON Schema `date-time` equals one that names the same instant, truncated to the microsecond.
@@ -254,17 +270,46 @@ final class Contains[S, A] private (
 
 object Contains:
   /** Rows whose collection at `path` holds the argument, an element written through `schema`. */
-  def apply[S, C, A](path: Path[S, C], schema: Json[A])(using elements: C <:< Iterable[A]): Contains[S, A] =
-    new Contains(
-      path.names,
-      schema,
-      Lookup.Column(collection.list(schema), state => Some(elements(path.read(state)).toList))
-    )
+  def apply[S, C, A](path: Path[S, C], schema: Json[A])(using C <:< Iterable[A]): Contains[S, A] =
+    new Contains(path.names, schema, Lookup.Column.each(path, schema))
 
   /** Rows whose collection at `path`, which may be absent, is present and holds the argument. */
   @targetName("optional")
-  def apply[S, C, A](path: Path[S, Option[C]], schema: Json[A])(using elements: C <:< Iterable[A]): Contains[S, A] =
-    new Contains(path.names, schema, Lookup.Column(collection.list(schema), path.read(_).map(elements(_).toList)))
+  def apply[S, C, A](path: Path[S, Option[C]], schema: Json[A])(using C <:< Iterable[A]): Contains[S, A] =
+    new Contains(path.names, schema, Lookup.Column.eachThrough(path, schema))
+
+/** The beginnings filter: a row matches if each text of the argument begins one of the texts of the collection at
+  * `path` in its state, whichever one and in whatever order, both written through the element's schema. It is what a
+  * search field needs that finds something while somebody is still typing: `intro sca` finds "Scala: an introduction".
+  *
+  * Texts compare code point by code point, and no language is known. Which words a row holds, in which case and
+  * spelling, is up to the application, which writes them into the state and prepares the argument the same way.
+  *
+  * Only the first 128 characters of a text count, on either side. An empty text counts for nothing, and an argument
+  * without any other narrows nothing, as if the filter were left out: every row matches, one whose collection is absent
+  * included. A store refuses more texts than one row holds, which is about a megabyte of them (ADR 0052).
+  */
+final class StartsWith[S, A] private (
+    val path: List[String],
+    private[grimm] val column: Lookup.Column[S, List[A]]
+) extends Lookup.Narrowing[S, List[A]]:
+  override val kind: Lookup.Kind = Lookup.Kind.StartsWith
+  override val argument: Json[List[A]] = column.schema
+
+object StartsWith:
+  /** Rows whose collection at `path` holds, for each text of the argument, one that it begins, written through
+    * `schema`.
+    */
+  def apply[S, C, A](path: Path[S, C], schema: Json.Primitive.Text[A])(using C <:< Iterable[A]): StartsWith[S, A] =
+    new StartsWith(path.names, Lookup.Column.each(path, schema))
+
+  /** Rows whose collection at `path`, which may be absent, holds, for each text of the argument, one that it begins. A
+    * row without the collection matches only an argument without a text.
+    */
+  @targetName("optional")
+  def apply[S, C, A](path: Path[S, Option[C]], schema: Json.Primitive.Text[A])(using
+      C <:< Iterable[A]
+  ): StartsWith[S, A] = new StartsWith(path.names, Lookup.Column.eachThrough(path, schema))
 
 /** The ascending ordering: rows that tie in the orderings before it, or all of them if it is the first, come in the
   * ascending order of the value at `path` in their state, those without one last. After the last ordering, rows that
