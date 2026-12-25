@@ -1,6 +1,6 @@
 # A backend reads rows by their keys in one statement
 
-Amends ADR 0032, which leaves `get` on the `Backend` port as it is.
+Amends ADR 0032, which leaves `get` on the `Backend` port as it is. Amended by ADR 0045, under which a transaction reads the rows of several read models in one statement, each with a query as described here.
 
 A store answers `getAll(readModel, keys)` with the state at each key, all as of one moment, so the rows of an inline read model that one append changed are read all changed or all unchanged. The `Backend` port reads rows one way for it: `rows(id, keys)`, the rows at those keys, each once, as of one moment. `get` is gone from the port, and the store's own `get` asks for one key. We chose one read over adding a second beside `get`, because the second does all the first did, and two of them could answer differently.
 

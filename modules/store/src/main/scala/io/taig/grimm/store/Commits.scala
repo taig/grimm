@@ -31,7 +31,8 @@ final private[grimm] class Commits[F[_]](
     *
     * In the same appending transaction, it folds the appended events into every inline read model that handles one of
     * them, and moves its version's checkpoint to the last of them, unless it is past it already. Only then are they
-    * revealed, so an append that folds nothing reads no key. A fold that fails is a [[Defect.Unfoldable]] raised in
+    * revealed, so an append that folds nothing reads no key. It reads the rows of all these read models at once, and
+    * writes them at once, as every other append waits for it. A fold that fails is a [[Defect.Unfoldable]] raised in
     * `F`, and nothing is appended. Every inline read model was [[Backend.register]]ed before.
     */
   def append(
@@ -110,7 +111,8 @@ final private[grimm] class Commits[F[_]](
         moved <- transaction.move(readModel, from, reached)
         // Only a batch whose checkpoint moved, and that holds an event, is revealed, with the keys as they are now
         _ <- reveal(Chunk.from(events))
-          .flatMap(revealed => fold(transaction, readModel, revealed.toList))
+          .flatMap(revealed => fold(transaction, NonEmptyList.one(readModel), revealed.toList))
+          .flatMap(_.traverse_(transaction.write(_, _, overwrite = false)))
           .whenA(moved && events.nonEmpty)
       yield Option.when(moved)(reached)
 
@@ -147,28 +149,28 @@ final private[grimm] class Commits[F[_]](
 
   /** Folds `appended` into every inline read model that handles one of them, inside `transaction`. */
   private def deliver(transaction: Backend.Transaction[F], appended: NonEmptyList[StoredEvent]): F[Unit] =
-    val folding = inlineReadModels.filter(readModel => appended.exists(readModel.handled))
     // Only what an inline read model folds is revealed, so an append that folds nothing reads no key
     NonEmptyList
-      .fromList(folding)
+      .fromList(inlineReadModels.filter(readModel => appended.exists(readModel.handled)))
       .traverse_ : folding =>
-        reveal(Chunk.from(appended.toList)).flatMap: revealed =>
-          folding.traverse_ : readModel =>
-            fold(transaction, readModel, revealed.toList) *>
-              transaction.advance(readModel, appended.last.position)
+        reveal(Chunk.from(appended.toList))
+          .flatMap(revealed => fold(transaction, folding, revealed.toList))
+          .flatMap(transaction.advance(_, appended.last.position))
 
-  /** Folds `events` into the rows of `readModel` they route to, as `transaction` holds them, and writes the rows that
-    * changed, keeping the fold-once rule.
+  /** Folds `events` into the rows of each of `readModels` they route to, as `transaction` holds them, and returns each
+    * with its rows that changed.
     */
   private def fold(
       transaction: Backend.Transaction[F],
-      readModel: Backend.ReadModel,
+      readModels: NonEmptyList[Backend.ReadModel],
       events: List[StoredEvent]
-  ): F[Unit] =
+  ): F[NonEmptyList[(Backend.ReadModel, List[Backend.Folded])]] =
     transaction
-      .rows(readModel, events.flatMap(readModel.routes).distinct)
-      .flatMap(readModel.fold(_, events).liftTo[F])
-      .flatMap(transaction.write(readModel, _, overwrite = false))
+      .rows(readModels.map(readModel => readModel -> events.flatMap(readModel.routes).distinct))
+      .flatMap: rows =>
+        readModels
+          .traverse(readModel => readModel.fold(rows.getOrElse(readModel.id, Nil), events).tupleLeft(readModel))
+          .liftTo[F]
 
 private[grimm] object Commits:
   /** Why a catch-up up to `upTo` with batches of `maxBatch` can't run, with the store's head at `head`, if it can't: a
