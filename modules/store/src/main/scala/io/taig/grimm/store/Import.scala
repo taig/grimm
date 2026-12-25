@@ -3,6 +3,7 @@ package io.taig.grimm.store
 import cats.MonadThrow
 import cats.data.NonEmptyList
 import cats.effect.Async
+import cats.effect.Clock
 import cats.effect.Resource
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
@@ -11,6 +12,8 @@ import io.taig.grimm.Emitted
 import io.taig.grimm.EventModel
 import io.taig.grimm.Metadata
 import io.taig.grimm.Position
+
+import java.time.Instant
 
 /** Takes the history an application had before it moved onto Grimm into a store that was never opened, so that nothing
   * reacts to any of it (ADR 0044).
@@ -31,14 +34,18 @@ object Import:
     *
     * Refuses a store that holds events or was opened before, as a [[Defect.Unimportable]], and an event model that
     * [[EventModel#validate]] finds violations in, as a [[Defect.InvalidModel]]. It refuses an event as an open store
-    * does, and one whose time no store holds, before the year 1 or after the year 9999, as a [[Defect.Unstorable]]. A
-    * store that is opened while the import runs waits for it to end, whether it succeeds or fails.
+    * does. A store that is opened while the import runs waits for it to end, whether it succeeds or fails.
+    *
+    * `since` is as far back as the history goes, such as the day the old application went live. An event recorded
+    * before it, or after the moment it is imported, is a [[Defect.Untimely]]: old tables hold dates that stand for no
+    * date, such as 1970-01-01 or 9999-12-31, and once such a time is imported, it can't be corrected.
     */
   def apply[F[_]](using
       F: Async[F]
   )[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
-      backend: Backend.Factory[F]
+      backend: Backend.Factory[F],
+      since: Instant
   )(history: Stream[F, List[Of[X]]]): F[Unit] =
     val acquired = for
       keys <- backend.keys
@@ -55,7 +62,7 @@ object Import:
                 .map(NonEmptyList.fromList)
                 // An empty batch never reaches the backend
                 .unNone
-                .evalMap(stamp(model, Ids(random), _).flatMap(Store.seal(keys, random)))
+                .evalMap(stamp(model, since, Ids(random), _).flatMap(Store.seal(keys, random)))
                 .evalMap(transaction.insert(_, condition = None))
                 .compile
                 .drain
@@ -73,19 +80,28 @@ object Import:
     yield ()
 
   /** `batch` as it is appended, but for its personal values, each event with its own time and metadata and a new id.
-    * One of another event type than the event set's one of its name is a [[io.taig.grimm.ForeignEvent]].
+    * One of another event type than the event set's one of its name is a [[io.taig.grimm.ForeignEvent]], and one
+    * recorded before `since` or after now a [[Defect.Untimely]].
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
-  private def stamp[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ids: Ids[F], batch: NonEmptyList[Of[X]])(using
-      F: MonadThrow[F]
-  ): F[NonEmptyList[NewEvent]] =
+  private def stamp[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](
+      model: X,
+      since: Instant,
+      ids: Ids[F],
+      batch: NonEmptyList[Of[X]]
+  )(using F: MonadThrow[F], clock: Clock[F]): F[NonEmptyList[NewEvent]] =
     // `model` is the `X` whose metadata is `Meta[X]`
     val schema = model.events.metadata.asInstanceOf[Metadata[EventModel.Meta[X]]]
-    // The interpreter checks what a decision returns, which these events don't come from
-    model.events.foreign(batch.toList.map(_.event)).traverse_(F.raiseError[Unit]) *>
-      batch.traverse: imported =>
-        ids.next.flatMap: id =>
-          Store
-            .stamp(schema, imported.metadata, imported.event, id, DateTime.truncated(imported.recorded))
-            .map(_.event)
-            .liftTo[F]
+    for
+      // The interpreter checks what a decision returns, which these events don't come from
+      _ <- model.events.foreign(batch.toList.map(_.event)).traverse_(F.raiseError[Unit])
+      now <- DateTime.now[F]
+      events <- batch.traverse: imported =>
+        val recorded = DateTime.truncated(imported.recorded)
+        val untimely = recorded.isBefore(DateTime.truncated(since)) || recorded.isAfter(now)
+        for
+          _ <- F.raiseWhen(untimely)(Defect.Untimely(imported.event.eventType.name, imported.recorded, since, now))
+          id <- ids.next
+          stamped <- Store.stamp(schema, imported.metadata, imported.event, id, recorded).liftTo[F]
+        yield stamped.event
+    yield events

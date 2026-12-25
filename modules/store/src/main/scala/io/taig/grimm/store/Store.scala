@@ -731,10 +731,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   private def stamp[M](schema: Metadata[M], metadata: M, event: Emitted[String]): F[Store.Stamped[M]] =
     (ids.next, now).flatMapN((id, recorded) => Store.stamp(schema, metadata, event, id, recorded).liftTo[F])
 
-  /** The clock's time, truncated to the microsecond, which is as fine as Postgres keeps when an event was recorded.
-    * `Clock#realTimeInstant` exists on the JVM only.
-    */
-  private def now: F[Instant] = F.realTime.map(time => DateTime.truncated(Instant.EPOCH.plusNanos(time.toNanos)))
+  /** The clock's time, truncated to the microsecond, which is as fine as Postgres keeps when an event was recorded. */
+  private def now: F[Instant] = DateTime.now[F]
 
   /** The values the runtime supplies to `command`, minted once per execution so every retry decides with the same. A
     * command an automation issues for a `trigger`, the event's id and the automation's name, is supplied `fresh` values

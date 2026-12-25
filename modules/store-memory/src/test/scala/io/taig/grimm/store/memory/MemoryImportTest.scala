@@ -15,8 +15,9 @@ object MemoryImportTest extends ZIOSpecDefault:
         // Far more than calls fit a stack, were each batch to nest one in the commit
         val batches = 200000
         for
+          _ <- TestClock.setTime(Imports.wednesday)
           database <- MemoryDatabase.empty[Task]
-          _ <- Import[Task](Imports.model, database.factory)(
+          _ <- Import[Task](Imports.model, database.factory, since = Imports.monday)(
             Stream.range(0, batches).map(index => List(Imports.loan(index.toString)))
           )
           events <- database.state.get.map(_.events.size)

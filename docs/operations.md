@@ -16,7 +16,10 @@ val history: Stream[IO, List[Import.Of[model.type]]] = members
   .chunkN(1000)
   .map(_.toList)
 
-Import(model, PostgresBackend.factory[IO](config))(history)
+// The day the old application went live
+val since = Instant.parse("2015-01-01T00:00:00Z")
+
+Import(model, PostgresBackend.factory[IO](config), since)(history)
 ```
 
 1. **Rehearse it.** Import into a schema of its own, open a store on it, and compare its read models with the old data.
@@ -30,6 +33,11 @@ Import(model, PostgresBackend.factory[IO](config))(history)
    import fails, the node opens the empty store, which then takes no import any more.
 
 The events are ordered as the stream gives them, whatever their times are. Only one batch is in memory at a time.
+
+An event recorded before `since` or in the future fails the import as `Defect.Untimely`, which names its event type and
+its time. Such a date often stands for a missing one, like `1970-01-01` or `9999-12-31`. Decide what each of them means
+where you map the old rows, for example by taking the date of the row's last change instead. A wrong date between `since`
+and now isn't noticed, so choose `since` as late as the history allows.
 
 A person whose data the old application erased already has no value left to import: write it as `Shredded`. An erasure
 event in the history erases its subject once the runners run, along with whatever the history recorded about them after

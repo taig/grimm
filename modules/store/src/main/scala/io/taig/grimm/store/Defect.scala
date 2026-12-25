@@ -6,6 +6,7 @@ import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
@@ -53,6 +54,15 @@ object Defect:
     * Nothing was appended.
     */
   final case class Unimportable(reason: String) extends Defect(s"A history can't be imported into the store: $reason")
+
+  /** An import was given an event of the type `eventType` that was recorded at `recorded`: before `since`, which is as
+    * far back as its history goes, or after `now`, when it was imported (ADR 0044). Nothing was appended.
+    */
+  final case class Untimely(eventType: String, recorded: Instant, since: Instant, now: Instant)
+      extends Defect(
+        s"A history can't be imported with an event of $eventType recorded at $recorded: it goes back to $since, and " +
+          s"it is $now"
+      )
 
   /** An append, a rebuild or an import waited longer than `timeout` for the store-wide lock, or an import for whatever
     * was registering something at that moment. Never retried: a store that can't take its lock in time is overloaded,

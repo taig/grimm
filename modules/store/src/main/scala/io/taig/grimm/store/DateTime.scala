@@ -1,5 +1,7 @@
 package io.taig.grimm.store
 
+import cats.Functor
+import cats.effect.Clock
 import cats.syntax.all.*
 
 import java.time.Instant
@@ -22,6 +24,10 @@ private[store] object DateTime:
 
   /** `instant` as every store keeps it: truncated to the microsecond. */
   def truncated(instant: Instant): Instant = instant.truncatedTo(ChronoUnit.MICROS)
+
+  /** The clock's time, as every store keeps it. `Clock#realTimeInstant` exists on the JVM only. */
+  def now[F[_]: Functor](using clock: Clock[F]): F[Instant] =
+    clock.realTime.map(time => truncated(Instant.EPOCH.plusNanos(time.toNanos)))
 
   /** Whether every store holds `instant`, once it is [[truncated]]. */
   def held(instant: Instant): Boolean =

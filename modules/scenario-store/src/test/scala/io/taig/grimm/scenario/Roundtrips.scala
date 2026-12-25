@@ -318,4 +318,33 @@ object Roundtrips:
           early.map(_.distinct) == List.fill(4)(List(Instant.parse("2024-01-01T10:00:00.123456Z"))),
           late.map(_.distinct) == List.fill(4)(List(Instant.parse("2024-01-01T10:00:00.999999Z")))
         )
+      ,
+      test("a time that no store holds is refused, and the first and the last one that every store does are kept"):
+        Conformance.deployed(database, model): (store, backend, _) =>
+          val (first, last) = (Instant.parse("0001-01-01T00:00:00Z"), Instant.parse("9999-12-31T23:59:59.999999Z"))
+          val outside = List(first.minusNanos(1), last.plusNanos(1000), Instant.MIN, Instant.MAX)
+          // Only a scenario names a time like these: a clock doesn't tell them, and an import refuses the future
+          def seeding(times: Instant*) = store.seed(
+            times.toList.zipWithIndex.map: (time, index) =>
+              Store.Stored(
+                "Installed",
+                version = 1,
+                io.circe.Json.obj("sensor" -> index.toString.asJson),
+                "ada".asJson,
+                UUID(0, index.toLong),
+                time
+              )
+          )
+          for
+            refused <- ZIO.foreach(outside)(seeding(_).exit)
+            head <- backend.head
+            _ <- seeding(last, first)
+            kept <- ZIO.foreach(List("0", "1"))(store.get(Installations, _)).map(_.map(_.recorded))
+          yield assertTrue(
+            refused.forall(
+              _ == Exit.fail(Defect.Unstorable("Installed", "a time before the year 1 or after the year 9999"))
+            ),
+            head == Position.start,
+            kept == List(last, first)
+          )
     )

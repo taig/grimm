@@ -47,7 +47,7 @@ The unique place of an event in the event store's total order. Positions are ord
 _Avoid_: Offset, version, revision, global position
 
 **Import**:
-Taking the history an application had before Grimm into an event store that holds no event and was never opened. Each event brings the time it happened and its metadata, and is ordered by its place in the history alone. No command decides it, no constraint is checked and nothing reacts to it. However many batches it has, an import is one commit.
+Taking the history an application had before Grimm into an event store that holds no event and was never opened. Each event brings the time it happened and its metadata, and is ordered by its place in the history alone. That time lies between the one the history goes back to, which the import is given, and the moment it is imported. No command decides it, no constraint is checked and nothing reacts to it. However many batches it has, an import is one commit.
 _Avoid_: Seed (a test's history), migration, backfill, load, replay
 
 ### Personal data

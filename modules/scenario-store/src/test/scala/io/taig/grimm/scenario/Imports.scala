@@ -54,6 +54,7 @@ import zio.durationInt
 import zio.interop.catz.*
 import zio.test.Live
 import zio.test.Spec
+import zio.test.TestClock
 import zio.test.TestResult
 import zio.test.assertTrue
 import zio.test.suite
@@ -97,6 +98,9 @@ object Imports:
   val monday: Instant = Instant.parse("2019-03-04T09:30:00Z")
   val tuesday: Instant = Instant.parse("2019-03-05T17:45:00.123456Z")
 
+  /** When every history of this suite is imported. */
+  val wednesday: Instant = Instant.parse("2019-03-06T08:00:00Z")
+
   /** A member of the staff, who recorded an event. */
   def by(name: String): Author = Author(Some(MemberId(name)))
 
@@ -120,13 +124,14 @@ object Imports:
     .decide((input, _, _, _) => Right(Accept(List(otherJoined(input)), ())))
 
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
-    def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
+    def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) =
+      test(name)(TestClock.setTime(wednesday) *> database.flatMap(body))
 
     suite("Imports")(
       on("an event is read back with the time and the metadata it was imported with, whatever the order of the times"):
         factory =>
           for
-            _ <- Import[Task](model, factory)(
+            _ <- Import[Task](model, factory, since = monday)(
               Stream(
                 List(Imported(lend(alice, "1"), tuesday, by("ada")), Imported(lend(alice, "2"), monday, by("grace")))
               )
@@ -142,7 +147,7 @@ object Imports:
       on("a store that was opened before is refused, even without an event, a read model or an automation"): factory =>
         for
           _ <- Store[Task](bare, factory).use_
-          refused <- Import[Task](model, factory)(Stream(List(loan("1")))).exit
+          refused <- Import[Task](model, factory, since = monday)(Stream(List(loan("1")))).exit
           head <- factory.backend.use(_.head)
         yield assertTrue(
           refused == Exit.fail(Defect.Unimportable("it was opened before")),
@@ -151,9 +156,9 @@ object Imports:
       on("a store that holds events is refused, although it was never opened, and nothing is appended to it"):
         factory =>
           for
-            _ <- Import[Task](model, factory)(Stream(List(loan("1"))))
+            _ <- Import[Task](model, factory, since = monday)(Stream(List(loan("1"))))
             before <- factory.backend.use(_.head)
-            refused <- Import[Task](model, factory)(Stream(List(loan("2")))).exit
+            refused <- Import[Task](model, factory, since = monday)(Stream(List(loan("2")))).exit
             after <- factory.backend.use(_.head)
           yield assertTrue(refused == Exit.fail(Defect.Unimportable("it holds events")), after == before)
       ,
@@ -165,16 +170,18 @@ object Imports:
           .map(_.toList)
           .intersperse(Nil)
         for
-          _ <- Import[Task](model, factory)(history)
+          _ <- Import[Task](model, factory, since = monday)(history)
           ledger <- Store[Task](model, factory).use(_.get(Ledger, alice))
         yield assertTrue(ledger.map(_.book.value) == List("1", "2", "3", "4", "5"))
       ,
       on("an import that fails halfway leaves no event behind, so it is run again"): factory =>
         val failure = IllegalStateException("The old database is gone")
         for
-          failed <- Import[Task](model, factory)(Stream(List(loan("1"))) ++ Stream.raiseError[Task](failure)).exit
+          failed <- Import[Task](model, factory, since = monday)(
+            Stream(List(loan("1"))) ++ Stream.raiseError[Task](failure)
+          ).exit
           head <- factory.backend.use(_.head)
-          _ <- Import[Task](model, factory)(Stream(List(loan("1")), List(loan("2"))))
+          _ <- Import[Task](model, factory, since = monday)(Stream(List(loan("1")), List(loan("2"))))
           ledger <- Store[Task](model, factory).use(_.get(Ledger, alice))
         yield assertTrue(
           failed == Exit.fail(failure),
@@ -184,12 +191,12 @@ object Imports:
       ,
       on("the read models of the store opened afterwards hold the history, whatever their delivery"): factory =>
         for
-          _ <- Import[Task](model, factory)(Stream(List(joining(alice)), List(loan("1"))))
+          _ <- Import[Task](model, factory, since = monday)(Stream(List(joining(alice)), List(loan("1"))))
           read <- Store[Task](model, factory).use(store => store.get(Ledger, alice) <*> store.get(Arrivals, alice))
         yield assertTrue(read == (List(Entry(BookId("1"), monday, Some(MemberId("ada")))), Some(monday))),
       on("an automation doesn't react to what was imported, but does to what follows"): factory =>
         for
-          _ <- Import[Task](model, factory)(Stream(List(joining(alice), loan("1"), loan("2"))))
+          _ <- Import[Task](model, factory, since = monday)(Stream(List(joining(alice), loan("1"), loan("2"))))
           reactions <- Store[Task](model, factory).use: store =>
             for
               imported <- store.step(noticeLoans)
@@ -212,7 +219,7 @@ object Imports:
             opened <- Promise.make[Nothing, Fiber[Throwable, (List[Entry], Reaction[?, ?])]]
             // As long as opening a store takes many times over, unless it waits
             open = opening.forkDaemon.flatMap(opened.succeed) *> Live.live(ZIO.sleep(1.second))
-            _ <- Import[Task](model, factory)(
+            _ <- Import[Task](model, factory, since = monday)(
               Stream(List(joining(alice), loan("1"))) ++ Stream.exec(open.unit) ++ Stream(List(loan("2")))
             )
             read <- opened.await.flatMap(_.join)
@@ -221,7 +228,7 @@ object Imports:
       on("no constraint is checked, so a history may break one"): factory =>
         val history = List(librarianHired(LibrarianHired(alice)), librarianDismissed(LibrarianDismissed(alice)))
         for
-          _ <- Import[Task](Staff.model, factory)(Stream(history.map(Imported(_, monday, by("ada")))))
+          _ <- Import[Task](Staff.model, factory, since = monday)(Stream(history.map(Imported(_, monday, by("ada")))))
           stored <- factory.backend.use(backend =>
             backend.head.flatMap(backend.read(Query.All, Position.start, _).map(_.eventType).compile.toList)
           )
@@ -230,7 +237,7 @@ object Imports:
       on("a personal value that was imported is encrypted, read like any other, and gone once its subject is erased"):
         factory =>
           for
-            _ <- Import[Task](Erasing.model, factory)(
+            _ <- Import[Task](Erasing.model, factory, since = monday)(
               Stream(List(introducing(Erasing.ada, "Ada"), introducing(Erasing.grace, "Grace")))
             )
             stored <- factory.backend.use(backend =>
@@ -257,7 +264,9 @@ object Imports:
       on("an erasure event that was imported erases its subject once the store's runners run"): factory =>
         val erasure = Imported(Erasing.memberErased(Erasing.MemberErased(Erasing.ada)), tuesday, by("ada"))
         for
-          _ <- Import[Task](Erasing.model, factory)(Stream(List(introducing(Erasing.ada, "Ada"), erasure)))
+          _ <- Import[Task](Erasing.model, factory, since = monday)(
+            Stream(List(introducing(Erasing.ada, "Ada"), erasure))
+          )
           name <- Store[Task](Erasing.model, factory).use: store =>
             store.settle *> store.get(Erasing.Directory, Erasing.ada).map(_.map(_.name))
         yield assertTrue(name == Some(Shredded(Erasing.ada)))
@@ -266,7 +275,7 @@ object Imports:
         import Roundtrips.{Installed, Named, installed, named, untagged}
         val valid = Imported(installed(Installed("a")), monday, "ada")
         def importing(last: Import.Of[Roundtrips.model.type]) =
-          Import[Task](Roundtrips.model, factory)(Stream(List(valid), List(valid, last))).exit
+          Import[Task](Roundtrips.model, factory, since = monday)(Stream(List(valid), List(valid, last))).exit
         for
           foreign <- importing(Imported(untagged(Installed("b")), monday, "ada"))
           unreadable <- importing(Imported(named(Named("a", "one", place = "")), monday, "ada"))
@@ -280,25 +289,28 @@ object Imports:
           head == Position.start
         )
       ,
-      on("a time that no store holds is refused, and the first and the last one that every store does are kept"):
-        factory =>
-          val (first, last) = (Instant.parse("0001-01-01T00:00:00Z"), Instant.parse("9999-12-31T23:59:59.999999Z"))
-          val outside = List(first.minusNanos(1), last.plusNanos(1000), Instant.MIN, Instant.MAX)
-          def importing(times: Instant*) =
-            Import[Task](model, factory)(Stream(times.toList.map(Imported(lend(alice, "1"), _, by("ada")))))
-          for
-            refused <- ZIO.foreach(outside)(importing(_).exit)
-            _ <- importing(last, first)
-            ledger <- Store[Task](model, factory).use(_.get(Ledger, alice))
-          yield assertTrue(
-            refused.forall(
-              _ == Exit.fail(Defect.Unstorable("Borrowed", "a time before the year 1 or after the year 9999"))
-            ),
-            ledger.map(_.recorded) == List(last, first)
-          )
+      on("an event of before the history began is refused, one of the future too, and nothing is appended"): factory =>
+        val (early, late) = (monday.minusNanos(1000), wednesday.plusNanos(1000))
+        def importing(time: Instant) =
+          Import[Task](model, factory, since = monday)(
+            Stream(List(loan("1")), List(loan("2"), Imported(lend(alice, "3"), time, by("ada"))))
+          ).exit
+        def refused(time: Instant) = Exit.fail(Defect.Untimely("Borrowed", time, since = monday, now = wednesday))
+        for
+          before <- importing(early)
+          after <- importing(late)
+          head <- factory.backend.use(_.head)
+        yield assertTrue(before == refused(early), after == refused(late), head == Position.start)
       ,
+      on("an event of the moment the history began is kept, and so is one of the moment it is imported"): factory =>
+        for
+          _ <- Import[Task](model, factory, since = monday)(
+            Stream(List(wednesday, monday).map(Imported(lend(alice, "1"), _, by("ada"))))
+          )
+          ledger <- Store[Task](model, factory).use(_.get(Ledger, alice))
+        yield assertTrue(ledger.map(_.recorded) == List(wednesday, monday)),
       on("an event model that isn't valid is refused"): factory =>
         val twice = EventModel("Twice")(events, commands = misnamed)
-        Import[Task](twice, factory)(Stream.empty).exit.map: refused =>
+        Import[Task](twice, factory, since = monday)(Stream.empty).exit.map: refused =>
           assertTrue(refused == Exit.fail(Defect.InvalidModel(NonEmptyList.fromListUnsafe(twice.validate))))
     )
