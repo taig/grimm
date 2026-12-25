@@ -76,14 +76,16 @@ trait Backend[F[_]]:
     *     starts before the upper bound, or at it if that is inclusive, and ends after the lower bound. Bounds that hold
     *     no instant are always written with two equal, exclusive values, and overlap nothing
     *
-    * Rows come in the order of the ordering's column by [[Backend.values]], ascending or descending, rows without a
-    * value last, and then by their keys by [[Backend.keys]] in the same direction. A nearness part, which is a filter
-    * and the ordering at once, orders by the [[Sphere.chord]] between each row's point and its argument's center,
-    * nearest first, then by the keys ascending. Without an ordering, rows come in the ascending order of their keys.
+    * Rows come in the order of the first ordering's column by [[Backend.values]], ascending or descending, rows without
+    * a value last. Those that tie in it, as rows without a value do, come in the order of the next ordering, and those
+    * that tie in every ordering by their keys by [[Backend.keys]], in the direction of the last ordering. A nearness
+    * part, which is a filter and the one ordering at once, orders by the [[Sphere.chord]] between each row's point and
+    * its argument's center, nearest first, then by the keys ascending. Without an ordering, rows come in the ascending
+    * order of their keys.
     *
-    * A row comes past `after` if it comes after a row whose ordering's value is `after`'s and whose key is `after`'s:
-    * for a nearness ordering, `after`'s value is a point, `[x, y, z]`, whose chord from the center the row's is
-    * compared with.
+    * A row comes past `after` if it comes after a row whose value in every ordering is `after`'s and whose key is
+    * `after`'s: for a nearness ordering, `after`'s value is a point, `[x, y, z]`, whose chord from the center the row's
+    * is compared with.
     */
   def lookup(
       id: ReadModel.Id,
@@ -280,17 +282,17 @@ object Backend:
     */
   final case class Folded(row: Row, columns: Map[List[String], Json])
 
-  /** A lookup as a backend answers it: its `name`, its filters, in the order their arguments come, and its ordering, if
-    * any, which a nearness part is among the filters as well.
+  /** A lookup as a backend answers it: its `name`, its filters, in the order their arguments come, and its orderings,
+    * in the order they apply. A nearness part is among both, and then the only ordering.
     */
-  final case class Lookup(name: String, filters: List[Part], ordering: Option[Part]):
-    /** The filters and then the ordering, unless it is one of them. */
-    val parts: List[Part] = filters ++ ordering.filterNot(filters.contains)
+  final case class Lookup(name: String, filters: List[Part], orderings: List[Part]):
+    /** The filters and then the orderings, but for one that is a filter as well. */
+    val parts: List[Part] = filters ++ orderings.filterNot(filters.contains)
 
-    /** The index of the argument the ordering measures distances from, if it is a filter as well, as a nearness part
+    /** The index of the argument that `ordering` measures distances from, if it is a filter as well, as a nearness part
       * is.
       */
-    val measuredFrom: Option[Int] = ordering.map(filters.indexOf).filter(_ >= 0)
+    def measuredFrom(ordering: Part): Option[Int] = Some(filters.indexOf(ordering)).filter(_ >= 0)
 
   /** A part of the lookup kind `kind` over the derived column at `column`, the path into the state it is named after.
     */
@@ -336,10 +338,10 @@ object Backend:
       case Text | Number | Boolean | Instant => true
       case Point | Span | Document           => false
 
-  /** Where a page ended: at a row whose ordering's value is `ordering`, none if it has none or the lookup doesn't
-    * order, and whose key is `key`.
+  /** Where a page ended: at a row whose key is `key`, and whose value in each of the lookup's orderings is in
+    * `orderings`, one per ordering, none where it has none.
     */
-  final case class After(ordering: Option[Json], key: List[String])
+  final case class After(orderings: List[Option[Json]], key: List[String])
 
   /** The order of a column's scalars: text code point by code point, as Postgres compares text in the `C` collation,
     * numbers by value, and `false` before `true`. A date-time's canonical text is text that compares chronologically.

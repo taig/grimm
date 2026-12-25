@@ -7,6 +7,7 @@ import io.taig.grimm.Bounds
 import io.taig.grimm.Circle
 import io.taig.grimm.Contains
 import io.taig.grimm.Cursor
+import io.taig.grimm.Descending
 import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
@@ -132,6 +133,12 @@ object Omissions:
     .lookup("sizedNear")(state => (Equal(state.size, int), Near(state.place)))
     .paged
     .lookup("filteredNear")(state => (Equal(state.size, int).optional, Near(state.place)))
+    .paged
+    .lookup("largest")(state => (Descending(state.size, int), Ascending(state.start, instant)))
+    .paged
+    .lookup("filteredLargest")(state =>
+      (Equal(state.size, int).optional, Descending(state.size, int), Ascending(state.start, instant))
+    )
     .paged
 
   val Choosing = projection("Choosing", by = Id)(unplanned).on(planned)((_, event) => event.data)
@@ -322,7 +329,9 @@ object Omissions:
               store.lookup(Pages.sizedAbout)((size, topic), _)
             ),
             (store.lookup(Pages.filteredNear)((None, near), _), store.lookup(Pages.near)(near, _)),
-            (store.lookup(Pages.filteredNear)((Some(size), near), _), store.lookup(Pages.sizedNear)((size, near), _))
+            (store.lookup(Pages.filteredNear)((Some(size), near), _), store.lookup(Pages.sizedNear)((size, near), _)),
+            // Of the rows of one size, the order by size decides nothing
+            (store.lookup(Pages.filteredLargest)(None, _), store.lookup(Pages.largest)((), _))
           )
           ZIO
             .foreach((List(1, 3), pairs).tupled):

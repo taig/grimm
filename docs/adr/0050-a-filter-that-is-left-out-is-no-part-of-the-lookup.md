@@ -25,7 +25,7 @@ We chose this over:
 
 ## Consequences
 
-- A lookup's B-tree begins with the columns of its `Equal` filters. If one of those is left out, the index doesn't have the rows in the lookup's order any more, and Postgres sorts what it finds, for each page again. The operations guide says what to do about it.
+- A lookup's B-tree begins with the columns of its `Equal` filters. If one of those is left out, the index doesn't have the rows in the lookup's order any more, and Postgres sorts what it finds, for each page again. Nor does it hold an ordering over the column of an `Equal` filter (ADR 0051), which decides the order once that filter is left out. The operations guide says what to do about it.
 - With every filter left out, a `list` answers with every row of the read model.
 - A cursor doesn't say which filters were left out, as it never held a lookup's arguments. A caller continues with the arguments it began with.
 - Postgres sees one statement per combination of filters that callers use.

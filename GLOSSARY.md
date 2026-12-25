@@ -205,15 +205,15 @@ A declared external system that an automation calls, given by the shape of its r
 _Avoid_: Algebra, adapter, integration, external service
 
 **Lookup**:
-A named read of a read model, declared with it: its parts, filters that must all hold and at most one ordering, and whether it answers with one row, every row or pages of rows. Each part reads a path into the state, which the store keeps beside every row as a derived column. A filter can be declared optional: a caller may leave it out, and the lookup then answers as if it were declared without it. A filter that orders as well, such as nearness, can't be. Rows come in the order of the ordering's value, rows without one last, then of their keys in the same direction, or in the order of their keys without an ordering. Two rows found by a lookup that answers with one row are a defect.
+A named read of a read model, declared with it: its parts, filters that must all hold and any number of orderings, and whether it answers with one row, every row or pages of rows. Each part reads a path into the state, which the store keeps beside every row as a derived column. A filter can be declared optional: a caller may leave it out, and the lookup then answers as if it were declared without it. A filter that orders as well, such as nearness, can't be. Rows come in the order of the first ordering's value, rows without one last. Each further ordering decides between the rows that tie in those before it, and their keys decide last, in the direction of the last ordering, or ascending without one. Two rows found by a lookup that answers with one row are a defect.
 _Avoid_: Query (that selects events), finder, search
 
 **Lookup Kind**:
-A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store. A range or an ordering compares scalars only: text code point by code point, numbers of at most 1000 significant digits by value, booleans, and date-times chronologically to the microsecond. Nearness is a filter and an ordering at once: it finds the points within a circle, nearest first, along a sphere of the Earth's mean radius, measured alike in every store to the last bit. Overlap finds the spans of time that overlap bounds.
+A filter, an ordering, or both, such as equality, range or nearness, from the closed set Grimm ships with the same behaviour in every store. A range or an ordering compares scalars only: text code point by code point, numbers of at most 1000 significant digits by value, booleans, and date-times chronologically to the microsecond. Nearness is a filter and an ordering at once, and takes no other ordering beside it: it finds the points within a circle, nearest first, along a sphere of the Earth's mean radius, measured alike in every store to the last bit. Overlap finds the spans of time that overlap bounds.
 _Avoid_: Operator, index type, query type
 
 **Cursor**:
-Where a page of a paged lookup ended: the ordering's value and the key of the page's last row, which the next page starts past. For nearness, the value is the row's point, whose distance the next page starts past. Opaque to the application, which hands it out as text and reads it back.
+Where a page of a paged lookup ended: the value of each ordering, or that there is none, and the key of the page's last row, which the next page starts past. For nearness, the value is the row's point, whose distance the next page starts past. Opaque to the application, which hands it out as text and reads it back.
 _Avoid_: Page token, offset, checkpoint
 
 ### Operation

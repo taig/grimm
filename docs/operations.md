@@ -173,7 +173,7 @@ the larger of the two versions.
 A caller may leave out a filter that is declared `.optional` (ADR 0050). Postgres then plans the statement without it, but
 the lookup's indexes stay the ones it has. A GIN for its `Contains` filters or a GiST for `Near` and `Overlaps` still
 narrows the rows down. The B-tree is the one that can have the rows in the lookup's order, and it is over the columns of
-the `Equal` filters, in the order they are declared, then those of the `Range` filters, then the ordering and the key.
+the `Equal` filters, in the order they are declared, then those of the `Range` filters, then the orderings and the key.
 
 ```scala
 .lookup("byRoom")(session => (

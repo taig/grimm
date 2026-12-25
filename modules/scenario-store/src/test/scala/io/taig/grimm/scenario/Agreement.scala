@@ -188,6 +188,18 @@ object Agreement:
     )
     .paged
 
+  /** The labels once more, for lookups with several orderings. */
+  val Sorting = projection("Sorting", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
+    .on(labelled)((_, event) => labelsOf(event.data))
+
+  val Sorted = readModel(Sorting, labels, version = 1, Inline)
+    .lookup("labelByStart")(state => (Ascending(state.label, string), Descending(state.start, instant)))
+    .paged
+    .lookup("flaggedBySizeByLabel")(state =>
+      (Descending(state.flagged, boolean), Ascending(state.size, int), Descending(state.label, string))
+    )
+    .paged
+
   val label = command[Label]("Label")
     .emits(labelled)
     .decide((input, _, _, _) => Right(Accept(List(labelled(input)), ())))
@@ -197,7 +209,7 @@ object Agreement:
       Events(labelled),
       constraints = EmptyTuple,
       commands = label,
-      readModels = (Labelled, Placed)
+      readModels = (Labelled, Placed, Sorted)
     )
 
   type Of = Store[Task, model.type]
@@ -303,7 +315,7 @@ object Agreement:
         bounds(ends ++ incomparable.take(1)).map(store.lookup(Placed.during)(_))
     ZIO.foreach(lookups)(_.either)
 
-  /** Every paged lookup of `Labelled` and `Placed`, each page size's pages one after another. */
+  /** Every paged lookup of `Labelled`, `Placed` and `Sorted`, each page size's pages one after another. */
   private def pagedAnswers(store: Of): Task[List[Either[Throwable, List[List[Paged[Row]]]]]] =
     val lookups: List[Task[List[List[Paged[Row]]]]] =
       List(
@@ -327,11 +339,16 @@ object Agreement:
           .map(circle => paged(store.lookup(Placed.nearbyWithin)((circle, Bounds.atLeast(1)), _))) ++
         List(Bounds.between(ends(1), ends(4)), Bounds.at(ends(2)), Bounds()).map(bounds =>
           paged(store.lookup(Placed.duringByStart)((1, bounds), _))
+        ) ++
+        List(
+          paged(store.lookup(Sorted.labelByStart)((), _)),
+          paged(store.lookup(Sorted.flaggedBySizeByLabel)((), _))
         )
     ZIO.foreach(lookups)(_.either)
 
-  /** Cursors no page ever ended at, as an application may be handed them, printed: with an ordering's value of every
-    * kind, at the edges of what a store holds and past them, and with keys of the wrong size or that no row has.
+  /** Cursors no page ever ended at, as an application may be handed them, printed: with no ordering's value, one and
+    * two, of every kind, at the edges of what a store holds and past them, and with keys of the wrong size or that no
+    * row has.
     */
   private val tampered: List[String] =
     val texts = List("a", "\u0000", "a\u0000b", "\uffff", "2024-01-01T10:00:00Z").map(Cursor.Value.Text(_))
@@ -355,7 +372,9 @@ object Agreement:
       Point(Double.MaxValue, Double.MinValue),
       Point(Double.NaN, 0)
     ).map(Cursor.Value.Point(_))
-    val orderings = None :: (texts ++ numbers ++ List(Cursor.Value.Boolean(true)) ++ instants ++ points).map(Some(_))
+    val values = None :: (texts ++ numbers ++ List(Cursor.Value.Boolean(true)) ++ instants ++ points).map(Some(_))
+    val orderings = Nil :: values.flatMap: value =>
+      List(List(value), List(value, None), List(None, value), List(Some(Cursor.Value.Text("a")), value))
     val keys = List(Nil, List("a"), List("a", "a"), List("\u0000"), List("a\u0000"), List("4711"))
     (orderings, keys).mapN(Cursor(_, _).print)
 
@@ -372,7 +391,8 @@ object Agreement:
       "startAscending" -> store.lookup(Labelled.startAscending)((), page),
       "startDescending" -> store.lookup(Labelled.startDescending)((), page),
       "nearbySized" -> store.lookup(Placed.nearbySized)((1, around), page),
-      "duringByStart" -> store.lookup(Placed.duringByStart)((1, Bounds()), page)
+      "duringByStart" -> store.lookup(Placed.duringByStart)((1, Bounds()), page),
+      "labelByStart" -> store.lookup(Sorted.labelByStart)((), page)
     )
 
   /** The cases that hold `left` and `right`, a fresh store each, to the same answers. */
