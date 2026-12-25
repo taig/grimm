@@ -17,7 +17,8 @@ import io.taig.otter.JsonCirce
   *
   * Every value a backend compares is written in the one form every backend compares alike: a date-time column's values,
   * the arguments compared with it and a cursor's value in it as [[DateTime]]'s canonical text, a point as its unit
-  * vector from [[Sphere]], and a span as the canonical texts of its start and end.
+  * vector from [[Sphere]], a span as the canonical texts of its start and end, and texts that are found by their
+  * beginnings as those beginnings.
   */
 private[store] object Columns:
   /** The part that derives each column of `readModel`. */
@@ -32,13 +33,15 @@ private[store] object Columns:
   def backend(readModel: ReadModel[?, ?, ?, ?, ?, ?]): List[Backend.Column] =
     derived(readModel).map((part, holds) => Backend.Column(part.path, holds))
 
-  /** What the column `part` derives holds: a point for a nearness part, a span for an overlap part, and otherwise the
-    * scalar its schema writes, or any JSON if it writes none.
+  /** What the column `part` derives holds: a point for a nearness part, a span for an overlap part, the beginnings of
+    * texts for a part that finds rows by them, and otherwise the scalar its schema writes, or any JSON if it writes
+    * none.
     */
   def holds(part: Lookup.Part[?]): Backend.Holds = part.kind match
-    case Lookup.Kind.Near     => Backend.Holds.Point
-    case Lookup.Kind.Overlaps => Backend.Holds.Span
-    case _                    => scalar(part.column.schema).getOrElse(Backend.Holds.Document)
+    case Lookup.Kind.Near       => Backend.Holds.Point
+    case Lookup.Kind.Overlaps   => Backend.Holds.Span
+    case Lookup.Kind.StartsWith => Backend.Holds.Beginnings
+    case _                      => scalar(part.column.schema).getOrElse(Backend.Holds.Document)
 
   /** The first path of `readModel` that two of its parts derive different columns from, through different schemas, of
     * different values or from different paths within the value, so that one part's arguments never match.
@@ -66,8 +69,9 @@ private[store] object Columns:
 
   /** Whether a part of the kind `kind` compares values by their scalar order, not only by equality. */
   private def compares(kind: Lookup.Kind): Boolean = kind match
-    case Lookup.Kind.Range | Lookup.Kind.Ascending | Lookup.Kind.Descending                 => true
-    case Lookup.Kind.Equal | Lookup.Kind.Contains | Lookup.Kind.Near | Lookup.Kind.Overlaps => false
+    case Lookup.Kind.Range | Lookup.Kind.Ascending | Lookup.Kind.Descending => true
+    case Lookup.Kind.Equal | Lookup.Kind.Contains | Lookup.Kind.StartsWith | Lookup.Kind.Near | Lookup.Kind.Overlaps =>
+      false
 
   /** The scalar `schema` writes, from the JSON Schema it renders: one JSON type with an order, besides `null`, and a
     * date-time if every string it writes has the format `date-time`.
@@ -114,8 +118,8 @@ private[store] object Columns:
       case column: Lookup.Column[S, c] =>
         column.read(state).map(JsonCirce.encoder(column.schema)(_)).filterNot(_.isNull)
 
-  /** The `value` of a column that holds `holds` as a backend compares it: a point as its unit vector, and a span as its
-    * canonical start and end, or none if it is empty.
+  /** The `value` of a column that holds `holds` as a backend compares it: a point as its unit vector, a span as its
+    * canonical start and end, or none if it is empty, and texts as their beginnings.
     */
   private def column(holds: Backend.Holds, value: Json): Either[String, Option[Json]] = holds match
     case Backend.Holds.Point => point(value).map(point => Some(Sphere.vector(point).json))
@@ -123,7 +127,17 @@ private[store] object Columns:
       (instant(value.hcursor.downField("start").focus), instant(value.hcursor.downField("end").focus)).mapN:
         (start, end) =>
           Option.when(start < end)(Json.obj("start" -> Json.fromString(start), "end" -> Json.fromString(end)))
-    case _ => canonical(holds, value).map(Some(_))
+    case Backend.Holds.Beginnings => beginnings(value).map(Some(_))
+    case _                        => canonical(holds, value).map(Some(_))
+
+  /** The beginnings of `texts`, an array of them, as [[Limits.beginnings]] says what counts of each. It fails if there
+    * are more than one row holds, or if any text, however far into it, is one that no store holds.
+    */
+  private def beginnings(texts: Json): Either[String, Json] =
+    canonical(Backend.Holds.Beginnings, texts)
+      .flatMap(_.as[List[String]].leftMap(_.getMessage))
+      .flatMap(Limits.beginnings(_).leftMap(held => s"it holds $held, which no store holds"))
+      .map(beginnings => Json.fromValues(beginnings.map(Json.fromString)))
 
   /** `value` of a column of `holds` as every backend compares it: a date-time as its canonical text, and anything else
     * in its [[NormalForm]], as a row's state is. It fails outside what every store holds, and for a number longer than
@@ -156,8 +170,8 @@ private[store] object Columns:
       (schema: io.taig.otter.Json[X], argument: X) => JsonCirce.encoder(schema)(argument)
     )
 
-  /** The `arguments` of `lookup` as JSON as a backend receives them, `None` for a filter that is left out. A value
-    * outside what every store holds fails.
+  /** The `arguments` of `lookup` as JSON as a backend receives them, `None` for a filter that is left out, or that its
+    * argument leaves out. A value outside what every store holds fails.
     */
   def comparable(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[Json]): Either[String, List[Option[Json]]] =
     lookup.filters
@@ -166,18 +180,27 @@ private[store] object Columns:
         val compared = filter match
           case _: Lookup.Optional[?, ?] => argument.hcursor.downField("value").focus
           case _                        => Some(argument)
-        compared.traverse(comparable(filter, _))
+        compared.traverse(comparable(filter, _)).map(_.filter(narrows(filter, _)))
+
+  /** Whether `filter` narrows the rows down with `argument`, given as a backend receives it. Every filter does, but for
+    * one by the beginnings of texts whose argument has none that counts, which is as good as left out (ADR 0052).
+    */
+  private def narrows(filter: Lookup.Filter[?, ?], argument: Json): Boolean = filter.kind match
+    case Lookup.Kind.StartsWith => Backend.texts(argument).nonEmpty
+    case _                      => true
 
   /** The `argument` that `filter` compares with as a backend receives it: a date-time, or a bound of one, as its
-    * canonical text, bounds that an overlap compares with and that hold no instant as two equal, exclusive bounds, and
-    * a circle as [[Sphere.json]] writes it.
+    * canonical text, bounds that an overlap compares with and that hold no instant as two equal, exclusive bounds, a
+    * circle as [[Sphere.json]] writes it, and texts that rows are found by the beginnings of as a row's own are
+    * written.
     */
   private def comparable(filter: Lookup.Filter[?, ?], argument: Json): Either[String, Json] = filter.kind match
     case Lookup.Kind.Range    => bounds(holds(filter), argument)
     case Lookup.Kind.Overlaps => bounds(Backend.Holds.Instant, argument).map(nonEmpty)
     case Lookup.Kind.Near     =>
       JsonCirce.decoder(Circle.schema).decodeJson(argument).bimap(_.getMessage, Sphere.json)
-    case _ => canonical(holds(filter), argument)
+    case Lookup.Kind.StartsWith => beginnings(argument)
+    case _                      => canonical(holds(filter), argument)
 
   /** The `bounds` of values of `holds`, each value as every backend compares it. */
   private def bounds(holds: Backend.Holds, bounds: Json): Either[String, Json] =

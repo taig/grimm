@@ -22,6 +22,7 @@ import io.taig.grimm.Page
 import io.taig.grimm.Paged
 import io.taig.grimm.Point
 import io.taig.grimm.Range
+import io.taig.grimm.StartsWith
 import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.metadata
@@ -200,6 +201,18 @@ object Agreement:
     )
     .paged
 
+  /** The labels once more, for lookups by the beginnings of texts. */
+  val Finding = projection("Finding", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
+    .on(labelled)((_, event) => labelsOf(event.data))
+
+  val Found = readModel(Finding, labels, version = 1, Inline)
+    .lookup("beginning")(state => StartsWith(state.tags, string))
+    .list
+    .lookup("beginningSized")(state =>
+      (Equal(state.size, int), StartsWith(state.tags, string), Descending(state.label, string))
+    )
+    .paged
+
   val label = command[Label]("Label")
     .emits(labelled)
     .decide((input, _, _, _) => Right(Accept(List(labelled(input)), ())))
@@ -209,7 +222,7 @@ object Agreement:
       Events(labelled),
       constraints = EmptyTuple,
       commands = label,
-      readModels = (Labelled, Placed, Sorted)
+      readModels = (Labelled, Placed, Sorted, Found)
     )
 
   type Of = Store[Task, model.type]
@@ -222,6 +235,11 @@ object Agreement:
   private val texts: List[String] = List("a", "B", "b", "é", "ﬁ", "😀", "a😀", "aﬁ", "")
 
   private val sizes: List[Int] = List(0, 1, 2)
+
+  /** What tags may begin with: nothing, no text, one, or several, which one tag may all begin with. */
+  private val beginnings: List[List[String]] =
+    Nil :: List("") :: List("absent") :: texts
+      .map(List(_)) ++ List(List("a", "b"), List("a😀", "a"), List("", "B", "B"))
 
   /** Date-times whose text, as `Instant` writes it, has none, three, six or nine fraction digits, so it sorts `.5Z`
     * before `Z` and isn't chronological, some only apart below the microsecond, and the first and last that every store
@@ -296,7 +314,9 @@ object Agreement:
   private def paged(lookup: Page => Task[Paged[Row]]): Task[List[List[Paged[Row]]]] =
     ZIO.foreach(sizesOfPages)(pages(lookup, _))
 
-  /** Every lookup of `Labelled` and `Placed` with every argument the generated rows can hold, and one they never do. */
+  /** Every lookup of `Labelled`, `Placed` and `Found` with every argument the generated rows can hold, and one they
+    * never do.
+    */
   private def answers(store: Of): Task[List[Either[Throwable, List[Row]]]] =
     val strings = "absent" :: texts
     val lookups: List[Task[List[Row]]] =
@@ -312,10 +332,11 @@ object Agreement:
         (instants ++ incomparable).map(store.lookup(Labelled.startsAt)(_)) ++
         bounds(instants ++ incomparable).map(store.lookup(Labelled.startWithin)(_)) ++
         circles.map(store.lookup(Placed.nearby)(_)) ++
-        bounds(ends ++ incomparable.take(1)).map(store.lookup(Placed.during)(_))
+        bounds(ends ++ incomparable.take(1)).map(store.lookup(Placed.during)(_)) ++
+        beginnings.map(store.lookup(Found.beginning)(_))
     ZIO.foreach(lookups)(_.either)
 
-  /** Every paged lookup of `Labelled`, `Placed` and `Sorted`, each page size's pages one after another. */
+  /** Every paged lookup of `Labelled`, `Placed`, `Sorted` and `Found`, each page size's pages one after another. */
   private def pagedAnswers(store: Of): Task[List[Either[Throwable, List[List[Paged[Row]]]]]] =
     val lookups: List[Task[List[List[Paged[Row]]]]] =
       List(
@@ -343,7 +364,8 @@ object Agreement:
         List(
           paged(store.lookup(Sorted.labelByStart)((), _)),
           paged(store.lookup(Sorted.flaggedBySizeByLabel)((), _))
-        )
+        ) ++
+        beginnings.map(texts => paged(store.lookup(Found.beginningSized)((1, texts), _)))
     ZIO.foreach(lookups)(_.either)
 
   /** Cursors no page ever ended at, as an application may be handed them, printed: with no ordering's value, one and
@@ -450,7 +472,7 @@ object Agreement:
 
     suite("Lookup kinds agree")(
       test(
-        "Equal, Range, Contains, Near and Overlaps, single and list, over keys and values that order differently by code unit and by code point"
+        "Equal, Range, Contains, StartsWith, Near and Overlaps, single and list, over keys and values that order differently by code unit and by code point"
       ):
         check(Gen.listOfBounded(0, 12)(labelling))(agree(answers))
       ,

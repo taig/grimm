@@ -67,6 +67,9 @@ trait Backend[F[_]]:
     *   - [[io.taig.grimm.Lookup.Kind.Range]]: the column's scalar lies within the argument's bounds, `{"lower":
     *     {"value": …, "inclusive": …} | null, "upper": … | null}`, compared by [[Backend.values]]
     *   - [[io.taig.grimm.Lookup.Kind.Contains]]: the column holds an array with an element equal to the argument
+    *   - [[io.taig.grimm.Lookup.Kind.StartsWith]]: each text of the argument, an array of at least one, begins one of
+    *     the texts in the column's array, code point by code point. Both arrays hold what [[Limits.beginnings]] leaves
+    *     of texts: each once, none empty and none longer than an index holds
     *   - [[io.taig.grimm.Lookup.Kind.Near]]: the column's point, `[x, y, z]`, lies within the argument, `{"center": [x,
     *     y, z], "within": …, "margin": …}`: its [[Sphere.chord]] from the center is at most `within`. Every point
     *     within differs from the center by at most `margin` in each coordinate, which an index may use to narrow the
@@ -298,11 +301,17 @@ object Backend:
     */
   final case class Part(kind: io.taig.grimm.Lookup.Kind, column: List[String])
 
+  /** The texts in the array `beginnings`, a value of a column that holds [[Holds.Beginnings]] or the argument of a
+    * filter over one.
+    */
+  def texts(beginnings: Json): Vector[String] = beginnings.asArray.toVector.flatten.flatMap(_.asString)
+
   /** A derived column: the path into the state it is named after, and what its values are. */
   final case class Column(path: List[String], holds: Holds)
 
-  /** What a derived column's values are: a scalar, if its schema writes one JSON type that has an order, a point or a
-    * span, which a nearness or an overlap part reads, or any other JSON, which is only ever compared for equality.
+  /** What a derived column's values are: a scalar, if its schema writes one JSON type that has an order, a point, a
+    * span or the beginnings of texts, which a nearness, an overlap or a beginnings part reads, or any other JSON, which
+    * is only ever compared for equality.
     */
   enum Holds:
     /** Text, compared code point by code point. */
@@ -330,13 +339,19 @@ object Backend:
       */
     case Span
 
+    /** What texts begin with, an array of texts that are only ever compared by their own beginnings. The store writes
+      * what [[Limits.beginnings]] leaves of them: each once, none empty, none longer than an index holds, and together
+      * no more than a `tsvector` and a `tsquery` hold.
+      */
+    case Beginnings
+
     /** Any other JSON. */
     case Document
 
     /** Whether these values are one scalar, which ranges and orderings compare. */
     def scalar: scala.Boolean = this match
-      case Text | Number | Boolean | Instant => true
-      case Point | Span | Document           => false
+      case Text | Number | Boolean | Instant    => true
+      case Point | Span | Beginnings | Document => false
 
   /** Where a page ended: at a row whose key is `key`, and whose value in each of the lookup's orderings is in
     * `orderings`, one per ordering, none where it has none.

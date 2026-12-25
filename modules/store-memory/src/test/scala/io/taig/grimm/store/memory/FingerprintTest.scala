@@ -25,7 +25,8 @@ object FingerprintTest extends ZIOSpecDefault:
           "Donors v1" -> "7452ee24e1e3819d",
           "Tally v1" -> "45f28e8f8f7a9376",
           "Labelling v1" -> "82efecc14552af7f",
-          "Placing v1" -> "f4acc422c2287806"
+          "Placing v1" -> "f4acc422c2287806",
+          "Finding v1" -> "0163df7b640a6e62"
         )
       )
     ,

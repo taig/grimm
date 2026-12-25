@@ -345,6 +345,37 @@ object PostgresBackendTest extends ZIOSpecDefault:
         found._2.map(_.key) == List("a", "b")
       )
     ,
+    test("a lookup by the beginnings of texts has a GIN index, its scalar equality columns joined through btree_gin"):
+      import io.taig.grimm.scenario.Beginnings
+      for
+        config <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Beginnings.model, config).use_
+        columns <- PostgresBackend
+          .pool[Task](config, config.poolSize)
+          .use(
+            _.use(
+              _.execute(
+                sql"""SELECT column_name::text FROM information_schema.columns
+                      WHERE table_schema = ${skunk.codec.all.text} AND data_type = 'tsvector'
+                      ORDER BY column_name""".query(skunk.codec.all.text)
+              )(config.schema)
+            )
+          )
+        indexes <- definitions(config, "searching_v1_lookup_%")
+      yield assertTrue(
+        // In the table and in the view over it
+        columns == List("notes", "notes", "words", "words"),
+        indexes == List(
+          "searching_v1_lookup_by_search" -> "btree (\"left\"(title, 128), item COLLATE \"C\")",
+          "searching_v1_lookup_by_search_gin" -> "gin (words)",
+          "searching_v1_lookup_by_words_gin" -> "gin (words)",
+          "searching_v1_lookup_filtered" -> "btree (size, \"left\"(title, 128) DESC NULLS LAST, item COLLATE \"C\" DESC)",
+          "searching_v1_lookup_filtered_gin" -> "gin (size, words, notes, tags)",
+          "searching_v1_lookup_noted_gin" -> "gin (notes)",
+          "searching_v1_lookup_noted_if_asked_gin" -> "gin (notes)"
+        )
+      )
+    ,
     test("a store refuses a database that lacks an extension its lookups need, naming the statements that create it"):
       import io.taig.grimm.scenario.Agreement
       for

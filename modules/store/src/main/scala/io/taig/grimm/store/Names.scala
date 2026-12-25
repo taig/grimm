@@ -27,8 +27,9 @@ private[grimm] object Names:
 
   /** The indexes of the lookup `lookup` of `readModel`'s version, one per index method it needs: a B-tree,
     * `directory_v1_lookup_by_slug`, if it tests equality or ranges or orders by a scalar, a GIN,
-    * `directory_v1_lookup_by_tag_gin`, if it tests membership, and a GiST, `directory_v1_lookup_near_gist`, if it tests
-    * nearness or overlap. Their `lookup` part keeps them apart from the indexes every version has.
+    * `directory_v1_lookup_by_tag_gin`, if it tests membership or the beginnings of texts, and a GiST,
+    * `directory_v1_lookup_near_gist`, if it tests nearness or overlap. Their `lookup` part keeps them apart from the
+    * indexes every version has.
     */
   def indexes(readModel: Backend.ReadModel, lookup: Backend.Lookup): Indexes =
     val name = s"${snake(readModel.id.name)}_v${readModel.id.version}_lookup_${snake(lookup.name)}"
@@ -49,7 +50,7 @@ private[grimm] object Names:
     /** A B-tree, which serves equality, ranges and orderings of scalars. */
     case Btree
 
-    /** A GIN, which serves membership. */
+    /** A GIN, which serves membership and the beginnings of texts. */
     case Gin
 
     /** A GiST, which serves nearness and overlap. */
@@ -58,8 +59,8 @@ private[grimm] object Names:
   object Method:
     /** The index method that serves a part of the kind `kind`. */
     def apply(kind: io.taig.grimm.Lookup.Kind): Method = kind match
-      case io.taig.grimm.Lookup.Kind.Contains                                  => Gin
-      case io.taig.grimm.Lookup.Kind.Near | io.taig.grimm.Lookup.Kind.Overlaps => Gist
+      case io.taig.grimm.Lookup.Kind.Contains | io.taig.grimm.Lookup.Kind.StartsWith => Gin
+      case io.taig.grimm.Lookup.Kind.Near | io.taig.grimm.Lookup.Kind.Overlaps       => Gist
       case io.taig.grimm.Lookup.Kind.Equal | io.taig.grimm.Lookup.Kind.Range | io.taig.grimm.Lookup.Kind.Ascending |
           io.taig.grimm.Lookup.Kind.Descending =>
         Btree

@@ -95,6 +95,7 @@ object Conformance:
       Fetches(database),
       Refusals(database),
       Lengths(database),
+      Beginnings(database),
       Roundtrips(database),
       KeyOrders(database),
       NumberForms(database),

@@ -956,6 +956,32 @@ object DeclarationTest extends ZIOSpecDefault:
         messages(twice).contains("value optional is not a member of io.taig.grimm.Lookup.Optional")
       )
     ,
+    test("a lookup by the beginnings of texts takes a list of them, and reads nothing but a collection of texts"):
+      val searched = typeCheckErrors("""
+        import Fixture.*
+        import io.taig.otter.component.JsonComponent.*
+        case class Talk(words: List[String], shelves: Option[Set[ShelfId]], title: String)
+        def parts(state: Path[Talk, Talk]) =
+          (StartsWith(state.words, string), StartsWith(state.shelves, shelfId), Ascending(state.title, string))
+        val typed: Path[Talk, Talk] => (StartsWith[Talk, String], StartsWith[Talk, ShelfId], Ascending[Talk]) = parts
+        val arguments: Lookup.Arguments[(StartsWith[Talk, String], StartsWith[Talk, ShelfId], Ascending[Talk])] =
+          (List("intro", "sca"), List(ShelfId("fr")))
+        val one: Lookup.Arguments[StartsWith[Talk, String]] = List("intro", "sca")
+        def omissible(state: Path[Talk, Talk]): Lookup.Optional[Talk, List[String]] =
+          StartsWith(state.words, string).optional
+      """)
+      val numbers = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        case class Talk(ratings: List[Int])
+        def part(state: Path[Talk, Talk]) = StartsWith(state.ratings, int)
+      """)
+      val text = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        case class Talk(title: String)
+        def part(state: Path[Talk, Talk]) = StartsWith(state.title, string)
+      """)
+      assertTrue(searched.isEmpty, numbers.nonEmpty, text.nonEmpty)
+    ,
     test("no two lookups of a read model share a name, nor take one of its members"):
       val distinct = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}

@@ -46,8 +46,9 @@ import scala.concurrent.duration.FiniteDuration
   * checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031), and the tagging of each
   * event type in `event_type` (ADR 0048). A version's table has a column per path its lookups use, named after the path
   * and written with the row: of the scalar its schema writes, a `cube` of a point's unit vector, a `tstzrange` of a
-  * span, or `jsonb`. It has an index per lookup and index method, created before the version is made current, which
-  * holds a text by its first characters and `jsonb` by its hash, so a value of any length fits it (ADR 0039).
+  * span, a `tsvector` of the beginnings of texts, or `jsonb`. It has an index per lookup and index method, created
+  * before the version is made current, which holds a text by its first characters and `jsonb` by its hash, so a value
+  * of any length fits it (ADR 0039).
   *
   * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
   * its read models' indexes or columns need.
@@ -230,11 +231,9 @@ final private class PostgresBackend[F[_]](
       .flatMap(readModel => readModel.lookup(lookup).tupleLeft(readModel))
       .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
       .flatMap: (readModel, lookup) =>
-        val conditions = lookup.filters
-          .zip(arguments)
-          .zipWithIndex
-          .collect:
-            case ((filter, Some(_)), index) => matches(readModel, filter, s"(request.arguments -> $index)")
+        val filters = lookup.filters.zip(arguments)
+        val conditions = filters.zipWithIndex.collect:
+          case ((filter, Some(_)), index) => matches(readModel, filter, s"(request.arguments -> $index)")
         val seek = after.map(PostgresBackend.seek(readModel, lookup, _))
         // A global read model's one row has no key to order by
         val ordered = order(readModel, lookup)
@@ -245,7 +244,7 @@ final private class PostgresBackend[F[_]](
                 #${if ordered.isEmpty then "" else ordered.mkString("ORDER BY ", ", ", "")}
                 #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(
             (
-              Json.fromValues(arguments.map(_.getOrElse(Json.Null))),
+              Json.fromValues(filters.map((filter, argument) => argument.fold(Json.Null)(parameter(filter, _)))),
               Json.obj(
                 "orderings" -> Json.fromValues(after.toList.flatMap(_.orderings).map(_.getOrElse(Json.Null))),
                 "key" -> Json.fromValues(after.toList.flatMap(_.key).map(Json.fromString))
@@ -503,7 +502,9 @@ final private class PostgresBackend[F[_]](
         // The GIN index serves `@>`, which also holds for an element that merely contains the argument
         s"(stored.$name @> jsonb_build_array($argument) AND " +
           s"EXISTS (SELECT FROM jsonb_array_elements(stored.$name) element WHERE element = $argument))"
-      case io.taig.grimm.Lookup.Kind.Near =>
+      // The GIN index serves this, and nothing beyond what it holds counts
+      case io.taig.grimm.Lookup.Kind.StartsWith => s"stored.$name @@ ($argument #>> '{}')::tsquery"
+      case io.taig.grimm.Lookup.Kind.Near       =>
         // The GiST index serves the box around the center, the chord decides
         val box = s"cube_enlarge(${cast(Backend.Holds.Point, s"($argument -> 'center')")}, " +
           s"($argument ->> 'margin')::float8, 3)"
@@ -709,16 +710,18 @@ object PostgresBackend:
 
   /** The SQL type of a derived column that holds `holds`: text in the `C` collation, so it compares code points, a
     * date-time as a `timestamptz`, which holds its canonical text's six fraction digits exactly, a point as the `cube`
-    * of its unit vector, whose coordinates are the `float8`s the store computed, and a span as a `tstzrange`.
+    * of its unit vector, whose coordinates are the `float8`s the store computed, a span as a `tstzrange`, and the
+    * beginnings of texts as a `tsvector`, each a lexeme of its own.
     */
   private def columnType(holds: Backend.Holds): String = holds match
-    case Backend.Holds.Text     => "text COLLATE \"C\""
-    case Backend.Holds.Number   => "numeric"
-    case Backend.Holds.Boolean  => "boolean"
-    case Backend.Holds.Instant  => "timestamptz"
-    case Backend.Holds.Point    => "cube"
-    case Backend.Holds.Span     => "tstzrange"
-    case Backend.Holds.Document => "jsonb"
+    case Backend.Holds.Text       => "text COLLATE \"C\""
+    case Backend.Holds.Number     => "numeric"
+    case Backend.Holds.Boolean    => "boolean"
+    case Backend.Holds.Instant    => "timestamptz"
+    case Backend.Holds.Point      => "cube"
+    case Backend.Holds.Span       => "tstzrange"
+    case Backend.Holds.Beginnings => "tsvector"
+    case Backend.Holds.Document   => "jsonb"
 
   /** The `jsonb` expression `json` as a value of a derived column that holds `holds`, or `NULL` if it is. A date-time's
     * canonical text names its offset, so it reads the same whatever the session's time zone. A point's coordinates,
@@ -734,18 +737,35 @@ object PostgresBackend:
     case Backend.Holds.Span =>
       s"(CASE WHEN $json IS NULL THEN NULL " +
         s"ELSE tstzrange(($json ->> 'start')::timestamptz, ($json ->> 'end')::timestamptz, '[)') END)"
+    // The texts as they are, without a parser, a dictionary or a configuration, which would know a language
+    case Backend.Holds.Beginnings =>
+      s"(CASE WHEN $json IS NULL THEN NULL " +
+        s"ELSE array_to_tsvector(ARRAY(SELECT jsonb_array_elements_text($json))) END)"
     case Backend.Holds.Document => json
 
-  /** How many characters of a text an index holds. None has more than 4 bytes in UTF-8, so they are never longer than a
-    * tag's value.
+  /** The `argument` of `filter` as a statement's parameter holds it, for the filter's condition to read: as the store
+    * gives it, but for the beginnings of texts, which are the text of a [[tsquery]].
     */
-  private val leading: Int = Limits.bytes / 4
+  private def parameter(filter: Backend.Part, argument: Json): Json = filter.kind match
+    case io.taig.grimm.Lookup.Kind.StartsWith => Json.fromString(tsquery(Backend.texts(argument)))
+    case _                                    => argument
+
+  /** The text of a `tsquery` that a `tsvector` matches if each of `beginnings` begins one of its lexemes. A quoted text
+    * stands for itself, whatever it holds, once its quotes and backslashes are doubled. They are joined as a balanced
+    * tree, as Postgres goes one level deeper into its stack per level of operators, and a chain of tens of thousands
+    * exceeds that (ADR 0052).
+    */
+  private def tsquery(beginnings: Vector[String]): String =
+    if beginnings.sizeIs > 1 then
+      val (left, right) = beginnings.splitAt(beginnings.size / 2)
+      s"(${tsquery(left)} & ${tsquery(right)})"
+    else beginnings.map(text => s"'${text.replace("\\", "\\\\").replace("'", "''")}':*").mkString
 
   /** What an index holds of `value`, a value of a derived column that holds `holds`: the first characters of a text and
     * the hash of `jsonb`, so that it fits an entry whatever its length, and anything else as it is (ADR 0039).
     */
   private def indexed(holds: Backend.Holds, value: String): String = holds match
-    case Backend.Holds.Text     => s"left($value, $leading)"
+    case Backend.Holds.Text     => s"left($value, ${Limits.characters})"
     case Backend.Holds.Document => s"jsonb_hash_extended($value, 0)"
     case _                      => value
 
@@ -1013,7 +1033,7 @@ object PostgresBackend:
     *     direction with nulls last, but for those that equality or an ordering before leaves nothing to decide, and
     *     then the key columns in the `C` collation its rows are ordered in, in the direction of the last ordering: as
     *     many of them as fit an entry, each as an index holds it
-    *   - a GIN over its scalar equality columns, through `btree_gin`, and its membership columns
+    *   - a GIN over its scalar equality columns, through `btree_gin`, and its membership and beginnings columns
     *   - a GiST over its scalar equality columns, through `btree_gist`, and its nearness and overlap columns
     */
   private def indexes(schema: String, readModel: Backend.ReadModel): List[String] =

@@ -222,7 +222,8 @@ object Defect:
 
   /** The lookup `lookup` of the read model `readModel` was given an argument no two stores compare alike, as `reason`
     * says: a date-time before the year 1 or after the year 9999, a number that isn't finite or that is longer than an
-    * index holds (ADR 0039), or anything else that no store holds (ADR 0037).
+    * index holds (ADR 0039), more texts than a row is found by the beginnings of (ADR 0052), or anything else that no
+    * store holds (ADR 0037).
     */
   final case class Incomparable(readModel: ReadModel.Id, lookup: String, reason: String)
       extends Defect(s"The lookup $lookup of the read model ${readModel.show} can't compare its argument: $reason")
