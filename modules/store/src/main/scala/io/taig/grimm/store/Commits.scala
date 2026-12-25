@@ -33,7 +33,7 @@ final private[grimm] class Commits[F[_]](
     * them, and moves its version's checkpoint to the last of them, unless it is past it already. Only then are they
     * revealed, so an append that folds nothing reads no key. It reads the rows of all these read models at once, and
     * writes them at once, as every other append waits for it. A fold that fails is a [[Defect.Unfoldable]] raised in
-    * `F`, and nothing is appended. Every inline read model was [[Backend.register]]ed before.
+    * `F`, and nothing is appended. Every inline read model was [[Backend.Transaction.register]]ed before.
     */
   def append(
       events: NonEmptyList[NewEvent],
@@ -63,7 +63,7 @@ final private[grimm] class Commits[F[_]](
     * the checkpoint as it is. It folds the events that carry each key's value for every kept-by tag type, of the types
     * `readModel` handles, into those rows only: outside the store-wide lock up to a head, revealing them batch by batch
     * as they are read, then inside an appending transaction the events appended since, before it writes the rows over
-    * what is stored. So appends wait for that tail alone. Its version is [[Backend.register]]ed.
+    * what is stored. So appends wait for that tail alone. Its version is [[Backend.Transaction.register]]ed.
     *
     * The rows it writes reflect every event up to the head, so a catch-up that lags behind it skips their events by the
     * fold-once rule and folds none of them twice.

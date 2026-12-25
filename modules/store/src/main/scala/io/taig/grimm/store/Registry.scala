@@ -7,11 +7,12 @@ import io.taig.grimm.Position
   * decides any of it.
   */
 private[store] object Registry:
-  /** A swap on the registration of the runner `id` from the checkpoint `from` to `next`, as [[Backend.swap]] makes it.
+  /** A swap on the registration of the runner `id` from the checkpoint `from` to `next`, as
+    * [[Backend.Transaction.swap]] makes it.
     */
   final case class Swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]):
-    /** Makes this swap on `backend`: true if it wrote. */
-    def on[F[_]](backend: Backend[F]): F[Boolean] = backend.swap(id, from, next)
+    /** Makes this swap on `backend`, in a transaction of its own: true if it wrote. */
+    def on[F[_]](backend: Backend[F]): F[Boolean] = backend.transaction(_.swap(id, from, next))
 
   /** The insert of the erasure runner `erasure` at the start, unless `registry` has it, so it erases what it erases of
     * every erasure event from the first on.

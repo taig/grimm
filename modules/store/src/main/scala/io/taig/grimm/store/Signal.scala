@@ -41,6 +41,16 @@ object Signal:
     /** `node` lost the runner lock, because another node holds it or renewing it failed, and stopped the runners. */
     case LockLost(node: UUID)
 
+  /** What a store reports about the tenure it was opened in. */
+  enum Tenure extends Signal:
+    /** Another application version took the store over in the tenure numbered `by`, which ended the one numbered
+      * `tenure` that this store was opened in. It can't write anymore, and its runners stop for good (ADR 0056).
+      * Reported once, when the store is first refused a write: take the process out of service, and don't start it
+      * again, as it would take the store back. The refused write waits for the handler, so the handler only tells
+      * whatever does that.
+      */
+    case Replaced(tenure: Long, by: Long)
+
   /** What a step of an automation reports, on the node that takes it, beside issuing its command. */
   enum Automation extends Signal:
     /** The automation named `automation` issued its command for the event at `position`, which ended in the rejection

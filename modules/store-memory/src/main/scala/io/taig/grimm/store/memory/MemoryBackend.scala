@@ -16,6 +16,7 @@ import io.taig.grimm.ReadModel
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
+import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Sphere
@@ -30,7 +31,7 @@ import scala.concurrent.duration.FiniteDuration
   * backend stores, under the same guarantees: positions in commit order, conditions checked under the store-wide lock,
   * unique ids, and transactions that commit everything they did, or nothing.
   *
-  * Both kinds of transaction take the store-wide lock, the database's mutex, and work on their own copy of the state,
+  * Every kind of transaction takes the store-wide lock, the database's mutex, and works on its own copy of the state,
   * so a transaction that fails leaves nothing behind, and two moves of one checkpoint take turns. Every insert leaves a
   * gap before its first position, as a rolled back Postgres transaction does, so code that counts positions instead of
   * comparing them fails here too.
@@ -50,8 +51,15 @@ final class MemoryBackend[F[_]] private (
   override def appending[A](body: Backend.Appending[F] => F[A]): F[A] =
     transact(working => body(MemoryBackend.Appending(working)))
 
+  override def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A] =
+    transact(working => body(MemoryBackend.TakingOver(working)))
+
+  /** It never changes: a database in memory is gone before another release of Grimm could open it. */
+  override val format: Int = 1
+
   /** Runs `body` under the store-wide lock on a copy of the state, and at commit applies only the changes it made to
-    * the current state, never the copy, so a runner lock taken meanwhile, which doesn't wait for the lock, survives.
+    * the current state, never the copy, so a runner lock released meanwhile, which doesn't wait for the lock, stays
+    * released.
     */
   private def transact[A](body: Ref[F, MemoryBackend.Working] => F[A]): F[A] =
     database.lock.lock.surround:
@@ -119,60 +127,17 @@ final class MemoryBackend[F[_]] private (
               )
             .toList
 
-  override val versions: F[List[Backend.Version]] =
-    state.get.map(_.versions.toList.map((id, version) => Backend.Version(id, version.fingerprint, version.current)))
-
-  override def register(readModel: Backend.ReadModel): F[Unit] =
-    database.lock.lock.surround:
-      state.update: current =>
-        if current.versions.contains(readModel.id) then current
-        else
-          current.copy(
-            versions = current.versions
-              .updated(readModel.id, MemoryDatabase.Version(readModel.fingerprint, current = false, Map.empty)),
-            registry = current.registry
-              .updated(RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None))
-          )
+  override val versions: F[List[Backend.Version]] = state.get.map(_.stored)
 
   override val registry: F[Map[RunnerId, Backend.Registration]] = state.get.map(_.registry)
 
-  override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
-    Backend.unswappable(id, from, next) match
-      case Some(refused) => F.raiseError(refused)
-      case None          =>
-        database.lock.lock.surround:
-          state.modify: current =>
-            if current.registry.get(id).map(_.checkpoint) != from then (current, false)
-            else (current.copy(registry = current.registry.updatedWith(id)(_ => next)), true)
-
-  override val eventTypes: F[List[Backend.EventType]] =
-    state.get.map: current =>
-      current.taggings.toList.map: (name, tagging) =>
-        Backend.EventType(name, tagging, holds = current.events.exists(_.eventType == name))
-
-  override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
-    state.modify: current =>
-      val free = current.runnerLock.forall((holder, expires) => holder == node || expires.isBefore(at))
-      if free then (current.copy(runnerLock = Some(node -> at.plusNanos(lease.toNanos))), true) else (current, false)
+  override val eventTypes: F[List[Backend.EventType]] = state.get.map(_.eventTypes)
 
   override def releaseRunnerLock(node: UUID): F[Unit] =
     state.update(current => current.copy(runnerLock = current.runnerLock.filterNot((holder, _) => holder == node)))
 
   override def runnerLockHolder(at: Instant): F[Option[UUID]] =
     state.get.map(_.runnerLock.collect { case (holder, expires) if !expires.isBefore(at) => holder })
-
-  override def replace(readModel: Backend.ReadModel): F[Unit] =
-    database.lock.lock.surround:
-      state.update: current =>
-        val dropped = (id: ReadModel.Id) => id.name == readModel.id.name && id != readModel.id
-        current
-          .copy(
-            versions = current.versions.filterNot((id, _) => dropped(id)),
-            registry = current.registry.filterNot:
-              case (RunnerId.ReadModel(id), _) => dropped(id)
-              case _                           => false
-          )
-          .version(readModel.id)(_.copy(current = true))
 
 object MemoryBackend:
   /** What a transaction sees, its own copy of the state with its changes applied, and the `changes` themselves, in the
@@ -219,6 +184,8 @@ object MemoryBackend:
     /** What `inspection` finds on the copy, changing nothing. */
     protected def inspect[A](inspection: MemoryDatabase.State => A): F[A] =
       working.get.map(current => inspection(current.state))
+
+    override val tenure: F[Option[Backend.Tenure]] = inspect(_.tenure)
 
     override val head: F[Position] = inspect(_.head)
 
@@ -268,6 +235,47 @@ object MemoryBackend:
     override def record(taggings: Map[String, Tagging]): F[Unit] =
       decide(_ => Right(Decision.changing(current => current.copy(taggings = current.taggings ++ taggings))))
 
+    override def register(readModel: Backend.ReadModel): F[Unit] =
+      decide: state =>
+        if state.versions.contains(readModel.id) then Right(Decision.unchanged(()))
+        else
+          Right:
+            Decision.changing: current =>
+              current.copy(
+                versions = current.versions
+                  .updated(readModel.id, MemoryDatabase.Version(readModel.fingerprint, current = false, Map.empty)),
+                registry = current.registry
+                  .updated(RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None))
+              )
+
+    override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
+      decide: state =>
+        Backend.unswappable(id, from, next) match
+          case Some(refused)                                            => Left(refused)
+          case None if state.registry.get(id).map(_.checkpoint) != from => Right(Decision.unchanged(false))
+          case None                                                     =>
+            Right(Decision(true, current => current.copy(registry = current.registry.updatedWith(id)(_ => next))))
+
+    override def replace(readModel: Backend.ReadModel): F[Unit] =
+      val dropped = (id: ReadModel.Id) => id.name == readModel.id.name && id != readModel.id
+      decide: _ =>
+        Right:
+          Decision.changing: current =>
+            current
+              .copy(
+                versions = current.versions.filterNot((id, _) => dropped(id)),
+                registry = current.registry.filterNot:
+                  case (RunnerId.ReadModel(id), _) => dropped(id)
+                  case _                           => false
+              )
+              .version(readModel.id)(_.copy(current = true))
+
+    override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
+      decide: state =>
+        val free = state.runnerLock.forall((holder, expires) => holder == node || expires.isBefore(at))
+        if free then Right(Decision(true, _.copy(runnerLock = Some(node -> at.plusNanos(lease.toNanos)))))
+        else Right(Decision.unchanged(false))
+
   /** A transaction on the copy in `working` that holds the store-wide lock, so it can insert events. Every insert
     * leaves a gap before its first position, as a rolled back Postgres transaction does.
     */
@@ -309,6 +317,19 @@ object MemoryBackend:
       arguments: List[Option[Json]]
   ): List[Backend.Folded] =
     state.versions.get(id).toList.flatMap(_.rows.values).filter(matches(lookup, arguments))
+
+  /** A transaction on the copy in `working` that can begin a tenure. */
+  final private class TakingOver[F[_]](working: Ref[F, Working])(using MonadCancelThrow[F])
+      extends Transaction[F](working)
+      with Backend.TakingOver[F]:
+    override val versions: F[List[Backend.Version]] = inspect(_.stored)
+
+    override val eventTypes: F[List[Backend.EventType]] = inspect(_.eventTypes)
+
+    override def begin(version: Fingerprint): F[Backend.Tenure] =
+      decide: state =>
+        val tenure = Backend.Tenure(state.tenure.fold(1L)(_.number + 1), version)
+        Right(Decision(tenure, _.copy(tenure = Some(tenure))))
 
   /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument
     * with. A row without a value in a filter's column matches no argument, but every row matches a filter that is left

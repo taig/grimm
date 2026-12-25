@@ -6,6 +6,7 @@ import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
+import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Tagging
@@ -20,6 +21,8 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def head: Task[Position] = backend.head
   override def transaction[A](body: Backend.Transaction[Task] => Task[A]) = backend.transaction(body)
   override def appending[A](body: Backend.Appending[Task] => Task[A]) = backend.appending(body)
+  override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = backend.takingOver(body)
+  override def format: Int = backend.format
   override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
   override def rows(id: ReadModel.Id, keys: List[List[String]]) = backend.rows(id, keys)
   override def lookup(
@@ -34,25 +37,18 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
     backend.countPer(id, lookup, arguments)
   override def versions = backend.versions
-  override def register(readModel: Backend.ReadModel) = backend.register(readModel)
   override def registry = backend.registry
-  override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
-    backend.swap(id, from, next)
   override def eventTypes = backend.eventTypes
-  override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration) = backend.takeRunnerLock(node, at, lease)
   override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
   override def runnerLockHolder(at: Instant) = backend.runnerLockHolder(at)
-  override def replace(readModel: Backend.ReadModel) = backend.replace(readModel)
 
 object Forwarding:
-  /** `transaction` with every operation forwarded to it, for a test to change the one it observes. */
-  open class Appending(transaction: Backend.Appending[Task]) extends Backend.Appending[Task]:
+  /** `transaction` with every operation forwarded to it, for a test to change the one it interferes with. */
+  open class Transaction(transaction: Backend.Transaction[Task]) extends Backend.Transaction[Task]:
+    override def tenure: Task[Option[Backend.Tenure]] = transaction.tenure
     override def head: Task[Position] = transaction.head
-    override def registry = transaction.registry
     override def events(query: Query, after: Position, upTo: Position, limit: Option[Int]) =
       transaction.events(query, after, upTo, limit)
-    override def insert(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
-      transaction.insert(events, condition)
     override def rows(selections: NonEmptyList[(Backend.ReadModel, List[List[String]])]) = transaction.rows(selections)
     override def write(readModel: Backend.ReadModel, rows: List[Backend.Folded], overwrite: Boolean) =
       transaction.write(readModel, rows, overwrite)
@@ -61,3 +57,25 @@ object Forwarding:
     override def move(readModel: Backend.ReadModel, from: Position, to: Position) =
       transaction.move(readModel, from, to)
     override def record(taggings: Map[String, Tagging]) = transaction.record(taggings)
+    override def register(readModel: Backend.ReadModel) = transaction.register(readModel)
+    override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
+      transaction.swap(id, from, next)
+    override def replace(readModel: Backend.ReadModel) = transaction.replace(readModel)
+    override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration) =
+      transaction.takeRunnerLock(node, at, lease)
+
+  /** `transaction` with every operation forwarded to it, for a test to change the one it interferes with. */
+  open class Appending(transaction: Backend.Appending[Task])
+      extends Transaction(transaction)
+      with Backend.Appending[Task]:
+    override def registry = transaction.registry
+    override def insert(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
+      transaction.insert(events, condition)
+
+  /** `transaction` with every operation forwarded to it, for a test to change the one it interferes with. */
+  open class TakingOver(transaction: Backend.TakingOver[Task])
+      extends Transaction(transaction)
+      with Backend.TakingOver[Task]:
+    override def versions = transaction.versions
+    override def eventTypes = transaction.eventTypes
+    override def begin(version: Fingerprint) = transaction.begin(version)

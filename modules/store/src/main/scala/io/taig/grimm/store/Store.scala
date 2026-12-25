@@ -356,6 +356,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     *
     * Reports taking and losing the runner lock, a runner backing off and resuming to the store's signal handler, as
     * [[Signal.Runner]]s, and what the automations drop and skip, as [[Signal.Automation]]s.
+    *
+    * Once another application version took the store over, the runners stop for good, although the resource stays in
+    * use, and the store reports a [[Signal.Tenure.Replaced]] (ADR 0056).
     */
   inline def runners[P <: AnyNamedTuple](ports: P): Resource[F, Unit] =
     Store.Bound.check[EventModel.Ports[X], P, F]
@@ -371,8 +374,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         Resource
           .make(
             F.start(Runners.run(backend, commits, asynchronous, erasure, automations, settings, node, now, signal))
-          ): fiber =>
-            fiber.cancel *> backend.releaseRunnerLock(node).voidError
+          )(_.cancel)
           .void
 
   /** Runs every async read model, the erasure runner and every automation that the settings don't switch off until all
@@ -757,7 +759,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
           case Right(ended)           => F.pure(ended)
           case Left(Backend.Conflict) => signal(Signal.Command.Retried(command.name, number)) *> attempts(number + 1)
 
-    attempts(number = 1)
+    // What it reads may fail on what another application version wrote, once that took the store over
+    attempts(number = 1).onError(_ => Tenured.confirm(backend))
 
   /** Appends `events` of the event model's event set with `metadata`, as one unconditional batch that no decision
     * guards: the history a test starts from. They are encoded, tagged and stamped like every other append. One of
@@ -1127,6 +1130,8 @@ object Store:
     *      for it last, as a [[Defect.Retagged]]
     *   1. refuses to start if a declared read model's stored version has another fingerprint, as a
     *      [[Defect.Unversioned]]
+    *   1. takes the store over if another application version holds it, or none does, once every write that runs
+    *      already has ended, and joins the nodes that hold it otherwise (ADR 0056)
     *   1. reports every stored version of a read model that isn't declared, as a [[Signal.Startup.Undeclared]], and
     *      keeps it
     *   1. builds each declared version that isn't stored from the start, and catches the stored ones up to the head,
@@ -1141,9 +1146,15 @@ object Store:
     *      automation that isn't declared, so one added again later starts at the head
     *   1. records the [[Tagging]] of every declared event type, which the next start is held to
     *
-    * One code version writes to a store at a time (ADR 0010): nodes of the old code are stopped before this runs.
+    * One application version holds a store at a time (ADR 0010, ADR 0056): what the model declares of the store's
+    * contents, but for commands, constraints and what automations do. From the takeover on, every write of a store that
+    * was opened by another version is refused as a [[Defect.Replaced]], and its runners stop for good. It reports that
+    * once, as a [[Signal.Tenure.Replaced]]: its process has to go out of service, and must not be started again, as it
+    * would take the store back.
+    *
     * `signals` receives everything the store reports: what acquiring reports, and later each time a command decides
-    * again and what its runners report (ADR 0025). It is called inline, and anything it raises is ignored.
+    * again, what its runners report (ADR 0025), and that another application version took the store over. It is called
+    * inline, and anything it raises is ignored.
     */
   def apply[F[_]](using
       F: Async[F]
@@ -1185,33 +1196,92 @@ object Store:
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
       // The reveal pass over the store's keys, which every read of events goes through before it decodes them
       reveal = Encryption.reveal(keys)
-      opened <- backend.open(declared)
+      unchecked <- backend.open(declared)
+      // Only what goes through this one is refused once another application version holds the store
+      opened <- Resource.eval(hold(unchecked, model, declared, reveal).flatMap(Tenured(unchecked, _, signal)))
       // What the store commits to its backend, folding the read models it keeps with its reveal pass
       commits = Commits(opened, declared, reveal)
-      eventTypes <- Resource.eval(opened.eventTypes)
-      _ <- Resource.eval(refuseRetagged(opened, model, reveal, eventTypes))
       _ <- Resource.eval(acquire(opened, commits, declared, settings, signal))
       _ <- Resource.eval(register(opened, ErasureRunner.id(model.erasing), model.automations.map(_.name), settings))
-      // An import that wasn't finished before is now, as registering waits for it, and recorded taggings of its own
-      imported <- Resource.eval(opened.eventTypes.map(_.diff(eventTypes)))
-      _ <- Resource.eval(refuseRetagged(opened, model, reveal, imported))
       // Only once nothing refuses the start anymore, so a refused one never holds the release before it to these tags
       _ <- Resource.eval(opened.transaction(_.record(Tagging.of(model))))
     yield new Store(model, opened, declared, keys, reveal, commits, settings, signal, random)
 
-  /** Refuses the event types of `model` whose tags changed since `stored` was recorded, if `backend` holds events of
+  /** The tenure in which `model`'s application version holds the store: the one that holds it already, if another node
+    * of that version began it, or a new one, which ends that of the version before (ADR 0056).
+    *
+    * It refuses the start before it begins one, as a [[Defect.Retagged]] or a [[Defect.Unversioned]], so a refused
+    * start leaves the store to the version that holds it. It judges what is stored without keeping anyone from writing,
+    * as that may read every event. The takeover then only judges the events that were appended meanwhile. If a read
+    * model version, a tagging or the first event of an event type was stored meanwhile, such as by an import it had to
+    * wait for, all of it is judged again.
+    */
+  private def hold[F[_]](
+      backend: Backend[F],
+      model: EventModel[?, ?, ?, ?, ?, ?, ?],
+      declared: List[Backend.ReadModel],
+      reveal: Encryption.Reveal[F]
+  )(using F: Async[F]): F[Backend.Tenure] =
+    val version = Fingerprint.application(model, backend.format)
+    def held(tenure: Option[Backend.Tenure]): Option[Backend.Tenure] = tenure.filter(_.version == version)
+
+    /** The tenure begun once no transaction runs, or the one that another node of this version began meanwhile. None if
+      * the store holds something else by then than the `versions` and `eventTypes` that were judged, with the events up
+      * to `judged`.
+      */
+    def takeOver(
+        judged: Position,
+        versions: List[Backend.Version],
+        eventTypes: List[Backend.EventType]
+    ): F[Option[Backend.Tenure]] =
+      backend.takingOver: transaction =>
+        def appended(query: Query): Stream[F, StoredEvent] =
+          Stream.evals(transaction.head.flatMap(transaction.events(query, after = judged, _, limit = None)))
+        for
+          joined <- transaction.tenure.map(held)
+          unchanged <- (transaction.versions, transaction.eventTypes).mapN: (stored, recorded) =>
+            stored.toSet == versions.toSet && recorded.toSet == eventTypes.toSet
+          tenure <-
+            if joined.isDefined || !unchanged then F.pure(joined)
+            else refuseRetagged(model, reveal, eventTypes)(appended) *> transaction.begin(version).map(Some(_))
+        yield tenure
+
+    def attempt: F[Backend.Tenure] =
+      for
+        judged <- backend.head
+        versions <- backend.versions
+        eventTypes <- backend.eventTypes
+        _ <- refuseRetagged(model, reveal, eventTypes)(backend.read(_, after = Position.start, upTo = judged))
+        _ <- unversioned(declared, versions).traverse_(F.raiseError[Unit])
+        joined <- backend.transaction(_.tenure).map(held)
+        settled <- if joined.isDefined then F.pure(joined) else takeOver(judged, versions, eventTypes)
+        tenure <- settled.fold(attempt)(F.pure)
+      yield tenure
+
+    attempt
+
+  /** The refusal of those among `declared` whose stored version, among `stored`, has another fingerprint, if any. */
+  private def unversioned(
+      declared: List[Backend.ReadModel],
+      stored: List[Backend.Version]
+  ): Option[Defect.Unversioned] =
+    val fingerprints = stored.map(version => version.id -> version.fingerprint).toMap
+    NonEmptyList
+      .fromList(declared.filter(readModel => fingerprints.get(readModel.id).exists(_ != readModel.fingerprint)))
+      .map(changed => Defect.Unversioned(changed.map(_.id)))
+
+  /** Refuses the event types of `model` whose tags changed since `stored` was recorded, if the store holds events of
     * them, as a [[Defect.Retagged]]. One that has no tagging recorded is new, or its store was last started before it
     * recorded any, so it is taken as it is declared.
     *
-    * A tag that is derived from another field is only refused if it gives an event stored another tag. A new version
-    * may keep the same value in another field, which its upcaster knows and a path doesn't tell.
+    * A tag that is derived from another field is only refused if it gives an event that `read` finds another tag. A new
+    * version may keep the same value in another field, which its upcaster knows and a path doesn't tell.
     */
   private def refuseRetagged[F[_]](
-      backend: Backend[F],
       model: EventModel[?, ?, ?, ?, ?, ?, ?],
       reveal: Encryption.Reveal[F],
       stored: List[Backend.EventType]
-  )(using F: Async[F]): F[Unit] =
+  )(read: Query => Stream[F, StoredEvent])(using F: Async[F]): F[Unit] =
     val recorded = stored.filter(_.holds).map(eventType => eventType.name -> eventType.tagging).toMap
     model.events.types
       .traverseFilter: eventType =>
@@ -1220,36 +1290,32 @@ object Store:
           .toList
           .flatMap(_.changes(Tagging(eventType)))
           .filterA:
-            case Defect.Retagged.Change.Moved(tagType, _, _) => moves(backend, model, reveal, eventType, tagType)
+            case Defect.Retagged.Change.Moved(tagType, _, _) => moves(model, reveal, eventType, tagType)(read)
             case _                                           => F.pure(true)
           .map(NonEmptyList.fromList(_).map(Defect.Retagged.Changed(eventType.name, _)))
       .flatMap(NonEmptyList.fromList(_).traverse_(changed => F.raiseError(Defect.Retagged(changed))))
 
-  /** Whether `backend` holds an event of `eventType`, one of `model`, that carries other tags of the tag type `tagType`
+  /** Whether `read` finds an event of `eventType`, one of `model`, that carries other tags of the tag type `tagType`
     * than its data gives it now. Reads them up to the first one that does, and all of them if none does.
     */
   private def moves[F[_], A](
-      backend: Backend[F],
       model: EventModel[?, ?, ?, ?, ?, ?, ?],
       reveal: Encryption.Reveal[F],
       eventType: EventType[?, A, ?],
       tagType: String
-  )(using F: Async[F]): F[Boolean] =
+  )(read: Query => Stream[F, StoredEvent])(using F: Async[F]): F[Boolean] =
     val query = Query.Items(NonEmptyList.one(QueryItem(NonEmptySet.one(eventType.name: String), tags = Set.empty)))
     def tags(tags: List[Tag]): Set[Tag] = tags.filter(_.tagType == tagType).toSet
-    backend.head.flatMap: head =>
-      backend
-        .read(query, after = Position.start, upTo = head)
-        .chunks
-        .evalMap(reveal)
-        .unchunks
-        .evalMap: event =>
-          upcast(eventType, model.events.metadata, event.version, event.data, event.metadata, event.id, event.recorded)
-            .bimap(Defect.Undecodable(event.position, _), (data, _) => tags(eventType.tagsOf(data)) != tags(event.tags))
-            .liftTo[F]
-        .exists(identity)
-        .compile
-        .lastOrError
+    read(query).chunks
+      .evalMap(reveal)
+      .unchunks
+      .evalMap: event =>
+        upcast(eventType, model.events.metadata, event.version, event.data, event.metadata, event.id, event.recorded)
+          .bimap(Defect.Undecodable(event.position, _), (data, _) => tags(eventType.tagsOf(data)) != tags(event.tags))
+          .liftTo[F]
+      .exists(identity)
+      .compile
+      .lastOrError
 
   /** Registers the erasure runner `erasure` at the start unless it is registered, then deletes the registrations that
     * aren't declared, any other erasure runner's and those of the automations that aren't among `automations`, so one
@@ -1290,16 +1356,13 @@ object Store:
   ): F[Unit] =
     for
       stored <- backend.versions.map(_.map(version => version.id -> version).toMap)
-      changed = declared.filter(readModel => stored.get(readModel.id).exists(_.fingerprint != readModel.fingerprint))
-      _ <- NonEmptyList.fromList(changed.map(_.id)).traverse_(ids => F.raiseError(Defect.Unversioned(ids)))
       _ <- stored.keys.toList
         .filterNot(id => declared.exists(_.id.name == id.name))
         .traverse_(id => signal(Signal.Startup.Undeclared(id)))
       current = (readModel: Backend.ReadModel) => stored.get(readModel.id).exists(_.current)
       _ <- declared.traverse_ : readModel =>
         for
-          _ <- backend.register(readModel).unlessA(stored.contains(readModel.id))
-          // Only once it is registered, which waits for an import that isn't finished, so the head is after its events
+          _ <- backend.transaction(_.register(readModel)).unlessA(stored.contains(readModel.id))
           head <- backend.head
           progress = (reached: Position) =>
             signal(Signal.Startup.BuildProgress(readModel.id, reached, head)).unlessA(current(readModel))
@@ -1308,7 +1371,8 @@ object Store:
       // Only once every version is built, so a failing build replaces nothing. A failing replacement leaves the read
       // models replaced before it current: each one's replacement is atomic, acquire as a whole isn't
       _ <- declared.traverse_ : readModel =>
-        backend.replace(readModel) *> signal(Signal.Startup.Built(readModel.id)).unlessA(current(readModel))
+        backend.transaction(_.replace(readModel)) *> signal(Signal.Startup.Built(readModel.id))
+          .unlessA(current(readModel))
     yield ()
 
   /** Proof that a read model delivered by `D` is caught up after the append, so a caller can await it. */

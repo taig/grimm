@@ -130,6 +130,16 @@ object Defect:
         readModels.map(_.show).toList.mkString("", ", ", " changed without a version bump: declare a new version")
       )
 
+  /** Another application version took the store over in the tenure numbered `by`, so the tenure numbered `tenure`,
+    * which this store was opened in, ended, and it can't write anymore (ADR 0056). Nothing was written. This never
+    * passes: the process has to go out of service, and must not be started again, as it would take the store back.
+    */
+  final case class Replaced(tenure: Long, by: Long)
+      extends Defect(
+        s"Another version of the application took the store over: this one held it in tenure $tenure, and it is in " +
+          s"tenure $by now. Take this process out of service, and don't start it again, or it takes the store back"
+      )
+
   /** The tags of the event types `changed` say aren't what they were, and the store holds events of each. An event
     * keeps the tags it was appended with, so whatever looks for the ones declared now would miss those events without a
     * word (ADR 0048). Acquiring the store refused to start, and left its events, read models and runners as they were.

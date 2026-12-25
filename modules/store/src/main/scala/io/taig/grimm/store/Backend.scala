@@ -18,13 +18,15 @@ import scala.concurrent.duration.FiniteDuration
 /** The port a store's backend implements, storage only (ADR 0032): events as JSON, in one total order, the rows of the
   * read models it is built with, every read model version stored with its fingerprint, the registry of every
   * checkpoint, each read model version's among them (ADR 0031), the [[Tagging]] of every event type (ADR 0048), the
-  * runner lock, and transactions over them. It folds nothing and reveals nothing: the store does both, over its
-  * transactions. It never receives text or a number that no store holds, in an event, a row, a key, a query or a
-  * lookup's argument (ADR 0037), nor a tag's value, a key or a number to compare that is longer than [[Limits]] says
-  * (ADR 0039): the store refuses those, so that every backend answers alike. A text or JSON to compare has any length.
-  * Nor does it receive a time finer than a microsecond (ADR 0038), or an event recorded before the year 1 or after the
-  * year 9999 (ADR 0044). The events and rows it receives are in their [[NormalForm]], and it gives them back in it (ADR
-  * 0040). So is each value a lookup compares, but for date-times, spans and points, which have forms of their own.
+  * runner lock, the tenure of the application version that holds the store, and transactions over them. Everything it
+  * writes, it writes in a transaction, but for a runner lock that is released, so the store can refuse a write by the
+  * tenure it reads there (ADR 0056). It folds nothing and reveals nothing: the store does both, over its transactions.
+  * It never receives text or a number that no store holds, in an event, a row, a key, a query or a lookup's argument
+  * (ADR 0037), nor a tag's value, a key or a number to compare that is longer than [[Limits]] says (ADR 0039): the
+  * store refuses those, so that every backend answers alike. A text or JSON to compare has any length. Nor does it
+  * receive a time finer than a microsecond (ADR 0038), or an event recorded before the year 1 or after the year 9999
+  * (ADR 0044). The events and rows it receives are in their [[NormalForm]], and it gives them back in it (ADR 0040). So
+  * is each value a lookup compares, but for date-times, spans and points, which have forms of their own.
   *
   * Only an [[appending]] transaction can insert events, and it holds the store-wide lock, so positions are commit
   * order: once [[head]] returns `p`, no event at or below `p` ever appears.
@@ -44,6 +46,15 @@ trait Backend[F[_]]:
     * [[Defect.LockTimeout]] raised in `F`.
     */
   def appending[A](body: Backend.Appending[F] => F[A]): F[A]
+
+  /** Runs `body` against a transaction, as [[transaction]] does, that can begin a tenure (ADR 0056). It waits until no
+    * [[appending]] transaction runs, and no other one that read its [[Backend.Transaction.tenure]], however long that
+    * takes, as an import may take long. Those that start meanwhile wait for it.
+    */
+  def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A]
+
+  /** The version of the tables this backend keeps of its own, which two nodes that share a store have to agree on. */
+  def format: Int
 
   /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order, as they are
     * stored: their personal values encrypted. Read up to a head, it returns the same events every time.
@@ -114,37 +125,16 @@ trait Backend[F[_]]:
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
 
-  /** Stores `readModel`'s version with its fingerprint, without rows and not current, and inserts its registration in
-    * the [[registry]] at the start, in one step, unless the version is stored already.
-    */
-  def register(readModel: Backend.ReadModel): F[Unit]
-
   /** Every registration in the registry, by the runner it registers: its checkpoint and why its runner failed, if it
     * hasn't advanced since.
     */
   def registry: F[Map[RunnerId, Backend.Registration]]
-
-  /** Writes `next` as the registration of the runner `id`, or deletes it if `next` is none, only if its checkpoint is
-    * `from`, or, if `from` is none, only if `id` has no registration: true if it wrote. Otherwise another writer moved
-    * the checkpoint, registered the runner or deleted it, and this writes nothing. It compares the checkpoint alone,
-    * never the failure, so of two swaps from the same checkpoint, the last one wins.
-    *
-    * A read model version's checkpoint moves only together with its rows: a swap on its id that would insert or delete
-    * its registration, or move its checkpoint, is refused as [[Backend.unswappable]] says.
-    */
-  def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean]
 
   /** Every event type whose tagging was [[Backend.Transaction.record]]ed, declared or not, in no particular order, and
     * whether the store holds an event of it. All of it is as of one moment, so where it finds an event, it finds the
     * tagging that was recorded before that event was appended, too.
     */
   def eventTypes: F[List[Backend.EventType]]
-
-  /** Takes the runner lock for `node` at `at`, or renews it if `node` holds it already, until `lease` after `at`. True
-    * if `node` holds it now: if nobody held it, its lease expired before `at`, or `node` held it already. `at` is the
-    * time by the clock of the node that takes it, as nothing behind this port reads a clock (ADR 0030).
-    */
-  def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean]
 
   /** Releases the runner lock if `node` holds it, so another node can take it right away. */
   def releaseRunnerLock(node: UUID): F[Unit]
@@ -153,13 +143,6 @@ trait Backend[F[_]]:
     * clock of the node that asks.
     */
   def runnerLockHolder(at: Instant): F[Option[UUID]]
-
-  /** Makes `readModel`'s version the current one of its name, so the read model's view shows it, and drops every other
-    * stored version of that name with its registration, all in one step. Its version is [[register]]ed. What the
-    * application's own objects depend on is never replaced or dropped, but refused as a [[Defect.InUse]], leaving
-    * everything as it was.
-    */
-  def replace(readModel: Backend.ReadModel): F[Unit]
 
 object Backend:
   /** The failure of an append because its append condition matched events appended after the decision model was read:
@@ -173,6 +156,11 @@ object Backend:
     * wrote before, and nothing it does is seen by others until it commits.
     */
   trait Transaction[F[_]]:
+    /** The tenure that holds the store, or none if no application version took it over yet. It stays as it is until
+      * this transaction ends, as [[Backend.takingOver]] waits for it.
+      */
+    def tenure: F[Option[Tenure]]
+
     /** The position of the last event, or [[Position.start]] while there is none. */
     def head: F[Position]
 
@@ -209,6 +197,34 @@ object Backend:
       */
     def record(taggings: Map[String, Tagging]): F[Unit]
 
+    /** Stores `readModel`'s version with its fingerprint, without rows and not current, and inserts its registration in
+      * the [[registry]] at the start, in one step, unless the version is stored already.
+      */
+    def register(readModel: Backend.ReadModel): F[Unit]
+
+    /** Writes `next` as the registration of the runner `id`, or deletes it if `next` is none, only if its checkpoint is
+      * `from`, or, if `from` is none, only if `id` has no registration: true if it wrote. Otherwise another writer
+      * moved the checkpoint, registered the runner or deleted it, and this writes nothing. It compares the checkpoint
+      * alone, never the failure, so of two swaps from the same checkpoint, the last one wins.
+      *
+      * A read model version's checkpoint moves only together with its rows: a swap on its id that would insert or
+      * delete its registration, or move its checkpoint, is refused as [[Backend.unswappable]] says.
+      */
+    def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean]
+
+    /** Makes `readModel`'s version the current one of its name, so the read model's view shows it, and drops every
+      * other stored version of that name with its registration, all in one step. Its version is [[register]]ed. What
+      * the application's own objects depend on is never replaced or dropped, but refused as a [[Defect.InUse]], leaving
+      * everything as it was.
+      */
+    def replace(readModel: Backend.ReadModel): F[Unit]
+
+    /** Takes the runner lock for `node` at `at`, or renews it if `node` holds it already, until `lease` after `at`.
+      * True if `node` holds it now: if nobody held it, its lease expired before `at`, or `node` held it already. `at`
+      * is the time by the clock of the node that takes it, as nothing behind this port reads a clock (ADR 0030).
+      */
+    def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean]
+
   /** A transaction that holds the store-wide lock, which alone can insert events. */
   trait Appending[F[_]] extends Transaction[F]:
     /** Every registration in the registry, as [[Backend.registry]] answers them, which stays as it is until this
@@ -225,6 +241,21 @@ object Backend:
         events: NonEmptyList[NewEvent],
         condition: Option[AppendCondition]
     ): F[Either[Conflict, NonEmptyList[StoredEvent]]]
+
+  /** A transaction that no other one runs beside, as [[Backend.takingOver]] says, so what it reads is what the tenure
+    * it begins starts from.
+    */
+  trait TakingOver[F[_]] extends Transaction[F]:
+    /** Every read model version stored, as [[Backend.versions]] answers them. */
+    def versions: F[List[Version]]
+
+    /** Every event type whose tagging was recorded, as [[Backend.eventTypes]] answers them. */
+    def eventTypes: F[List[EventType]]
+
+    /** Begins the tenure of the application version `version` and returns it. Its number is one above that of the
+      * tenure it ends, or 1 if there was none.
+      */
+    def begin(version: Fingerprint): F[Tenure]
 
   /** How a store builds what it is acquired over: its `keys`, which its personal values are encrypted under, and its
     * backend, opened with the read models it keeps, derived once from the event model by the store. A store acquires
@@ -268,6 +299,12 @@ object Backend:
     * of it.
     */
   final case class EventType(name: String, tagging: Tagging, holds: Boolean)
+
+  /** The time an application version holds a store, from its takeover to the next one's. Tenures are numbered in the
+    * order they began, and `version` is the [[Fingerprint]] of the application version. An application version that
+    * comes back, as after a rollback, gets a tenure of its own (ADR 0056).
+    */
+  final case class Tenure(number: Long, version: Fingerprint)
 
   /** A runner as the registry stores it, or a read model version, inline ones included: the `checkpoint` up to which it
     * processed the event store, and why its runner failed, if it hasn't advanced since.

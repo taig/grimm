@@ -43,12 +43,12 @@ import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events in one Postgres schema, in `event`, each read model version in a `<name>_v<n>`
   * table, the current one behind a `view_<name>` view, what those versions are in `read_model`, the registry of every
-  * checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031), and the tagging of each
-  * event type in `event_type` (ADR 0048). A version's table has a column per path its lookups use, named after the path
-  * and written with the row: of the scalar its schema writes, a `cube` of a point's unit vector, a `tstzrange` of a
-  * span, a `tsvector` of the beginnings of texts, or `jsonb`. It has an index per lookup and index method, created
-  * before the version is made current, which holds a text by its first characters and `jsonb` by its hash, so a value
-  * of any length fits it (ADR 0039).
+  * checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031), the tagging of each event
+  * type in `event_type` (ADR 0048), and the tenure of the application version that holds it in `tenure` (ADR 0056). A
+  * version's table has a column per path its lookups use, named after the path and written with the row: of the scalar
+  * its schema writes, a `cube` of a point's unit vector, a `tstzrange` of a span, a `tsvector` of the beginnings of
+  * texts, or `jsonb`. It has an index per lookup and index method, created before the version is made current, which
+  * holds a text by its first characters and `jsonb` by its hash, so a value of any length fits it (ADR 0039).
   *
   * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
   * its read models' indexes or columns need.
@@ -80,6 +80,9 @@ final private class PostgresBackend[F[_]](
   /** The tagging of every event type. */
   private val eventTypeTable: String = s"${quote(config.schema)}.event_type"
 
+  /** The tenure that holds the store, in one row. */
+  private val tenureTable: String = s"${quote(config.schema)}.tenure"
+
   /** The position of the last event, or 0 while there is none. */
   private val last: skunk.Query[Void, Long] = sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8)
 
@@ -103,8 +106,28 @@ final private class PostgresBackend[F[_]](
         case failure: StatementFailure if failure.code.contains(SqlState.LockNotAvailable.code) =>
           Defect.LockTimeout(config.lockTimeout)
 
+  /** One database transaction that takes the store-wide advisory lock and then the tenure lock, waiting for each as
+    * long as it takes. An appending transaction holds the first one, any other one that read the tenure shares the
+    * second, and neither takes both, so they never wait for each other in a circle.
+    */
+  override def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A] =
+    sessions.use: session =>
+      session.transaction.use: _ =>
+        session.unique(configure)("0") *>
+          session.unique(lock)((Lock.Append, config.schema)) *>
+          session.unique(lock)((Lock.Tenure, config.schema)) *>
+          body(TakingOver(session))
+
+  override val format: Int = Migrations.version
+
   /** A transaction on `session`, inside its database transaction, which can't insert events. */
   private class Transaction(session: Session[F]) extends Backend.Transaction[F]:
+    /** Shares the tenure lock, which a takeover holds alone, until the transaction ends, and only then reads the
+      * tenure, so it finds the one that a takeover it waited for began.
+      */
+    override def tenure: F[Option[Backend.Tenure]] =
+      session.unique(shared)((Lock.Tenure, config.schema)) *> tenured(session)
+
     override val head: F[Position] =
       session.unique(last).map(Position(_))
 
@@ -161,8 +184,114 @@ final private class PostgresBackend[F[_]](
         )(taggings.asJson)
         .void
 
+    /** Under the DDL lock, so the tables of a version are created once. */
+    override def register(readModel: Backend.ReadModel): F[Unit] =
+      for
+        _ <- session.unique(lock)((Lock.Ddl, config.schema))
+        _ <- tables(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command))
+        inserted <- session.execute(
+          sql"""INSERT INTO #$versionTable (name, version, fingerprint, current)
+                VALUES ($id, $text, false) ON CONFLICT DO NOTHING""".command
+        )((readModel.id, readModel.fingerprint.value))
+        // Only with the version it registers, so a version stored already keeps its checkpoint
+        _ <- session
+          .execute(
+            sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure)
+                  VALUES ($runner, $registration)""".command
+          )((RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None)))
+          .whenA(inserted == Completion.Insert(1))
+      yield ()
+
+    /** One statement: an insert that does nothing on a registration, or an update or delete conditioned on the
+      * checkpoint.
+      */
+    override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
+      Backend.unswappable(id, from, next) match
+        case Some(refused) => F.raiseError(refused)
+        case None          =>
+          (from, next) match
+            case (None, Some(next)) =>
+              session
+                .execute(
+                  sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure)
+                        VALUES ($runner, $registration) ON CONFLICT DO NOTHING""".command
+                )((id, next))
+                .map(_ == Completion.Insert(1))
+            case (Some(from), Some(next)) =>
+              session
+                .execute(
+                  sql"""UPDATE #$checkpoints SET (position, failed_position, failure) = ($registration)
+                        WHERE (kind, name, version) = ($runner) AND position = $int8""".command
+                )((next, id, from.value))
+                .map(_ == Completion.Update(1))
+            case (Some(from), None) =>
+              session
+                .execute(
+                  sql"DELETE FROM #$checkpoints WHERE (kind, name, version) = ($runner) AND position = $int8".command
+                )((id, from.value))
+                .map(_ == Completion.Delete(1))
+            // Deleting what isn't there writes nothing, but holds only while nothing is
+            case (None, None) =>
+              session.unique(
+                sql"SELECT NOT EXISTS (SELECT FROM #$checkpoints WHERE (kind, name, version) = ($runner))".query(bool)
+              )(id)
+
+    /** Under the DDL lock: unless `readModel`'s version is current already, creates its lookups' indexes, now that its
+      * rows are built, and replaces the view, then drops every other version of its name and makes this one current.
+      * Refuses if the application's objects depend on the view or on a table it drops.
+      */
+    override def replace(readModel: Backend.ReadModel): F[Unit] =
+      val view = s"${quote(config.schema)}.${quote(Names.view(readModel))}"
+      for
+        _ <- session.unique(lock)((Lock.Ddl, config.schema))
+        current <- session.unique(sql"SELECT current FROM #$versionTable WHERE (name, version) = ($id)".query(bool))(
+          readModel.id
+        )
+        others <- session.execute(
+          sql"SELECT version FROM #$versionTable WHERE name = $text AND version <> $int4".query(int4)
+        )((readModel.id.name, readModel.id.version))
+        _ <- F.unlessA(current):
+          val columns = Names.columns(readModel).map(quote).mkString(", ")
+          indexes(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command)) *>
+            unused(session, view) *>
+            session.execute(sql"DROP VIEW IF EXISTS #$view".command) *>
+            session.execute(sql"CREATE VIEW #$view AS SELECT #$columns FROM #${table(readModel)}".command)
+        // Once the view no longer reads them, so it isn't among what depends on them
+        _ <- others.traverse_ : other =>
+          val replaced = s"${quote(config.schema)}.${quote(Names.table(readModel.id.name, other))}"
+          unused(session, replaced) *>
+            session.execute(sql"DROP TABLE #$replaced".command) *>
+            session.execute(sql"DELETE FROM #$versionTable WHERE (name, version) = ($id)".command)(
+              ReadModel.Id(readModel.id.name, other)
+            ) *>
+            session.execute(sql"DELETE FROM #$checkpoints WHERE (kind, name, version) = ($runner)".command)(
+              RunnerId.ReadModel(ReadModel.Id(readModel.id.name, other))
+            )
+        // Only now that the version it replaces is gone, so the index of current versions never sees two
+        _ <- session.execute(sql"UPDATE #$versionTable SET current = true WHERE (name, version) = ($id)".command)(
+          readModel.id
+        )
+      yield ()
+
+    /** One statement, judging the lease at `at`, never by the database's clock: inserts the lock, or takes it over if
+      * it is `node`'s or expired before `at`.
+      */
+    override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
+      session
+        .option(
+          sql"""INSERT INTO #$runnerLock AS held (holder, expires)
+                VALUES ($uuid, $instant)
+                ON CONFLICT (singleton) DO UPDATE SET holder = excluded.holder, expires = excluded.expires
+                WHERE held.holder = excluded.holder OR held.expires < $instant
+                RETURNING true""".query(bool)
+        )((node, at.plusNanos(lease.toNanos), at))
+        .map(_.isDefined)
+
   /** A transaction on `session` that holds the store-wide lock, so it can insert events. */
   private class Appending(session: Session[F]) extends Transaction(session) with Backend.Appending[F]:
+    /** One statement: a takeover takes the store-wide lock, too, so none commits while this transaction holds it. */
+    override val tenure: F[Option[Backend.Tenure]] = tenured(session)
+
     /** Locks `checkpoint` against every write until the transaction ends, and only then reads it, so what another one
       * registered before the lock was taken is in it. Reads of it go on.
       */
@@ -195,6 +324,29 @@ final private class PostgresBackend[F[_]](
                       .fromList(events.toList.flatMap(event => positions.get(event.id).map(event.at)))
                       .toRight(Backend.Conflict)
                   )
+
+  /** A transaction on `session` that holds the store-wide lock and the tenure lock, so no other one that read the
+    * tenure runs.
+    */
+  private class TakingOver(session: Session[F]) extends Transaction(session) with Backend.TakingOver[F]:
+    override val tenure: F[Option[Backend.Tenure]] = tenured(session)
+
+    override val versions: F[List[Backend.Version]] = storedVersions(session)
+
+    override val eventTypes: F[List[Backend.EventType]] = recorded(session)
+
+    override def begin(version: Fingerprint): F[Backend.Tenure] =
+      session
+        .unique(
+          sql"""INSERT INTO #$tenureTable AS ended (number, version) VALUES (1, $text)
+                ON CONFLICT (singleton) DO UPDATE SET number = ended.number + 1, version = excluded.version
+                RETURNING number""".query(int8)
+        )(version.value)
+        .map(Backend.Tenure(_, version))
+
+  /** The tenure that holds the store: one statement on `session`. */
+  private def tenured(session: Session[F]): F[Option[Backend.Tenure]] =
+    session.option(sql"SELECT number, version FROM #$tenureTable".query(PostgresBackend.tenure))
 
   override def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent] =
     Stream.unfoldChunkEval(Option(after)):
@@ -294,27 +446,11 @@ final private class PostgresBackend[F[_]](
     val statement = reading(table, query, after, upTo, limit)
     session.execute(statement.fragment.query(row))(statement.argument)
 
-  override val versions: F[List[Backend.Version]] =
-    sessions.use(_.execute(sql"SELECT name, version, fingerprint, current FROM #$versionTable".query(version)))
+  override val versions: F[List[Backend.Version]] = sessions.use(storedVersions)
 
-  override def register(readModel: Backend.ReadModel): F[Unit] =
-    sessions.use: session =>
-      session.transaction.use: _ =>
-        for
-          _ <- session.unique(lock)((Lock.Ddl, config.schema))
-          _ <- tables(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command))
-          inserted <- session.execute(
-            sql"""INSERT INTO #$versionTable (name, version, fingerprint, current)
-                  VALUES ($id, $text, false) ON CONFLICT DO NOTHING""".command
-          )((readModel.id, readModel.fingerprint.value))
-          // Only with the version it registers, so a version stored already keeps its checkpoint
-          _ <- session
-            .execute(
-              sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure)
-                    VALUES ($runner, $registration)""".command
-            )((RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None)))
-            .whenA(inserted == Completion.Insert(1))
-        yield ()
+  /** Every read model version stored: one statement on `session`. */
+  private def storedVersions(session: Session[F]): F[List[Backend.Version]] =
+    session.execute(sql"SELECT name, version, fingerprint, current FROM #$versionTable".query(version))
 
   override val registry: F[Map[RunnerId, Backend.Registration]] = sessions.use(registrations)
 
@@ -324,70 +460,20 @@ final private class PostgresBackend[F[_]](
       .execute(sql"SELECT kind, name, version, position, failed_position, failure FROM #$checkpoints".query(registered))
       .map(_.toMap)
 
-  /** One statement: an insert that does nothing on a registration, or an update or delete conditioned on the
-    * checkpoint.
-    */
-  override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
-    Backend.unswappable(id, from, next) match
-      case Some(refused) => F.raiseError(refused)
-      case None          =>
-        sessions.use: session =>
-          (from, next) match
-            case (None, Some(next)) =>
-              session
-                .execute(
-                  sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure)
-                        VALUES ($runner, $registration) ON CONFLICT DO NOTHING""".command
-                )((id, next))
-                .map(_ == Completion.Insert(1))
-            case (Some(from), Some(next)) =>
-              session
-                .execute(
-                  sql"""UPDATE #$checkpoints SET (position, failed_position, failure) = ($registration)
-                        WHERE (kind, name, version) = ($runner) AND position = $int8""".command
-                )((next, id, from.value))
-                .map(_ == Completion.Update(1))
-            case (Some(from), None) =>
-              session
-                .execute(
-                  sql"DELETE FROM #$checkpoints WHERE (kind, name, version) = ($runner) AND position = $int8".command
-                )((id, from.value))
-                .map(_ == Completion.Delete(1))
-            // Deleting what isn't there writes nothing, but holds only while nothing is
-            case (None, None) =>
-              session.unique(
-                sql"SELECT NOT EXISTS (SELECT FROM #$checkpoints WHERE (kind, name, version) = ($runner))".query(bool)
-              )(id)
+  override val eventTypes: F[List[Backend.EventType]] = sessions.use(recorded)
 
-  /** One statement, so an event type's tagging and whether there is an event of it are as of one snapshot. The first
-    * type from an event type's name on is that name only if there is an event of it. Asked for that way, Postgres
-    * probes the index on `type` and `position` once per event type. For a plain `EXISTS`, it reads the whole table for
-    * each event type that has no event, if the table holds events of a few types only.
+  /** Every event type whose tagging was recorded, by one statement on `session`, so its tagging and whether there is an
+    * event of it are as of one snapshot. The first type from an event type's name on is that name only if there is an
+    * event of it. Asked for that way, Postgres probes the index on `type` and `position` once per event type. For a
+    * plain `EXISTS`, it reads the whole table for each event type that has no event, if the table holds events of a few
+    * types only.
     */
-  override val eventTypes: F[List[Backend.EventType]] =
-    sessions.use(
-      _.execute(
-        sql"""SELECT name, tags, name IS NOT DISTINCT FROM
-                (SELECT event.type FROM #$table event WHERE event.type >= name ORDER BY event.type LIMIT 1)
-              FROM #$eventTypeTable""".query(eventType)
-      )
+  private def recorded(session: Session[F]): F[List[Backend.EventType]] =
+    session.execute(
+      sql"""SELECT name, tags, name IS NOT DISTINCT FROM
+              (SELECT event.type FROM #$table event WHERE event.type >= name ORDER BY event.type LIMIT 1)
+            FROM #$eventTypeTable""".query(eventType)
     )
-
-  /** One statement, judging the lease at `at`, never by the database's clock: inserts the lock, or takes it over if it
-    * is `node`'s or expired before `at`.
-    */
-  override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
-    sessions
-      .use(
-        _.option(
-          sql"""INSERT INTO #$runnerLock AS held (holder, expires)
-                VALUES ($uuid, $instant)
-                ON CONFLICT (singleton) DO UPDATE SET holder = excluded.holder, expires = excluded.expires
-                WHERE held.holder = excluded.holder OR held.expires < $instant
-                RETURNING true""".query(bool)
-        )((node, at.plusNanos(lease.toNanos), at))
-      )
-      .map(_.isDefined)
 
   override def releaseRunnerLock(node: UUID): F[Unit] =
     sessions.use(_.execute(sql"DELETE FROM #$runnerLock WHERE holder = $uuid".command)(node)).void
@@ -395,46 +481,6 @@ final private class PostgresBackend[F[_]](
   /** Judges the lease at `at`, as taking the lock does. */
   override def runnerLockHolder(at: Instant): F[Option[UUID]] =
     sessions.use(_.option(sql"SELECT holder FROM #$runnerLock WHERE expires >= $instant".query(uuid))(at))
-
-  /** Under the DDL lock and in one transaction: unless `readModel`'s version is current already, creates its lookups'
-    * indexes, now that its rows are built, and replaces the view, then drops every other version of its name and makes
-    * this one current. Refuses, rolling all of it back, if the application's objects depend on the view or on a table
-    * it drops.
-    */
-  override def replace(readModel: Backend.ReadModel): F[Unit] =
-    val view = s"${quote(config.schema)}.${quote(Names.view(readModel))}"
-    sessions.use: session =>
-      session.transaction.use: _ =>
-        for
-          _ <- session.unique(lock)((Lock.Ddl, config.schema))
-          current <- session.unique(sql"SELECT current FROM #$versionTable WHERE (name, version) = ($id)".query(bool))(
-            readModel.id
-          )
-          others <- session.execute(
-            sql"SELECT version FROM #$versionTable WHERE name = $text AND version <> $int4".query(int4)
-          )((readModel.id.name, readModel.id.version))
-          _ <- F.unlessA(current):
-            val columns = Names.columns(readModel).map(quote).mkString(", ")
-            indexes(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command)) *>
-              unused(session, view) *>
-              session.execute(sql"DROP VIEW IF EXISTS #$view".command) *>
-              session.execute(sql"CREATE VIEW #$view AS SELECT #$columns FROM #${table(readModel)}".command)
-          // Once the view no longer reads them, so it isn't among what depends on them
-          _ <- others.traverse_ : other =>
-            val replaced = s"${quote(config.schema)}.${quote(Names.table(readModel.id.name, other))}"
-            unused(session, replaced) *>
-              session.execute(sql"DROP TABLE #$replaced".command) *>
-              session.execute(sql"DELETE FROM #$versionTable WHERE (name, version) = ($id)".command)(
-                ReadModel.Id(readModel.id.name, other)
-              ) *>
-              session.execute(sql"DELETE FROM #$checkpoints WHERE (kind, name, version) = ($runner)".command)(
-                RunnerId.ReadModel(ReadModel.Id(readModel.id.name, other))
-              )
-          // Only now that the version it replaces is gone, so the index of current versions never sees two
-          _ <- session.execute(sql"UPDATE #$versionTable SET current = true WHERE (name, version) = ($id)".command)(
-            readModel.id
-          )
-        yield ()
 
   /** Raises [[Defect.InUse]] if anything depends on the quoted `relation`, so it is never dropped from under them. */
   private def unused(session: Session[F], relation: String): F[Unit] =
@@ -611,6 +657,7 @@ object PostgresBackend:
   private[postgres] object Lock:
     val Append: Int = 0x6772696d
     val Ddl: Int = 0x6772696e
+    val Tenure: Int = 0x6772696f
 
   /** What an entry of an index has room for: the bytes of its columns, besides its own header of up to 16, and how many
     * columns there are. A B-tree takes entries of up to 2704 bytes, and a GiST page of 8152 has to hold two, each with
@@ -630,6 +677,10 @@ object PostgresBackend:
   private[postgres] val lock: skunk.Query[(Int, String), Boolean] =
     sql"SELECT true FROM pg_advisory_xact_lock($int4, hashtext($text))".query(bool)
 
+  /** Takes the same locks as [[lock]], each beside every other transaction that shares it. */
+  private val shared: skunk.Query[(Int, String), Boolean] =
+    sql"SELECT true FROM pg_advisory_xact_lock_shared($int4, hashtext($text))".query(bool)
+
   /** A time, as the `timestamptz` that holds it to the microsecond. */
   private val instant: Encoder[Instant] = timestamptz.contramap(_.atOffset(ZoneOffset.UTC))
 
@@ -644,6 +695,10 @@ object PostgresBackend:
   /** A row of `event_type`, and whether there is an event of it. */
   private val eventType: Decoder[Backend.EventType] =
     (text *: jsonb[Tagging] *: bool).map((name, tagging, holds) => Backend.EventType(name, tagging, holds))
+
+  /** The row of `tenure`. */
+  private val tenure: Decoder[Backend.Tenure] =
+    (int8 *: text).map((number, version) => Backend.Tenure(number, Fingerprint.stored(version)))
 
   /** A runner's identity, as the `kind`, `name` and `version` columns of the registry: a read model version by its read
     * model's name and its version, the erasure runner by the fingerprint of what it erases, and an automation by its
@@ -1012,10 +1067,11 @@ object PostgresBackend:
           .fromList(needed.filterNot(installed.contains).map(name => s"CREATE EXTENSION IF NOT EXISTS $name;"))
           .traverse_(statements => F.raiseError(Defect.MissingExtensions(statements)))
 
-  /** A pool of up to `size` sessions that plan every statement for its arguments. It is the only way a store connects,
-    * so whatever a statement fails with is a [[StatementFailure]], which shows none of its values. Refuses, as a
-    * [[Defect.UnnameableSchema]], a schema whose name is empty or longer than Postgres keeps whole: it would truncate
-    * it, so two such names would share a schema, but not the advisory locks taken on their whole names.
+  /** A pool of up to `size` sessions that plan every statement for its arguments, and whose transactions read what was
+    * committed before each statement. It is the only way a store connects, so whatever a statement fails with is a
+    * [[StatementFailure]], which shows none of its values. Refuses, as a [[Defect.UnnameableSchema]], a schema whose
+    * name is empty or longer than Postgres keeps whole: it would truncate it, so two such names would share a schema,
+    * but not the advisory locks taken on their whole names.
     */
   private[postgres] def pool[F[_]](config: PostgresConfig, size: Int)(using
       F: Async[F]
@@ -1034,7 +1090,11 @@ object PostgresBackend:
         .withPort(config.port)
         .withUserAndPassword(config.user, config.password)
         .withDatabase(config.database)
-        .withConnectionParameters(Session.DefaultConnectionParameters + ("plan_cache_mode" -> "force_custom_plan"))
+        .withConnectionParameters(
+          // A statement that waited for a lock has to see what was committed meanwhile, whatever the database's default
+          Session.DefaultConnectionParameters ++
+            Map("plan_cache_mode" -> "force_custom_plan", "default_transaction_isolation" -> "read committed")
+        )
         .pooled(size)
         .map(_.map(_.mapK(StatementFailure.concealing[F])))
 

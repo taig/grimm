@@ -94,6 +94,7 @@ object Conformance:
       Memberships(database),
       versions(database),
       Taggings(database),
+      Takeovers(database),
       catchUps(database),
       Fetches(database),
       Refusals(database),
@@ -550,20 +551,21 @@ object Conformance:
             moved.contains(Position(6))
           )
       ,
-      on("a runner lock taken while a transaction of either kind runs survives its commit"): backend =>
-        val (ada, bob) = (UUID(1, 1), UUID(1, 2))
+      on("a runner lock released while a transaction of either kind runs stays released once it commits"): backend =>
+        val node = UUID(1, 1)
         val at = Instant.parse("2000-01-01T00:00:00Z")
         for
+          beforeTransaction <- backend.takeRunnerLock(node, at, 1.minute)
           _ <- backend.transaction: transaction =>
-            backend.takeRunnerLock(ada, at, 1.minute) *>
+            backend.releaseRunnerLock(node) *>
               transaction.write(mentions, List(row("front", 1, 2)), overwrite = false)
           afterTransaction <- backend.runnerLockHolder(at)
-          _ <- backend.releaseRunnerLock(ada)
+          beforeAppending <- backend.takeRunnerLock(node, at, 1.minute)
           _ <- backend.appending: transaction =>
-            backend.takeRunnerLock(bob, at, 1.minute) *>
+            backend.releaseRunnerLock(node) *>
               transaction.insert(NonEmptyList.of(event(1, "A")), condition = None)
           afterAppending <- backend.runnerLockHolder(at)
-        yield assertTrue(afterTransaction.contains(ada), afterAppending.contains(bob))
+        yield assertTrue(beforeTransaction, afterTransaction.isEmpty, beforeAppending, afterAppending.isEmpty)
     )
 
   /** A backend over `factory` that keeps `readModels`, and the commits a store makes through it, revealing with the

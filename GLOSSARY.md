@@ -169,7 +169,7 @@ The sequence position up to which a read model version, whatever its delivery, t
 _Avoid_: Offset, cursor (where a page ended), bookmark, subscription position
 
 **Runner**:
-A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock. A failing runner records why, backs off and tries again for good, never skipping the event it fails at.
+A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock. A failing runner records why, backs off and tries again for good, never skipping the event it fails at. The runners of a replaced application version stop.
 _Avoid_: Worker, processor, subscription, consumer group
 
 **Runner Lock**:
@@ -177,7 +177,7 @@ A lease, one per store, that lets the node holding it run every runner. Its hold
 _Avoid_: Leader election, mutex, runner lease
 
 **Store-Wide Lock**:
-The lock that every append holds while it writes its events and folds them into the inline read models, so positions are commit order. The last attempt of a command takes it before it reads, so nothing it decides on changes before it appends. An import holds it from its first batch to its last. A rebuild holds it only to fold the events appended while it built. A catch-up needn't hold it: the fold-once rule keeps it from folding an event twice.
+The lock that every append holds while it writes its events and folds them into the inline read models, so positions are commit order. The last attempt of a command takes it before it reads, so nothing it decides on changes before it appends. An import holds it from its first batch to its last. A rebuild holds it only to fold the events appended while it built. A takeover holds it, so it waits for the appends that run. A catch-up needn't hold it: the fold-once rule keeps it from folding an event twice.
 _Avoid_: Append lock, global lock, table lock
 
 **Rebuild**:
@@ -185,8 +185,20 @@ Computing a read model version, or some of its rows, again from the event store.
 _Avoid_: Replay, reprojection, reset
 
 **Fingerprint**:
-A hash of the part of the event model a read model's rows depend on: its name, the tag types it is kept by, the event types it handles, its state schema, its initial state, and its lookups with the columns they derive. A store refuses to start on a stored version whose fingerprint differs from its declaration's, because that change needs a new version.
+A hash by which a store notices that a declaration changed. A read model's covers what its rows depend on: its name, the tag types it is kept by, the event types it handles, its state schema, its initial state, and its lookups with the columns they derive. A store refuses to start on a stored version whose fingerprint differs from its declaration's, because that change needs a new version. An application version's covers all that its nodes have to agree on, and the start of one with another fingerprint takes the store over.
 _Avoid_: Checksum, signature, schema hash
+
+**Application Version**:
+What the nodes that share a store have to agree on: the event types with their versions, schemas and taggings, the metadata, the read models with their fingerprints and deliveries, the names of the automations, what is erased, and the version of Grimm's own tables. A store tells two of them apart by a fingerprint, so nobody names a release. Two releases that only differ in commands, constraints or what automations do are one application version. What a projection's handlers compute can't be compared, so a change of it needs a new version of the read model, which makes another application version.
+_Avoid_: Release (it may leave the application version as it is), code version, deployment, build
+
+**Tenure**:
+The time an application version holds a store, from its takeover to the next one's, numbered in order. Every write belongs to the tenure its store was opened in, and is refused once that ended. An application version that comes back, as after a rollback, begins a tenure of its own.
+_Avoid_: Term, epoch, generation, fencing token, lease
+
+**Takeover**:
+The beginning of a tenure: the start of an application version other than the one that holds the store. It waits for the writes that run already, and comes before anything is built. The version before is replaced: it writes nothing anymore, and its runners stop for good.
+_Avoid_: Failover, promotion, migration
 
 **Automation**:
 A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops the rejection the command ended in, if it lists it. Each step leads to a reaction. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.
