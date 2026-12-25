@@ -16,7 +16,6 @@ import io.taig.grimm.scenario.LibraryScenarios.*
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
-import io.taig.otter.component.JsonComponent.*
 import zio.Clock
 import zio.Fiber
 import zio.Ref
@@ -218,13 +217,7 @@ object Corrections:
   val Outdated = rejection("Outdated")
 
   /** Replies with the name as it is corrected, if it is what the caller believes. */
-  val correct = command(
-    "Correct",
-    input = (field("member", memberId) :*
-      field("from", io.taig.grimm.personal(Member, string)) :*
-      field("to", io.taig.grimm.personal(Member, string))).to[Correct],
-    reply = io.taig.grimm.personal(Member, string)
-  )
+  val correct = command[Correct]("Correct")
     .reads(input => (named = Named.of(input.member)))
     .emits(renamed)
     .rejects(Outdated)
