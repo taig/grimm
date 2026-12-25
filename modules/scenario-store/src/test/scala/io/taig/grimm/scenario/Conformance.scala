@@ -89,6 +89,7 @@ object Conformance:
       lookups(database),
       Omissions(database),
       Orderings(database),
+      Counts(database),
       versions(database),
       Taggings(database),
       catchUps(database),
@@ -1051,6 +1052,7 @@ object Conformance:
             above <- store.lookup(Labelled.startWithin)(Bounds.above(Instant.parse("2024-01-01T10:00:00Z")))
             equal <- store.lookup(Labelled.startsAt)(Instant.parse("2024-01-01T10:00:00.000000999Z"))
             incomparable <- store.lookup(Labelled.startsAt)(Instant.parse("+10000-01-01T00:00:00Z")).either
+            uncounted <- store.count(Labelled.startsAt)(Instant.parse("+10000-01-01T00:00:00Z")).either
           yield assertTrue(
             keys(first.rows ++ second.rows ++ third.rows) == List("d", "a", "c", "f", "b", "e"),
             third.next.isEmpty,
@@ -1060,7 +1062,8 @@ object Conformance:
             keys(equal) == List("a", "c"),
             incomparable.left.toOption.collect { case refused: Defect.Incomparable => refused.lookup } == Some(
               "startsAt"
-            )
+            ),
+            uncounted.left.toOption == incomparable.left.toOption
           )
       ,
       test("a nearness lookup finds the points within a circle, nearest first, ties in the order of their keys"):
@@ -1129,6 +1132,7 @@ object Conformance:
             always <- store.lookup(Placed.during)(Bounds())
             paged <- store.lookup(Placed.duringByStart)((0, Bounds()), Page(size = 1))
             incomparable <- store.lookup(Placed.during)(Bounds.at(Instant.parse("+10000-01-01T00:00:00Z"))).either
+            uncounted <- store.count(Placed.during)(Bounds.at(Instant.parse("+10000-01-01T00:00:00Z"))).either
           yield assertTrue(
             keys(during) == List("late", "morning"),
             keys(ending) == List("late"),
@@ -1139,7 +1143,10 @@ object Conformance:
             nothing.isEmpty,
             keys(always) == List("late", "morning"),
             keys(paged.rows) == List("late"),
-            incomparable.left.toOption.collect { case refused: Defect.Incomparable => refused.lookup } == Some("during")
+            incomparable.left.toOption.collect { case refused: Defect.Incomparable => refused.lookup } == Some(
+              "during"
+            ),
+            uncounted.left.toOption == incomparable.left.toOption
           )
       ,
       test("a read model that ranges over or orders by a value that isn't a scalar refuses to start"):

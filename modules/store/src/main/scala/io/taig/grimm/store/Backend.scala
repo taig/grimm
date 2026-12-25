@@ -98,6 +98,11 @@ trait Backend[F[_]]:
       limit: Option[Int]
   ): F[List[Backend.Row]]
 
+  /** How many rows of the read model `id` its lookup named `lookup` matches with `arguments`: as many as [[lookup]]
+    * answers with, given the same arguments, past no cursor and without a limit.
+    */
+  def count(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Long]
+
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
 
@@ -269,6 +274,19 @@ object Backend:
       case RunnerId.ReadModel(readModel) if !from.exists(from => next.exists(_.checkpoint == from)) =>
         Some(Defect.Unswappable(readModel))
       case _ => None
+
+  /** The one of `readModels` whose id is `id`, with its lookup named `lookup`. A store asks its backend only for one
+    * that it opened it with, so there being none is a mistake of Grimm's own.
+    */
+  def declared(
+      readModels: List[ReadModel],
+      id: io.taig.grimm.ReadModel.Id,
+      lookup: String
+  ): Either[IllegalStateException, (ReadModel, Lookup)] =
+    readModels
+      .find(_.id == id)
+      .flatMap(readModel => readModel.lookup(lookup).tupleLeft(readModel))
+      .toRight(IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
 
   /** Why a runner failed, as the registry records it: the `position` of the event it failed at, or its checkpoint if no
     * event is to blame, and the class of the `exception`, never its message, which may hold personal data.

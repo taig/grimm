@@ -29,6 +29,8 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
       after: Option[Backend.After],
       limit: Option[Int]
   ) = backend.lookup(id, lookup, arguments, after, limit)
+  override def count(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
+    backend.count(id, lookup, arguments)
   override def versions = backend.versions
   override def register(readModel: Backend.ReadModel) = backend.register(readModel)
   override def registry = backend.registry

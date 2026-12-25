@@ -226,25 +226,19 @@ final private class PostgresBackend[F[_]](
       after: Option[Backend.After],
       limit: Option[Int]
   ): F[List[Backend.Row]] =
-    readModels
-      .find(_.id == id)
-      .flatMap(readModel => readModel.lookup(lookup).tupleLeft(readModel))
-      .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
+    F.fromEither(Backend.declared(readModels, id, lookup))
       .flatMap: (readModel, lookup) =>
-        val filters = lookup.filters.zip(arguments)
-        val conditions = filters.zipWithIndex.collect:
-          case ((filter, Some(_)), index) => matches(readModel, filter, s"(request.arguments -> $index)")
         val seek = after.map(PostgresBackend.seek(readModel, lookup, _))
         // A global read model's one row has no key to order by
         val ordered = order(readModel, lookup)
         val statement =
           sql"""SELECT #${key(readModel)}, stored.state, stored.position
                 FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments, $jsonb AS seek) request
-                WHERE #${("TRUE" :: conditions ++ seek.toList).mkString(" AND ")}
+                WHERE #${(matches(readModel, lookup, arguments) :: seek.toList).mkString(" AND ")}
                 #${if ordered.isEmpty then "" else ordered.mkString("ORDER BY ", ", ", "")}
                 #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(
             (
-              Json.fromValues(filters.map((filter, argument) => argument.fold(Json.Null)(parameter(filter, _)))),
+              PostgresBackend.encoded(lookup, arguments),
               Json.obj(
                 "orderings" -> Json.fromValues(after.toList.flatMap(_.orderings).map(_.getOrElse(Json.Null))),
                 "key" -> Json.fromValues(after.toList.flatMap(_.key).map(Json.fromString))
@@ -252,6 +246,15 @@ final private class PostgresBackend[F[_]](
             )
           )
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
+
+  /** One statement, over the rows that [[lookup]] finds with the same arguments. */
+  override def count(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Long] =
+    F.fromEither(Backend.declared(readModels, id, lookup))
+      .flatMap: (readModel, lookup) =>
+        val statement =
+          sql"""SELECT count(*) FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request
+                WHERE #${matches(readModel, lookup, arguments)}""".query(int8)
+        sessions.use(_.unique(statement)(PostgresBackend.encoded(lookup, arguments)))
 
   /** The events `query` selects after `after` and up to `upTo`, in position order, at most `limit` of them: one
     * statement on `session`.
@@ -483,6 +486,21 @@ final private class PostgresBackend[F[_]](
           #${if overwrite then "" else "WHERE stored.position < excluded.position"}""".apply(json)
 
   private def table(readModel: Backend.ReadModel): String = PostgresBackend.table(config.schema, readModel)
+
+  /** The condition under which a row of `readModel`, aliased `stored`, matches every filter of `lookup` that
+    * `arguments` has one for, each with its own of the `jsonb` array `request.arguments`: always, if there is none.
+    */
+  private def matches(
+      readModel: Backend.ReadModel,
+      lookup: Backend.Lookup,
+      arguments: List[Option[Json]]
+  ): String =
+    val conditions = lookup.filters
+      .zip(arguments)
+      .zipWithIndex
+      .collect:
+        case ((filter, Some(_)), index) => matches(readModel, filter, s"(request.arguments -> $index)")
+    ("TRUE" :: conditions).mkString(" AND ")
 
   /** The condition under which a row of `readModel`, aliased `stored`, matches `filter` with the `jsonb` `argument`. */
   private def matches(readModel: Backend.ReadModel, filter: Backend.Part, argument: String): String =
@@ -824,6 +842,13 @@ object PostgresBackend:
   private enum Direction(val sql: String, val operator: String):
     case Ascending extends Direction("ASC", ">")
     case Descending extends Direction("DESC", "<")
+
+  /** The `arguments` of `lookup` as the one `jsonb` array its statement takes: each at its filter's index, as the
+    * filter's condition reads it, and `null` for a filter that is left out, whose element the statement never reads.
+    */
+  private def encoded(lookup: Backend.Lookup, arguments: List[Option[Json]]): Json =
+    Json.fromValues:
+      lookup.filters.zip(arguments).map((filter, argument) => argument.fold(Json.Null)(parameter(filter, _)))
 
   /** What a row of `readModel`, aliased `stored`, is ordered by for `lookup`'s `ordering`: its column, or the chord
     * between its point and the circle a nearness ordering takes as its argument.

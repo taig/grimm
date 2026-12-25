@@ -74,11 +74,8 @@ final class MemoryBackend[F[_]] private (
       after: Option[Backend.After],
       limit: Option[Int]
   ): F[List[Backend.Row]] =
-    readModels
-      .find(_.id == id)
-      .flatMap(_.lookup(lookup))
-      .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
-      .flatMap: lookup =>
+    F.fromEither(Backend.declared(readModels, id, lookup))
+      .flatMap: (_, lookup) =>
         state.get.map: current =>
           val order = MemoryBackend.order(lookup.orderings)
           // What a row, or the one a page ended at, is ordered by, given its value in each ordering
@@ -86,11 +83,8 @@ final class MemoryBackend[F[_]] private (
             lookup.orderings
               .zip(values)
               .map((ordering, value) => value.map(MemoryBackend.orderedBy(lookup, ordering, arguments)))
-          val rows = current.versions
-            .get(id)
-            .toList
-            .flatMap(_.rows.values)
-            .filter(MemoryBackend.matches(lookup, arguments))
+          val rows = MemoryBackend
+            .matching(current, id, lookup, arguments)
             .map(row => (orderedBy(lookup.orderings.map(ordering => row.columns.get(ordering.column))), row.row))
             .filter((values, row) =>
               after.forall(after => order.gt((values, row.key), (orderedBy(after.orderings), after.key)))
@@ -98,6 +92,11 @@ final class MemoryBackend[F[_]] private (
             .sortBy((values, row) => (values, row.key))(using order)
             .map(_._2)
           limit.fold(rows)(rows.take)
+
+  override def count(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Long] =
+    F.fromEither(Backend.declared(readModels, id, lookup))
+      .flatMap: (_, lookup) =>
+        state.get.map(MemoryBackend.matching(_, id, lookup, arguments).size.toLong)
 
   override val versions: F[List[Backend.Version]] =
     state.get.map(_.versions.toList.map((id, version) => Backend.Version(id, version.fingerprint, version.current)))
@@ -280,6 +279,15 @@ object MemoryBackend:
                     )
                 )
               )
+
+  /** The rows of the read model `id` that `lookup` matches with `arguments`, in no particular order. */
+  private def matching(
+      state: MemoryDatabase.State,
+      id: ReadModel.Id,
+      lookup: Backend.Lookup,
+      arguments: List[Option[Json]]
+  ): List[Backend.Folded] =
+    state.versions.get(id).toList.flatMap(_.rows.values).filter(matches(lookup, arguments))
 
   /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument
     * with. A row without a value in a filter's column matches no argument, but every row matches a filter that is left

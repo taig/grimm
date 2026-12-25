@@ -83,8 +83,9 @@ private object Resolve:
         .toRight(s"The event model ${model.name} has no read model ${scenario.readModel}")
       _ <- scenario.history.traverse_(event => Decode.eventType(model.events, event.eventType, event.version))
       _ <- scenario.expected match
-        case Outcome.Fetched(key, _)           => readModel.projection.key(key).void
-        case Outcome.Found(name, arguments, _) => lookup(readModel, name, arguments).void
+        case Outcome.Fetched(key, _)             => readModel.projection.key(key).void
+        case Outcome.Found(name, arguments, _)   => lookup(readModel, name, arguments).void
+        case Outcome.Counted(name, arguments, _) => lookup(readModel, name, arguments).void
     yield readModel
 
   /** The lookup of `readModel` named `name`, if each of its filters reads one of `arguments`. */
