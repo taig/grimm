@@ -26,13 +26,13 @@ object Import:
     * encrypted, but no command decides it and no constraint is checked.
     *
     * All of it is one commit, however many batches there are: if the history fails, or an event of it is refused, no
-    * event is appended, and the import can be run again. Only one batch is held at a time, so a history of any length
-    * fits, and a batch is what one statement inserts.
+    * event is appended, and the import can be run again, unless a store was opened in the meantime. Only one batch is
+    * held at a time, so a history of any length fits, and a batch is what one statement inserts.
     *
-    * Refuses a store that holds events or was opened before, as a [[Defect.Unimportable]], and an event model that no
-    * store opens with, as a [[Defect.InvalidModel]]. It refuses an event as an open store does, and one whose time no
-    * store holds, before the year 1 or after the year 9999, as a [[Defect.Unstorable]]. A store that is opened while
-    * the import runs waits for it to end.
+    * Refuses a store that holds events or was opened before, as a [[Defect.Unimportable]], and an event model that
+    * [[EventModel#validate]] finds violations in, as a [[Defect.InvalidModel]]. It refuses an event as an open store
+    * does, and one whose time no store holds, before the year 1 or after the year 9999, as a [[Defect.Unstorable]]. A
+    * store that is opened while the import runs waits for it to end, whether it succeeds or fails.
     */
   def apply[F[_]](using
       F: Async[F]
@@ -50,7 +50,7 @@ object Import:
       case None             =>
         acquired.use: (keys, random, opened) =>
           opened.appending: transaction =>
-            refuse(transaction) *>
+            ensureUnopened(transaction) *>
               history
                 .map(NonEmptyList.fromList)
                 // An empty batch never reaches the backend
@@ -64,7 +64,7 @@ object Import:
     * its erasure runner, whatever else its event model declares, so only one that was never opened has an empty
     * registry. The registry stays empty until `transaction` ends, so this holds for every batch.
     */
-  private def refuse[F[_]](transaction: Backend.Appending[F])(using F: MonadThrow[F]): F[Unit] =
+  private def ensureUnopened[F[_]](transaction: Backend.Appending[F])(using F: MonadThrow[F]): F[Unit] =
     for
       registry <- transaction.registry
       _ <- F.raiseWhen(registry.nonEmpty)(Defect.Unimportable("it was opened before"))

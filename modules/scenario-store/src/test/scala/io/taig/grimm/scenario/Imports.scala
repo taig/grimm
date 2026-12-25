@@ -297,7 +297,7 @@ object Imports:
             ledger.map(_.recorded) == List(last, first)
           )
       ,
-      on("an event model that no store opens with is refused"): factory =>
+      on("an event model that isn't valid is refused"): factory =>
         val twice = EventModel("Twice")(events, commands = misnamed)
         Import[Task](twice, factory)(Stream.empty).exit.map: refused =>
           assertTrue(refused == Exit.fail(Defect.InvalidModel(NonEmptyList.fromListUnsafe(twice.validate))))

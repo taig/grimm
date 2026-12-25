@@ -1,5 +1,6 @@
 package io.taig.grimm.store.memory
 
+import cats.data.Chain
 import cats.data.NonEmptyList
 import cats.effect.Concurrent
 import cats.effect.MonadCancelThrow
@@ -53,9 +54,9 @@ final class MemoryBackend[F[_]] private (
   private def transact[A](body: Ref[F, MemoryBackend.Working] => F[A]): F[A] =
     database.lock.lock.surround:
       state.get
-        .flatMap(current => Ref.of[F, MemoryBackend.Working](MemoryBackend.Working(current, identity)))
+        .flatMap(current => Ref.of[F, MemoryBackend.Working](MemoryBackend.Working(current, Chain.empty)))
         .flatMap: working =>
-          body(working).flatTap(_ => working.get.flatMap(finished => state.update(finished.changes)))
+          body(working).flatTap(_ => working.get.flatMap(finished => state.update(finished.commit)))
 
   override def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent] =
     Stream
@@ -144,13 +145,21 @@ final class MemoryBackend[F[_]] private (
           .version(readModel.id)(_.copy(current = true))
 
 object MemoryBackend:
-  /** What a transaction sees, its own copy of the state with its changes applied, and the `changes` themselves, which
-    * its commit applies to the current state.
+  /** What a transaction sees, its own copy of the state with its changes applied, and the `changes` themselves, in the
+    * order it made them. They are kept apart, never composed into one function: an import makes one per batch, and that
+    * many nested calls don't fit the stack.
     */
-  final private case class Working(state: MemoryDatabase.State, changes: MemoryDatabase.State => MemoryDatabase.State):
+  final private case class Working(
+      state: MemoryDatabase.State,
+      changes: Chain[MemoryDatabase.State => MemoryDatabase.State]
+  ):
     /** This with `change` applied to the copy, and among the changes to commit. */
     def changed(change: MemoryDatabase.State => MemoryDatabase.State): Working =
-      Working(change(state), changes.andThen(change))
+      Working(change(state), changes.append(change))
+
+    /** The `current` state with every change made to it, as the transaction commits. */
+    def commit(current: MemoryDatabase.State): MemoryDatabase.State =
+      changes.foldLeft(current)((state, change) => change(state))
 
   /** What a transaction decided on its copy: the `result` it returns, and the `change` it makes, which applies to the
     * copy and is committed.

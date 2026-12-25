@@ -54,11 +54,12 @@ object Defect:
     */
   final case class Unimportable(reason: String) extends Defect(s"A history can't be imported into the store: $reason")
 
-  /** An append waited longer than `timeout` for the store-wide lock. Never retried: a store that can't take its lock in
-    * time is overloaded, or something holds the lock, and a retry would only add to the queue.
+  /** An append, a rebuild or an import waited longer than `timeout` for the store-wide lock, or an import for whatever
+    * was registering something at that moment. Never retried: a store that can't take its lock in time is overloaded,
+    * or something holds the lock, and a retry would only add to the queue.
     */
   final case class LockTimeout(timeout: FiniteDuration)
-      extends Defect(s"An append waited longer than $timeout for the store-wide lock")
+      extends Defect(s"Waited longer than $timeout for a lock on the store")
 
   /** The store's own tables are at internal version `version`, which a newer release of Grimm migrated them to, while
     * this one knows versions up to `latest` only. Rolling back is a deploy of the old code (ADR 0010), but not onto

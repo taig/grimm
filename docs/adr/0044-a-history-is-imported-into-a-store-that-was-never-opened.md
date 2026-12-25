@@ -1,6 +1,6 @@
 # A history is imported into a store that was never opened
 
-Extends ADR 0037 to the time an event was recorded, and amends ADR 0032: an appending transaction reads the registry, too.
+Extends ADR 0037 to the time an event was recorded. Amends ADR 0032: an appending transaction reads the registry, too. Amends ADR 0030 and ADR 0038, by which the time an event was recorded always comes from the store's clock: an imported event brings its own.
 
 An application that moves onto Grimm has a history already, in tables of its own. It brings that history over as events, each with the date it really happened on, and nothing may react to it: the mails were sent years ago. `Import(model, backend)(history)` takes it in, as a stream of batches of events that each bring their own time and metadata.
 
@@ -26,6 +26,7 @@ We chose this over:
 
 - An imported history may break a constraint. The guard reads the holders as they are, so a later command is judged by what the history left behind.
 - An import on Postgres is one long transaction. While it runs, Postgres can't vacuum rows that died since it began, anywhere in that database. 200,000 small events took 8 seconds on a development machine, with a flat heap.
+- A store that waits for an import opens once it ends, even if it failed. It is then an empty store that was opened, which takes no import any more, so its schema has to be dropped before the next one. Nothing in the store tells a node that an import was meant to come first, so the operator starts the nodes only once it succeeded.
 - The key store isn't part of the transaction. The keys that a failed import created stay, and the next one uses them.
 - A second import is refused, since the store holds events. A history that turns out wrong is thrown away with the schema and imported again, which is only possible until the store has events of its own.
 - An erasure event in the history erases its subjects once the runners run. Until the erasure runner has passed the history, `status` shows its oldest pending event as waiting since the day that event happened.

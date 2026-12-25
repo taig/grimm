@@ -1,7 +1,7 @@
 # Operating a store
 
-How to import a history into a Grimm store on Postgres, and how to deploy, roll back and size one. Grimm v0 lets one code version write to a store at a time
-(ADR 0010), and most of what follows comes from that.
+How to import a history into a Grimm store on Postgres, and how to deploy, roll back and size one. Grimm v0 lets one
+code version write to a store at a time (ADR 0010), and most of what follows comes from that.
 
 ## Importing a history
 
@@ -25,26 +25,31 @@ Import(model, PostgresBackend.factory[IO](config))(history)
    be imported later.
 3. **Run the import, with the code that will open the store.** `config` names a schema that no store was opened on. The
    import creates and migrates it. A store that holds events or was opened before is refused as `Defect.Unimportable`.
-4. **Start the nodes,** as for any deploy. The first one builds every read model from the history and registers every
-   automation after it. A node that starts during the import waits until it ends.
+4. **Start the nodes once the import succeeded,** as for any deploy. The first one builds every read model from the
+   history and registers every automation after it. Don't start one earlier: it waits until the import ends, but if the
+   import fails, the node opens the empty store, which then takes no import any more.
 
 The events are ordered as the stream gives them, whatever their times are. Only one batch is in memory at a time.
 
 A person whose data the old application erased already has no value left to import: write it as `Shredded`. An erasure
-event in the history erases its subject once the runners run. The old database keeps its plaintext until you delete it.
+event in the history erases its subject once the runners run, along with whatever the history recorded about them after
+it. The old database keeps its plaintext until you delete it.
 
 ### When an import fails
 
 **An import that fails halfway leaves no event behind.** All of its batches are one transaction, so it doesn't matter
 whether an event was refused, the old database was gone or the process was killed. Fix the cause and run the import
-again, from the start and on the same schema. What stays is the schema with its empty tables, and the keys of the data
-subjects the import got to, which the next one uses.
+again, from the start and on the same schema, as long as no node was started. What stays is the schema with its empty
+tables, and the keys of the data subjects the import got to, which the next one uses.
 
 - `Defect.LockTimeout` means that something else holds the store: most likely another import is still running.
 - If Postgres has an `idle_in_transaction_session_timeout`, it ends an import whose stream takes longer than that
   between two batches.
 - Postgres can't vacuum rows that died after the import began, in the whole database, until it ends. If other
   applications write a lot to that database, import while they are quiet.
+
+**If a node was started before the import succeeded,** it opened the empty store, and the next import is refused as
+`Defect.Unimportable`: the store was opened before. Stop every node, drop the schema as shown below and import again.
 
 **An import that succeeded with the wrong history can't be repeated on the same store,** and neither can one whose
 history the read models can't fold, which the first node to start reports as `Defect.Unfoldable`. As long as the store

@@ -22,8 +22,9 @@ import scala.concurrent.duration.FiniteDuration
   * store holds, in an event, a row, a key, a query or a lookup's argument (ADR 0037), nor a tag's value, a key or a
   * number to compare that is longer than [[Limits]] says (ADR 0039): the store refuses those, so that every backend
   * answers alike. A text or JSON to compare has any length. Nor does it receive a time finer than a microsecond (ADR
-  * 0038). The events and rows it receives are in their [[NormalForm]], and it gives them back in it (ADR 0040). So is
-  * each value a lookup compares, but for date-times, spans and points, which have forms of their own.
+  * 0038), or an event recorded before the year 1 or after the year 9999 (ADR 0044). The events and rows it receives are
+  * in their [[NormalForm]], and it gives them back in it (ADR 0040). So is each value a lookup compares, but for
+  * date-times, spans and points, which have forms of their own.
   *
   * Only an [[appending]] transaction can insert events, and it holds the store-wide lock, so positions are commit
   * order: once [[head]] returns `p`, no event at or below `p` ever appears.
