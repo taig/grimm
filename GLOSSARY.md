@@ -157,7 +157,7 @@ The part of a decision model's reads that is keyed by the same thing: the first 
 _Avoid_: Round, stage, join, step (on its own, an automation's)
 
 **Read Model**:
-Durable state kept up to date by a projection, one row per combination of values of the tag types the projection is kept by, or a single row for a global projection, so the application can answer lookups and fetches by key. A row holds its key, the state, and the position of the last event folded into it, and an event is only folded into a row whose position is below its own. Every change to its declaration makes a new version, built from the event store before the store serves, which replaces the old one.
+Durable state kept up to date by a projection, one row per combination of values of the tag types the projection is kept by, or a single row for a global projection, so the application can answer lookups and fetches by key. A row holds its key, the state, and the position of the last event folded into it, and an event is only folded into a row whose position is below its own. Every change to what its fingerprint covers makes a new version, built from the event store before the store serves, which replaces the old one.
 _Avoid_: View, query model, materialized view
 
 **Delivery**:
@@ -205,7 +205,7 @@ A declared external system that an automation calls, given by the shape of its r
 _Avoid_: Algebra, adapter, integration, external service
 
 **Lookup**:
-A named read of a read model, declared with it: its parts, filters that must all hold and any number of orderings, and whether it answers with one row, every row or pages of rows. Each part reads a path into the state, which the store keeps beside every row as a derived column. Rows come in the order of the first ordering's value, rows without one last. Each further ordering decides between the rows that tie in those before it, and their keys decide last, in the direction of the last ordering, or ascending without one. Two rows found by a lookup that answers with one row are a defect.
+A named read of a read model, declared with it: its parts, filters that must all hold and any number of orderings, and whether it answers with one row, every row or pages of rows. Each part reads a path into the state, which the store keeps beside every row as a derived column. A filter can be declared optional: a caller may leave it out, and the lookup then answers as if it were declared without it. A filter that orders as well, such as nearness, can't be. Rows come in the order of the first ordering's value, rows without one last. Each further ordering decides between the rows that tie in those before it, and their keys decide last, in the direction of the last ordering, or ascending without one. Two rows found by a lookup that answers with one row are a defect.
 _Avoid_: Query (that selects events), finder, search
 
 **Lookup Kind**:

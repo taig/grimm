@@ -57,11 +57,11 @@ trait Backend[F[_]]:
   def rows(id: ReadModel.Id, keys: List[List[String]]): F[List[Backend.Row]]
 
   /** The rows of the read model `id` that its lookup named `lookup` matches with `arguments`, one per filter in the
-    * order they are declared, in the lookup's order: at most `limit` of them, and only those past `after` in that
-    * order.
+    * order they are declared, `None` for a filter that is left out, in the lookup's order: at most `limit` of them, and
+    * only those past `after` in that order.
     *
-    * A row matches a filter by its derived column for the filter's path, and a row whose column holds no value matches
-    * no argument:
+    * Every row matches a filter that is left out, one whose column holds no value included. Otherwise, a row matches a
+    * filter by its derived column for the filter's path, and a row whose column holds no value matches no argument:
     *
     *   - [[io.taig.grimm.Lookup.Kind.Equal]]: the column holds a value equal to the argument as JSON
     *   - [[io.taig.grimm.Lookup.Kind.Range]]: the column's scalar lies within the argument's bounds, `{"lower":
@@ -90,7 +90,7 @@ trait Backend[F[_]]:
   def lookup(
       id: ReadModel.Id,
       lookup: String,
-      arguments: List[Json],
+      arguments: List[Option[Json]],
       after: Option[Backend.After],
       limit: Option[Int]
   ): F[List[Backend.Row]]

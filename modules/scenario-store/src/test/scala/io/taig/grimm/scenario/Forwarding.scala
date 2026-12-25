@@ -25,7 +25,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def lookup(
       id: ReadModel.Id,
       lookup: String,
-      arguments: List[io.circe.Json],
+      arguments: List[Option[io.circe.Json]],
       after: Option[Backend.After],
       limit: Option[Int]
   ) = backend.lookup(id, lookup, arguments, after, limit)

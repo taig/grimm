@@ -168,6 +168,33 @@ connections before anything else connects. Postgres allows 100 by default.
 Count the nodes as they run during a deploy. Old and new nodes don't overlap, so a deploy needs no more connections than
 the larger of the two versions.
 
+## Leaving out the filters of a lookup
+
+A caller may leave out a filter that is declared `.optional` (ADR 0050). Postgres then plans the statement without it, but
+the lookup's indexes stay the ones it has. A GIN for its `Contains` filters or a GiST for `Near` and `Overlaps` still
+narrows the rows down. The B-tree is the one that can have the rows in the lookup's order, and it is over the columns of
+the `Equal` filters, in the order they are declared, then those of the `Range` filters, then the orderings and the key.
+
+```scala
+.lookup("byRoom")(session => (
+  Equal(session.conference, ConferenceId.schema),
+  Equal(session.room, RoomId.schema).optional,
+  Ascending(session.start, instant)
+))
+.paged
+```
+
+With both arguments, the B-tree `(conference, room, start, …)` holds the sessions that match in order, so Postgres can stop
+once the page is full. Without the room, it still finds the sessions of the conference, but has them room by room, so
+Postgres reads all of them and sorts them, for each page again. That is fine for the sessions of one conference, and slow
+for a million rows.
+
+- **Declare the `Equal` filters that are always given first,** and those that can be left out after them, so that the
+  B-tree still narrows the rows down.
+- **If a large list is mostly read without a filter, declare a second lookup without it.** Its B-tree has the order. A new
+  lookup needs a new version of the read model.
+- **Making a filter optional needs no new version,** nor does making it required again.
+
 ## Finding out why a statement failed
 
 A statement that fails on Postgres raises a `StatementFailure`. It names Postgres's error code, the constraint, column

@@ -214,14 +214,14 @@ final private class PostgresBackend[F[_]](
         sessions.use(select(_, NonEmptyList.one(readModel -> keys))).map(_.getOrElse(id, Nil))
 
   /** One statement: the rows that match every filter, each comparing the filter's column with its argument, the `n`th
-    * element of one `jsonb` array, past the cursor `after`, in the lookup's order. Keys compare in the `C` collation,
-    * as text columns are declared, which compares code points as [[Backend.keys]] does. `NULL` matches nothing and
-    * sorts last in either direction.
+    * element of one `jsonb` array, past the cursor `after`, in the lookup's order. A filter that is left out is no part
+    * of the statement, so Postgres plans without it. Keys compare in the `C` collation, as text columns are declared,
+    * which compares code points as [[Backend.keys]] does. `NULL` matches nothing and sorts last in either direction.
     */
   override def lookup(
       id: ReadModel.Id,
       lookup: String,
-      arguments: List[Json],
+      arguments: List[Option[Json]],
       after: Option[Backend.After],
       limit: Option[Int]
   ): F[List[Backend.Row]] =
@@ -230,8 +230,11 @@ final private class PostgresBackend[F[_]](
       .flatMap(readModel => readModel.lookup(lookup).tupleLeft(readModel))
       .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
       .flatMap: (readModel, lookup) =>
-        val conditions = lookup.filters.zipWithIndex.map: (filter, index) =>
-          matches(readModel, filter, s"(request.arguments -> $index)")
+        val conditions = lookup.filters
+          .zip(arguments)
+          .zipWithIndex
+          .collect:
+            case ((filter, Some(_)), index) => matches(readModel, filter, s"(request.arguments -> $index)")
         val seek = after.map(PostgresBackend.seek(readModel, lookup, _))
         // A global read model's one row has no key to order by
         val ordered = order(readModel, lookup)
@@ -242,7 +245,7 @@ final private class PostgresBackend[F[_]](
                 #${if ordered.isEmpty then "" else ordered.mkString("ORDER BY ", ", ", "")}
                 #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(
             (
-              Json.arr(arguments*),
+              Json.fromValues(arguments.map(_.getOrElse(Json.Null))),
               Json.obj(
                 "orderings" -> Json.fromValues(after.toList.flatMap(_.orderings).map(_.getOrElse(Json.Null))),
                 "key" -> Json.fromValues(after.toList.flatMap(_.key).map(Json.fromString))

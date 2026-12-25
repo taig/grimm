@@ -911,6 +911,51 @@ object DeclarationTest extends ZIOSpecDefault:
         "The lookup mixed has a Near, which orders its rows by distance alone, so it takes no other ordering"
       assertTrue(near.isEmpty, messages(before) == refused, messages(after) == refused, messages(twice) == refused)
     ,
+    test("a filter that can be left out takes an option of its argument, and nearness can't be left out"):
+      val omissible = typeCheckErrors("""
+        import Fixture.*
+        import io.taig.otter.component.JsonComponent.*
+        import java.time.Instant
+        case class Talk(shelf: ShelfId, loans: Int, topics: List[String], slot: Slot)
+        case class Slot(start: Instant, end: Instant)
+        def filters(state: Path[Talk, Talk]) = (
+          Equal(state.shelf, shelfId).optional,
+          Range(state.loans, int).optional,
+          Contains(state.topics, string).optional,
+          Overlaps(state.slot)(_.start, _.end).optional,
+          Equal(state.loans, int),
+          Ascending(state.loans, int)
+        )
+        val arguments: Lookup.Arguments[(
+          Lookup.Optional[Talk, ShelfId],
+          Lookup.Optional[Talk, Bounds[Int]],
+          Lookup.Optional[Talk, String],
+          Lookup.Optional[Talk, Bounds[Instant]],
+          Equal[Talk, Int],
+          Ascending[Talk]
+        )] = (Some(ShelfId("front")), None, Some("scala"), None, 1)
+        val Visited = readModel(Visiting, visits, version = 1, Inline)
+          .lookup("loansWithin")(state => Range(state.loans, int).optional).list
+          .lookup("lastAt")(state => (Equal(state.last.present.shelf, shelfId).optional, Equal(state.loans, int))).single
+        val within: Lookup["Visiting", MemberId, Visits, Option[Bounds[Int]], List] = Visited.loansWithin
+        val last: Lookup["Visiting", MemberId, Visits, (Option[ShelfId], Int), Option] = Visited.lastAt
+      """)
+      val near = typeCheckErrors("""
+        import Fixture.*
+        case class Spot(place: Point)
+        def filter(state: Path[Spot, Spot]) = Near(state.place).optional
+      """)
+      val twice = typeCheckErrors("""
+        import Fixture.*
+        import io.taig.otter.component.JsonComponent.*
+        def filter(state: Path[Visits, Visits]) = Equal(state.loans, int).optional.optional
+      """)
+      assertTrue(
+        omissible.isEmpty,
+        messages(near).contains("value optional is not a member of io.taig.grimm.Near"),
+        messages(twice).contains("value optional is not a member of io.taig.grimm.Lookup.Optional")
+      )
+    ,
     test("no two lookups of a read model share a name, nor take one of its members"):
       val distinct = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}

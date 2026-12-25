@@ -138,9 +138,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     states(readModel, entries.map(_._2)).map(stateAt => entries.map((key, printed) => key -> stateAt(printed)).toMap)
 
   /** The rows of `lookup`'s read model that it matches with `arguments`, one per filter: the value itself for one
-    * filter, a tuple of them for several, `()` for none. A `single` lookup answers with the one row it matches, if any,
-    * and two rows are a [[Defect.Ambiguous]]. A `list` answers with every row it matches, in the lookup's order. An
-    * inline read model reflects every command that returned before.
+    * filter, a tuple of them for several, `()` for none. `None` leaves out a filter that is declared
+    * [[Lookup.Optional]], so it narrows nothing. A `single` lookup answers with the one row it matches, if any, and two
+    * rows are a [[Defect.Ambiguous]]. A `list` answers with every row it matches, in the lookup's order. An inline read
+    * model reflects every command that returned before.
     *
     * Compiles only for a lookup of a read model of this store's event model. A row that doesn't decode is a [[Defect]],
     * and so is an argument that no two stores compare alike, a [[Defect.Incomparable]].

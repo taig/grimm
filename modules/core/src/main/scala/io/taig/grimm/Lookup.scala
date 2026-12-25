@@ -5,6 +5,7 @@ import io.taig.otter.component.JavaTimeComponent
 import io.taig.otter.component.JsonComponent.:*
 import io.taig.otter.component.JsonComponent.collection
 import io.taig.otter.component.JsonComponent.field
+import io.taig.otter.component.JsonComponent.nullable
 import io.taig.otter.component.JsonComponent.to
 
 import java.time.Instant
@@ -21,9 +22,9 @@ import scala.compiletime.ops.int.S as Succ
   * an ordering, rows come in the order of their keys.
   *
   * A store exposes it as a function, `store.lookup(Directory.bySlug)(slug)`, whose arguments are one value per filter,
-  * in the order they are declared: the value itself for one filter, a tuple of them for several, and `()` for none. An
-  * ordering takes no argument, unless it is a filter as well, as [[Near]] is. A paged lookup takes the [[Page]] it
-  * answers with besides.
+  * in the order they are declared: the value itself for one filter, a tuple of them for several, and `()` for none. A
+  * filter that can be left out takes an option of its value. An ordering takes no argument, unless it is a filter as
+  * well, as [[Near]] is. A paged lookup takes the [[Page]] it answers with besides.
   */
 final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     val name: String,
@@ -102,6 +103,27 @@ object Lookup:
   /** A part that rows must match, taking an argument of type `A`, written through `argument`. */
   sealed trait Filter[S, A] extends Part[S]:
     def argument: Json[A]
+
+  /** A filter that does nothing but narrow the rows down, so a lookup can do without it. [[Near]] isn't one, as its
+    * argument also says what to order by.
+    */
+  sealed trait Narrowing[S, A] extends Filter[S, A]:
+    /** This filter, which a caller may leave out: `Contains(state.topics, string).optional`. */
+    final def optional: Optional[S, A] = Optional(this)
+
+  /** `filter`, which a caller may leave out: it takes `Some` of the filter's argument, or `None`, with which it narrows
+    * nothing. The lookup then answers as if it were declared without the filter, with rows that have no value at its
+    * path as well. What the store keeps for the lookup is the same either way.
+    */
+  final class Optional[S, A] private[grimm] (val filter: Narrowing[S, A]) extends Filter[S, Option[A]]:
+    override val kind: Kind = filter.kind
+    override val path: List[String] = filter.path
+    override private[grimm] val column: Column[S, ?] = filter.column
+
+    /** `{"value": …}`, the filter's argument, or `null` if it is left out, which an argument that is itself written as
+      * `null` stays apart from.
+      */
+    override val argument: Json[Option[A]] = field("value", filter.argument).toRecord.nullable
 
   /** A part that orders rows by the value at its path: taking no argument, unless it is a filter as well, as [[Near]]
     * is, which orders by the distance from its argument.
@@ -186,7 +208,7 @@ object Lookup:
   * `argument`. A JSON Schema `date-time` equals one that names the same instant, truncated to the microsecond.
   */
 final class Equal[S, A] private (val path: List[String], private[grimm] val column: Lookup.Column[S, A])
-    extends Lookup.Filter[S, A]:
+    extends Lookup.Narrowing[S, A]:
   override val kind: Lookup.Kind = Lookup.Kind.Equal
   override val argument: Json[A] = column.schema
 
@@ -206,7 +228,7 @@ object Equal:
   * as anything else, and a date-time before the year 1 or after 9999.
   */
 final class Range[S, A] private (val path: List[String], private[grimm] val column: Lookup.Column[S, A])
-    extends Lookup.Filter[S, Bounds[A]]:
+    extends Lookup.Narrowing[S, Bounds[A]]:
   override val kind: Lookup.Kind = Lookup.Kind.Range
   override val argument: Json[Bounds[A]] = Bounds.schema(column.schema)
 
@@ -227,7 +249,7 @@ final class Contains[S, A] private (
     val path: List[String],
     override val argument: Json[A],
     private[grimm] val column: Lookup.Column[S, List[A]]
-) extends Lookup.Filter[S, A]:
+) extends Lookup.Narrowing[S, A]:
   override val kind: Lookup.Kind = Lookup.Kind.Contains
 
 object Contains:
@@ -306,7 +328,7 @@ object Near:
   * year 1 or after 9999.
   */
 final class Overlaps[S] private (val path: List[String], private[grimm] val column: Lookup.Column[S, Lookup.Span])
-    extends Lookup.Filter[S, Bounds[Instant]]:
+    extends Lookup.Narrowing[S, Bounds[Instant]]:
   override val kind: Lookup.Kind = Lookup.Kind.Overlaps
   override val argument: Json[Bounds[Instant]] =
     Bounds.schema(Lookup.instant)

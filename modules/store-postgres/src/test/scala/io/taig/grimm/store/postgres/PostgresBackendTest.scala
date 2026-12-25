@@ -269,6 +269,22 @@ object PostgresBackendTest extends ZIOSpecDefault:
         )
       )
     ,
+    test("a filter that is left out is no part of the statement, which then reads nothing of the filter's column"):
+      import io.taig.grimm.scenario.Omissions
+      import io.taig.grimm.scenario.Omissions.{Planned, Talk, planned}
+      for
+        config <- TestPostgres.fresh
+        answers <- Store
+          .postgres[Task](Omissions.model, config)
+          .use: store =>
+            for
+              _ <- store.seed(())(planned(Talk("a", Some("hall"), 1, List(Some("scala")))))
+              _ <- execute(config)(s"ALTER TABLE ${config.schema}.planning_v1 RENAME COLUMN topics TO renamed")
+              without <- store.lookup(Planned.filtered)((Some("hall"), None, None, None))
+              filtered <- store.lookup(Planned.filtered)((Some("hall"), None, Some(Some("scala")), None)).either
+            yield (without = without, filtered = filtered)
+      yield assertTrue(answers.without.map(_.key) == List("a"), answers.filtered.isLeft)
+    ,
     test("the B-tree of a lookup holds its orderings, each in its direction, and the key in the last one's"):
       import io.taig.grimm.scenario.Orderings
       for

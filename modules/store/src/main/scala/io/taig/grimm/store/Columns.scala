@@ -156,20 +156,28 @@ private[store] object Columns:
       (schema: io.taig.otter.Json[X], argument: X) => JsonCirce.encoder(schema)(argument)
     )
 
-  /** The `arguments` of `lookup` as JSON as a backend receives them: a date-time, or a bound of one, as its canonical
-    * text, bounds that an overlap compares with and that hold no instant as two equal, exclusive bounds, and a circle
-    * as [[Sphere.json]] writes it. A value outside what every store holds fails.
+  /** The `arguments` of `lookup` as JSON as a backend receives them, `None` for a filter that is left out. A value
+    * outside what every store holds fails.
     */
-  def comparable(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[Json]): Either[String, List[Json]] =
+  def comparable(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[Json]): Either[String, List[Option[Json]]] =
     lookup.filters
       .zip(arguments)
       .traverse: (filter, argument) =>
-        filter.kind match
-          case Lookup.Kind.Range    => bounds(holds(filter), argument)
-          case Lookup.Kind.Overlaps => bounds(Backend.Holds.Instant, argument).map(nonEmpty)
-          case Lookup.Kind.Near     =>
-            JsonCirce.decoder(Circle.schema).decodeJson(argument).bimap(_.getMessage, Sphere.json)
-          case _ => canonical(holds(filter), argument)
+        val compared = filter match
+          case _: Lookup.Optional[?, ?] => argument.hcursor.downField("value").focus
+          case _                        => Some(argument)
+        compared.traverse(comparable(filter, _))
+
+  /** The `argument` that `filter` compares with as a backend receives it: a date-time, or a bound of one, as its
+    * canonical text, bounds that an overlap compares with and that hold no instant as two equal, exclusive bounds, and
+    * a circle as [[Sphere.json]] writes it.
+    */
+  private def comparable(filter: Lookup.Filter[?, ?], argument: Json): Either[String, Json] = filter.kind match
+    case Lookup.Kind.Range    => bounds(holds(filter), argument)
+    case Lookup.Kind.Overlaps => bounds(Backend.Holds.Instant, argument).map(nonEmpty)
+    case Lookup.Kind.Near     =>
+      JsonCirce.decoder(Circle.schema).decodeJson(argument).bimap(_.getMessage, Sphere.json)
+    case _ => canonical(holds(filter), argument)
 
   /** The `bounds` of values of `holds`, each value as every backend compares it. */
   private def bounds(holds: Backend.Holds, bounds: Json): Either[String, Json] =
