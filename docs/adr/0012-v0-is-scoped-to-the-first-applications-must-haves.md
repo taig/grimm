@@ -18,6 +18,6 @@ The first application to be built on Grimm is an existing API that is to move on
 
 ## Consequences
 
-- Without copy-and-transform, the history can't be rewritten. An event type's tags never change. A change of tags means a new event type, because envelopes carry the tags stored with each event, and a query item that names a newly added tag type would silently miss every older event.
+- Without copy-and-transform, the history can't be rewritten. An event type's tags never change. A change of tags means a new event type, because envelopes carry the tags stored with each event, and a query item that names a newly added tag type would silently miss every older event. A store refuses an event type whose tags changed (ADR 0048).
 - Running all runners on one node caps how many runners can work in parallel. Distributing them is a later, finer lock that doesn't touch any declaration.
 - The first application's must-haves that the spec still covers: multi-tag appends with typed rejections and constraints, inline read models, guarded long-running automations, crypto-shredding for subjects with and without accounts, and schema evolution by upcasting.

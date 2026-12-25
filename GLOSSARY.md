@@ -11,7 +11,7 @@ An immutable fact that happened in the domain, made of an event id, an event typ
 _Avoid_: Message, change, record
 
 **Event Type**:
-The permanent name that classifies an event and selects the shape of its data. It stays the same across every version of that data. Throughout an event model, a name stands for one event type, which is declared once.
+The permanent name that classifies an event and selects the shape of its data. It stays the same across every version of that data, and so do its tags: other tags mean another event type. Throughout an event model, a name stands for one event type, which is declared once.
 _Avoid_: Kind, event name, discriminator
 
 **Version**:
@@ -29,6 +29,10 @@ _Avoid_: Stream, stream id, label, aggregate id
 **Tag Type**:
 The name that classifies a tag and fixes what its values are, or that it has no values, such as `Organization`. Throughout an event model, a name stands for one tag type. An event type declares which tag types it carries.
 _Avoid_: Tag kind, tag key
+
+**Tagging**:
+What an event type declares about its tags: its tag types, each with the fields its tags are derived from. A store records it for every event type, and refuses to start with one that would give the events it holds of that type other tags, because they keep those they were appended with.
+_Avoid_: Tag schema, tag mapping
 
 **Bare Tag**:
 A tag with no value, which an event carries because of its type or because of a fact in its data.

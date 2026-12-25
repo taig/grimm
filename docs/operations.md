@@ -28,6 +28,8 @@ Import(model, PostgresBackend.factory[IO](config), since)(history)
    be imported later.
 3. **Run the import, with the code that will open the store.** `config` names a schema that no store was opened on. The
    import creates and migrates it. A store that holds events or was opened before is refused as `Defect.Unimportable`.
+   Whatever opens the store afterwards has to declare the tags that the import gave the events (see
+   [When a start is refused for changed tags](#when-a-start-is-refused-for-changed-tags)).
 4. **Start the nodes once the import succeeded,** as for any deploy. The first one builds every read model from the
    history and registers every automation after it. Don't start one earlier: it waits until the import ends, but if the
    import fails, the node opens the empty store, which then takes no import any more.
@@ -81,6 +83,8 @@ A deploy has downtime: stop every node of the old version, then start the new on
    declares, which the new code dropped.
 2. **Start the new nodes.** Acquiring the store does everything a deploy needs before the node serves:
    - It applies Grimm's own forward-only migrations to the schema, under a lock that only one node holds at a time.
+   - It refuses an event type whose tags changed, as `Defect.Retagged`, if the store holds an event of it. See
+     [When a start is refused for changed tags](#when-a-start-is-refused-for-changed-tags).
    - It builds every read model version that is new, folding every event that version handles, and catches every other
      version up to the head. Each batch is reported as `Signal.Startup.BuildProgress`.
    - It makes each declared version current: its view now shows the new version, and the version it replaces is
@@ -106,12 +110,38 @@ A rollback can't undo what the new code wrote:
 - **Event versions.** Upcasters only read old versions forward. Once the new code has appended an event at a version
   the old code doesn't know, the old code can't decode it (`Defect.Undecodable`), and a rollback past that point needs
   a release of the old code that knows the new version.
+- **Tags.** The new code may change the tags of an event type that has no events. Once it has appended one, the old code
+  is refused as `Defect.Retagged`, and a rollback needs a release of the old code that declares the new tags.
 - **Automations.** An automation the new code added is forgotten by the old code, and starts at the head again when it
   is deployed once more: it never handles what was appended in between. An automation the new code removed starts at
   the head when the old code declares it again.
 - **Grimm's own schema.** A Grimm release that migrated the schema can't be rolled back to an older Grimm: the older one
   refuses to start on tables newer than it knows (`Defect.UnknownSchemaVersion`).
 - **Everything outside the store.** Mails sent, requests made of ports, and anything your own code did are not undone.
+
+## When a start is refused for changed tags
+
+> The store holds events of event types whose tags changed: Lent gained Branch. An event keeps the tags it was appended
+> with, so give these event types their old tags back, and declare a new event type for other ones
+
+Every `Lent` in the store was appended without the tag `Branch`. Nothing that looks for a branch would find them, so the
+store doesn't start (ADR 0048).
+
+1. **Start the release before it again.** The refused start changed nothing about events, read models or automations. Only
+   a newer Grimm may have migrated its own tables by then, which an older Grimm refuses (see [Rolling back](#rolling-back)).
+2. **Give `Lent` its old tags back:** add what the message says it lost, remove what it gained, and derive the others
+   from the fields it names after `instead of`.
+3. **Declare a new event type for the new tags,** such as `LentAtBranch`, and have commands emit it from now on. What
+   handled `Lent` handles both.
+4. **If a constraint or a decision needs the tag on what happened before,** append an event of the new type for each
+   `Lent` it concerns, with a command of your own. A constraint over branches, for example, only knows the claims of
+   events that carry one.
+
+There is no way to add the tag to events that are stored already.
+
+An event type can change its tags freely until the first event of it is appended. The order they are declared in never
+matters. A field that a tag is derived from can be renamed or nested in a new version, as long as every event stored
+keeps the tag it has. To make sure of that, the first start with it reads every event of that type.
 
 ## Sizing the database's connection limit
 

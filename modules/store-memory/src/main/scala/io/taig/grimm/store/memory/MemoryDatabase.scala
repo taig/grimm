@@ -16,6 +16,7 @@ import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.StoredEvent
+import io.taig.grimm.store.Tagging
 
 import java.time.Instant
 import java.util.UUID
@@ -48,7 +49,7 @@ object MemoryDatabase:
   def empty[F[_]](using Async[F]): F[MemoryDatabase[F]] =
     (
       Ref.of[F, State](
-        State(Vector.empty, Set.empty, Map.empty, registry = Map.empty, runnerLock = None)
+        State(Vector.empty, Set.empty, Map.empty, registry = Map.empty, taggings = Map.empty, runnerLock = None)
       ),
       Mutex[F],
       MemoryKeyStore.empty[F]
@@ -68,14 +69,15 @@ object MemoryDatabase:
       copy(rows = rows.foldLeft(this.rows)((table, folded) => table.updated(folded.row.key, folded)))
 
   /** Everything the database holds: the events in position order, their ids, the read model versions, the registry of
-    * every checkpoint, each read model version's among them, and the node holding the runner lock with the time its
-    * lease expires, by the clock of the node that took it.
+    * every checkpoint, each read model version's among them, the tagging recorded for each event type, and the node
+    * holding the runner lock with the time its lease expires, by the clock of the node that took it.
     */
   final private[memory] case class State(
       events: Vector[StoredEvent],
       ids: Set[UUID],
       versions: Map[ReadModel.Id, Version],
       registry: Map[RunnerId, Backend.Registration],
+      taggings: Map[String, Tagging],
       runnerLock: Option[(UUID, Instant)]
   ):
     /** The position of the last event, or the start while there is none. */
