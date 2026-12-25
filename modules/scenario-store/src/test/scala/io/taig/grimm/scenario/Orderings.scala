@@ -150,7 +150,7 @@ object Orderings:
   )
 
   /** Text by its bytes in UTF-8, which is the order of its code points. */
-  private val text: Ordering[String] = (left, right) =>
+  val text: Ordering[String] = (left, right) =>
     Arrays.compareUnsigned(left.getBytes(StandardCharsets.UTF_8), right.getBytes(StandardCharsets.UTF_8))
 
   private val microseconds: Ordering[Instant] = Ordering.by(_.truncatedTo(ChronoUnit.MICROS))

@@ -8,6 +8,7 @@ import cats.effect.Ref
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.Json
+import io.taig.grimm.CodePoints
 import io.taig.grimm.Lookup
 import io.taig.grimm.Position
 import io.taig.grimm.Query
@@ -97,6 +98,26 @@ final class MemoryBackend[F[_]] private (
     F.fromEither(Backend.declared(readModels, id, lookup))
       .flatMap: (_, lookup) =>
         state.get.map(MemoryBackend.matching(_, id, lookup, arguments).size.toLong)
+
+  override def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[Backend.Counted]] =
+    F.fromEither(Backend.counting(readModels, id, lookup))
+      .flatMap: (_, lookup, counting) =>
+        state.get.map: current =>
+          MemoryBackend
+            .matching(current, id, lookup, arguments)
+            .flatMap: row =>
+              val elements = row.columns.get(counting.per).flatMap(_.asArray).orEmpty.toList
+              val highest = counting.highest.flatMap(row.columns.get)
+              elements.groupBy(identity).values.map(MemoryBackend.first(_) -> highest)
+            .groupMap((element, _) => element)(identity)
+            .values
+            .map: holding =>
+              Backend.Counted(
+                MemoryBackend.first(holding.map((element, _) => element)),
+                holding.size.toLong,
+                holding.flatMap((_, highest) => highest).maxOption(using Backend.values)
+              )
+            .toList
 
   override val versions: F[List[Backend.Version]] =
     state.get.map(_.versions.toList.map((id, version) => Backend.Version(id, version.fingerprint, version.current)))
@@ -310,6 +331,11 @@ object MemoryBackend:
               case Lookup.Kind.Overlaps   => overlaps(value, argument)
               // An ordering is never among the filters
               case Lookup.Kind.Ascending | Lookup.Kind.Descending => true
+
+  /** The one of `elements`, which are equal, that comes first as text, code point by code point. They differ in the
+    * zeros at the end of their numbers' decimals alone.
+    */
+  private def first(elements: List[Json]): Json = elements.minBy(_.noSpaces)(using CodePoints)
 
   /** Whether each text in the array `beginnings` begins one of those in the array `value`. */
   private def startsWith(value: Json, beginnings: Json): Boolean =

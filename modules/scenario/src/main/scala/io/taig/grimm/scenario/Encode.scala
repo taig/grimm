@@ -49,6 +49,13 @@ private object Encode:
   def arguments[A](lookup: Lookup[?, ?, ?, A, ?], arguments: A): List[Json] =
     lookup.arguments(arguments)([X] => (schema: io.taig.otter.Json[X], argument: X) => Encode(schema, argument))
 
+  /** What `counting` says of each element in `counts`, written through its schemas. */
+  def counts[E, C](counting: Lookup.Counting[?, E, C], counts: Map[E, C]): List[Outcome.Count] =
+    counts.toList.map: (element, said) =>
+      val (count, highest) =
+        counting.written(said)([X] => (schema: io.taig.otter.Json[X], value: X) => Encode(schema, value))
+      Outcome.Count(Encode(counting.per.element, element), count, highest)
+
   /** `reaction`, what one step of `automation` led to, as a scenario states it: its request written through the request
     * schema of the port it calls, and what its command was accepted with by `accepted`.
     */

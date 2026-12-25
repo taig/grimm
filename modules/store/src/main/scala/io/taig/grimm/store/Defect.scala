@@ -202,18 +202,19 @@ object Defect:
   final case class Ambiguous(readModel: ReadModel.Id, lookup: String)
       extends Defect(s"The single lookup $lookup of the read model ${readModel.show} matched more than one row")
 
-  /** Two parts of the read model `readModel`'s lookups read `path` into different columns, through different schemas,
-    * as different values, such as a point for nearness and a value for equality, or from different paths within it,
-    * which would write its one column in two ways. Acquiring the store refused to start.
+  /** Two parts of the read model `readModel`'s lookups, or what one of them counts by, read `path` into different
+    * columns, through different schemas, as different values, such as a point for nearness and a value for equality, or
+    * from different paths within it, which would write its one column in two ways. Acquiring the store refused to
+    * start.
     */
   final case class Conflicting(readModel: ReadModel.Id, path: List[String])
       extends Defect(
         s"The read model ${readModel.show} reads ${path.mkString(".")} into two different columns"
       )
 
-  /** The lookup `lookup` of the read model `readModel` ranges over or orders by `path`, whose schema writes something
-    * other than text, a number, a boolean or a date-time, which no two stores compare alike. Acquiring the store
-    * refused to start, in memory as on Postgres.
+  /** The lookup `lookup` of the read model `readModel` ranges over, orders by or looks for the highest value at `path`,
+    * whose schema writes something other than text, a number, a boolean or a date-time, which no two stores compare
+    * alike. Acquiring the store refused to start, in memory as on Postgres.
     */
   final case class Unorderable(readModel: ReadModel.Id, lookup: String, path: List[String])
       extends Defect(
@@ -227,6 +228,14 @@ object Defect:
     */
   final case class Incomparable(readModel: ReadModel.Id, lookup: String, reason: String)
       extends Defect(s"The lookup $lookup of the read model ${readModel.show} can't compare its argument: $reason")
+
+  /** The lookup `lookup` of the read model `readModel` counted its rows by an element, or found a highest value among
+    * them, that doesn't read through the schema it is written through, as `reason` says.
+    */
+  final case class UndecodableCount(readModel: ReadModel.Id, lookup: String, reason: String)
+      extends Defect(
+        s"The lookup $lookup of the read model ${readModel.show} counted by a value that doesn't decode: $reason"
+      )
 
   /** The lookup `lookup` of the read model `readModel` was given a cursor that doesn't point into its rows: one with
     * another number of key values than its keys, or of orderings' values than its orderings, or with a value that its

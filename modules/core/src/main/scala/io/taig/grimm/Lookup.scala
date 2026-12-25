@@ -14,7 +14,8 @@ import scala.compiletime.ops.int.S as Succ
 
 /** A named read of the read model named `N`, declared with it: filters over its state `S` that must all hold, taking
   * the arguments `A`, and any number of orderings, answered by `Q` of rows: [[Option]] for a `single` lookup, [[List]]
-  * for a `list`, and [[Paged]] for a `paged` one. A row is its key `K` and its state.
+  * for a `list`, and [[Paged]] for a `paged` one. A row is its key `K` and its state. A `counted` lookup answers with
+  * no rows but with how many there are for each element they hold, a [[Map]], and has no ordering.
   *
   * Rows come in the order of the first ordering's value, rows without one last, those that tie in it in the order of
   * the next one's, and those that tie in all of them in the order of their keys, in the last ordering's direction.
@@ -31,10 +32,17 @@ final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     val readModel: ReadModel[N, S, K, ?, ?, ?],
     val filters: List[Lookup.Filter[S, ?]],
     val orderings: List[Lookup.Ordering[S]],
-    val answer: Lookup.Answer[Q]
+    val answer: Lookup.Answer[S, Q]
 ):
   /** Every part, the filters and then the orderings, but for one that is a filter as well, as [[Near]] is. */
   val parts: List[Lookup.Part[S]] = filters ++ orderings.filterNot(ordering => filters.exists(_ eq ordering))
+
+  /** What this lookup counts its rows by, if it answers with counts. */
+  private[grimm] val counting: Option[Lookup.Counting[? >: S, ?, ?]] = answer.countsBy
+
+  /** Everything that derives a column for this lookup: its parts, and then what it counts its rows by, if it does. */
+  private[grimm] val derived: List[Lookup.Derived[S]] =
+    parts ++ counting.toList.flatMap(counting => counting.per :: counting.highestAt.toList)
 
   /** The arguments, one per filter in the order the filters are declared, each written by `write` through its filter's
     * argument schema.
@@ -74,6 +82,12 @@ object Lookup:
     case a *: EmptyTuple => a
     case _               => T
 
+  /** Whether there is an ordering among the parts `T` that isn't a filter as well, as [[Near]] is. */
+  type Ordered[T <: Tuple] <: Boolean = T match
+    case EmptyTuple        => false
+    case Filter[?, ?] *: t => Ordered[t]
+    case Ordering[?] *: t  => true
+
   /** How many orderings there are among the parts `T`. */
   type Orderings[T <: Tuple] <: Int = T match
     case EmptyTuple        => 0
@@ -86,19 +100,28 @@ object Lookup:
     case Near[?] *: t => true
     case ? *: t       => Nearness[t]
 
+  /** What a `counted` lookup answers with: what `C` says of each element of the type `E` that a matching row holds. It
+    * holds no rows, whatever they are.
+    */
+  type Counted[E, C] = [X] =>> Map[E, C]
+
   /** What a scenario expects a lookup answered by `Q` to find: the states of every page, in order, for a paged one. */
   type Expected[Q[_], X] = Q[X] match
     case Paged[x] => List[x]
     case _        => Q[X]
 
-  /** A part of a lookup over the state `S`, made of one lookup kind. Its `path` into the state is a derived column,
-    * named after the path, which the store writes with every row: the value `column` finds there, or none, which sorts
-    * last and which no argument matches, but for a [[StartsWith]] argument without a text.
+  /** What a lookup over the state `S` reads at a `path` into it: a derived column, named after the path, which the
+    * store writes with every row. It holds the value `column` finds there, or none.
     */
-  sealed trait Part[S]:
-    def kind: Kind
+  sealed trait Derived[-S]:
     def path: List[String]
     private[grimm] def column: Column[S, ?]
+
+  /** A part of a lookup over the state `S`, made of one lookup kind. A row without a value in its column sorts last,
+    * and no argument matches it, but for a [[StartsWith]] argument without a text.
+    */
+  sealed trait Part[S] extends Derived[S]:
+    def kind: Kind
 
   /** A part that rows must match, taking an argument of type `A`, written through `argument`. */
   sealed trait Filter[S, A] extends Part[S]:
@@ -130,10 +153,11 @@ object Lookup:
     */
   sealed trait Ordering[S] extends Part[S]
 
-  /** What a part writes beside every row: the value `read` finds in the state, written through `schema`, if any. A
-    * column that reads parts of the value at its path, as [[Overlaps]] does, names their paths within it as `inner`.
+  /** What a part, or what a lookup counts by, writes beside every row: the value `read` finds in the state, written
+    * through `schema`, if any. A column that reads parts of the value at its path, as [[Overlaps]] does, names their
+    * paths within it as `inner`.
     */
-  final class Column[S, C] private[grimm] (
+  final class Column[-S, C] private[grimm] (
       val schema: Json[C],
       private[grimm] val read: S => Option[C],
       val inner: List[List[String]] = Nil
@@ -198,23 +222,56 @@ object Lookup:
   /** Otter's `Instant`, written as a JSON Schema `date-time`. */
   private[grimm] val instant = new JavaTimeComponent[Json.Primitive.Text.Schema] {}.instant
 
-  /** How a lookup answers: with at most one row, with every row that matches, or with them one page at a time. */
-  enum Answer[Q[_]]:
+  /** How a lookup over the state `S` answers: with at most one row, with every row that matches, with them one page at
+    * a time, or with how many of them hold each element of a set.
+    */
+  enum Answer[-S, Q[_]]:
     /** At most one row. Two rows that match are a defect: what the declaration says is unique isn't. */
-    case Single extends Answer[Option]
+    case Single extends Answer[Any, Option]
 
     /** Every row that matches, in order. */
-    case Every extends Answer[List]
+    case Every extends Answer[Any, List]
 
     /** The rows that match, in order, one [[Page]] at a time. */
-    case Pages extends Answer[Paged]
+    case Pages extends Answer[Any, Paged]
 
-    /** The states a scenario expects, in order. */
+    /** How many of the rows that match hold each element that `counting` counts them by. */
+    case Counts[S, E, C](counting: Counting[S, E, C]) extends Answer[S, Counted[E, C]]
+
+    /** What the answer counts the rows by, if it counts them. */
+    private[grimm] def countsBy: Option[Counting[? >: S, ?, ?]] = this match
+      case Counts(counting)       => Some(counting)
+      case Single | Every | Pages => None
+
+    /** What a scenario that expects `found` of a lookup that answers this way holds: `states` of the rows, in order, or
+      * `counts` of what is said of each element.
+      */
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
-    def expected[X](states: Expected[Q, X]): List[X] = this match
-      case Single => states.asInstanceOf[Option[X]].toList
-      case Every  => states.asInstanceOf[List[X]]
-      case Pages  => states.asInstanceOf[List[X]]
+    private[grimm] def expecting[X, O](found: Expected[Q, X])(
+        states: List[X] => O,
+        counts: [E, C] => (Counting[?, E, C], Map[E, C]) => O
+    ): O = this match
+      case Single                              => states(found.asInstanceOf[Option[X]].toList)
+      case Every | Pages                       => states(found.asInstanceOf[List[X]])
+      case Counts(counting: Counting[s, e, c]) => counts[e, c](counting, found.asInstanceOf[Map[e, c]])
+
+  /** What a lookup over the state `S` counts its rows by, each element of type `E` of a set, and what it says of an
+    * element, a `C`: how many rows hold it, and, if asked, the highest value among them.
+    */
+  sealed trait Counting[S, E, C]:
+    /** The set whose elements the rows are counted by. */
+    private[grimm] def per: Per[S, E]
+
+    /** What the highest value among the rows that hold an element is looked for in, if it is asked for. */
+    private[grimm] def highestAt: Option[Derived[S]]
+
+    /** What is said of an element that `count` rows hold, whose highest value is `highest`, read by `read`. */
+    private[grimm] def said[J](count: Long, highest: Option[J])(
+        read: [X] => (Json[X], J) => Either[String, X]
+    ): Either[String, C]
+
+    /** The count that `said` says of an element, and the highest value, written by `write`. */
+    private[grimm] def written[J](said: C)(write: [X] => (Json[X], X) => J): (Long, Option[J])
 
 // The lookup kinds, a closed set Grimm ships with the same behaviour in every store (ADR 0011). Each part names the
 // schema of the value at its path (ADR 0019). A value inside an absent `Option` sorts last and matches no argument, but
@@ -412,3 +469,69 @@ object Overlaps:
         List(from.names, until.names)
       )
     )
+
+/** What a `counted` lookup counts its rows by: each element of the set at `path` in their state, written through
+  * `element`. A row counts once for each element of its set, and nowhere if it has none or no set at all, so an element
+  * that no matching row holds is missing from the answer. Two elements are the same if they are written as equal JSON,
+  * as for [[Contains]]. It counts by a set only: a collection that may repeat an element doesn't compile.
+  *
+  * On its own, it says how many rows hold an element, a [[Long]]. With [[highest]], it says the highest value among
+  * them as well.
+  */
+final class Per[S, E] private (
+    val path: List[String],
+    private[grimm] val element: Json[E],
+    private[grimm] val column: Lookup.Column[S, List[E]]
+) extends Lookup.Counting[S, E, Long],
+      Lookup.Derived[S]:
+  override private[grimm] val per: Per[S, E] = this
+
+  override private[grimm] val highestAt: Option[Lookup.Derived[S]] = None
+
+  /** Beside how many rows hold an element, the highest value at `path` among them, written through `schema`, or none if
+    * none of them has one. Values compare as for [[Descending]]. A date-time is answered as it is compared, truncated
+    * to the microsecond and in UTC, and a number without the zeros that end its decimals.
+    */
+  def highest[V](path: Path[S, V], schema: Json[V]): Per.Highest[S, E, V] =
+    new Per.Highest(this, path.names, Lookup.Column.at(path, schema))
+
+  /** Beside how many rows hold an element, the highest value at `path` among those of them that have one there. */
+  @targetName("highestOptional")
+  def highest[V](path: Path[S, Option[V]], schema: Json[V]): Per.Highest[S, E, V] =
+    new Per.Highest(this, path.names, Lookup.Column.through(path, schema))
+
+  override private[grimm] def said[J](count: Long, highest: Option[J])(
+      read: [X] => (Json[X], J) => Either[String, X]
+  ): Either[String, Long] = Right(count)
+
+  override private[grimm] def written[J](said: Long)(write: [X] => (Json[X], X) => J): (Long, Option[J]) =
+    (said, None)
+
+object Per:
+  /** Rows by each element, written through `schema`, of the set at `path`. */
+  def apply[S, C, E](path: Path[S, C], schema: Json[E])(using C <:< Set[E]): Per[S, E] =
+    new Per(path.names, schema, Lookup.Column.each(path, schema))
+
+  /** Rows by each element of the set at `path`, which may be absent, where a row counts nowhere. */
+  @targetName("optional")
+  def apply[S, C, E](path: Path[S, Option[C]], schema: Json[E])(using C <:< Set[E]): Per[S, E] =
+    new Per(path.names, schema, Lookup.Column.eachThrough(path, schema))
+
+  /** [[Per]] with the highest value at `path` among the rows that hold an element, a `V`, beside how many there are. */
+  final class Highest[S, E, V] private[Per] (
+      private[grimm] val per: Per[S, E],
+      val path: List[String],
+      private[grimm] val column: Lookup.Column[S, V]
+  ) extends Lookup.Counting[S, E, (count: Long, highest: Option[V])],
+        Lookup.Derived[S]:
+    override private[grimm] val highestAt: Option[Lookup.Derived[S]] = Some(this)
+
+    override private[grimm] def said[J](count: Long, highest: Option[J])(
+        read: [X] => (Json[X], J) => Either[String, X]
+    ): Either[String, (count: Long, highest: Option[V])] = highest match
+      case None          => Right((count = count, highest = None))
+      case Some(highest) => read(column.schema, highest).map(value => (count = count, highest = Some(value)))
+
+    override private[grimm] def written[J](said: (count: Long, highest: Option[V]))(
+        write: [X] => (Json[X], X) => J
+    ): (Long, Option[J]) = (said.count, said.highest.map(write(column.schema, _)))

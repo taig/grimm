@@ -232,21 +232,20 @@ object ReadScenario:
     /** The one row of a read model over a global projection holds `state`. */
     def thenFetched(state: S)(using unit: Unit =:= K): Scenario.Read = thenFetched(unit(()), state)
 
-    /** `lookup` of this read model finds the rows that hold `states` with `arguments`: the one state of the row a
-      * `single` lookup finds, if any, the states of every row a `list` finds, or of every page a `paged` one finds, one
-      * after the other. They are in the lookup's order if it orders its rows, and in any order if it doesn't.
+    /** `lookup` of this read model answers with `found` for `arguments`: the one state of the row a `single` lookup
+      * finds, if any, the states of every row a `list` finds, or of every page a `paged` one finds, one after the
+      * other. They are in the lookup's order if it orders its rows, and in any order if it doesn't. A `counted` lookup
+      * answers with exactly the elements in `found`, and says of each what `found` does.
       */
-    def thenFound[A, Q[_]](lookup: Lookup[N, K, S, A, Q])(arguments: A, states: Lookup.Expected[Q, S]): Scenario.Read =
-      Scenario.Read(
-        readModel.name,
-        title,
-        history,
-        Outcome.Found(
-          lookup.name,
-          Encode.arguments(lookup, arguments),
-          lookup.answer.expected(states).map(Encode(readModel.schema, _))
-        )
+    def thenFound[A, Q[_]](lookup: Lookup[N, K, S, A, Q])(arguments: A, found: Lookup.Expected[Q, S]): Scenario.Read =
+      val written = Encode.arguments(lookup, arguments)
+      val expected = lookup.answer.expecting[S, Outcome.Read](found)(
+        states => Outcome.Found(lookup.name, written, states.map(Encode(readModel.schema, _))),
+        [E, C] =>
+          (counting: Lookup.Counting[?, E, C], counts: Map[E, C]) =>
+            Outcome.CountedPer(lookup.name, written, Encode.counts(counting, counts))
       )
+      Scenario.Read(readModel.name, title, history, expected)
 
     /** `lookup` of this read model matches `count` rows with `arguments`, whatever it answers with: for a `single`
       * lookup it may be more than one.

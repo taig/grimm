@@ -61,7 +61,7 @@ object Scenario:
         .to[Scenario.Decode]
 
   /** A scenario of the read model named `readModel`: the events before it, and, once they are folded in, the state its
-    * row for a key holds, the rows one of its lookups finds, or how many it matches.
+    * row for a key holds, the rows one of its lookups finds, or how many it matches, in all or by each element.
     */
   final case class Read(readModel: String, title: String, history: List[Given], expected: Outcome.Read)
       extends Scenario:
@@ -170,11 +170,12 @@ sealed trait Outcome:
     * `0.0`, so the event a command emitted would differ from the one a store answers with.
     */
   private[scenario] def kept: Outcome = this match
-    case Outcome.Accepted(events, reply)          => Outcome.Accepted(events.map(_.kept), reply)
-    case Outcome.Issued(request, events)          => Outcome.Issued(request, events.map(_.kept))
-    case Outcome.Decoded(data)                    => Outcome.Decoded(NormalForm(data))
-    case Outcome.Fetched(key, state)              => Outcome.Fetched(key, NormalForm(state))
-    case Outcome.Found(lookup, arguments, states) => Outcome.Found(lookup, arguments, states.map(NormalForm(_)))
+    case Outcome.Accepted(events, reply)               => Outcome.Accepted(events.map(_.kept), reply)
+    case Outcome.Issued(request, events)               => Outcome.Issued(request, events.map(_.kept))
+    case Outcome.Decoded(data)                         => Outcome.Decoded(NormalForm(data))
+    case Outcome.Fetched(key, state)                   => Outcome.Fetched(key, NormalForm(state))
+    case Outcome.Found(lookup, arguments, states)      => Outcome.Found(lookup, arguments, states.map(NormalForm(_)))
+    case Outcome.CountedPer(lookup, arguments, counts) => Outcome.CountedPer(lookup, arguments, counts.map(_.kept))
     case _: Outcome.Counted | _: Outcome.Rejected | _: Outcome.Reacted => this
 
 object Outcome:
@@ -248,11 +249,10 @@ object Outcome:
     */
   final case class Found(lookup: String, arguments: List[Json], states: List[Json]) extends Read:
     /** This outcome with its states in an order that only depends on what they are, so two sets of rows compare equal
-      * however each was ordered. States are told apart in their [[NormalForm]], so that how a number is written doesn't
-      * move them.
+      * however each was ordered. States are ordered by their shortest [[NormalForm]], so that how a number is written
+      * doesn't move them.
       */
-    def unordered: Found =
-      copy(states = states.sortBy(NormalForm(_).printWith(io.circe.Printer.noSpacesSortKeys)))
+    def unordered: Found = copy(states = states.sortBy(NormalForm.shortest(_).noSpaces))
 
   object Found:
     val schema: otter.Json.Record[Outcome.Found] =
@@ -270,6 +270,34 @@ object Outcome:
     val schema: otter.Json.Record[Outcome.Counted] =
       (field("lookup", string) :* field("arguments", collection.list(payload)) :* field("count", long))
         .to[Outcome.Counted]
+
+  /** What the read model's lookup named `lookup`, which counts its rows, answers with for `arguments`, one per filter:
+    * how many of the rows it matches hold each element, in no particular order. An element that none of them holds is
+    * missing. The arguments are written as those of [[Found]] are.
+    */
+  final case class CountedPer(lookup: String, arguments: List[Json], counts: List[Outcome.Count]) extends Read:
+    /** This outcome with its counts in an order that only depends on their elements, as [[Found.unordered]]. */
+    def unordered: CountedPer =
+      copy(counts = counts.sortBy(count => NormalForm.shortest(count.element).noSpaces))
+
+  object CountedPer:
+    val schema: otter.Json.Record[Outcome.CountedPer] =
+      (field("lookup", string) :*
+        field("arguments", collection.list(payload)) :*
+        field("counts", collection.list(Count.schema))).to[Outcome.CountedPer]
+
+  /** How many rows hold `element`, and the `highest` value among them, none if none of them has one or if the lookup
+    * doesn't ask for it.
+    */
+  final case class Count(element: Json, count: Long, highest: Option[Json]):
+    /** This count with its values in the [[NormalForm]] a store keeps them in. */
+    private[scenario] def kept: Count = copy(element = NormalForm(element), highest = highest.map(NormalForm(_)))
+
+  object Count:
+    val schema: otter.Json.Record[Outcome.Count] =
+      (field("element", payload) :*
+        field("count", long) :*
+        field("highest", payload).optional(otter.Field.Presence.Omitted)).to[Outcome.Count]
 
   /** An emitted event, with the tags derived from its data and the metadata it was stamped with. */
   final case class Event(eventType: String, data: Json, tags: List[String], metadata: Json):
@@ -294,13 +322,14 @@ object Outcome:
   private val tag = JsonDiscriminator.Merged("outcome")
 
   object Read:
-    /** Flat and tagged: `{"outcome": "fetched", "key": […], "state": …}`, `{"outcome": "found", …}` or `{"outcome":
-      * "counted", …}`.
+    /** Flat and tagged: `{"outcome": "fetched", "key": […], "state": …}`, `{"outcome": "found", …}`, `{"outcome":
+      * "counted", …}` or `{"outcome": "countedPer", …}`.
       */
     val schema: otter.Json.Union[Outcome.Read] =
       (branch.merged("fetched", Fetched.schema, tag) :+
         branch.merged("found", Found.schema, tag) :+
-        branch.merged("counted", Counted.schema, tag)).to[Outcome.Read]
+        branch.merged("counted", Counted.schema, tag) :+
+        branch.merged("countedPer", CountedPer.schema, tag)).to[Outcome.Read]
 
   /** The request a step made of its port, omitted if it made none. */
   private val requested = field("request", payload).optional(otter.Field.Presence.Omitted)

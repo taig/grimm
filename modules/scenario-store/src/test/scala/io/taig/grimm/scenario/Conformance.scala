@@ -90,6 +90,7 @@ object Conformance:
       Omissions(database),
       Orderings(database),
       Counts(database),
+      Elements(database),
       Memberships(database),
       versions(database),
       Taggings(database),
