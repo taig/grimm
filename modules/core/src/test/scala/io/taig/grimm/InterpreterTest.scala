@@ -37,7 +37,7 @@ object InterpreterTest extends ZIOSpecDefault:
       stored(history.toList)
     )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("InterpreterTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("InterpreterTest")(
     test("the query is the OR of the model's query items, each with the tag value bound from the input"):
       val query = Interpreter.query(Fixture.borrow)(Borrow(alice, BookId("b"), front))
       assertTrue(

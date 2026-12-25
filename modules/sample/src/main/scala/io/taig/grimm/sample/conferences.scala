@@ -8,7 +8,7 @@ import io.taig.otter.Json
 
 /** `devconf`, `devconf-2`, `devconf-3`, …: a base and its ordinal, the first of which isn't printed. */
 final case class Slug(base: BaseSlug, ordinal: Int):
-  def print: String = if ordinal == 1 then base.value else s"${base.value}-$ordinal"
+  val print: String = if ordinal == 1 then base.value else s"${base.value}-$ordinal"
 
 object Slug:
   private val numbered = "(.+)-([2-9]|[1-9][0-9]+)".r

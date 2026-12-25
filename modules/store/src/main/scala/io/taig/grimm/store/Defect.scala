@@ -6,6 +6,7 @@ import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
@@ -25,10 +26,10 @@ object Defect:
     def among(ids: NonEmptyList[UUID], stored: UUID => Boolean): Option[DuplicateId] =
       ids.find(id => stored(id) || ids.toList.count(_ == id) > 1).map(DuplicateId(_))
 
-  /** An event of the type `eventType` holds `held` in its data, its metadata or its tags, which no store holds (ADR
-    * 0037), such as a tag whose value is longer than an index holds (ADR 0039). A personal value is held to it as well,
-    * although it is stored encrypted, since a read model stores it revealed. Nothing was appended. What the event holds
-    * is never shown.
+  /** An event of the type `eventType` holds `held` in its data, its metadata or its tags, or as the time it was
+    * recorded, which no store holds (ADR 0037, ADR 0044), such as a tag whose value is longer than an index holds (ADR
+    * 0039). A personal value is held to it as well, although it is stored encrypted, since a read model stores it
+    * revealed. Nothing was appended. What the event holds is never shown.
     */
   final case class Unstorable(eventType: String, held: String)
       extends Defect(s"An event of $eventType holds $held, which no store holds")
@@ -48,11 +49,27 @@ object Defect:
   final case class Untaggable(tagType: String, held: String)
       extends Defect(s"The store was asked for a value of $tagType with $held, which no store holds")
 
-  /** An append waited longer than `timeout` for the store-wide lock. Never retried: a store that can't take its lock in
-    * time is overloaded, or something holds the lock, and a retry would only add to the queue.
+  /** A history was to be imported into a store that isn't a new one, as `reason` says: it holds events, or it was
+    * opened before, so read models, automations and the erasure runner may be registered with it already (ADR 0044).
+    * Nothing was appended.
+    */
+  final case class Unimportable(reason: String) extends Defect(s"A history can't be imported into the store: $reason")
+
+  /** An import was given an event of the type `eventType` that was recorded at `recorded`: before `since`, which is as
+    * far back as its history goes, or after `now`, when it was imported (ADR 0044). Nothing was appended.
+    */
+  final case class Untimely(eventType: String, recorded: Instant, since: Instant, now: Instant)
+      extends Defect(
+        s"A history can't be imported with an event of $eventType recorded at $recorded: it goes back to $since, and " +
+          s"it is $now"
+      )
+
+  /** An append, a rebuild or an import waited longer than `timeout` for the store-wide lock, or an import for whatever
+    * was registering something at that moment. Never retried: a store that can't take its lock in time is overloaded,
+    * or something holds the lock, and a retry would only add to the queue.
     */
   final case class LockTimeout(timeout: FiniteDuration)
-      extends Defect(s"An append waited longer than $timeout for the store-wide lock")
+      extends Defect(s"Waited longer than $timeout for a lock on the store")
 
   /** The store's own tables are at internal version `version`, which a newer release of Grimm migrated them to, while
     * this one knows versions up to `latest` only. Rolling back is a deploy of the old code (ADR 0010), but not onto

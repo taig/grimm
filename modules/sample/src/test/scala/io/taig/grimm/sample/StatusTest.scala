@@ -102,7 +102,7 @@ object StatusTest extends ZIOSpecDefault:
           sent.map(_.to) == List("ada@example.com")
         )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("StatusTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("StatusTest")(
     test("a broken async read model version backs off at the event it fails on, on the memory store"):
       backsOff(Store.memory[Task](broken, settings))
     ,

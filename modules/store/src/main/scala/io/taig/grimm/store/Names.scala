@@ -42,7 +42,7 @@ private[grimm] object Names:
   /** The names of a lookup's indexes, by index method. */
   final case class Indexes(btree: Option[String], gin: Option[String], gist: Option[String]):
     /** Every name, the B-tree's first. */
-    def toList: List[String] = btree.toList ++ gin.toList ++ gist.toList
+    val toList: List[String] = btree.toList ++ gin.toList ++ gist.toList
 
   /** The index method that serves a part. */
   enum Method:

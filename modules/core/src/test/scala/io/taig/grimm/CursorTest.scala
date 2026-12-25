@@ -31,7 +31,7 @@ object CursorTest extends ZIOSpecDefault:
     )
   )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("CursorTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("CursorTest")(
     test("every cursor at a row a store holds reads back as it was printed"):
       check(Gen.option(value), Gen.listOfBounded(0, 3)(text)): (ordering, key) =>
         assertTrue(reads(Cursor(ordering, key)))

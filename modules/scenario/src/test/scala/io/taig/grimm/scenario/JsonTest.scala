@@ -29,7 +29,7 @@ object JsonTest extends ZIOSpecDefault:
   def changed(scenario: Scenario)(at: ACursor => ACursor, value: Json): Json =
     at(encode(scenario).hcursor).set(value).top.getOrElse(Json.Null)
 
-  override def spec: Spec[TestEnvironment, Any] = suite("JsonTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("JsonTest")(
     test("the library's scenarios survive a JSON round trip"):
       assertTrue(LibraryScenarios.all.map(scenario => decode(encode(scenario))) == LibraryScenarios.all.map(Right(_)))
     ,

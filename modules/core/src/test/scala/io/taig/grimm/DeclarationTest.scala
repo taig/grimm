@@ -14,7 +14,7 @@ import scala.compiletime.testing.typeCheckErrors
 object DeclarationTest extends ZIOSpecDefault:
   def messages(errors: List[Error]): String = errors.map(_.message).mkString("\n")
 
-  override def spec: Spec[TestEnvironment, Any] = suite("DeclarationTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("DeclarationTest")(
     test("a command is declared with the type of its input alone, and the type of its reply follows from decide"):
       val declared = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}

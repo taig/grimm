@@ -51,7 +51,7 @@ object AgendaHandlerTest extends ZIOSpecDefault:
         acquire.use(store => handleAgenda(store)(ada).map(agenda => assertTrue(agenda.isEmpty)))
     )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("AgendaHandlerTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("AgendaHandlerTest")(
     suite("memory")(handler(Store.memory[Task](conferenceModel))),
     suite("postgres")(handler(Resource.eval(TestPostgres.fresh).flatMap(Store.postgres[Task](conferenceModel, _))))
       @@ TestAspect.tag("postgres")

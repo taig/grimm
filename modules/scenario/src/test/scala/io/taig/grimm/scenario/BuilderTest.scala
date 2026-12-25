@@ -10,7 +10,7 @@ import scala.compiletime.testing.typeCheckErrors
   * change this file too, or its tests run against the classes it was last compiled with.
   */
 object BuilderTest extends ZIOSpecDefault:
-  override def spec: Spec[TestEnvironment, Any] = suite("BuilderTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("BuilderTest")(
     test("only a command that is given its schemas has scenarios"):
       val written = typeCheckErrors("""
         import io.taig.grimm.{Accept, command}

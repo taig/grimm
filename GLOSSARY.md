@@ -46,6 +46,10 @@ _Avoid_: Stream, log, journal
 The unique place of an event in the event store's total order. Positions are ordered but not contiguous. The start position comes before every event, and no event has it.
 _Avoid_: Offset, version, revision, global position
 
+**Import**:
+Taking the history an application had before Grimm into an event store that holds no event and was never opened. Each event brings the time it happened and its metadata, and is ordered by its place in the history alone. That time lies between the one the history goes back to, which the import is given, and the moment it is imported. No command decides it, no constraint is checked and nothing reacts to it. However many batches it has, an import is one commit.
+_Avoid_: Seed (a test's history), migration, backfill, load, replay
+
 ### Personal data
 
 **Data Subject**:
@@ -169,7 +173,7 @@ A lease, one per store, that lets the node holding it run every runner. Its hold
 _Avoid_: Leader election, mutex, runner lease
 
 **Store-Wide Lock**:
-The lock that every append holds while it writes its events and folds them into the inline read models, so positions are commit order. A rebuild holds it only to fold the events appended while it built. A catch-up needn't hold it: the fold-once rule keeps it from folding an event twice.
+The lock that every append holds while it writes its events and folds them into the inline read models, so positions are commit order. An import holds it from its first batch to its last. A rebuild holds it only to fold the events appended while it built. A catch-up needn't hold it: the fold-once rule keeps it from folding an event twice.
 _Avoid_: Append lock, global lock, table lock
 
 **Rebuild**:

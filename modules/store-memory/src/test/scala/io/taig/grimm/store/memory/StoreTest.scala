@@ -87,7 +87,7 @@ object StoreTest extends ZIOSpecDefault:
 
   def borrowing(member: MemberId, book: String): Borrow = Borrow(member, BookId(book), front)
 
-  override def spec: Spec[TestEnvironment, Any] = suite("StoreTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("StoreTest")(
     test("an accepted command appends its events, stamped with UUIDv7 ids and the clock's time, and replies"):
       Store
         .memory[Task](library)

@@ -48,7 +48,7 @@ object SchedulingHandlerTest extends ZIOSpecDefault:
           yield assertTrue(response == SchedulingResponse.Refused("NotChair"))
     )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("SchedulingHandlerTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("SchedulingHandlerTest")(
     suite("memory")(handler(Store.memory[Task](conferenceModel, settings))),
     suite("postgres")(
       handler(Resource.eval(TestPostgres.fresh).flatMap(Store.postgres[Task](conferenceModel, _, settings)))

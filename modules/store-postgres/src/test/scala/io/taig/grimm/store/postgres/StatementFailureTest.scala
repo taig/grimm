@@ -73,7 +73,7 @@ object StatementFailureTest extends ZIOSpecDefault:
         s"$writer\n$fields"
     )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("StatementFailure")(
+  override val spec: Spec[TestEnvironment, Any] = suite("StatementFailure")(
     test(
       "a statement that Postgres refuses fails with its code, the constraint and the statement, and without a cause"
     ):

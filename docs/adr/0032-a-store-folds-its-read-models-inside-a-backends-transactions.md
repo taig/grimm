@@ -1,6 +1,6 @@
 # A store folds its read models inside a backend's transactions
 
-Amends ADR 0024, which makes `catchUp` a backend operation that holds the checkpoint's compare-and-set, and ADR 0031, which keeps it as "the one swap that folds rows in the same commit". Continues ADR 0030 and ADR 0031 in narrowing the `Backend` port to storage that decides nothing. Amended by ADR 0035, which replaces `get` on the port with `rows`, a read by several keys.
+Amends ADR 0024, which makes `catchUp` a backend operation that holds the checkpoint's compare-and-set, and ADR 0031, which keeps it as "the one swap that folds rows in the same commit". Continues ADR 0030 and ADR 0031 in narrowing the `Backend` port to storage that decides nothing. Amended by ADR 0035, which replaces `get` on the port with `rows`, a read by several keys. Amended by ADR 0044, which has an appending transaction read the registry, for an import.
 
 A backend no longer appends with inline delivery, catches up or rebuilds: the store does, once, for every backend. The `Backend` port drops `append`, `catchUp`, `rebuild` and `committedHead` and offers two transactions instead:
 

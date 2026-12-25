@@ -6,5 +6,5 @@ import zio.interop.catz.*
 import zio.test.*
 
 object MemoryConformanceTest extends ZIOSpecDefault:
-  override def spec: Spec[TestEnvironment, Any] =
+  override val spec: Spec[TestEnvironment, Any] =
     Conformance(MemoryDatabase.empty[Task].map(_.factory))

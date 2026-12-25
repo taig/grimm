@@ -114,7 +114,7 @@ object RaceTest extends ZIOSpecDefault:
         yield result
     yield result
 
-  override def spec: Spec[TestEnvironment, Any] = suite("RaceTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("RaceTest")(
     test("a release racing another release of the last two holders is decided again and rejected"):
       revocations(Store.Settings.default).map(result =>
         assertTrue(result == Left(LastAdministrator.rejection(Held((), grace))))

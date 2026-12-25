@@ -79,7 +79,7 @@ object PostgresLoadTest extends ZIOSpecDefault:
   /** The member each of `events` introduces, in their order. */
   def introducing(events: List[StoredEvent]): List[String] = events.flatMap(_.tags.flatMap(_.value))
 
-  override def spec: Spec[TestEnvironment, Any] = suite("PostgresLoadTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("PostgresLoadTest")(
     test(
       "appends from many fibers at once lose nothing, each gets consecutive positions, and positions commit in order"
     ):

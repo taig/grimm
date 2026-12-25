@@ -29,7 +29,7 @@ object PostgresRunnersTest extends ZIOSpecDefault:
 
   val move: Move = Move(BookId("1"), front, back)
 
-  override def spec: Spec[TestEnvironment, Any] =
+  override val spec: Spec[TestEnvironment, Any] =
     suite("PostgresRunners")(
       test("a node's runners catch an async read model up, and a wait for them ends"):
         TestPostgres.fresh.flatMap: config =>

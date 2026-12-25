@@ -12,7 +12,7 @@ object PostgisContainerTest extends ZIOSpecDefault:
   private def query(container: PostgreSQLContainer, sql: String): Task[String] =
     ZIO.attemptBlocking(TestPostgres.psql(container, container.getDatabaseName, sql))
 
-  override def spec: Spec[TestEnvironment, Any] = suite("PostgisContainerTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("PostgisContainerTest")(
     test("starts PostgreSQL 18 with PostGIS available"):
       for
         container <- TestPostgres.container

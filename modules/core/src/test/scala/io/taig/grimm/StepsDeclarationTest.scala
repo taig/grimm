@@ -51,7 +51,7 @@ object StepsDeclarationTest extends ZIOSpecDefault:
 
   def messages(errors: List[Error]): String = errors.map(_.message).mkString("\n")
 
-  override def spec: Spec[TestEnvironment, Any] = suite("StepsDeclarationTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("StepsDeclarationTest")(
     test("a reader of a named model has no further step, and one that declares its reads has any number"):
       val inline = typeCheckErrors(
         """member.thenReads(state => (clubs = Rosters.of(state.member.clubs))).thenReads(state => (shelves = Shelves.of(state.clubs.each.shelf)))"""

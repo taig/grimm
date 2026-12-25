@@ -41,7 +41,7 @@ object PureTest extends ZIOSpecDefault:
     case _: Result.Failed => true
     case _                => false
 
-  override def spec: Spec[TestEnvironment, Any] = suite("PureTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("PureTest")(
     test("the library's scenarios pass"):
       val pure = Pure(LibraryScenarios.library)
       assertTrue(LibraryScenarios.all.map(pure.run).forall(_ == Result.Passed))

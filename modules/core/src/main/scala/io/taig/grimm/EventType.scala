@@ -29,7 +29,7 @@ final class EventType[N <: String, A, T] private[grimm] (
     private[grimm] val erased: List[Subject[?, ?]]
 ):
   /** The names of the subjects this event type erases, if its events are erasure events. */
-  def erasing: List[String] = erased.map(_.name: String).distinct
+  val erasing: List[String] = erased.map(_.name: String).distinct
 
   /** Declares the tags every event of this type carries, each derived from its data by a field path:
     * `.tags(event => (Session.of(event.session), Voucher.optional(event.voucher), Administrator.always))`. They are

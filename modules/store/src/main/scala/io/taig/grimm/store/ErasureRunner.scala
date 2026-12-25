@@ -44,7 +44,7 @@ final private[grimm] class ErasureRunner[F[_]](
     NonEmptySet.fromSet(readModels.flatMap(_.handles).to(scala.collection.immutable.SortedSet))
 
   /** The runner's checkpoint, which acquiring the store registered. */
-  def checkpoint: F[Position] =
+  val checkpoint: F[Position] =
     backend.registry.flatMap(
       _.get(id).map(_.checkpoint).liftTo[F](IllegalStateException("The erasure runner isn't registered"))
     )
@@ -53,7 +53,7 @@ final private[grimm] class ErasureRunner[F[_]](
     * if there is none. True if the checkpoint is at the head, so there is nothing to do for now. A step that finds the
     * checkpoint moved by another node isn't idle: the next one goes on from there.
     */
-  def step: F[Boolean] =
+  val step: F[Boolean] =
     for
       head <- backend.head
       from <- checkpoint
@@ -68,7 +68,7 @@ final private[grimm] class ErasureRunner[F[_]](
     yield idle
 
   /** Steps until the runner is at the head, as a test does before it observes what the store answers. */
-  def settle: F[Unit] = step.flatMap(idle => if idle then F.unit else settle)
+  val settle: F[Unit] = step.flatMap(idle => if idle then F.unit else settle)
 
   /** Where a step failed with `error`: at the erasure event it was erasing, or at the checkpoint if no event is to
     * blame.
