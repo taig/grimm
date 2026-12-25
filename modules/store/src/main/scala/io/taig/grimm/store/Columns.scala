@@ -12,6 +12,7 @@ import io.taig.grimm.Point
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Storable
 import io.taig.otter.JsonCirce
+import io.taig.otter.JsonSchema
 
 /** The columns a read model derives from its lookups: one per path into the state that a part uses, or that a lookup
   * counts by, in the order the paths are first used, written through the schema of what uses it first. A store writes
@@ -36,8 +37,8 @@ private[store] object Columns:
     derived(readModel).map((derived, holds) => Backend.Column(derived.path, holds))
 
   /** What the column that `derived` derives holds: a point for a nearness part, a span for an overlap part, the
-    * beginnings of texts for a part that finds rows by them, and otherwise the scalar its schema writes, or any JSON if
-    * it writes none.
+    * beginnings of texts for a part that finds rows by them, and otherwise the scalar its schema writes, an array of
+    * plain values, or any JSON if it writes neither.
     */
   def holds(derived: Lookup.Derived[?]): Backend.Holds =
     val kind = derived match
@@ -47,7 +48,10 @@ private[store] object Columns:
       case Some(Lookup.Kind.Near)       => Backend.Holds.Point
       case Some(Lookup.Kind.Overlaps)   => Backend.Holds.Span
       case Some(Lookup.Kind.StartsWith) => Backend.Holds.Beginnings
-      case _                            => scalar(derived.column.schema).getOrElse(Backend.Holds.Document)
+      case _                            =>
+        val schema = Fingerprint.render(derived.column.schema)
+        scalar(schema).getOrElse:
+          if plainValues(schema) then Backend.Holds.PlainValues else Backend.Holds.Document
 
   /** The first path of `readModel` that its lookups derive two different columns from, through different schemas, of
     * different values or from different paths within the value, so that the arguments for one never match the other.
@@ -71,7 +75,7 @@ private[store] object Columns:
     readModel.lookups
       .flatMap(lookup => lookup.derived.map(lookup.name -> _))
       .collectFirst:
-        case (lookup, derived) if compares(derived) && scalar(derived.column.schema).isEmpty =>
+        case (lookup, derived) if compares(derived) && scalar(Fingerprint.render(derived.column.schema)).isEmpty =>
           Defect.Unorderable(readModel.id, lookup, derived.path)
 
   /** Whether the values in the column that `derived` derives are compared by their scalar order, not only by equality.
@@ -86,10 +90,10 @@ private[store] object Columns:
     case _: Per.Highest[?, ?, ?] => true
     case _: Per[?, ?]            => false
 
-  /** The scalar `schema` writes, from the JSON Schema it renders: one JSON type with an order, besides `null`, and a
-    * date-time if every string it writes has the format `date-time`.
+  /** The scalar that `schema`, a rendered JSON Schema, is of: one JSON type with an order, besides `null`, and a
+    * date-time if every string has the format `date-time`.
     */
-  def scalar[A](schema: io.taig.otter.Json[A]): Option[Backend.Holds] =
+  private def scalar(schema: Json): Option[Backend.Holds] =
     // Each type the schema allows, with the format it is declared with, if any
     def types(schema: Json): List[(String, Option[String])] =
       val cursor = schema.hcursor
@@ -101,7 +105,7 @@ private[store] object Columns:
         .flatMap(types => types.asString.toList ++ types.asArray.toList.flatten.flatMap(_.asString))
         .map(_ -> format) ++
         cursor.downField("anyOf").focus.flatMap(_.asArray).toList.flatten.flatMap(types)
-    val written = types(Fingerprint.render(schema)).filterNot(_._1 == "null")
+    val written = types(schema).filterNot(_._1 == "null")
     written.map(_._1).distinct match
       case List("string") if written.forall(_._2.contains("date-time")) => Some(Backend.Holds.Instant)
       case List("string")                                               => Some(Backend.Holds.Text)
@@ -109,6 +113,36 @@ private[store] object Columns:
       case List("integer", "number") | List("number", "integer")        => Some(Backend.Holds.Number)
       case List("boolean")                                              => Some(Backend.Holds.Boolean)
       case _                                                            => None
+
+  /** Whether `schema`, a rendered JSON Schema, is of arrays of plain values: whose elements are all texts, all numbers
+    * or all booleans. If it leaves the type of an element open, as it does for any JSON, the element may be an object
+    * or an array, so the answer is no.
+    */
+  private def plainValues(schema: Json): Boolean =
+    // Every type that `schema` allows, or none if it leaves one open. A definition is followed once, as it may refer to
+    // itself
+    def types(schema: Json, definitions: Map[Json, Json]): Option[List[String]] =
+      val cursor = schema.hcursor
+      def alternatives = cursor.get[List[Json]]("anyOf").toOption.flatMap(_.flatTraverse(types(_, definitions)))
+      def referred =
+        for
+          reference <- cursor.downField("$ref").focus.map(reference => JsonSchema.obj("$ref" -> reference))
+          definition <- definitions.get(reference)
+          types <- types(definition, definitions - reference)
+        yield types
+      cursor.get[String]("type").toOption.map(List(_)).orElse(alternatives).orElse(referred)
+    val cursor = schema.hcursor
+    val definitions = cursor
+      .get[Map[String, Json]]("$defs")
+      .getOrElse(Map.empty)
+      .map: (name, definition) =>
+        JsonSchema.ref("$defs", name) -> definition
+    val elements = cursor.downField("items").focus.flatMap(types(_, definitions))
+    cursor.get[String]("type").contains("array") && elements
+      .map(_.distinct)
+      .exists:
+        case List("string") | List("boolean") => true
+        case types                            => types.nonEmpty && types.forall(Set("integer", "number"))
 
   /** The columns of a row whose state is `state`, by path: each value that is found there, as a backend compares it,
     * unless it finds none, it is written as `null`, or it is an empty span, which no argument matches either way. A

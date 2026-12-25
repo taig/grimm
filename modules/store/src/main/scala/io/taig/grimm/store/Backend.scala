@@ -365,7 +365,7 @@ object Backend:
 
   /** What a derived column's values are: a scalar, if its schema writes one JSON type that has an order, a point, a
     * span or the beginnings of texts, which a nearness, an overlap or a beginnings part reads, or any other JSON, which
-    * is only ever compared for equality.
+    * is only ever compared for equality, arrays of plain values apart from the rest.
     */
   enum Holds:
     /** Text, compared code point by code point. */
@@ -399,13 +399,19 @@ object Backend:
       */
     case Beginnings
 
+    /** An array whose elements are all texts, all numbers or all booleans. No such element contains another one without
+      * being equal to it, as an object or an array may, so a backend that tests for containment needn't compare the
+      * elements as well (ADR 0054).
+      */
+    case PlainValues
+
     /** Any other JSON. */
     case Document
 
     /** Whether these values are one scalar, which ranges and orderings compare. */
     def scalar: scala.Boolean = this match
-      case Text | Number | Boolean | Instant    => true
-      case Point | Span | Beginnings | Document => false
+      case Text | Number | Boolean | Instant                  => true
+      case Point | Span | Beginnings | PlainValues | Document => false
 
   /** Where a page ended: at a row whose key is `key`, and whose value in each of the lookup's orderings is in
     * `orderings`, one per ordering, none where it has none.

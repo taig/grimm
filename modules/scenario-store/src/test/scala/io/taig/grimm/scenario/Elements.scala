@@ -308,6 +308,8 @@ object Elements:
       .counted(shipment => Per(shipment.routes, route))
       .lookup("weighing")(shipment => Contains(shipment.weights, weight))
       .list
+      .lookup("taking")(shipment => Contains(shipment.routes, route))
+      .list
 
     val model = EventModel("Written")(
       Events(shipped),
@@ -473,16 +475,16 @@ object Elements:
       ,
       test("a state whose value is named as a statement names an element is found and counted by its own elements"):
         import Written.*
-        val shipment = Shipment("a", Set(Weight("1")), Set.empty, "K", 0)
+        val shipment = Shipment("a", Set(Weight("1")), Set.empty, "K", 0, Set(Some(List(1, 2))))
         Conformance
           .store(database, Written.model)
           .use: store =>
             for
               _ <- store.seed(())(shipped(shipment))
-              weighing <- store.lookup(Shipments.weighing)(Weight("1"))
+              taking <- store.lookup(Shipments.taking)(Some(List(1, 2)))
               perWeight <- store.lookup(Shipments.perWeight)(())
             yield assertTrue(
-              weighing.map(_.key) == List("a"),
+              taking.map(_.key) == List("a"),
               perWeight == Map(Weight("1") -> (count = 1L, highest = Some(BigDecimal(0))))
             )
       ,

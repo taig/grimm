@@ -542,10 +542,15 @@ final private class PostgresBackend[F[_]](
         // Unbounded on both sides, a row without a value still matches nothing
         s"stored.$name IS NOT NULL AND ${bound("lower", ">")} AND ${bound("upper", "<")}"
       case io.taig.grimm.Lookup.Kind.Contains =>
-        // The GIN index serves `@>`, which also holds for an element that merely contains the argument. An unqualified
-        // `element` would be the column of that name that a read model derives, if it does
-        s"(stored.$name @> jsonb_build_array($argument) AND " +
-          s"EXISTS (SELECT FROM jsonb_array_elements(stored.$name) element WHERE element.value = $argument))"
+        // The GIN index serves this
+        val contains = s"stored.$name @> jsonb_build_array($argument)"
+        holds match
+          case Backend.Holds.PlainValues => contains
+          // It also holds for an element that merely contains the argument, as an object or an array may. An
+          // unqualified `element` would be the column of that name that a read model derives, if it does
+          case _ =>
+            s"($contains AND " +
+              s"EXISTS (SELECT FROM jsonb_array_elements(stored.$name) element WHERE element.value = $argument))"
       // The GIN index serves this, and nothing beyond what it holds counts
       case io.taig.grimm.Lookup.Kind.StartsWith => s"stored.$name @@ ($argument #>> '{}')::tsquery"
       case io.taig.grimm.Lookup.Kind.Near       =>
@@ -758,14 +763,14 @@ object PostgresBackend:
     * beginnings of texts as a `tsvector`, each a lexeme of its own.
     */
   private def columnType(holds: Backend.Holds): String = holds match
-    case Backend.Holds.Text       => "text COLLATE \"C\""
-    case Backend.Holds.Number     => "numeric"
-    case Backend.Holds.Boolean    => "boolean"
-    case Backend.Holds.Instant    => "timestamptz"
-    case Backend.Holds.Point      => "cube"
-    case Backend.Holds.Span       => "tstzrange"
-    case Backend.Holds.Beginnings => "tsvector"
-    case Backend.Holds.Document   => "jsonb"
+    case Backend.Holds.Text                                 => "text COLLATE \"C\""
+    case Backend.Holds.Number                               => "numeric"
+    case Backend.Holds.Boolean                              => "boolean"
+    case Backend.Holds.Instant                              => "timestamptz"
+    case Backend.Holds.Point                                => "cube"
+    case Backend.Holds.Span                                 => "tstzrange"
+    case Backend.Holds.Beginnings                           => "tsvector"
+    case Backend.Holds.PlainValues | Backend.Holds.Document => "jsonb"
 
   /** The `jsonb` expression `json` as a value of a derived column that holds `holds`, or `NULL` if it is. A date-time's
     * canonical text names its offset, so it reads the same whatever the session's time zone. A point's coordinates,
@@ -785,7 +790,7 @@ object PostgresBackend:
     case Backend.Holds.Beginnings =>
       s"(CASE WHEN $json IS NULL THEN NULL " +
         s"ELSE array_to_tsvector(ARRAY(SELECT jsonb_array_elements_text($json))) END)"
-    case Backend.Holds.Document => json
+    case Backend.Holds.PlainValues | Backend.Holds.Document => json
 
   /** The highest value of the derived column `column`, which holds the scalar `holds`, among the rows of a group, as
     * the `jsonb` a backend compares, or `NULL` if none of them has one. Text compares in the collation of its column.
@@ -796,7 +801,7 @@ object PostgresBackend:
       s"to_jsonb(to_char(max($column) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))"
     // A store refuses to look for the highest of anything that isn't a scalar
     case Backend.Holds.Text | Backend.Holds.Number | Backend.Holds.Point | Backend.Holds.Span |
-        Backend.Holds.Beginnings | Backend.Holds.Document =>
+        Backend.Holds.Beginnings | Backend.Holds.PlainValues | Backend.Holds.Document =>
       s"to_jsonb(max($column))"
 
   /** The `argument` of `filter` as a statement's parameter holds it, for the filter's condition to read: as the store
@@ -821,9 +826,9 @@ object PostgresBackend:
     * the hash of `jsonb`, so that it fits an entry whatever its length, and anything else as it is (ADR 0039).
     */
   private def indexed(holds: Backend.Holds, value: String): String = holds match
-    case Backend.Holds.Text     => s"left($value, ${Limits.characters})"
-    case Backend.Holds.Document => s"jsonb_hash_extended($value, 0)"
-    case _                      => value
+    case Backend.Holds.Text                                 => s"left($value, ${Limits.characters})"
+    case Backend.Holds.PlainValues | Backend.Holds.Document => s"jsonb_hash_extended($value, 0)"
+    case _                                                  => value
 
   /** Whether the derived column `column`, which holds `holds`, compares as `operator`, one of `=`, `>=` and `<=`, with
     * `value`. If an index holds less than the whole of either, what it holds of both is compared first, which narrows

@@ -91,6 +91,7 @@ object Conformance:
       Orderings(database),
       Counts(database),
       Elements(database),
+      Memberships(database),
       versions(database),
       Taggings(database),
       catchUps(database),
