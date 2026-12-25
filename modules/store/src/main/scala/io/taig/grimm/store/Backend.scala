@@ -17,14 +17,14 @@ import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements, storage only (ADR 0032): events as JSON, in one total order, the rows of the
   * read models it is built with, every read model version stored with its fingerprint, the registry of every
-  * checkpoint, each read model version's among them (ADR 0031), the runner lock, and transactions over them. It folds
-  * nothing and reveals nothing: the store does both, over its transactions. It never receives text or a number that no
-  * store holds, in an event, a row, a key, a query or a lookup's argument (ADR 0037), nor a tag's value, a key or a
-  * number to compare that is longer than [[Limits]] says (ADR 0039): the store refuses those, so that every backend
-  * answers alike. A text or JSON to compare has any length. Nor does it receive a time finer than a microsecond (ADR
-  * 0038), or an event recorded before the year 1 or after the year 9999 (ADR 0044). The events and rows it receives are
-  * in their [[NormalForm]], and it gives them back in it (ADR 0040). So is each value a lookup compares, but for
-  * date-times, spans and points, which have forms of their own.
+  * checkpoint, each read model version's among them (ADR 0031), the [[Tagging]] of every event type (ADR 0048), the
+  * runner lock, and transactions over them. It folds nothing and reveals nothing: the store does both, over its
+  * transactions. It never receives text or a number that no store holds, in an event, a row, a key, a query or a
+  * lookup's argument (ADR 0037), nor a tag's value, a key or a number to compare that is longer than [[Limits]] says
+  * (ADR 0039): the store refuses those, so that every backend answers alike. A text or JSON to compare has any length.
+  * Nor does it receive a time finer than a microsecond (ADR 0038), or an event recorded before the year 1 or after the
+  * year 9999 (ADR 0044). The events and rows it receives are in their [[NormalForm]], and it gives them back in it (ADR
+  * 0040). So is each value a lookup compares, but for date-times, spans and points, which have forms of their own.
   *
   * Only an [[appending]] transaction can insert events, and it holds the store-wide lock, so positions are commit
   * order: once [[head]] returns `p`, no event at or below `p` ever appears.
@@ -116,6 +116,12 @@ trait Backend[F[_]]:
     */
   def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean]
 
+  /** Every event type whose tagging was [[Backend.Transaction.record]]ed, declared or not, in no particular order, and
+    * whether the store holds an event of it. All of it is as of one moment, so where it finds an event, it finds the
+    * tagging that was recorded before that event was appended, too.
+    */
+  def eventTypes: F[List[Backend.EventType]]
+
   /** Takes the runner lock for `node` at `at`, or renews it if `node` holds it already, until `lease` after `at`. True
     * if `node` holds it now: if nobody held it, its lease expired before `at`, or `node` held it already. `at` is the
     * time by the clock of the node that takes it, as nothing behind this port reads a clock (ADR 0030).
@@ -180,6 +186,11 @@ object Backend:
       */
     def move(readModel: ReadModel, from: Position, to: Position): F[Boolean]
 
+    /** Records the tagging of each event type in `taggings`, by its name, in place of the one recorded before. Every
+      * other event type keeps its own.
+      */
+    def record(taggings: Map[String, Tagging]): F[Unit]
+
   /** A transaction that holds the store-wide lock, which alone can insert events. */
   trait Appending[F[_]] extends Transaction[F]:
     /** Every registration in the registry, as [[Backend.registry]] answers them, which stays as it is until this
@@ -234,6 +245,11 @@ object Backend:
     * which at most one version is. Its checkpoint is its registration in the registry.
     */
   final case class Version(id: io.taig.grimm.ReadModel.Id, fingerprint: Fingerprint, current: Boolean)
+
+  /** An event type as a backend stores it: the `tagging` recorded for it last, and whether the store `holds` an event
+    * of it.
+    */
+  final case class EventType(name: String, tagging: Tagging, holds: Boolean)
 
   /** A runner as the registry stores it, or a read model version, inline ones included: the `checkpoint` up to which it
     * processed the event store, and why its runner failed, if it hasn't advanced since.

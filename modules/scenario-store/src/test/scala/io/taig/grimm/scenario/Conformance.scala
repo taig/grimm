@@ -88,6 +88,7 @@ object Conformance:
       readModels(database),
       lookups(database),
       versions(database),
+      Taggings(database),
       catchUps(database),
       Fetches(database),
       Refusals(database),

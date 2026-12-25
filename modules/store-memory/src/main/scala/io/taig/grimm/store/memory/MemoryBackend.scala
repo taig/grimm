@@ -19,6 +19,7 @@ import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Sphere
 import io.taig.grimm.store.StoredEvent
+import io.taig.grimm.store.Tagging
 
 import java.time.Instant
 import java.util.UUID
@@ -119,6 +120,11 @@ final class MemoryBackend[F[_]] private (
           state.modify: current =>
             if current.registry.get(id).map(_.checkpoint) != from then (current, false)
             else (current.copy(registry = current.registry.updatedWith(id)(_ => next)), true)
+
+  override val eventTypes: F[List[Backend.EventType]] =
+    state.get.map: current =>
+      current.taggings.toList.map: (name, tagging) =>
+        Backend.EventType(name, tagging, holds = current.events.exists(_.eventType == name))
 
   override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
     state.modify: current =>
@@ -234,6 +240,9 @@ object MemoryBackend:
         if !state.registry.get(RunnerId.ReadModel(readModel.id)).exists(_.checkpoint == from) then
           Right(Decision.unchanged(false))
         else Right(Decision(true, _.registration(readModel.id)(_ => Backend.Registration(to, failure = None))))
+
+    override def record(taggings: Map[String, Tagging]): F[Unit] =
+      decide(_ => Right(Decision.changing(current => current.copy(taggings = current.taggings ++ taggings))))
 
   /** A transaction on the copy in `working` that holds the store-wide lock, so it can insert events. Every insert
     * leaves a gap before its first position, as a rolled back Postgres transaction does.

@@ -130,6 +130,57 @@ object Defect:
         readModels.map(_.show).toList.mkString("", ", ", " changed without a version bump: declare a new version")
       )
 
+  /** The tags of the event types `changed` say aren't what they were, and the store holds events of each. An event
+    * keeps the tags it was appended with, so whatever looks for the ones declared now would miss those events without a
+    * word (ADR 0048). Acquiring the store refused to start, and left its events, read models and runners as they were.
+    */
+  final case class Retagged(changed: NonEmptyList[Retagged.Changed])
+      extends Defect(
+        changed
+          .map(_.describe)
+          .toList
+          .mkString(
+            "The store holds events of event types whose tags changed: ",
+            "; ",
+            ". An event keeps the tags it was appended with, so give these event types their old tags back, and " +
+              "declare a new event type for other ones"
+          )
+      )
+
+  object Retagged:
+    /** How the tags of the event type `eventType` changed. */
+    final case class Changed(eventType: String, changes: NonEmptyList[Change]):
+      /** These changes, as a clause of a sentence. */
+      val describe: String = s"$eventType ${changes.map(_.describe).toList.mkString(", ")}"
+
+    /** How the tags of an event type changed. */
+    enum Change:
+      /** Its events carry the tag type `tagType`, which those stored don't. */
+      case Gained(tagType: String)
+
+      /** Its events don't carry the tag type `tagType` anymore, which those stored do. */
+      case Lost(tagType: String)
+
+      /** Its tags of the tag type `tagType` are derived from the fields at `to`, and those of the events stored from
+        * the ones at `from`, which gave one of them another tag. The empty path is the event as a whole, as of a bare
+        * tag that every event carries.
+        */
+      case Moved(tagType: String, from: Set[List[String]], to: Set[List[String]])
+
+      /** This change, as a clause of a sentence about its event type. */
+      def describe: String = this match
+        case Gained(tagType)          => s"gained $tagType"
+        case Lost(tagType)            => s"lost $tagType"
+        case Moved(tagType, from, to) => s"derives $tagType from ${Change.fields(to)} instead of ${Change.fields(from)}"
+
+    object Change:
+      /** The fields at `paths`, as a declaration selects them. */
+      private def fields(paths: Set[List[String]]): String =
+        paths.toList
+          .map(path => if path.isEmpty then "the whole event" else ("event" :: path).mkString("."))
+          .sorted
+          .mkString(" and ")
+
   /** The view of a read model, or the table of a version it replaces, `relation`, can't be replaced or dropped, because
     * `dependents`, which the application created, depend on it. Grimm never drops them with `CASCADE`: the new version
     * isn't made current, and the old one stays.

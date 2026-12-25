@@ -64,6 +64,14 @@ private[postgres] object Migrations:
                    |  failure text,
                    |  PRIMARY KEY (kind, name, version)
                    |)""".stripMargin
+    ),
+    List(
+      // The tagging of each event type that a store was started with last, or that its history was imported with. It is
+      // held to it once it holds an event of that type (ADR 0048)
+      schema => s"""CREATE TABLE $schema.event_type (
+                   |  name text PRIMARY KEY,
+                   |  tags jsonb NOT NULL
+                   |)""".stripMargin
     )
   )
 

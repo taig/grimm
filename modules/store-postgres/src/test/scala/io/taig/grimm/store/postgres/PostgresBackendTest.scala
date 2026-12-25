@@ -415,6 +415,28 @@ object PostgresBackendTest extends ZIOSpecDefault:
         created == 0L
       )
     ,
+    test("a store starts on a schema from before event types were recorded, and records them from then on"):
+      for
+        config <- TestPostgres.fresh
+        schema = PostgresBackend.quote(config.schema)
+        // What the release before migrated a new schema to
+        statements = List(
+          s"CREATE SCHEMA $schema",
+          s"CREATE TABLE $schema.meta (singleton boolean PRIMARY KEY DEFAULT true, version integer NOT NULL)",
+          s"INSERT INTO $schema.meta (version) VALUES (5)"
+        ) ++ Migrations.all.take(5).flatten.map(_(schema))
+        _ <- PostgresBackend
+          .pool[Task](config, config.poolSize)
+          .use(_.use(session => ZIO.foreachDiscard(statements)(statement => session.execute(sql"#$statement".command))))
+        factory = PostgresBackend.factory[Task](config)
+        before <- factory.backend.use(_.eventTypes)
+        _ <- Store[Task](Inventory.model, factory).use_
+        after <- factory.backend.use(_.eventTypes)
+      yield assertTrue(
+        before.isEmpty,
+        after.map(_.name).toSet == Inventory.model.events.types.map(_.name: String).toSet
+      )
+    ,
     test("a store refuses a schema that a newer release migrated, and leaves its version as it is"):
       val newer = Migrations.version + 1
       for
