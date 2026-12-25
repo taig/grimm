@@ -1,14 +1,15 @@
 package io.taig.grimm.scenario
 
+import io.taig.grimm.Ascending
 import io.taig.grimm.Async
 import io.taig.grimm.Bounds
 import io.taig.grimm.Contains
-import io.taig.grimm.Cursor
 import io.taig.grimm.Descending
 import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
 import io.taig.grimm.Inline
+import io.taig.grimm.Lookup
 import io.taig.grimm.Overlaps
 import io.taig.grimm.Page
 import io.taig.grimm.Paged
@@ -138,6 +139,17 @@ object Lengths:
       )
     )
     .list
+    .lookup("sorted")(state =>
+      (
+        Ascending(state.title, string),
+        Descending(state.genre, string),
+        Ascending(state.author, string),
+        Descending(state.editor, string),
+        Ascending(state.printer, string),
+        Descending(state.price, bigDecimal)
+      )
+    )
+    .paged
 
   /** The same rows, delivered asynchronously, where a row that is refused would stop the runner for good. */
   val Shelving = projection("Shelving", by = LeafId)("").on(turned)((_, event) => event.data.title)
@@ -161,15 +173,6 @@ object Lengths:
 
     def on(name: String)(body: Store[Task, Refusals.model.type] => Task[TestResult]) =
       test(name)(Conformance.store(database, Refusals.model).use(body))
-
-    /** The keys of a paged lookup's rows, a row at a time, each page past the cursor of the one before, printed and
-      * parsed.
-      */
-    def paged(lookup: Page => Task[Paged[Refusals.Row]]): Task[List[String]] =
-      def from(after: Option[Cursor]): Task[List[String]] =
-        lookup(Page(size = 1, after)).flatMap: page =>
-          page.next.fold(ZIO.succeed(Nil))(next => from(Cursor.parse(next.print))).map(page.rows.map(_.key) ++ _)
-      from(after = None)
 
     suite("Values too long for an index")(
       test("a tag whose value has more than 512 bytes is refused, appended, decided on or fetched by"):
@@ -198,7 +201,7 @@ object Lengths:
           decided <- ZIO.foreach(longest)(text => store.execute(take)(plain.copy(note = text, title = "taken"), "ada"))
           fetched <- ZIO.foreach(longest)(store.get(Notes, _))
           several <- store.getAll(Notes, longest)
-          pages <- paged(store.lookup(Notes.titleAscending)((), _))
+          pages <- Conformance.walked(store.lookup(Notes.titleAscending)((), _))
         yield assertTrue(
           decided.forall(_.isRight),
           fetched.forall(_.title == "taken"),
@@ -220,7 +223,7 @@ object Lengths:
           above <- store.lookup(Notes.titleWithin)(Bounds.above(long + "a"))
           upTo <- store.lookup(Notes.titleWithin)(Bounds.atMost(long))
           every <- store.lookup(Notes.titleAscending)((), Page(size = 100))
-          pages <- paged(store.lookup(Notes.titleAscending)((), _))
+          pages <- Conformance.walked(store.lookup(Notes.titleAscending)((), _))
         yield assertTrue(
           found.map(_.map(_.key)) == titles.indices.map(index => List(s"$index")).toList,
           missing.isEmpty,
@@ -254,7 +257,7 @@ object Lengths:
           )
           found <- ZIO.foreach(numbers)(store.lookup(Notes.byAmount)(_))
           within <- store.lookup(Notes.amountWithin)(Bounds.above(BigDecimal(integer)))
-          pages <- paged(store.lookup(Notes.amountAscending)((), _))
+          pages <- Conformance.walked(store.lookup(Notes.amountAscending)((), _))
         yield assertTrue(
           found.map(_.map(_.key)) == numbers.indices.map(index => List(s"$index")).toList,
           within.map(_.key) == List(s"${whole + 1}", s"${whole + 2}"),
@@ -326,5 +329,41 @@ object Lengths:
               worded.map(_.map(_.key)) == rows.map(row => List(row.id)),
               during.map(_.map(_.key)) == rows.map(row => List(row.id)),
               shelved == rows.map(_.title)
+            )
+      ,
+      test("a lookup orders by more long values than an entry of its index holds, by all of them"):
+        Conformance
+          .store(database, leaves)
+          .use: store =>
+            // They tie in all that the index holds: in the five texts together, each by more than their first characters
+            def at(id: String, printer: Char, price: Int): Leaf =
+              def text(column: Int): String = wide(seed = 100 + column, size = 200)
+              Leaf(
+                id = id,
+                title = text(column = 1),
+                genre = text(column = 2),
+                author = text(column = 3),
+                editor = text(column = 4),
+                printer = text(column = 5) + printer,
+                price = BigDecimal(price),
+                facts = Nil,
+                words = Nil,
+                loan = Loan(Instant.EPOCH, Instant.EPOCH)
+              )
+            val rows = List(
+              at("a", printer = 'b', price = 1),
+              at("b", printer = 'a', price = 1),
+              at("c", printer = 'a', price = 3),
+              at("d", printer = 'b', price = 2),
+              at("e", printer = 'a', price = 1),
+              at("f", printer = 'a', price = 2)
+            )
+            for
+              _ <- store.seed("ada")(rows.map(turned(_))*)
+              every <- store.lookup(Leaves.sorted)((), Page(size = 100))
+              pages <- Conformance.walked(store.lookup(Leaves.sorted)((), _))
+            yield assertTrue(
+              every.rows.map(_.key) == List("c", "f", "e", "b", "d", "a"),
+              pages == every.rows.map(_.key)
             )
     )

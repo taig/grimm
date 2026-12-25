@@ -79,18 +79,22 @@ final class MemoryBackend[F[_]] private (
       .liftTo[F](IllegalStateException(s"The read model ${id.show} has no lookup $lookup"))
       .flatMap: lookup =>
         state.get.map: current =>
-          val order = MemoryBackend.order(lookup.ordering)
-          val orderedBy = MemoryBackend.orderedBy(lookup, arguments)
+          val order = MemoryBackend.order(lookup.orderings)
+          // What a row, or the one a page ended at, is ordered by, given its value in each ordering
+          def orderedBy(values: List[Option[Json]]): List[Option[Json]] =
+            lookup.orderings
+              .zip(values)
+              .map((ordering, value) => value.map(MemoryBackend.orderedBy(lookup, ordering, arguments)))
           val rows = current.versions
             .get(id)
             .toList
             .flatMap(_.rows.values)
             .filter(MemoryBackend.matches(lookup, arguments))
-            .map(row => (lookup.ordering.flatMap(ordering => row.columns.get(ordering.column)).map(orderedBy), row.row))
-            .filter((ordering, row) =>
-              after.forall(after => order.gt((ordering, row.key), (after.ordering.map(orderedBy), after.key)))
+            .map(row => (orderedBy(lookup.orderings.map(ordering => row.columns.get(ordering.column))), row.row))
+            .filter((values, row) =>
+              after.forall(after => order.gt((values, row.key), (orderedBy(after.orderings), after.key)))
             )
-            .sortBy((ordering, row) => (ordering, row.key))(using order)
+            .sortBy((values, row) => (values, row.key))(using order)
             .map(_._2)
           limit.fold(rows)(rows.take)
 
@@ -321,11 +325,12 @@ object MemoryBackend:
           upper.forall((upper, inclusive) => start < upper || (inclusive && start == upper))
       .contains(true)
 
-  /** What rows of `lookup` are ordered by, given their ordering's column `value`: the value itself, or, for a nearness
+  /** What `ordering` orders rows of `lookup` by, given the `value` of its column: the value itself, or, for a nearness
     * ordering, the chord between the point and its argument's center.
     */
-  private def orderedBy(lookup: Backend.Lookup, arguments: List[Json])(value: Json): Json =
-    lookup.measuredFrom
+  private def orderedBy(lookup: Backend.Lookup, ordering: Backend.Part, arguments: List[Json])(value: Json): Json =
+    lookup
+      .measuredFrom(ordering)
       .flatMap(arguments.lift)
       .flatMap(center)
       .fold(value): center =>
@@ -344,18 +349,22 @@ object MemoryBackend:
           compared.exists(compared => holds(compared) || (inclusive && compared == 0))
     bound("lower")(_ > 0) && bound("upper")(_ < 0)
 
-  /** The order of rows by their value in `ordering`'s column, those without one last, then by their keys in the same
-    * direction. Without an ordering, by their keys.
+  /** The order of rows by their value in each of `orderings`, one after another, those without one last in it, then by
+    * their keys in the direction of the last ordering. Without an ordering, by their keys.
     */
-  private def order(ordering: Option[Backend.Part]): Ordering[(Option[Json], List[String])] =
-    val direction = if ordering.exists(_.kind == Lookup.Kind.Descending) then -1 else 1
+  private def order(orderings: List[Backend.Part]): Ordering[(List[Option[Json]], List[String])] =
+    val directions = orderings.map(ordering => if ordering.kind == Lookup.Kind.Descending then -1 else 1)
+    val ofKeys = directions.lastOption.getOrElse(1)
     (left, right) =>
-      val byValue = (left._1, right._1) match
-        case (Some(left), Some(right)) => direction * Backend.values.compare(left, right)
-        case (Some(_), None)           => -1
-        case (None, Some(_))           => 1
-        case (None, None)              => 0
-      if byValue != 0 then byValue else direction * Backend.keys.compare(left._2, right._2)
+      directions.iterator
+        .zip(left._1.iterator.zip(right._1))
+        .map:
+          case (direction, (Some(left), Some(right))) => direction * Backend.values.compare(left, right)
+          case (_, (Some(_), None))                   => -1
+          case (_, (None, Some(_)))                   => 1
+          case (_, (None, None))                      => 0
+        .find(_ != 0)
+        .getOrElse(ofKeys * Backend.keys.compare(left._2, right._2))
 
   /** A backend over `database`, keeping the rows of `readModels`. */
   def apply[F[_]](readModels: List[Backend.ReadModel], database: MemoryDatabase[F])(using

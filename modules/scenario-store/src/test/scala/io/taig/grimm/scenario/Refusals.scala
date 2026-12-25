@@ -5,7 +5,6 @@ import io.taig.grimm.Ascending
 import io.taig.grimm.Async
 import io.taig.grimm.Bounds
 import io.taig.grimm.Contains
-import io.taig.grimm.Cursor
 import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
@@ -185,19 +184,6 @@ object Refusals:
               Option.unless(cause.failureOption.contains(defect))(name -> cause.squash.toString)
         .map(_.flatten)
 
-    /** Every row of a paged lookup, a row at a time, each page past the cursor of the one before, printed and parsed.
-      */
-    def paged(lookup: Page => Task[Paged[Row]]): Task[List[String]] =
-      def from(after: Option[Cursor]): Task[List[String]] =
-        lookup(Page(size = 1, after)).flatMap: page =>
-          val keys = page.rows.map(_.key)
-          page.next.fold(ZIO.succeed(keys)): next =>
-            ZIO
-              .fromOption(Cursor.parse(next.print))
-              .orElseFail(IllegalStateException("A cursor doesn't read back"))
-              .flatMap(next => from(Some(next)).map(keys ++ _))
-      from(after = None)
-
     suite("Values no store holds")(
       test("an event is refused wherever it holds one, a personal value included, and nothing is appended"):
         Conformance.deployed(database, model): (store, backend, _) =>
@@ -311,8 +297,8 @@ object Refusals:
           labelled <- ZIO.foreach(texts)(text => store.lookup(Notes.byLabels)(List(text -> text)))
           worded <- ZIO.foreach(texts)(store.lookup(Notes.worded)(_))
           amounts <- ZIO.foreach(numbers)(store.lookup(Notes.byAmount)(_))
-          byTitle <- paged(store.lookup(Notes.titleAscending)((), _))
-          byAmount <- paged(store.lookup(Notes.amountAscending)((), _))
+          byTitle <- Conformance.walked(store.lookup(Notes.titleAscending)((), _))
+          byAmount <- Conformance.walked(store.lookup(Notes.amountAscending)((), _))
         yield assertTrue(
           read.map(_.title) == texts,
           titled.map(_.map(_.key)) == texts.map(List(_)),
