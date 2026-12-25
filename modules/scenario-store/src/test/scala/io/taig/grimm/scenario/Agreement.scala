@@ -188,7 +188,7 @@ object Agreement:
     )
     .paged
 
-  val label = command("Label", input = labelled.schema)
+  val label = command[Label]("Label")
     .emits(labelled)
     .decide((input, _, _, _) => Right(Accept(List(labelled(input)), ())))
 

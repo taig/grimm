@@ -2,7 +2,8 @@ package io.taig.grimm.scenario
 
 import io.circe.ACursor
 import io.circe.Json
-import io.taig.grimm.Fixture.*
+import io.taig.grimm
+import io.taig.grimm.Fixture.{*, given}
 import io.taig.grimm.scenario.LibraryScenarios.*
 import io.taig.otter.JsonCirce
 import zio.test.*
@@ -171,6 +172,14 @@ object JsonTest extends ZIOSpecDefault:
         Outcome.Rejected("TooManyLoans", Some(Json.Null))
       )
       assertTrue(decode(encode(nothing)) == Right(nothing))
+    ,
+    test("decoding refuses a scenario of a command that isn't given its schemas"):
+      val unwritten = grimm.command[Borrow]("Borrow").decide((_, _, _, _) => Right(grimm.Accept(Nil, ())))
+      val model = grimm.EventModel("Library")(events, commands = unwritten)
+      assertTrue(
+        Scenario.decoder(model).decodeJson(encode(lent)).left.map(_.message) ==
+          Left("Borrow isn't given the schemas of its input and its reply, so it has no scenarios")
+      )
     ,
     test("decoding refuses a name the event model doesn't know"):
       assertTrue(

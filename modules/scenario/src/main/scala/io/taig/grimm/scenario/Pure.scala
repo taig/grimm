@@ -100,7 +100,7 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
     observed.fold(Result.Invalid(_), Result.compare(scenario.expected, _))
 
   private def command[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, Meta](
-      command: Command[N, I, Rep, S, E, Rej, Sup, Meta],
+      command: Command.WithSchemas[N, I, Rep, S, E, Rej, Sup, Meta],
       scenario: Scenario.Command
   ): Result =
     val observed = for

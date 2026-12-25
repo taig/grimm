@@ -15,27 +15,149 @@ object DeclarationTest extends ZIOSpecDefault:
   def messages(errors: List[Error]): String = errors.map(_.message).mkString("\n")
 
   override val spec: Spec[TestEnvironment, Any] = suite("DeclarationTest")(
+    test("a command is declared with the type of its input alone, and the type of its reply follows from decide"):
+      val declared = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        final case class Visitor(member: MemberId, greet: String => String)
+        val visit = command[Visitor]("Visit")
+          .reads(input => (loans = Loans.of(input.member)))
+          .rejects(TooManyLoans)
+          .decide: (input, state, _, _) =>
+            if state.loans > 2 then Left(TooManyLoans(state.loans)) else Right(Accept(Nil, input.greet))
+        val replying: Either[Rejected[String], Accept[String, String => String]] =
+          visit.decide(Visitor(MemberId("ada"), identity), (loans = 0), NamedTuple.Empty, Author(None))
+      """)
+      val otherReply = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        val visit = command[MemberId]("Visit").decide((member, _, _, _) => Right(Accept(Nil, member)))
+        val replying: Either[Rejected[String], Accept[String, ShelfId]] =
+          visit.decide(MemberId("ada"), NamedTuple.Empty, NamedTuple.Empty, Author(None))
+      """)
+      assertTrue(messages(declared) == "", messages(otherReply).contains("ShelfId"))
+    ,
+    test("a command is given the schemas of exactly its input and its reply, and none for a reply that is Unit"):
+      val both = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        command[MemberId]("Visit").decide((_, _, _, _) => Right(Accept(Nil, 3))).schemas(input = memberId, reply = int)
+      """)
+      val wider = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        command[MemberId]("Visit")
+          .decide((member, _, _, _) => Right(Accept(Nil, Some(member))))
+          .schemas(input = memberId, reply = memberId.nullable)
+      """)
+      val unit = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        command[MemberId]("Visit").decide((_, _, _, _) => Right(Accept(Nil, ()))).schemas(input = memberId)
+      """)
+      val otherInput = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        command[MemberId]("Visit").decide((_, _, _, _) => Right(Accept(Nil, 3))).schemas(input = shelfId, reply = int)
+      """)
+      val otherReply = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        command[MemberId]("Visit").decide((_, _, _, _) => Right(Accept(Nil, 3))).schemas(input = memberId, reply = uuid)
+      """)
+      val missingReply = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        command[MemberId]("Visit").decide((_, _, _, _) => Right(Accept(Nil, 3))).schemas(input = memberId)
+      """)
+      assertTrue(
+        messages(both) == "",
+        messages(wider) == "",
+        messages(unit) == "",
+        messages(otherInput).contains("ShelfId"),
+        messages(otherReply).contains("UUID"),
+        messages(missingReply).contains("reply")
+      )
+    ,
     test("decide may only return a listed rejection"):
       val listed = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Borrow", input = shelfId).emits(borrowed).rejects(ShelfFull).decide((_, _, _, _) => Left(ShelfFull))
+        command[ShelfId]("Borrow").emits(borrowed).rejects(ShelfFull).decide((_, _, _, _) => Left(ShelfFull))
       """)
       val unlisted = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Borrow", input = shelfId).emits(borrowed).rejects(ShelfFull).decide((_, _, _, _) => Left(Banned))
+        command[ShelfId]("Borrow").emits(borrowed).rejects(ShelfFull).decide((_, _, _, _) => Left(Banned))
       """)
       assertTrue(listed.isEmpty, unlisted.nonEmpty)
+    ,
+    test("decide may return every rejection of a group it lists, in groups as deep as wanted, and no other"):
+      val grouped = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Checks.*
+        def present(member: MemberId): Either[MemberPresence.Refusals, MemberId] =
+          if member.value.isEmpty then Left(MemberPresence.Unknown) else Left(MemberPresence.Suspended(member))
+        command[Borrow]("Visit")
+          .rejects(visiting, TooManyLoans)
+          .decide: (input, _, _, _) =>
+            for
+              _ <- present(input.member)
+              _ <- Either.cond(input.shelf.value.nonEmpty, (), ShelfPresence.Unknown)
+              _ <- Either.cond(input.shelf.value != "full", (), ShelfFull)
+              _ <- Either.cond(input.member.value != "mallory", (), Banned)
+              _ <- Left(TooManyLoans(3))
+            yield Accept(Nil, ())
+      """)
+      val alone = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Checks.*
+        command[Borrow]("Visit")
+          .rejects(ShelfPresence.refusals)
+          .decide((_, _, _, _) => Left(ShelfFull))
+      """)
+      val unlisted = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Checks.*
+        command[Borrow]("Visit")
+          .rejects(MemberPresence.refusals, ShelfPresence.refusals)
+          .decide((_, _, _, _) => Left(Banned))
+      """)
+      val unlistedData = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Checks.*
+        command[Borrow]("Visit")
+          .rejects(MemberPresence.refusals, ShelfPresence.refusals)
+          .decide((_, _, _, _) => Left(TooManyLoans(3)))
+      """)
+      val unlistedGroup = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Checks.*
+        def present(member: MemberId): Either[MemberPresence.Refusals, MemberId] = Right(member)
+        command[Borrow]("Visit")
+          .rejects(ShelfPresence.refusals, MemberPresence.Unknown)
+          .decide((input, _, _, _) => present(input.member).map(_ => Accept(Nil, ())))
+      """)
+      val foreign = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.grimm.Checks.*
+        command[Borrow]("Visit").rejects(MemberPresence.refusals, (ShelfPresence.refusals, joined))
+      """)
+      assertTrue(
+        messages(grouped) == "",
+        messages(alone) == "",
+        messages(unlisted).contains("Banned"),
+        messages(unlistedData).contains("TooManyLoans"),
+        messages(unlistedGroup).contains("MemberPresence.Refusals"),
+        messages(foreign).contains("is neither a rejection nor a group of rejections")
+      )
     ,
     test("decide may only emit a declared event type"):
       val declared = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Join", input = memberId)
+        command[MemberId]("Join")
           .emits(joined)
           .decide((member, _, _, _) => Right(Accept(List(joined(Joined(member))), ())))
       """)
       val undeclared = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Join", input = memberId)
+        command[MemberId]("Join")
           .emits(joined)
           .decide((_, _, _, _) => Right(Accept(List(shelfBuilt(ShelfBuilt(ShelfId("a"), 1))), ())))
       """)
@@ -245,23 +367,23 @@ object DeclarationTest extends ZIOSpecDefault:
     test("a parameter is bound with exactly its shape: a value, an optional value or a set of values"):
       val optional = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Return", input = returning).reads(Returning)(input => (shelf = input.shelf, member = input.member))
+        command[Returned]("Return").reads(Returning)(input => (shelf = input.shelf, member = input.member))
       """)
       val each = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Donate", input = donation).reads(Donating)(input => (shelf = input.shelf, donors = input.donors))
+        command[Donated]("Donate").reads(Donating)(input => (shelf = input.shelf, donors = input.donors))
       """)
       val optionalByValue = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Borrow", input = borrowInput).reads(Returning)(input => (shelf = input.shelf, member = input.member))
+        command[Borrow]("Borrow").reads(Returning)(input => (shelf = input.shelf, member = input.member))
       """)
       val eachByValue = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Borrow", input = borrowInput).reads(Donating)(input => (shelf = input.shelf, donors = input.member))
+        command[Borrow]("Borrow").reads(Donating)(input => (shelf = input.shelf, donors = input.member))
       """)
       val valueByOptional = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Return", input = returning).reads(Lending)(input => (member = input.member, shelf = input.shelf))
+        command[Returned]("Return").reads(Lending)(input => (member = input.member, shelf = input.shelf))
       """)
       assertTrue(
         optional.isEmpty,
@@ -274,13 +396,13 @@ object DeclarationTest extends ZIOSpecDefault:
     test("a read of an optional parameter is an option, and of an each parameter a map keyed by the value"):
       val optional = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Return", input = returning)
+        command[Returned]("Return")
           .reads(Returning)(input => (shelf = input.shelf, member = input.member))
           .decide((_, state, _, _) => Right(Accept(Nil, state.loans: Option[Int])))
       """)
       val each = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Donate", input = donation)
+        command[Donated]("Donate")
           .reads(Donating)(input => (shelf = input.shelf, donors = input.donors))
           .decide((_, state, _, _) => Right(Accept(Nil, state.loans: Map[MemberId, Int])))
       """)
@@ -306,7 +428,7 @@ object DeclarationTest extends ZIOSpecDefault:
         import io.taig.grimm.Fixture.{*, given}
         val Outer = decisionModel("Outer", (who = Member.optional, where = Shelf))
           .reads(parameters => (inner = Lending(member = parameters.who, shelf = parameters.where)))
-        command("Return", input = returning)
+        command[Returned]("Return")
           .reads(Outer)(input => (who = input.member, where = input.shelf))
           .decide((_, state, _, _) => Right(Accept(Nil, state.inner.map(_.loans): Option[Int])))
       """)
@@ -326,11 +448,11 @@ object DeclarationTest extends ZIOSpecDefault:
     test("an inline model reads a projection for a field of the input with the value type of its tag type"):
       val matching = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Peek", input = borrowInput).reads(input => (loans = Loans.of(input.member)))
+        command[Borrow]("Peek").reads(input => (loans = Loans.of(input.member)))
       """)
       val mismatching = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        command("Peek", input = borrowInput).reads(input => (loans = Loans.of(input.shelf)))
+        command[Borrow]("Peek").reads(input => (loans = Loans.of(input.shelf)))
       """)
       assertTrue(matching.isEmpty, mismatching.nonEmpty)
     ,
@@ -442,7 +564,7 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       val duplicate = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        EventModel("Library")(events, commands = (borrow, command("Borrow", input = borrowInput).decide((_, _, _, _) => Right(Accept(Nil, ())))))
+        EventModel("Library")(events, commands = (borrow, command[Borrow]("Borrow").decide((_, _, _, _) => Right(Accept(Nil, ())))))
       """)
       assertTrue(distinct.isEmpty, messages(duplicate) == "Two commands are named Borrow")
     ,
@@ -525,7 +647,7 @@ object DeclarationTest extends ZIOSpecDefault:
         val Loan = unique("Loan", value = Member, holder = Shelf)
           .claimedBy(borrowed)(value = _.member, holder = _.location.shelf)
           .rejects("MemberHasLoan")
-        val reading = command("Join", input = field("member", memberId).toRecord.to[Joined], reply = shelfId.nullable)
+        val reading = command[Joined]("Join")
           .reads(input => (shelf = Loan.holder.of(input.member)))
           .decide((_, state, _, _) => Right(Accept(Nil, state.shelf)))
         val rejected = Loan.rejection(Held(MemberId("ada"), ShelfId("front")))

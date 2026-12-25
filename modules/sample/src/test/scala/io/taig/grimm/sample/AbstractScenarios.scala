@@ -27,7 +27,7 @@ object AbstractScenarios:
     scenario(submitAbstract, "Only the chair submits an abstract")
       .givenEvents(organized*)
       .when(SubmitAbstract(devconf, keynote, draft), Author(user = Some(grace)))
-      .thenRejected(NotChair),
+      .thenRejected(Chairing.NotChair),
     scenario(recordTranslation, "A translation of the current abstract is recorded")
       .givenEvents(abstractSubmitted(submitted(draft)))
       .when(recording(draft), Author(user = None))

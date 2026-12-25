@@ -129,22 +129,22 @@ object Roundtrips:
 
   val Places = readModel(Placing, string, version = 1, Async)
 
-  val rename = command("Name", input = named.schema)
+  val rename = command[Named]("Name")
     .emits(named)
     .decide((input, _, _, _) => Right(Accept(List(named(input)), ())))
 
   /** Takes a measurement, reading the ones there are of its sensor. */
-  val measure = command("Measure", input = measured.schema)
+  val measure = command[Measured]("Measure")
     .reads(input => (measuring = Measuring.of(input.sensor)))
     .emits(measured)
     .decide((input, _, _, _) => Right(Accept(List(measured(input)), ())))
 
-  val install = command("Install", input = installed.schema)
+  val install = command[Installed]("Install")
     .emits(installed)
     .decide((input, _, _, _) => Right(Accept(List(installed(input)), ())))
 
   /** Lists the event type of the event set, and returns an event of the other one of its name. */
-  val misplace = command("Misplace", input = installed.schema)
+  val misplace = command[Installed]("Misplace")
     .emits(installed)
     .decide((input, _, _, _) => Right(Accept(List(untagged(input)), ())))
 

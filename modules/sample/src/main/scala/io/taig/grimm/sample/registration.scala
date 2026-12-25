@@ -167,9 +167,10 @@ val speakerErased = event("SpeakerErased")(field("speaker", SpeakerId.schema).to
   .erases(Speaker)
 
 /** Erases the speaker, at their request. */
-val eraseSpeaker = command("EraseSpeaker", input = field("speaker", SpeakerId.schema).toRecord.to[SpeakerErased])
+val eraseSpeaker = command[SpeakerErased]("EraseSpeaker")
   .emits(speakerErased)
   .decide((input, _, _, _) => Right(Accept(List(speakerErased(input)), ())))
+  .schemas(input = field("speaker", SpeakerId.schema).toRecord.to[SpeakerErased])
 
 /** A speaker as the chair invites them to a session: who, and the details they gave. */
 final case class InvitedSpeaker(speaker: SpeakerId, name: String, bio: String)
@@ -188,24 +189,26 @@ val invitedSpeaker: Json.Record[InvitedSpeaker] =
 /** The chair schedules a session of their conference, with its speaker, if it has one, whose details are personal.
   * Replies with the new session's id.
   */
-val scheduleSession = command(
-  "ScheduleSession",
-  input = (field("conference", ConferenceId.schema) :*
-    field("slot", timeSlot) :*
-    field("capacity", int) :*
-    field("speaker", invitedSpeaker).nullable).to[ScheduleSession],
-  reply = SessionId.schema
-)
+val scheduleSession = command[ScheduleSession]("ScheduleSession")
   .reads(Organizing)(input => (conference = input.conference))
   .emits(sessionScheduled)
-  .rejects(ConferenceNotFound, NotChair)
+  .rejects(Chairing.refusals)
   .supplies((session = fresh(SessionId.schema)))
   .decide: (input, state, supplied, author) =>
-    chairing(state, author).map: _ =>
-      val speaker = input.speaker.map: invited =>
-        SessionSpeaker(invited.speaker, Personal.Revealed(invited.speaker, SpeakerDetails(invited.name, invited.bio)))
-      val scheduled = SessionScheduled(supplied.session, input.conference, input.slot, input.capacity, speaker)
-      Accept(List(sessionScheduled(scheduled)), supplied.session)
+    Chairing
+      .check(state, author)
+      .map: _ =>
+        val speaker = input.speaker.map: invited =>
+          SessionSpeaker(invited.speaker, Personal.Revealed(invited.speaker, SpeakerDetails(invited.name, invited.bio)))
+        val scheduled = SessionScheduled(supplied.session, input.conference, input.slot, input.capacity, speaker)
+        Accept(List(sessionScheduled(scheduled)), supplied.session)
+  .schemas(
+    input = (field("conference", ConferenceId.schema) :*
+      field("slot", timeSlot) :*
+      field("capacity", int) :*
+      field("speaker", invitedSpeaker).nullable).to[ScheduleSession],
+    reply = SessionId.schema
+  )
 
 /** A seat taken in a session: the registration that took it, and the user it is for. */
 final case class Seat(registration: RegistrationId, user: UserId)
@@ -316,14 +319,7 @@ final case class RegisterForSession(
 /** Takes a seat in a session of a published conference, if one is free and the user is free at that time, redeeming the
   * voucher of the conference they name, if any. Replies with the new registration's id.
   */
-val registerForSession = command(
-  "RegisterForSession",
-  input = (field("user", UserId.schema) :*
-    field("session", SessionId.schema) :*
-    field("conference", ConferenceId.schema) :*
-    field("voucher", VoucherId.schema).nullable).to[RegisterForSession],
-  reply = RegistrationId.schema
-)
+val registerForSession = command[RegisterForSession]("RegisterForSession")
   .reads(Registering)(input =>
     (session = input.session, user = input.user, conference = input.conference, voucher = input.voucher)
   )
@@ -344,6 +340,13 @@ val registerForSession = command(
       val registration =
         Registered(supplied.registration, input.user, input.session, input.conference, slot, input.voucher)
       Accept(List(registered(registration)), supplied.registration)
+  .schemas(
+    input = (field("user", UserId.schema) :*
+      field("session", SessionId.schema) :*
+      field("conference", ConferenceId.schema) :*
+      field("voucher", VoucherId.schema).nullable).to[RegisterForSession],
+    reply = RegistrationId.schema
+  )
 
 /** What an organizer's command needs about a session: its seats, and then the organizer's view of the conference that
   * the seats name, if the session was ever scheduled.
@@ -357,17 +360,18 @@ final case class CancelSession(session: SessionId)
 /** The chair cancels a session of their conference, which ends every registration in it in the same append. The
   * cancellation records when it happened, at the instant the store supplies.
   */
-val cancelSession = command("CancelSession", input = field("session", SessionId.schema).toRecord.to[CancelSession])
+val cancelSession = command[CancelSession]("CancelSession")
   .reads(SessionPlanning)(input => (session = input.session))
   .emits(sessionCancelled, registrationEnded)
-  .rejects(ConferenceNotFound, NotChair, SessionNotFound)
+  .rejects(Chairing.refusals, SessionNotFound)
   .supplies((now = now))
   .decide: (input, state, supplied, author) =>
     for
       organizing <- state.organizing.toRight(SessionNotFound)
-      _ <- chairing(organizing, author)
+      _ <- Chairing.check(organizing, author)
       conference <- state.seats.conference.filter(state.seats.open).toRight(SessionNotFound)
     yield
       val ended = state.seats.taken.map: seat =>
         registrationEnded(RegistrationEnded(seat.registration, seat.user, input.session))
       Accept(sessionCancelled(SessionCancelled(input.session, conference, supplied.now)) :: ended, ())
+  .schemas(input = field("session", SessionId.schema).toRecord.to[CancelSession])

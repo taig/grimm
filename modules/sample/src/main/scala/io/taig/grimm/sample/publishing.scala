@@ -25,7 +25,7 @@ val SpeakerMissing = rejection("SpeakerMissing", SessionId.schema)
   * makes the chair's command decide again.
   */
 val publishConference =
-  command("PublishConference", input = field("conference", ConferenceId.schema).toRecord.to[ConferencePublished])
+  command[ConferencePublished]("PublishConference")
     .reads(input =>
       (
         status = ConferenceStatus.of(input.conference),
@@ -36,10 +36,10 @@ val publishConference =
     .thenReads(state => (sessions = Schedule.of(state.program)))
     .thenReads(state => (gone = SpeakerGone.of(state.sessions.each.speaker.each.speaker)))
     .emits(conferencePublished)
-    .rejects(ConferenceNotFound, NotChair, SpeakerMissing)
+    .rejects(Chairing.refusals, SpeakerMissing)
     .decide: (input, state, _, author) =>
       for
-        _ <- chairing((status = state.status, chair = state.chair), author)
+        _ <- Chairing.check((status = state.status, chair = state.chair), author)
         _ <- state.sessions
           .collectFirst {
             case (session, entry) if entry.speaker.exists(speaker => state.gone(speaker.speaker)) => session
@@ -47,3 +47,4 @@ val publishConference =
           .map(SpeakerMissing(_))
           .toLeft(())
       yield Accept(if state.status.published then Nil else List(conferencePublished(input)), ())
+    .schemas(input = field("conference", ConferenceId.schema).toRecord.to[ConferencePublished])

@@ -28,13 +28,15 @@ object Meters:
   val Printed = projection("Printed", by = Meter)("")
     .on(taken)((_, event) => s"${1 / event.data.change} ${event.data.total}")
 
-  val take = command("TakeReading", input = reading)
+  val take = command[Reading]("TakeReading")
     .emits(taken)
     .decide((input, _, _, _) => Right(Accept(List(taken(input)), ())))
+    .schemas(input = reading)
 
-  val print = command("Print", input = string, reply = string)
+  val print = command[String]("Print")
     .reads(meter => (printed = Printed.of(meter)))
     .decide((_, state, _, _) => Right(Accept(Nil, state.printed)))
+    .schemas(input = string, reply = string)
 
   val model = EventModel("Meters")(Events(taken), commands = (take, print))
 

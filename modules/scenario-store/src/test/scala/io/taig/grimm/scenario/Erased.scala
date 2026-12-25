@@ -230,12 +230,12 @@ object Erasing:
 
   val PhoneBook = readModel(Phones, personal(Member, string).nullable, version = 1, Async)
 
-  val eraseMember = command("EraseMember", input = erasingMember)
+  val eraseMember = command[MemberErased]("EraseMember")
     .emits(memberErased)
     .decide((input, _, _, _) => Right(Accept(List(memberErased(input)), ())))
 
   /** Introduces the author again, with the profile given. */
-  val reintroduce = command("Reintroduce", input = Fixture.profile)
+  val reintroduce = command[Fixture.Profile]("Reintroduce")
     .emits(introduced)
     .decide: (profile, _, _, _) =>
       Right(Accept(List(introduced(Fixture.Introduced(profile.name.subject, profile))), ()))

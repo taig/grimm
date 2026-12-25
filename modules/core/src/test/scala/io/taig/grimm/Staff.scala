@@ -54,31 +54,28 @@ object Staff:
     .releasedBy(memberResigned)(holder = _.member)
     .rejects("LastCurator")
 
-  val hire = command("Hire", input = hiring)
+  val hire = command[LibrarianHired]("Hire")
     .emits(librarianHired)
     .decide((input, _, _, _) => Right(Accept(List(librarianHired(input)), ())))
 
-  val dismiss = command("Dismiss", input = field("member", memberId).toRecord.to[LibrarianDismissed])
+  val dismiss = command[LibrarianDismissed]("Dismiss")
     .emits(librarianDismissed)
     .decide((input, _, _, _) => Right(Accept(List(librarianDismissed(input)), ())))
+    .schemas(input = field("member", memberId).toRecord.to[LibrarianDismissed])
 
-  val resign = command("Resign", input = field("member", memberId).toRecord.to[MemberResigned])
+  val resign = command[MemberResigned]("Resign")
     .emits(memberResigned)
     .decide((input, _, _, _) => Right(Accept(List(memberResigned(input)), ())))
+    .schemas(input = field("member", memberId).toRecord.to[MemberResigned])
 
-  val remove = command("Remove", input = (field("shelf", shelfId) :* field("member", memberId)).to[CuratorRemoved])
+  val remove = command[CuratorRemoved]("Remove")
     .emits(curatorRemoved)
     .decide((input, _, _, _) => Right(Accept(List(curatorRemoved(input)), ())))
 
   final case class Replace(shelf: ShelfId, from: MemberId, to: MemberId, removeFirst: Boolean)
 
   /** Replaces one curator by another in two events, removing first or assigning first. */
-  val replace = command(
-    "Replace",
-    input =
-      (field("shelf", shelfId) :* field("from", memberId) :* field("to", memberId) :* field("removeFirst", boolean))
-        .to[Replace]
-  )
+  val replace = command[Replace]("Replace")
     .emits(curatorRemoved, curatorAssigned)
     .decide: (input, _, _, _) =>
       val removed = curatorRemoved(CuratorRemoved(input.shelf, input.from))

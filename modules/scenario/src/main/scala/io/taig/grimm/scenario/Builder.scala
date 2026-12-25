@@ -19,12 +19,25 @@ import java.util.UUID
 import scala.NamedTuple.AnyNamedTuple
 import scala.annotation.targetName
 import scala.collection.immutable.SortedMap
+import scala.compiletime.constValue
+import scala.compiletime.error
 
-/** Starts a scenario of `command`, titled uniquely among the scenarios of that command. */
+/** Starts a scenario of `command`, titled uniquely among the scenarios of that command. A scenario holds the command's
+  * input and its reply as JSON, so the command is given the schemas of both.
+  */
 def scenario[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
-    command: Command[N, I, Rep, S, E, Rej, Sup, M],
+    command: Command.WithSchemas[N, I, Rep, S, E, Rej, Sup, M],
     title: String
 ): CommandScenario.Setup[N, I, Rep, S, E, Rej, Sup, M] = CommandScenario.Setup(command, title, history = Nil)
+
+/** Fails to compile: `command` isn't given the schemas of its input and its reply. */
+inline def scenario[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
+    command: Command[N, I, Rep, S, E, Rej, Sup, M],
+    title: String
+): CommandScenario.Setup[N, I, Rep, S, E, Rej, Sup, M] = error(
+  "The command " + constValue[N] + " has no scenarios until it is given the schemas of its input and its reply, " +
+    "which end its declaration: .schemas(input = …, reply = …)"
+)
 
 /** Starts a scenario of `eventType`, titled uniquely among the scenarios of that event type. */
 def scenario[A](eventType: EventType[?, A, ?], title: String): DecodeScenario.Setup[A] =
@@ -72,7 +85,7 @@ object CommandScenario:
       Sup <: AnyNamedTuple,
       M
   ] private[scenario] (
-      command: Command[N, I, Rep, S, E, Rej, Sup, M],
+      command: Command.WithSchemas[N, I, Rep, S, E, Rej, Sup, M],
       title: String,
       history: List[Past]
   ):
@@ -133,7 +146,7 @@ object CommandScenario:
       Sup <: AnyNamedTuple,
       M
   ] private[scenario] (
-      command: Command[N, I, Rep, S, E, Rej, Sup, M],
+      command: Command.WithSchemas[N, I, Rep, S, E, Rej, Sup, M],
       title: String,
       history: List[Given],
       when: When,

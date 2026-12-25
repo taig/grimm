@@ -54,18 +54,20 @@ val AbstractStatus = projection("AbstractStatus", by = Session)(AbstractState(ha
 final case class SubmitAbstract(conference: ConferenceId, session: SessionId, text: String)
 
 /** The chair submits the abstract of a session of their conference, which replaces the one before it, if any. */
-val submitAbstract = command(
-  "SubmitAbstract",
-  input = (field("conference", ConferenceId.schema) :* field("session", SessionId.schema) :* field("text", string))
-    .to[SubmitAbstract]
-)
+val submitAbstract = command[SubmitAbstract]("SubmitAbstract")
   .reads(Organizing)(input => (conference = input.conference))
   .emits(abstractSubmitted)
-  .rejects(ConferenceNotFound, NotChair)
+  .rejects(Chairing.refusals)
   .decide: (input, state, _, author) =>
-    chairing(state, author).map: _ =>
-      val submitted = AbstractSubmitted(input.session, input.conference, input.text, hashOf(input.text))
-      Accept(List(abstractSubmitted(submitted)), ())
+    Chairing
+      .check(state, author)
+      .map: _ =>
+        val submitted = AbstractSubmitted(input.session, input.conference, input.text, hashOf(input.text))
+        Accept(List(abstractSubmitted(submitted)), ())
+  .schemas(
+    input = (field("conference", ConferenceId.schema) :* field("session", SessionId.schema) :* field("text", string))
+      .to[SubmitAbstract]
+  )
 
 /** The abstract changed since the text a translation translates was submitted. */
 val AbstractChanged = rejection("AbstractChanged")
@@ -75,13 +77,7 @@ final case class RecordTranslation(session: SessionId, hash: String, language: S
 /** Records a translation of the abstract whose text has the hash `hash`, unless the abstract changed since. Recording
   * one for a hash and language that has one already records nothing, so a translation delivered again is harmless.
   */
-val recordTranslation = command(
-  "RecordTranslation",
-  input = (field("session", SessionId.schema) :*
-    field("hash", string) :*
-    field("language", string) :*
-    field("text", string)).to[RecordTranslation]
-)
+val recordTranslation = command[RecordTranslation]("RecordTranslation")
   .reads(input => (current = AbstractStatus.of(input.session)))
   .emits(abstractTranslated)
   .rejects(AbstractChanged)
@@ -91,6 +87,12 @@ val recordTranslation = command(
     else
       val translated = AbstractTranslated(input.session, input.hash, input.language, input.text)
       Right(Accept(List(abstractTranslated(translated)), ()))
+  .schemas(
+    input = (field("session", SessionId.schema) :*
+      field("hash", string) :*
+      field("language", string) :*
+      field("text", string)).to[RecordTranslation]
+  )
 
 final case class TranslationRequest(text: String, language: String)
 

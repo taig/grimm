@@ -153,13 +153,11 @@ object Fixture:
 
   final case class Move(book: BookId, from: ShelfId, to: ShelfId)
 
-  val move = command(
-    "Move",
-    input = (field("book", bookId) :* field("from", shelfId) :* field("to", shelfId)).to[Move]
-  )
+  val move = command[Move]("Move")
     .reads(Restocking)(input => (from = input.from, to = input.to))
     .emits(bookMoved)
     .decide((input, _, _, _) => Right(Accept(List(bookMoved(BookMoved(input.book, input.from, input.to))), ())))
+    .schemas(input = (field("book", bookId) :* field("from", shelfId) :* field("to", shelfId)).to[Move])
 
   final case class Borrow(member: MemberId, book: BookId, shelf: ShelfId)
 
@@ -170,7 +168,7 @@ object Fixture:
   val TooManyLoans = rejection("TooManyLoans", int)
   val Banned = rejection("Banned")
 
-  val borrow = command("Borrow", input = borrowInput, reply = uuid)
+  val borrow = command[Borrow]("Borrow")
     .reads(Lending)(input => (member = input.member, shelf = input.shelf))
     .emits(borrowed)
     .rejects(ShelfFull, TooManyLoans)
@@ -179,11 +177,13 @@ object Fixture:
       if state.shelf.taken >= state.shelf.capacity then Left(ShelfFull)
       else if state.loans >= 2 then Left(TooManyLoans(state.loans))
       else Right(Accept(List(borrowed(Borrowed(input.member, input.book, Location(input.shelf)))), supplied.loan))
+    .schemas(input = borrowInput, reply = uuid)
 
   /** Reads what `borrow` reads, but declares its model inline. */
-  val peek = command("Peek", input = borrowInput)
+  val peek = command[Borrow]("Peek")
     .reads(input => (shelf = Shelves.of(input.shelf), loans = Loans.of(input.member)))
     .decide((_, _, _, _) => Right(Accept(Nil, ())))
+    .schemas(input = borrowInput)
 
   /** Reads the member's loans only if a member brings the book back. */
   val Returning = decisionModel("Returning", (shelf = Shelf, member = Member.optional))
@@ -191,12 +191,13 @@ object Fixture:
 
   val NothingToReturn = rejection("NothingToReturn")
 
-  val giveBack = command("Return", input = returning)
+  val giveBack = command[Returned]("Return")
     .reads(Returning)(input => (shelf = input.shelf, member = input.member))
     .emits(returned)
     .rejects(NothingToReturn)
     .decide: (input, state, _, _) =>
       if state.loans.contains(0) then Left(NothingToReturn) else Right(Accept(List(returned(input)), ()))
+    .schemas(input = returning)
 
   /** Reads the loans of every donor. */
   val Donating = decisionModel("Donating", (shelf = Shelf, donors = Member.each))
@@ -208,7 +209,7 @@ object Fixture:
   /** Nobody known accepted the gift: the author in the metadata is no member. */
   val Unaccepted = rejection("Unaccepted")
 
-  val donate = command("Donate", input = donation)
+  val donate = command[Donated]("Donate")
     .reads(Donating)(input => (shelf = input.shelf, donors = input.donors))
     .emits(donated)
     .rejects(Owing, Unaccepted)
@@ -217,6 +218,7 @@ object Fixture:
         case Some(member)                  => Left(Owing(member))
         case None if author.member.isEmpty => Left(Unaccepted)
         case None                          => Right(Accept(List(donated(input)), ()))
+    .schemas(input = donation)
 
   /** Lending at two shelves: the same model, nested twice under different names. */
   val Exchanging = decisionModel("Exchanging", (member = Member, from = Shelf, to = Shelf))
@@ -237,7 +239,7 @@ object Fixture:
       field("from", shelfId) :*
       field("to", shelfId)).to[Exchange]
 
-  val exchange = command("Exchange", input = exchanging)
+  val exchange = command[Exchange]("Exchange")
     .reads(Exchanging)(input => (member = input.member, from = input.from, to = input.to))
     .emits(returned, borrowed)
     .rejects(NothingToReturn, ShelfFull)
@@ -254,5 +256,6 @@ object Fixture:
             ()
           )
         )
+    .schemas(input = exchanging)
 
   val loanId: UUID = UUID.fromString("00000000-0000-0000-0000-00000000000a")

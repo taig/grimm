@@ -232,7 +232,7 @@ object Members:
   final case class Greet(member: MemberId)
 
   /** Replies with the member's name, as a decision reads it. */
-  val greet = command("Greet", input = field("member", Fixture.memberId).toRecord.to[Greet], reply = name)
+  val greet = command[Greet]("Greet")
     .reads(input => (named = Named.of(input.member)))
     .decide((_, state, _, _) => Right(Accept(Nil, state.named)))
 
