@@ -13,8 +13,7 @@ import zio.test.*
 import scala.collection.immutable.SortedMap
 
 /** The registration handler answers with the agenda that already holds the registration it made: read-your-writes on
-  * the inline My agenda, on either store. It answers a rejection and a lost race differently: the user can't have the
-  * seat, or may try again.
+  * the inline My agenda, on either store. A registration that races another one is answered like any other.
   */
 object RegistrationHandlerTest extends ZIOSpecDefault:
   import RegistrationScenarios.*
@@ -53,17 +52,16 @@ object RegistrationHandlerTest extends ZIOSpecDefault:
           yield assertTrue(response == RegistrationResponse.Refused("SessionFull"))
     )
 
-  /** Grace takes a seat between the read and the append of the registration the handler executes, with no retries left.
-    */
+  /** Grace takes the last seat between the read and the append of the registration the handler executes. */
   val lostRace: Task[RegistrationResponse] =
     for
       interleave <- Ref.make[Task[Unit]](ZIO.unit)
       factory <- RaceTest.interleaved(interleave)
-      response <- Store[Task](conferenceModel, factory, Store.Settings(retries = 0)).use: store =>
+      response <- Store[Task](conferenceModel, factory).use: store =>
         for
           _ <- store.seed(byAda)(
             conferencePublished(ConferencePublished(devconf)),
-            sessionScheduled(SessionScheduled(keynote, devconf, morning, capacity = 10))
+            sessionScheduled(SessionScheduled(keynote, devconf, morning, capacity = 1))
           )
           _ <- interleave.set(
             store.execute(registerForSession)(RegisterForSession(grace, keynote, devconf), Author(Some(grace))).unit
@@ -75,8 +73,8 @@ object RegistrationHandlerTest extends ZIOSpecDefault:
   override val spec: Spec[TestEnvironment, Any] = suite("RegistrationHandlerTest")(
     suite("memory")(
       handler(Store.memory[Task](conferenceModel)),
-      test("answers a lost race as busy, not as a refusal, so the user can try again"):
-        lostRace.map(response => assertTrue(response == RegistrationResponse.Busy))
+      test("answers a lost race for the last seat as a full session"):
+        lostRace.map(response => assertTrue(response == RegistrationResponse.Refused("SessionFull")))
     ),
     suite("postgres")(handler(Resource.eval(TestPostgres.fresh).flatMap(Store.postgres[Task](conferenceModel, _))))
       @@ TestAspect.tag("postgres") @@ TestAspect.withLiveClock

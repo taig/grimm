@@ -7,9 +7,9 @@ import cats.effect.Resource
 import cats.effect.Sync
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
+import fs2.Stream
 import io.taig.grimm.Automation
 import io.taig.grimm.Command
-import io.taig.grimm.Conflict
 import io.taig.grimm.Cursor
 import io.taig.grimm.Delivery
 import io.taig.grimm.Emitted
@@ -88,23 +88,26 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   /** Executes `command` with `input` and the caller's `metadata`: reads the command's decision model up to the head,
     * decides, guards the event model's constraints at the same head, and appends on the condition that nothing it or
-    * the guard read changed since. On a conflict it reports a [[Signal.Command.Retried]], then reads and decides again,
-    * with the same supplied values, up to [[Store.Settings.retries]] times.
+    * the guard read changed since. If something did, it reports a [[Signal.Command.Retried]], then reads and decides
+    * again, with the same supplied values, up to [[Store.Settings.retries]] times. The last of these attempts holds the
+    * store-wide lock from before it reads until it has appended, so nothing it read can change, and the command is
+    * accepted or refused, however many others change the same thing (ADR 0049).
     *
-    * Compiles only for a command of this store's event model. Rejections, the rejections of the constraints that guard
-    * the command and conflicts are values; only infrastructure failures and [[Defect]]s are raised in `F`. An event
-    * that holds text, a number or a tag no store does is one, a [[Defect.Unstorable]], and so is an event that its
-    * event type, the metadata's schema or the tag type of one of its tags wouldn't read again, a [[Defect.Unreadable]],
-    * and a decision model or a constraint read by a tag no store holds, a [[Defect.Untaggable]]. What the command's
-    * decision throws fails `F` as it is, and so does an event it returns of another event type than the event set's one
-    * of its name, a [[io.taig.grimm.ForeignEvent]]. The envelopes it answers with hold the data and metadata as every
-    * read of them does.
+    * Compiles only for a command of this store's event model. Rejections and the rejections of the constraints that
+    * guard the command are values; only infrastructure failures and [[Defect]]s are raised in `F`. A store-wide lock
+    * that isn't free in time is one, a [[Defect.LockTimeout]], and isn't tried again. So is an event that holds text, a
+    * number or a tag no store does, a [[Defect.Unstorable]], an event that its event type, the metadata's schema or the
+    * tag type of one of its tags wouldn't read again, a [[Defect.Unreadable]], and a decision model or a constraint
+    * read by a tag no store holds, a [[Defect.Untaggable]]. What the command's decision throws fails `F` as it is, and
+    * so does an event it returns of another event type than the event set's one of its name, a
+    * [[io.taig.grimm.ForeignEvent]]. The envelopes it answers with hold the data and metadata as every read of them
+    * does.
     */
   def execute[N <: String, I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[N, I, Rep, S, E, Rej, Sup, M]
   )(using
       Store.Executes[X, Command[N, I, Rep, S, E, Rej, Sup, M]]
-  )(input: I, metadata: M): F[Either[Rej | EventModel.Refusals[X, E] | Conflict, Accepted[Rep, M]]] =
+  )(input: I, metadata: M): F[Either[Rej | EventModel.Refusals[X, E], Accepted[Rep, M]]] =
     supply(command).flatMap(run(command)(input, _, metadata))
 
   /** The state of `readModel`'s row for `key`, a value of the tag type its projection is kept by: the projection's
@@ -437,9 +440,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * values derived from the event's id, and what it accepted holds the envelopes of the events it appended.
     *
     * The append and the checkpoint's move are two steps (ADR 0004): if the step fails between them, the next one
-    * handles the same event again. A reaction that stops the automation, a rejection or a conflict it doesn't drop, or
-    * a port whose handler raised, is returned as it is, and the checkpoint stays where it was. What the automation
-    * declares throwing is raised as [[io.taig.grimm.Unreactable]], and the checkpoint stays as well.
+    * handles the same event again. A reaction that stops the automation, a rejection it doesn't drop, or a port whose
+    * handler raised, is returned as it is, and the checkpoint stays where it was. What the automation declares throwing
+    * is raised as [[io.taig.grimm.Unreactable]], and the checkpoint stays as well.
     *
     * Compiles only for an automation of this store's event model, and only if `ports` binds the port it calls, if any.
     * The runners handle these events on their own, several at once if the settings say so; a test takes them one at a
@@ -556,18 +559,18 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?],
       after: Position,
       upTo: Position
-  ): fs2.Stream[F, StoredEvent] =
+  ): Stream[F, StoredEvent] =
     backend.read(Query.Items(NonEmptyList.one(automation.trigger)), after, upTo).chunks.evalMap(reveal).unchunks
 
   /** Raises `reaction` of `automation` to the event at `position` if it stops the automation, as a runner records it: a
-    * rejection or a conflict it doesn't drop as a [[Defect.Undropped]], and a port that didn't answer as
-    * [[Unanswered]]. Every reaction that stops the automation raises, so none moves on past its event.
+    * rejection it doesn't drop as a [[Defect.Undropped]], and a port that didn't answer as [[Unanswered]]. Every
+    * reaction that stops the automation raises, so none moves on past its event.
     */
   private def stop(automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?], position: Position)(
       reaction: Reaction[Any, ?]
   ): F[Unit] = reaction match
-    case Reaction.Undropped(_, outcome) =>
-      F.raiseError(Defect.Undropped(automation.name, position, Automation.named(outcome)))
+    case Reaction.Undropped(_, rejected) =>
+      F.raiseError(Defect.Undropped(automation.name, position, rejected.rejection.name))
     case Reaction.Unanswered(_, cause) =>
       automation.port
         .liftTo[F](IllegalStateException(s"The automation ${automation.name} calls no port, yet one didn't answer it"))
@@ -597,21 +600,22 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         command: Command[?, I, ?, ?, E, ?, Sup, M],
         input: I,
         metadata: M
-    ): F[Either[Rejected[String] | Conflict, List[Event[Any, M]]]] =
+    ): F[Either[Rejected[String], List[Event[Any, M]]]] =
       supplied
         .fold(supply(command, Some(stored.id -> automation.name)))(F.pure)
         .flatMap(run(command)(input, _, metadata))
-        // A command's outcome other than acceptance is a rejection, its own or a constraint's, or a conflict
-        .map(_.bimap(_.asInstanceOf[Rejected[String] | Conflict], _.events))
+        // A command's outcome other than acceptance is a rejection, its own or a constraint's
+        .map(_.bimap(_.asInstanceOf[Rejected[String]], _.events))
     for
       event <- F.fromEither(Store.decode(model.events, automation.metadata)(stored))
       head <- backend.head
       // Binding the model reads the event's data, which happens before `F` runs
-      reaction <- F.defer(Reaction.step(automation, event)(reading(automation.metadata, head), answer, execute))
+      read = reading(automation.metadata, backend.read(_, after = Position.start, upTo = head))
+      reaction <- F.defer(Reaction.step(automation, event)(read, answer, execute))
       _ <- reaction match
-        case Reaction.Skipped(_)          => signal(Signal.Automation.Skipped(automation.name, position))
-        case Reaction.Dropped(_, outcome) =>
-          signal(Signal.Automation.Dropped(automation.name, position, Automation.named(outcome)))
+        case Reaction.Skipped(_)           => signal(Signal.Automation.Skipped(automation.name, position))
+        case Reaction.Dropped(_, rejected) =>
+          signal(Signal.Automation.Dropped(automation.name, position, rejected.rejection.name))
         case _ => F.unit
     yield reaction
 
@@ -621,13 +625,13 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .map(_.get(RunnerId.Automation(name)).map(_.checkpoint))
       .flatMap(_.liftTo[F](IllegalStateException(s"The automation $name isn't registered")))
 
-  /** Reads the events that any of `items` selects up to `head`, decoded with the metadata `schema`. A tag whose value
-    * no store holds is a [[Defect.Untaggable]].
+  /** Reads the events that any of `items` selects through `read`, which gives them as they are stored, revealed and
+    * decoded with the metadata `schema`. A tag whose value no store holds is a [[Defect.Untaggable]].
     */
-  private def reading[M](schema: Metadata[M], head: Position)(items: NonEmptyList[QueryItem]): F[List[Event[Any, M]]] =
-    items.traverse_(_.tags.toList.traverse_(Store.taggable)).liftTo[F] *> backend
-      .read(Query.Items(items), after = Position.start, upTo = head)
-      .chunks
+  private def reading[M](schema: Metadata[M], read: Query => Stream[F, StoredEvent])(
+      items: NonEmptyList[QueryItem]
+  ): F[List[Event[Any, M]]] =
+    items.traverse_(_.tags.toList.traverse_(Store.taggable)).liftTo[F] *> read(Query.Items(items)).chunks
       .evalMap(reveal)
       .unchunks
       .evalMap(event => F.fromEither(Store.decode(model.events, schema)(event)))
@@ -644,30 +648,59 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** Executes `command` with the `supplied` values pinned, as a scenario does. */
   private[grimm] def run[I, Rep, S, E <: String, Rej <: Rejected[String], Sup <: AnyNamedTuple, M](
       command: Command[?, I, Rep, S, E, Rej, Sup, M]
-  )(input: I, supplied: Sup, metadata: M): F[Either[Rej | EventModel.Refusals[X, E] | Conflict, Accepted[Rep, M]]] =
-    def attempt(number: Int): F[Either[Rej | EventModel.Refusals[X, E] | Conflict, Accepted[Rep, M]]] =
+  )(input: I, supplied: Sup, metadata: M): F[Either[Rej | EventModel.Refusals[X, E], Accepted[Rep, M]]] =
+    type Ended = Either[Rej | EventModel.Refusals[X, E], Accepted[Rep, M]]
+
+    /** Decides on what `read` reads up to `head`, and commits what it emits through `commit`: what the command ends in,
+      * or a conflict if `commit` finds that something it decided on changed.
+      */
+    def attempt(head: Position, read: Query => Stream[F, StoredEvent])(
+        commit: (NonEmptyList[NewEvent], Option[AppendCondition]) => F[Either[Backend.Conflict, NonEmptyList[Position]]]
+    ): F[Either[Backend.Conflict, Ended]] =
       for
-        head <- backend.head
         // `flatMap` alone may turn what the command throws into something `F` can't handle, such as a defect of ZIO's
-        decided <- Interpreter.execute(model)(command)(input, supplied, metadata)(reading(command.metadata, head)):
+        decided <- Interpreter.execute(model)(command)(input, supplied, metadata)(reading(command.metadata, read)):
           [Y] => (value: () => Y) => F.catchNonFatal(value())
         result <- decided match
-          case Left(rejection)                                => F.pure(Left(rejection))
+          case Left(rejection)                                => F.pure(Right(Left(rejection)))
           case Right(Interpreter.Decision(accept, condition)) =>
             NonEmptyList.fromList(accept.events) match
               // Nothing to append, so nothing to guard: the command is decided at the head it read
-              case None          => F.pure(Right(Accepted(accept.reply, Nil, head)))
+              case None          => F.pure(Right(Right(Accepted(accept.reply, Nil, head))))
               case Some(emitted) =>
-                append(command.metadata, metadata, emitted, condition.map(AppendCondition(_, head))).flatMap:
-                  case Right(envelopes) =>
-                    F.pure(Right(Accepted(accept.reply, envelopes.toList, envelopes.last.position)))
-                  case Left(Backend.Conflict) =>
-                    if number <= settings.retries then
-                      signal(Signal.Command.Retried(command.name, number)) *> attempt(number + 1)
-                    else F.pure(Left(Conflict(number)))
+                append(command.metadata, metadata, emitted)(commit(_, condition.map(AppendCondition(_, head))))
+                  .map(_.map(envelopes => Right(Accepted(accept.reply, envelopes.toList, envelopes.last.position))))
       yield result
 
-    attempt(number = 1)
+    /** An attempt that reads without the store-wide lock, so other commands don't wait for it while it reads, and
+      * conflicts if what it read changed before it appends.
+      */
+    val racing =
+      backend.head.flatMap: head =>
+        attempt(head, backend.read(_, after = Position.start, upTo = head))(commits.append)
+
+    /** An attempt that holds the store-wide lock from before it reads until it has appended. Nothing else appends
+      * meanwhile, so it appends without a condition.
+      */
+    val locked =
+      backend.appending: transaction =>
+        transaction.head.flatMap: head =>
+          val read =
+            (query: Query) => Stream.evals(transaction.events(query, after = Position.start, upTo = head, limit = None))
+          attempt(head, read)((events, _) => commits.append(transaction)(events, condition = None))
+
+    /** The attempt numbered `number` and, if it conflicts, those after it, up to the last one. */
+    def attempts(number: Int): F[Ended] =
+      if number > settings.retries then
+        locked.flatMap:
+          _.leftMap(_ => IllegalStateException(s"${command.name} appended without a condition, yet conflicted"))
+            .liftTo[F]
+      else
+        racing.flatMap:
+          case Right(ended)           => F.pure(ended)
+          case Left(Backend.Conflict) => signal(Signal.Command.Retried(command.name, number)) *> attempts(number + 1)
+
+    attempts(number = 1)
 
   /** Appends `events` of the event model's event set with `metadata`, as one unconditional batch that no decision
     * guards: the history a test starts from. They are encoded, tagged and stamped like every other append. One of
@@ -716,20 +749,21 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     yield NewEvent(event.id, event.eventType, event.version, tags, data, metadata, recorded)
 
   /** Encodes `events` through their event types, stamps each with an id, the time recorded and `metadata`, encrypts
-    * their personal values and appends them on `condition`, returning their envelopes, with the data and metadata as
+    * their personal values and appends them through `commit`, returning their envelopes, with the data and metadata as
     * every read of them answers.
     */
   private def append[M](
       schema: Metadata[M],
       metadata: M,
-      events: NonEmptyList[Emitted[String]],
-      condition: Option[AppendCondition]
+      events: NonEmptyList[Emitted[String]]
+  )(
+      commit: NonEmptyList[NewEvent] => F[Either[Backend.Conflict, NonEmptyList[Position]]]
   ): F[Either[Backend.Conflict, NonEmptyList[Event[Any, M]]]] =
     events
       .traverse(stamp(schema, metadata, _))
       .flatMap: stamped =>
         seal(stamped.map(_.event))
-          .flatMap(commits.append(_, condition))
+          .flatMap(commit)
           .map(_.map(stamped.zip(_).map((stamped, position) => stamped.at(position))))
 
   /** `event` as it is appended with `metadata`: stamped with a new id and the time it is recorded, which is now. */
@@ -966,7 +1000,9 @@ object Store:
   /** Operational settings, which are kept out of the event model, so tuning never changes a fingerprint.
     *
     * @param retries
-    *   how often a command that conflicted reads and decides again: three, so it makes up to four attempts
+    *   how often a command decides again after something it read changed before it appended: three, so it makes up to
+    *   four attempts. The last one holds the store-wide lock while it reads, decides and appends, so nothing changes
+    *   under it, and every other append waits for it. With none, every command's only attempt does
     * @param batch
     *   how many events one step of a catch-up folds at most, in one commit with its checkpoint
     * @param poll
@@ -1047,8 +1083,8 @@ object Store:
     *   1. records the [[Tagging]] of every declared event type, which the next start is held to
     *
     * One code version writes to a store at a time (ADR 0010): nodes of the old code are stopped before this runs.
-    * `signals` receives everything the store reports: what acquiring reports, and later a command's retried conflicts
-    * and what its runners report (ADR 0025). It is called inline, and anything it raises is ignored.
+    * `signals` receives everything the store reports: what acquiring reports, and later each time a command decides
+    * again and what its runners report (ADR 0025). It is called inline, and anything it raises is ignored.
     */
   def apply[F[_]](using
       F: Async[F]

@@ -117,17 +117,22 @@ object PostgresBackendTest extends ZIOSpecDefault:
             .timeout(Duration.fromSeconds(10))
       yield assertTrue(exit == Some(()))
     ,
-    test("an append that waits longer than its lock timeout is a defect, and the command isn't retried"):
-      for
-        config <- TestPostgres.fresh.map(_.copy(lockTimeout = timeout))
-        appends <- Ref.make(0)
-        exit <- Store[Task](library, counting(PostgresBackend.factory[Task](config), appends)).use: store =>
-          store.seed(librarian)(shelfBuilt(ShelfBuilt(front, capacity = 1))) *>
-            holdingTheLock(config)(store.execute(borrow)(Borrow(alice, BookId("1"), front), librarian).exit)
-        count <- appends.get
-      // One append for the seed, one for the command
-      yield assertTrue(exit == Exit.fail(Defect.LockTimeout(timeout)), count == 2)
-    ,
+    suite("a command that waits longer than its lock timeout is a defect, and isn't retried")(
+      List("to append" -> Store.Settings.default, "to read, on its last attempt" -> Store.Settings(retries = 0)).map:
+        (waits, settings) =>
+          test(waits):
+            for
+              config <- TestPostgres.fresh.map(_.copy(lockTimeout = timeout))
+              appends <- Ref.make(0)
+              factory = counting(PostgresBackend.factory[Task](config), appends)
+              exit <- Store[Task](library, factory, settings).use: store =>
+                store.seed(librarian)(shelfBuilt(ShelfBuilt(front, capacity = 1))) *>
+                  holdingTheLock(config)(store.execute(borrow)(Borrow(alice, BookId("1"), front), librarian).exit)
+              count <- appends.get
+            // One append for the seed, one for the command
+            yield assertTrue(exit == Exit.fail(Defect.LockTimeout(timeout)), count == 2)
+      *
+    ),
     test("an append updates its inline read models with two statements, whether there is one of them or eight"):
       val returning = Returns.bring(front, Some(alice))
       for

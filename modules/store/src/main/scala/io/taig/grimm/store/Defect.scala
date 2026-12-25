@@ -64,9 +64,9 @@ object Defect:
           s"it is $now"
       )
 
-  /** An append, a rebuild or an import waited longer than `timeout` for the store-wide lock, or an import for whatever
-    * was registering something at that moment. Never retried: a store that can't take its lock in time is overloaded,
-    * or something holds the lock, and a retry would only add to the queue.
+  /** An append, the last attempt of a command, a rebuild or an import waited longer than `timeout` for the store-wide
+    * lock, or an import for whatever was registering something at that moment. Never retried: a store that can't take
+    * its lock in time is overloaded, or something holds the lock, and a retry would only add to the queue.
     */
   final case class LockTimeout(timeout: FiniteDuration)
       extends Defect(s"Waited longer than $timeout for a lock on the store")
@@ -100,13 +100,13 @@ object Defect:
   final case class Unswappable(readModel: ReadModel.Id)
       extends Defect(s"The checkpoint of the read model ${readModel.show} moves only together with its rows")
 
-  /** The automation `automation` issued its command for the event at `position`, which ended in `outcome`, a rejection
-    * or `Conflict` that the automation doesn't drop: it stops at that event, keeping its checkpoint, until the event
-    * succeeds. Only the outcome's name is held, never its data, which may be personal.
+  /** The automation `automation` issued its command for the event at `position`, which ended in the rejection named
+    * `rejection` that the automation doesn't drop: it stops at that event, keeping its checkpoint, until the event
+    * succeeds. Only the rejection's name is held, never its data, which may be personal.
     */
-  final case class Undropped(automation: String, position: Position, outcome: String)
+  final case class Undropped(automation: String, position: Position, rejection: String)
       extends Defect(
-        s"The automation $automation doesn't drop $outcome, which its command ended in for the event at position " +
+        s"The automation $automation doesn't drop $rejection, which its command ended in for the event at position " +
           position.value
       )
 

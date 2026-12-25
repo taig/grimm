@@ -7,7 +7,6 @@ import io.taig.grimm.Announcing.*
 import io.taig.grimm.ClubId
 import io.taig.grimm.Clubs
 import io.taig.grimm.Clubs.*
-import io.taig.grimm.Conflict
 import io.taig.grimm.EventModel
 import io.taig.grimm.Fixture.Borrowed
 import io.taig.grimm.Fixture.Joined
@@ -35,6 +34,7 @@ import zio.Task
 import zio.ZIO
 import zio.interop.catz.*
 import zio.test.Spec
+import zio.test.TestResult
 import zio.test.assertTrue
 import zio.test.suite
 import zio.test.test
@@ -53,15 +53,16 @@ object Steps:
       Stream.eval(reads.updateAndGet(_ + 1).flatMap(read => between.when(read == number))) >>
         backend.read(query, after, upTo)
 
-  /** What `run` gives on a store of `model` after `history`, if another writer runs `racing` once in the meantime:
-    * right before the `amid`th read that `run` makes of the backend, or without one, at the latest point, right before
-    * it appends.
+  /** What `run` gives on a store of `model` that reports to `signals`, after `history`, if another writer runs `racing`
+    * once in the meantime: right before the `amid`th read that `run` makes of the backend, or without one, at the
+    * latest point, right before it takes the store-wide lock.
     */
   def interleaved[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton, A](
       database: Database,
       model: X,
       amid: Option[Int] = None,
-      settings: Store.Settings = Store.Settings(retries = 0)
+      settings: Store.Settings = Store.Settings.default,
+      signals: Signal => Task[Unit] = Signal.ignore[Task]
   )(history: Store[Task, X] => Task[Unit], racing: Store[Task, X] => Task[Unit])(
       run: Store[Task, X] => Task[A]
   ): Task[A] =
@@ -72,7 +73,7 @@ object Steps:
       between = interleave.getAndSet(ZIO.unit).flatten
       raced = factory.map: backend =>
         amid.fold(BeforeAppend(backend, between))(BeforeRead(backend, _, reads, between))
-      result <- store[X](ZIO.succeed(raced), model, settings).use: store =>
+      result <- store[X](ZIO.succeed(raced), model, settings, signals).use: store =>
         history(store) *> interleave.set(racing(store)) *> reads.set(0) *> run(store)
     yield result
 
@@ -84,19 +85,29 @@ object Steps:
 
     val runner = StoreRunner(Clubs.model, store(database, Clubs.model))
 
-    /** What `execute` gives after `history`, if another writer appends `racing` in the meantime. */
-    def race[A](amid: Option[Int] = None, settings: Store.Settings = Store.Settings(retries = 0))(
+    /** What `execute` gives after `history`, if another writer appends `racing` in the meantime, and how often it
+      * conflicted and decided again.
+      */
+    def race[A](amid: Option[Int] = None, settings: Store.Settings = Store.Settings.default)(
         history: Happened*
-    )(racing: Happened*)(execute: Clubbing => Task[A]): Task[A] =
-      interleaved(database, Clubs.model, amid, settings)(
-        _.seed(librarian)(history*),
-        _.seed(librarian)(racing*)
-      )(execute)
+    )(racing: Happened*)(execute: Clubbing => Task[A]): Task[(A, Int)] =
+      for
+        (record, recorded) <- Conformance.recording
+        result <- interleaved(database, Clubs.model, amid, settings, record)(
+          _.seed(librarian)(history*),
+          _.seed(librarian)(racing*)
+        )(execute)
+        signals <- recorded
+      yield (result, Races.retried(signals))
 
-    /** What executing gives that lost the race and may not decide again, and what it gives if it may. */
-    def lost[A](history: Happened*)(racing: Happened*)(execute: Clubbing => Task[A]): Task[(A, A)] =
-      race()(history*)(racing*)(execute) <*>
-        race(settings = Store.Settings.default)(history*)(racing*)(execute)
+    /** Whether what `execute` gives is `expected` after `history`, if another writer appends `racing` in the meantime:
+      * once it conflicted and decided again, and at once if its only attempt is its last, which reads under the lock.
+      */
+    def lost[A](history: Happened*)(racing: Happened*)(execute: Clubbing => Task[A])(expected: A): Task[TestResult] =
+      for
+        again <- race()(history*)(racing*)(execute)
+        locked <- race(settings = Store.Settings(retries = 0))(history*)(racing*)(execute)
+      yield assertTrue(again == (expected, 1), locked == (expected, 0))
 
     val quitting = (store: Clubbing) => store.execute(quit)(Quit(alice), librarian)
     val lending = (store: Clubbing) => store.execute(lend)(Lend(book, alice), librarian)
@@ -134,47 +145,42 @@ object Steps:
         )*
       ),
       test("a deletion conflicts with a change of what its second step read, and is decided again on it"):
-        lost(founded*)(joining(bob, chess))(quitting).map: (conflicted, decided) =>
-          assertTrue(conflicted == Left(Conflict(1)), decided == Left(OthersRemain(chess)))
+        lost(founded*)(joining(bob, chess))(quitting)(Left(OthersRemain(chess)))
       ,
       test("a deletion conflicts with a change of what its first step found, and then reads by what it finds now"):
-        lost((founded :+ joining(bob, poetry))*)(joining(alice, poetry))(quitting).map: (conflicted, decided) =>
-          assertTrue(conflicted == Left(Conflict(1)), decided == Left(OthersRemain(poetry)))
+        lost((founded :+ joining(bob, poetry))*)(joining(alice, poetry))(quitting)(Left(OthersRemain(poetry)))
       ,
       test("a deletion conflicts with a change of what its third step read, by what its second one found"):
-        lost(founded*)(borrowing(bob, other))(quitting).map: (conflicted, decided) =>
-          assertTrue(conflicted == Left(Conflict(1)), decided == Left(BooksOut))
+        lost(founded*)(borrowing(bob, other))(quitting)(Left(BooksOut))
       ,
       test("a named model's steps are guarded as well: what is reached through something optional"):
-        lost(founded*)(shelfGivenUp(ShelfGivenUp(front, chess)))(lending).map: (conflicted, decided) =>
-          assertTrue(conflicted == Left(Conflict(1)), decided == Left(NotShared))
+        lost(founded*)(shelfGivenUp(ShelfGivenUp(front, chess)))(lending)(Left(NotShared))
       ,
       test("a named model's steps are guarded as well: the holder of a constraint's value"):
         // Names only the club, and no projection handles it: the holder's own read alone selects it
-        lost(founded*)(clubDissolved(ClubDissolved(chess)))(lending).map: (conflicted, decided) =>
-          assertTrue(conflicted == Left(Conflict(1)), decided == Left(NotShared))
+        lost(founded*)(clubDissolved(ClubDissolved(chess)))(lending)(Left(NotShared))
       ,
       test("a named model's steps are guarded as well: what is reached through each of several"):
         // Borrowed from another shelf, so that only the read of bob's loans selects it
-        lost((founded :+ joining(bob, chess))*)(borrowed(Borrowed(bob, other, Location(back))))(lending).map:
-          (conflicted, decided) => assertTrue(conflicted == Left(Conflict(1)), decided == Left(LimitReached(1)))
+        lost((founded :+ joining(bob, chess))*)(borrowed(Borrowed(bob, other, Location(back))))(lending)(
+          Left(LimitReached(1))
+        )
       ,
       test("a nested model's steps are guarded as well: one bound to something optional"):
-        lost(neighboured*)(borrowing(bob, other))(handing).map: (conflicted, decided) =>
-          assertTrue(conflicted == Left(Conflict(1)), decided == Left(BooksOut))
+        lost(neighboured*)(borrowing(bob, other))(handing)(Left(BooksOut))
       ,
       test("a nested model's steps are guarded as well: one bound to several"):
-        lost(neighboured*)(borrowed(Borrowed(alice, other, Location(back))))(handing).map: (conflicted, decided) =>
-          assertTrue(conflicted == Left(Conflict(1)), decided == Left(ShelfFull))
+        lost(neighboured*)(borrowed(Borrowed(alice, other, Location(back))))(handing)(Left(ShelfFull))
       ,
       test("a change of what was read by a key that was lost again doesn't conflict"):
         val history = founded ++ List(joining(alice, poetry), joining(bob, poetry), leaving(alice, poetry))
-        race()(history*)(leaving(bob, poetry))(quitting).map: result =>
-          assertTrue(result.map(_.events.map(_.eventType)) == Right(List("ClubDissolved", "LibraryLeft")))
+        race()(history*)(leaving(bob, poetry))(quitting).map: (result, retried) =>
+          assertTrue(result.map(_.events.map(_.eventType)) == Right(List("ClubDissolved", "LibraryLeft")), retried == 0)
       ,
       test("every step reads the same state: what is appended between two of them conflicts, and is in neither"):
-        race(amid = Some(2))(founded*)(joining(bob, chess))(quitting)
-          .map(result => assertTrue(result == Left(Conflict(1))))
+        // The second step would refuse at once if it read bob, and nothing would be decided again
+        race(amid = Some(2))(founded*)(joining(bob, chess))(quitting).map: (result, retried) =>
+          assertTrue(result == Left(OthersRemain(chess)), retried == 1)
       ,
       test("nobody is left in a dissolved club when deletions and joins run at once, whichever is first"):
         ZIO.scoped:
@@ -192,10 +198,7 @@ object Steps:
               (departed == None && entered == Some(ClubGone)) ||
                 (departed == Some(OthersRemain(club)) && entered == None)
             // In every race, one append landed between the other command's read and its append, which decided it again
-            val retried = signals.count:
-              case _: Signal.Command.Retried => true
-              case _                         => false
-            assertTrue(sound, retried == races.size)
+            assertTrue(sound, Races.retried(signals) == races.size)
     )
 
   def reactions(database: Database): Spec[Any, Throwable] =

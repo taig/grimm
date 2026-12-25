@@ -1,8 +1,6 @@
 package io.taig.grimm.scenario
 
 import cats.syntax.all.*
-import io.taig.grimm.Automation
-import io.taig.grimm.Conflict
 import io.taig.grimm.Emitted
 import io.taig.grimm.EventModel
 import io.taig.grimm.Fixture.BookId
@@ -45,11 +43,10 @@ object Automations:
   /** The event model without its automations, as a deploy that removed them declares it. */
   val removed = EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple)
 
-  /** `NoticeLoans` changed: it reads nothing, notices every loan and drops conflicts alone. */
+  /** `NoticeLoans` changed: it reads nothing, notices every loan and drops nothing. */
   val noticeEveryLoan = automation("NoticeLoans")
     .triggeredBy(io.taig.grimm.Fixture.borrowed)
     .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
-    .drops(Conflict)
     .metadata(_ => automaton)
 
   val changed = EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple, noticeEveryLoan)
@@ -213,10 +210,10 @@ object Automations:
         backend.head.flatMap(head => backend.read(query(item("Noticed")()), Position.start, head).compile.count)
       .map(_.toInt)
 
-  /** The name of the outcome an automation didn't drop, if `reaction` is one it didn't drop. */
+  /** The name of the rejection an automation didn't drop, if `reaction` is one it didn't drop. */
   def undropped(reaction: Reaction[?, ?]): Option[String] = reaction match
-    case Reaction.Undropped(_, outcome) => Some(Automation.named(outcome))
-    case _                              => None
+    case Reaction.Undropped(_, rejected) => Some(rejected.rejection.name)
+    case _                               => None
 
   /** `event` as a release of the application stored it, with the id `id`, recorded by the automaton. */
   def stored(event: Emitted[String], id: UUID): Store.Stored =

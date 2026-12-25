@@ -4,7 +4,6 @@ import cats.data.NonEmptyList
 import cats.syntax.all.*
 import io.taig.grimm.Automation
 import io.taig.grimm.Command
-import io.taig.grimm.Conflict
 import io.taig.grimm.Event
 import io.taig.grimm.EventModel
 import io.taig.grimm.Interpreter
@@ -74,7 +73,7 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M]):
           command: Command[?, I, ?, ?, E, ?, Sup, Meta],
           input: I,
           metadata: Meta
-      ): Either[Throwable, Either[Rejected[String] | Conflict, List[Outcome.Event]]] =
+      ): Either[Throwable, Either[Rejected[String], List[Outcome.Event]]] =
         supplied
           .toRight(IllegalStateException(s"${automation.name} issues no command"))
           .map(Interpreter.decide(model)(command)(input, _, metadata, events))

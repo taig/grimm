@@ -51,7 +51,7 @@ object Noticing:
     .triggeredBy(borrowed)
     .reads(event => (loans = Loans.of(event.member)))
     .issues(noticing)((event, state, _) => Option.when(state.loans > 1)(Notice(event.data.member, event.data.book)))
-    .drops(AlreadyNoticed, Conflict)
+    .drops(AlreadyNoticed)
     .metadata(_ => automaton)
 
   /** The shelf a gift went to. */
@@ -80,7 +80,7 @@ object Noticing:
     .reads(event => (notices = Notices.of(event.member)))
     .calls(Bell)((event, state) => Option.unless(state.notices.contains(event.data.book))(event.data.book))
     .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
-    .drops(AlreadyNoticed, Conflict)
+    .drops(AlreadyNoticed)
     .metadata(_ => automaton)
 
   /** Rings the bell for every book lent, through a request that throws: a defect of its declaration. */

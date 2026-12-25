@@ -2,7 +2,6 @@ package io.taig.grimm.scenario
 
 import io.circe.Json
 import io.taig.grimm.Automation
-import io.taig.grimm.Conflict
 import io.taig.grimm.Emitted
 import io.taig.grimm.Event
 import io.taig.grimm.EventType
@@ -51,8 +50,7 @@ private object Encode:
     lookup.arguments(arguments)([X] => (schema: io.taig.otter.Json[X], argument: X) => Encode(schema, argument))
 
   /** `reaction`, what one step of `automation` led to, as a scenario states it: its request written through the request
-    * schema of the port it calls, and what its command was accepted with by `accepted`. A conflict is written like a
-    * rejection, named `Conflict`, with no data.
+    * schema of the port it calls, and what its command was accepted with by `accepted`.
     */
   def reaction[A](
       reaction: Reaction[Any, A],
@@ -62,13 +60,13 @@ private object Encode:
     // An automation that calls no port makes no request, so it never writes one
     val writeRequest = automation.port.fold[Any => Json](_ => Json.Null)(request)
     reaction match
-      case Reaction.Idle                      => Right(Outcome.Idle)
-      case Reaction.Skipped(asked)            => Right(Outcome.Skipped(asked.map(writeRequest)))
-      case Reaction.Called(asked)             => Right(Outcome.Called(writeRequest(asked)))
-      case Reaction.Unanswered(asked, _)      => Right(Outcome.Unanswered(writeRequest(asked)))
-      case Reaction.Issued(asked, acceptance) => accepted(acceptance).map(Outcome.Issued(asked.map(writeRequest), _))
-      case Reaction.Dropped(asked, outcome)   => Right(dropped(asked.map(writeRequest), outcome))
-      case Reaction.Undropped(asked, outcome) => Right(undropped(asked.map(writeRequest), outcome))
+      case Reaction.Idle                       => Right(Outcome.Idle)
+      case Reaction.Skipped(asked)             => Right(Outcome.Skipped(asked.map(writeRequest)))
+      case Reaction.Called(asked)              => Right(Outcome.Called(writeRequest(asked)))
+      case Reaction.Unanswered(asked, _)       => Right(Outcome.Unanswered(writeRequest(asked)))
+      case Reaction.Issued(asked, acceptance)  => accepted(acceptance).map(Outcome.Issued(asked.map(writeRequest), _))
+      case Reaction.Dropped(asked, rejected)   => Right(dropped(asked.map(writeRequest), rejected))
+      case Reaction.Undropped(asked, rejected) => Right(undropped(asked.map(writeRequest), rejected))
 
   /** A request of `port`, written through its request schema. */
   def request(port: Port[?, ?, ?]): Any => Json = port match
@@ -78,20 +76,15 @@ private object Encode:
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def typed[Q](port: Port[?, Q, ?]): Any => Json = request => Encode(port.request, request.asInstanceOf[Q])
 
-  /** `outcome`, which an automation drops, after it made `request` of its port, if it made one. */
-  def dropped(request: Option[Json], outcome: Rejected[String] | Conflict): Outcome.Dropped =
-    val encoded = ended(outcome)
+  /** `rejected`, which an automation drops, after it made `request` of its port, if it made one. */
+  def dropped(request: Option[Json], rejected: Rejected[String]): Outcome.Dropped =
+    val encoded = rejection(rejected)
     Outcome.Dropped(request, encoded.rejection, encoded.data)
 
-  /** `outcome`, which an automation doesn't drop, after it made `request` of its port, if it made one. */
-  def undropped(request: Option[Json], outcome: Rejected[String] | Conflict): Outcome.Undropped =
-    val encoded = ended(outcome)
+  /** `rejected`, which an automation doesn't drop, after it made `request` of its port, if it made one. */
+  def undropped(request: Option[Json], rejected: Rejected[String]): Outcome.Undropped =
+    val encoded = rejection(rejected)
     Outcome.Undropped(request, encoded.rejection, encoded.data)
-
-  /** What a command an automation issued ended in, but acceptance: a rejection, or a conflict named `Conflict`. */
-  private def ended(outcome: Rejected[String] | Conflict): Outcome.Rejected = outcome match
-    case _: Conflict                => Outcome.Rejected(Automation.conflict, data = None)
-    case rejected: Rejected[String] => rejection(rejected)
 
   def rejection(rejected: Rejected[String]): Outcome.Rejected = rejected match
     case plain: Rejection.Plain[?] => Outcome.Rejected(plain.name, data = None)

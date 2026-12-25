@@ -1026,14 +1026,14 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(bound.isEmpty, unbound.nonEmpty, mistyped.nonEmpty)
     ,
-    test("an automation drops rejections and conflicts, and nothing else"):
+    test("an automation drops rejections, and nothing else"):
       val dropping = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.grimm.Noticing.*
         automation("Notice")
           .triggeredBy(borrowed)
           .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
-          .drops(AlreadyNoticed, NoMember, Conflict)
+          .drops(AlreadyNoticed, NoMember)
       """)
       val other = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
@@ -1041,7 +1041,7 @@ object DeclarationTest extends ZIOSpecDefault:
         automation("Notice")
           .triggeredBy(borrowed)
           .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
-          .drops(AlreadyNoticed, "Conflict")
+          .drops(AlreadyNoticed, "NoMember")
       """)
       assertTrue(dropping.isEmpty, other.nonEmpty)
     ,

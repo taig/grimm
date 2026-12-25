@@ -4,7 +4,6 @@ import cats.data.NonEmptyList
 import cats.effect.Resource
 import io.circe.Json
 import io.taig.grimm.Accept
-import io.taig.grimm.Conflict
 import io.taig.grimm.Event
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
@@ -71,7 +70,7 @@ object StoreTest extends ZIOSpecDefault:
   val library = EventModel("Library")(events, commands = (borrow, peek, recording, inspect))
 
   /** A backend that runs what `interleave` holds, once, right before the next append: another writer's append that
-    * lands between a command's read and its own append.
+    * lands between a command's read and its own append, or right before its last attempt reads.
     */
   def interleaved(interleave: Ref[Task[Unit]]): Backend.Factory[Task] =
     Backend.Factory(
@@ -151,14 +150,14 @@ object StoreTest extends ZIOSpecDefault:
         loans = supplied.toList
       yield assertTrue(result == Left(ShelfFull), loans.size == 2, loans.distinct.size == 1)
     ,
-    test("a race lost on every attempt is a conflict that counts the attempts"):
+    test("without retries, a command is decided once, on what another appended before it took the lock"):
       for
         interleave <- Ref.make[Task[Unit]](ZIO.unit)
         result <- Store[Task](library, interleaved(interleave), Store.Settings(retries = 0)).use: store =>
-          seeded(store, capacity = 2) *>
+          seeded(store, capacity = 1) *>
             interleave.set(store.execute(borrow)(borrowing(bob, "2"), author).unit) *>
             store.execute(borrow)(borrowing(alice, "1"), author)
-      yield assertTrue(result == Left(Conflict(1)))
+      yield assertTrue(result == Left(ShelfFull))
     ,
     test("a race lost once with retries left is accepted on the retry"):
       for

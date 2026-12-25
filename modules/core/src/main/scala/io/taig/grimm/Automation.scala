@@ -19,9 +19,8 @@ import scala.compiletime.summonFrom
   * For each triggering event it reads its model, in however many read steps, at one head and unguarded. It builds the
   * port's request from the event and the state, or skips the event, and calls the port. It builds the command's input
   * from the event, the state and the port's response, or skips the event, and issues the command, which guards again,
-  * as every command does. The rejections it lists, and a conflict if it lists [[Conflict]], are dropped: anything else
-  * stops it until the event succeeds, and so does a port that raises an error. It reads every event with the metadata
-  * `metadata`.
+  * as every command does. The rejections it lists are dropped: any other stops it until the event succeeds, and so does
+  * a port that raises an error. It reads every event with the metadata `metadata`.
   *
   * It is at least once (ADR 0004): a port may be called again for an event, and the command's `fresh` values are
   * derived from the triggering event's id, so an event delivered again issues the command with the same ids.
@@ -56,21 +55,16 @@ final class Automation[
   /** The command this automation issues, if it issues one. */
   val command: Option[Command[?, I, ?, ?, E, ?, Sup, M]] = issue.map(_.command)
 
-  /** What this automation drops of what its command can return: nothing if it issues no command. */
-  val drops: List[Rejection[?] | Conflict.type] = issue.fold(Nil)(_.drops)
+  /** The rejections of its command that this automation drops: none if it issues no command. */
+  val drops: List[Rejection[?]] = issue.fold(Nil)(_.drops)
 
-  /** Whether this automation drops `outcome` of its command, so it moves on past the event. */
-  def dropping(outcome: Rejected[String] | Conflict): Boolean = dropped.contains(Automation.named(outcome))
+  /** Whether this automation drops what its command was `rejected` for, so it moves on past the event. */
+  def dropping(rejected: Rejected[String]): Boolean = dropped.contains(rejected.rejection.name)
 
-  /** The names of what this automation drops: the rejections it lists, and `Conflict` if it lists that. */
-  val dropped: List[String] = drops.map:
-    case rejection: Rejection[?] => rejection.name
-    case Conflict                => Automation.conflict
+  /** The names of the rejections this automation drops. */
+  val dropped: List[String] = drops.map(_.name)
 
 object Automation:
-  /** The name a dropped conflict is listed under. */
-  val conflict: String = "Conflict"
-
   /** What an automation calls: the `port`, with the request `request` builds from the triggering event and the state,
     * or `None` to skip the event. The request is of the port's request type, which the typed declaration checked.
     */
@@ -80,13 +74,13 @@ object Automation:
   )
 
   /** What an automation issues: the `command`, with the input `input` builds from the triggering event, the state and
-    * the port's response, `()` if it calls no port, or `None` to skip the event, what it `drops` of what the command
-    * ends in, and the `metadata` it issues it with.
+    * the port's response, `()` if it calls no port, or `None` to skip the event, the rejections it `drops`, and the
+    * `metadata` it issues it with.
     */
   final class Issue[A, S, I, E <: String, Sup <: AnyNamedTuple, M] private[grimm] (
       val command: Command[?, I, ?, ?, E, ?, Sup, M],
       private[grimm] val input: (Event[A, M], S, Any) => Option[I],
-      val drops: List[Rejection[?] | Conflict.type],
+      val drops: List[Rejection[?]],
       private[grimm] val metadata: Event[A, M] => M
   )
 
@@ -108,11 +102,6 @@ object Automation:
   type Request[P <: Tuple] = P match
     case EmptyTuple                  => Nothing
     case Port[?, q, ?] *: EmptyTuple => q
-
-  /** The name of `outcome`, as an automation lists it among what it drops: its rejection's, or `Conflict`. */
-  def named(outcome: Rejected[String] | Conflict): String = outcome match
-    case _: Conflict                => conflict
-    case rejected: Rejected[String] => rejected.rejection.name
 
   /** The data of a single event type or of a tuple of them, as a union. */
   type Data[X] = X match
@@ -280,16 +269,13 @@ object Automation:
   )(
       command: Command[?, I, ?, ?, E, ?, Sup, M],
       input: (Event[A, M], S, Any) => Option[I],
-      drops: List[Rejection[?] | Conflict.type]
+      drops: List[Rejection[?]]
   ):
-    /** What this automation drops of what its command can return, moving on past the event: rejections, and
-      * [[Conflict]] for a command that lost every race: `.drops(AbstractChanged, Conflict)`. Anything else stops the
-      * automation until the event succeeds.
+    /** The rejections of its command that this automation drops, moving on past the event, a single one or a tuple of
+      * them: `.drops(AbstractChanged)`. Any other stops the automation until the event succeeds.
       */
-    def drops[X](outcomes: X)(using
-        several: Several[X, Rejection[?] | Conflict.type]
-    ): Issuing[N, T, A, S, P, I, E, Sup, M] =
-      Issuing(name, schema, triggers, narrowedBy, model, call)(command, input, several.toList(outcomes))
+    def drops[X](rejections: X)(using several: Several[X, Rejection[?]]): Issuing[N, T, A, S, P, I, E, Sup, M] =
+      Issuing(name, schema, triggers, narrowedBy, model, call)(command, input, several.toList(rejections))
 
     /** The metadata the command is issued with, from the triggering event: `.metadata(_ => Author(user = None))`. */
     def metadata(metadata: Event[A, M] => M): Automation[N, T, A, S, P, I, E, Sup, M] =

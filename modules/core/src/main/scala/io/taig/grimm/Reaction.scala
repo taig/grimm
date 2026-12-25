@@ -26,11 +26,11 @@ enum Reaction[+Q, +R]:
   /** Its command was accepted, with `accepted`, after the call that made `request`, if it calls a port. */
   case Issued(request: Option[Q], accepted: R)
 
-  /** Its command ended in `outcome`, which it drops, so it moves on past the event. */
-  case Dropped(request: Option[Q], outcome: Rejected[String] | Conflict)
+  /** Its command was `rejected` for a reason it drops, so it moves on past the event. */
+  case Dropped(request: Option[Q], rejected: Rejected[String])
 
-  /** Its command ended in `outcome`, which it doesn't drop, so it stops at the event. */
-  case Undropped(request: Option[Q], outcome: Rejected[String] | Conflict)
+  /** Its command was `rejected` for a reason it doesn't drop, so it stops at the event. */
+  case Undropped(request: Option[Q], rejected: Rejected[String])
 
   /** Whether this reaction stops the automation at the event, until the event succeeds. */
   def stops: Boolean = this match
@@ -41,19 +41,20 @@ enum Reaction[+Q, +R]:
     * with.
     */
   def ending(emitted: R => List[String]): Reaction.Ending = this match
-    case Reaction.Idle                        => Reaction.Ending.Idle
-    case Reaction.Skipped(request)            => Reaction.Ending.Skipped(requested = request.isDefined)
-    case Reaction.Called(_)                   => Reaction.Ending.Called
-    case Reaction.Unanswered(_, _)            => Reaction.Ending.Unanswered
-    case Reaction.Issued(request, accepted)   => Reaction.Ending.Issued(request.isDefined, emitted(accepted))
-    case Reaction.Dropped(request, outcome)   => Reaction.Ending.Dropped(request.isDefined, Automation.named(outcome))
-    case Reaction.Undropped(request, outcome) =>
-      Reaction.Ending.Undropped(request.isDefined, Automation.named(outcome))
+    case Reaction.Idle                       => Reaction.Ending.Idle
+    case Reaction.Skipped(request)           => Reaction.Ending.Skipped(requested = request.isDefined)
+    case Reaction.Called(_)                  => Reaction.Ending.Called
+    case Reaction.Unanswered(_, _)           => Reaction.Ending.Unanswered
+    case Reaction.Issued(request, accepted)  => Reaction.Ending.Issued(request.isDefined, emitted(accepted))
+    case Reaction.Dropped(request, rejected) =>
+      Reaction.Ending.Dropped(request.isDefined, rejected.rejection.name)
+    case Reaction.Undropped(request, rejected) =>
+      Reaction.Ending.Undropped(request.isDefined, rejected.rejection.name)
 
 object Reaction:
   /** A reaction at the level of names, which is all an event model states about what an automation can lead to: whether
-    * it made a request of its port, the names of the event types its command emitted, and the name of what its command
-    * ended in, a rejection's or `Conflict`.
+    * it made a request of its port, the names of the event types its command emitted, and the name of the rejection its
+    * command ended in.
     */
   enum Ending:
     case Idle
@@ -61,8 +62,8 @@ object Reaction:
     case Called
     case Unanswered
     case Issued(requested: Boolean, emitted: List[String])
-    case Dropped(requested: Boolean, outcome: String)
-    case Undropped(requested: Boolean, outcome: String)
+    case Dropped(requested: Boolean, rejection: String)
+    case Undropped(requested: Boolean, rejection: String)
 
   /** Whether `automation` of `model` can lead to `ending`, or why not:
     *
@@ -70,8 +71,8 @@ object Reaction:
     *   - a command's ending only if it issues one, and a call that ends it only if it doesn't;
     *   - issued events only of its command's emitted event types;
     *   - dropped only among what it drops;
-    *   - undropped only among its command's rejections, those of the constraints guarding it included, and a conflict,
-    *     that it doesn't drop.
+    *   - undropped only among its command's rejections, those of the constraints guarding it included, that it doesn't
+    *     drop.
     *
     * Every reaction [[step]] returns for `automation` has an ending this accepts.
     */
@@ -96,23 +97,26 @@ object Reaction:
           _ <- emitted.traverse_ : eventType =>
             Either.cond(command.emits.exists(_.name == eventType), (), s"${command.name} doesn't emit $eventType")
         yield ()
-      case Ending.Dropped(requested, outcome) =>
+      case Ending.Dropped(requested, rejection) =>
         for
           _ <- command
           _ <- requesting(requested, issued = true)
-          _ <- Either.cond(automation.dropped.contains(outcome), (), s"$name doesn't drop $outcome")
+          _ <- Either.cond(automation.dropped.contains(rejection), (), s"$name doesn't drop $rejection")
         yield ()
-      case Ending.Undropped(requested, outcome) =>
+      case Ending.Undropped(requested, rejection) =>
         for
           command <- command
           _ <- requesting(requested, issued = true)
-          // A conflict is what any command can end in, so any automation that doesn't drop it stops at it
           _ <- Either.cond(
-            outcome == Automation.conflict || model.rejections(command).exists(_.name == outcome),
+            model.rejections(command).exists(_.name == rejection),
             (),
-            s"${command.name} has no rejection $outcome"
+            s"${command.name} has no rejection $rejection"
           )
-          _ <- Either.cond(!automation.dropped.contains(outcome), (), s"$name drops $outcome, so it never stops at it")
+          _ <- Either.cond(
+            !automation.dropped.contains(rejection),
+            (),
+            s"$name drops $rejection, so it never stops at it"
+          )
         yield ()
       case Ending.Called =>
         for
@@ -153,7 +157,7 @@ object Reaction:
   )(
       read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]],
       answer: Any => F[Any],
-      execute: (Command[?, I, ?, ?, E, ?, Sup, M], I, M) => F[Either[Rejected[String] | Conflict, R]]
+      execute: (Command[?, I, ?, ?, E, ?, Sup, M], I, M) => F[Either[Rejected[String], R]]
   )(using F: MonadThrow[F]): F[Reaction[Any, R]] =
     if !automation.trigger.matches(event.eventType, event.tags) then F.pure(Idle)
     else
@@ -178,8 +182,8 @@ object Reaction:
                 .flatMap(execute(issue.command, input, _))
                 .map:
                   case Right(accepted) => Issued(request, accepted)
-                  case Left(outcome)   =>
-                    if automation.dropping(outcome) then Dropped(request, outcome) else Undropped(request, outcome)
+                  case Left(rejected)  =>
+                    if automation.dropping(rejected) then Dropped(request, rejected) else Undropped(request, rejected)
 
       Interpreter
         .react(automation)(trigger)(read)(evaluate)

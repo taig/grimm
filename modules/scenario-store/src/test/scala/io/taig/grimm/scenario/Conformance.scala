@@ -84,6 +84,7 @@ object Conformance:
       constraints(database),
       WithoutSchemas(database),
       Steps(database),
+      Races(database),
       readModels(database),
       lookups(database),
       Omissions(database),
@@ -119,13 +120,14 @@ object Conformance:
             .flatMap(cursor => from(Some(cursor)).map(keys ++ _))
     from(after = None)
 
-  /** A store of `model` over a fresh database from `database`. */
+  /** A store of `model` over a fresh database from `database`, reporting to `signals`. */
   def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
       database: Database,
       model: X,
-      settings: Store.Settings = Store.Settings.default
+      settings: Store.Settings = Store.Settings.default,
+      signals: Signal => Task[Unit] = Signal.ignore[Task]
   ): Resource[Task, Store[Task, X]] =
-    Resource.eval(database).flatMap(Store[Task](model, _, settings))
+    Resource.eval(database).flatMap(Store[Task](model, _, settings, signals))
 
   /** An event of `eventType` with `tags` and the id `id`, so ids are unique unless a test repeats one on purpose. */
   def event(id: Long, eventType: String, tags: Tag*): NewEvent =

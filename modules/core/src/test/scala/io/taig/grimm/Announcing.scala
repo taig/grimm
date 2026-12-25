@@ -63,7 +63,7 @@ object Announcing:
       state.loans
         .filterNot(_.contains(event.data.member))
         .map(_ => Noticing.Notice(event.data.member, event.data.book))
-    .drops(Noticing.AlreadyNoticed, Conflict)
+    .drops(Noticing.AlreadyNoticed)
     .metadata(_ => Noticing.automaton)
 
   val events = Clubs.events ++ Events(joined, introduced, Noticing.noticed, cardPrinted)

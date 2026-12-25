@@ -6,7 +6,6 @@ import cats.effect.Resource
 import cats.syntax.all.*
 import io.taig.grimm.Automation
 import io.taig.grimm.Command
-import io.taig.grimm.Conflict
 import io.taig.grimm.Cursor
 import io.taig.grimm.EventModel
 import io.taig.grimm.Lookup
@@ -153,10 +152,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
               .seed(history(scenario.history))
               .flatMap(_.traverse(_ => store.settleReadModels *> store.run(command)(input, supplied, metadata)))
           .flatMap:
-            case Left(reason)                    => F.pure(Result.Invalid(reason))
-            case Right(Left(Conflict(attempts))) =>
-              // The runner is the store's only writer, so nothing can have raced it
-              F.raiseError(IllegalStateException(s"A scenario conflicted after $attempts attempts"))
+            case Left(reason)                                        => F.pure(Result.Invalid(reason))
             case Right(Left(rejection: Rejected[String] @unchecked)) =>
               F.pure(compare(scenario.expected, Right(Encode.rejection(rejection))))
             case Right(Right(accepted)) =>
