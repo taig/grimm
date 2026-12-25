@@ -46,9 +46,10 @@ object Forwarding:
       transaction.events(query, after, upTo, limit)
     override def insert(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =
       transaction.insert(events, condition)
-    override def rows(readModel: Backend.ReadModel, keys: List[List[String]]) = transaction.rows(readModel, keys)
+    override def rows(selections: NonEmptyList[(Backend.ReadModel, List[List[String]])]) = transaction.rows(selections)
     override def write(readModel: Backend.ReadModel, rows: List[Backend.Folded], overwrite: Boolean) =
       transaction.write(readModel, rows, overwrite)
-    override def advance(readModel: Backend.ReadModel, to: Position) = transaction.advance(readModel, to)
+    override def advance(folded: NonEmptyList[(Backend.ReadModel, List[Backend.Folded])], to: Position) =
+      transaction.advance(folded, to)
     override def move(readModel: Backend.ReadModel, from: Position, to: Position) =
       transaction.move(readModel, from, to)

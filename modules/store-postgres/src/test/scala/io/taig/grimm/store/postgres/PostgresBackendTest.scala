@@ -2,6 +2,7 @@ package io.taig.grimm.store.postgres
 
 import cats.data.NonEmptyList
 import io.circe.Json
+import io.taig.grimm.EventModel
 import io.taig.grimm.Fixture.*
 import io.taig.grimm.Position
 import io.taig.grimm.Query
@@ -10,6 +11,7 @@ import io.taig.grimm.scenario.BeforeAppend
 import io.taig.grimm.scenario.Conformance.event
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.scenario.LibraryScenarios
+import io.taig.grimm.scenario.Returns
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Store
@@ -40,6 +42,25 @@ object PostgresBackendTest extends ZIOSpecDefault:
   /** `backend`, counting its appends in `appends`. */
   def counting(backend: Backend.Factory[Task], appends: Ref[Int]): Backend.Factory[Task] =
     backend.map(BeforeAppend(_, appends.update(_ + 1)))
+
+  /** How many statements on its tables a store of `model` executes for `append`, once an earlier one wrote the rows it
+    * folds into.
+    */
+  def statements[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](model: X)(
+      append: Store[Task, model.type] => Task[Unit]
+  ): Task[Int] =
+    for
+      config <- TestPostgres.counting
+      statements <- Store
+        .postgres[Task](model, config)
+        .use: store =>
+          for
+            _ <- append(store)
+            before <- TestPostgres.executed(config)
+            _ <- append(store)
+            after <- TestPostgres.executed(config)
+          yield after - before
+    yield statements
 
   val timeout: FiniteDuration = FiniteDuration(200, MILLISECONDS)
 
@@ -91,6 +112,15 @@ object PostgresBackendTest extends ZIOSpecDefault:
         count <- appends.get
       // One append for the seed, one for the command
       yield assertTrue(exit == Exit.fail(Defect.LockTimeout(timeout)), count == 2)
+    ,
+    test("an append updates its inline read models with two statements, whether there is one of them or eight"):
+      val returning = Returns.bring(front, Some(alice))
+      for
+        none <- statements(Returns.none)(_.seed(Returns.author)(returning))
+        one <- statements(Returns.one)(_.seed(Returns.author)(returning))
+        eight <- statements(Returns.eight)(_.seed(Returns.author)(returning))
+      // The insert alone, and then the read of the rows and the write that moves the checkpoints
+      yield assertTrue(none == 1, one == 3, eight == 3)
     ,
     test(
       "a row that doesn't decode fails a fetch, and an append folding into it rolls back, naming version and position"

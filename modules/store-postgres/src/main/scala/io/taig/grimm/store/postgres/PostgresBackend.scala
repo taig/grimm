@@ -106,14 +106,33 @@ final private class PostgresBackend[F[_]](
     override def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]] =
       PostgresBackend.this.events(session, query, after, upTo, limit)
 
-    override def rows(readModel: Backend.ReadModel, keys: List[List[String]]): F[List[Backend.Row]] =
-      select(session, readModel, keys)
+    override def rows(
+        selections: NonEmptyList[(Backend.ReadModel, List[List[String]])]
+    ): F[Map[ReadModel.Id, List[Backend.Row]]] =
+      select(session, selections)
 
     override def write(readModel: Backend.ReadModel, rows: List[Backend.Folded], overwrite: Boolean): F[Unit] =
-      NonEmptyList.fromList(rows).traverse_(upsert(session, readModel, _, overwrite))
+      NonEmptyList
+        .fromList(rows)
+        .traverse_ : rows =>
+          val statement = upserting(readModel, rows, overwrite)
+          session.execute(statement.fragment.command)(statement.argument)
 
-    override def advance(readModel: Backend.ReadModel, to: Position): F[Unit] =
-      PostgresBackend.this.advance(session, readModel, to)
+    /** One statement, however many read models there are: it moves their checkpoints, and beside that, upserts the rows
+      * of each one that has any, which are in a table of their own.
+      */
+    override def advance(folded: NonEmptyList[(Backend.ReadModel, List[Backend.Folded])], to: Position): F[Unit] =
+      val upserts = folded.toList
+        .collect { case (readModel, row :: rows) =>
+          upserting(readModel, NonEmptyList(row, rows), overwrite = false)
+        }
+        .zipWithIndex
+        .map((upsert, index) => sql"upserted#${index.toString} AS (".apply(Void) |+| upsert |+| void")")
+      val versions = folded.toList.map((readModel, _) => RunnerId.ReadModel(readModel.id))
+      val statement = NonEmptyList.fromList(upserts).foldMap(_.foldSmash(void"WITH ", void", ", void" ")) |+|
+        sql"""UPDATE #$checkpoints SET position = greatest(position, $int8)
+              WHERE (kind, name, version) IN (${runner.values.list(versions)})""".apply((to.value, versions))
+      session.execute(statement.fragment.command)(statement.argument).void
 
     /** Updating the version's row in `checkpoint` locks it, so a second move waits for the first one's commit, and then
       * compares the checkpoint it committed.
@@ -170,7 +189,8 @@ final private class PostgresBackend[F[_]](
   override def rows(id: ReadModel.Id, keys: List[List[String]]): F[List[Backend.Row]] =
     readModels
       .find(_.id == id)
-      .fold(F.pure(Nil))(readModel => sessions.use(select(_, readModel, keys)))
+      .fold(F.pure(Nil)): readModel =>
+        sessions.use(select(_, NonEmptyList.one(readModel -> keys))).map(_.getOrElse(id, Nil))
 
   /** One statement: the rows that match every filter, each comparing the filter's column with its argument, the `n`th
     * element of one `jsonb` array, past the cursor `after`, in the lookup's order. Keys compare in the `C` collation,
@@ -222,15 +242,6 @@ final private class PostgresBackend[F[_]](
   ): F[List[StoredEvent]] =
     val statement = reading(table, query, after, upTo, limit)
     session.execute(statement.fragment.query(row))(statement.argument)
-
-  /** Moves the checkpoint of `readModel`'s version to `upTo`, unless it is past it already. */
-  private def advance(session: Session[F], readModel: Backend.ReadModel, upTo: Position): F[Unit] =
-    session
-      .execute(
-        sql"""UPDATE #$checkpoints SET position = greatest(position, $int8)
-              WHERE (kind, name, version) = ($runner)""".command
-      )((upTo.value, RunnerId.ReadModel(readModel.id)))
-      .void
 
   override def versions: F[List[Backend.Version]] =
     sessions.use(_.execute(sql"SELECT name, version, fingerprint, current FROM #$versionTable".query(version)))
@@ -367,36 +378,50 @@ final private class PostgresBackend[F[_]](
       .execute(PostgresBackend.dependents)(relation)
       .flatMap(found => NonEmptyList.fromList(found).traverse_(found => F.raiseError(Defect.InUse(relation, found))))
 
-  /** The rows of `readModel` at `keys`, each once: one statement, with one `text[]` per key column as its arguments,
-    * however many keys there are. The planner counts an array's elements, as it doesn't a `jsonb`'s, so it finds a
-    * single key through the primary key, whatever the size of the table.
+  /** The rows that `selections` select, of each read model at the keys beside it, each once, by the read model's id:
+    * one statement, however many read models and keys there are. Each row comes after the index of its read model among
+    * those that have keys.
     */
   private def select(
       session: Session[F],
-      readModel: Backend.ReadModel,
-      keys: List[List[String]]
-  ): F[List[Backend.Row]] =
+      selections: NonEmptyList[(Backend.ReadModel, List[List[String]])]
+  ): F[Map[ReadModel.Id, List[Backend.Row]]] =
+    val selected = selections.filter((_, keys) => keys.nonEmpty).zipWithIndex
+    if selected.isEmpty then F.pure(Map.empty)
+    else
+      val statement = selected
+        .map { case ((readModel, keys), index) => selecting(index, readModel, keys) }
+        .intercalate(void" UNION ALL ")
+      session
+        .execute(statement.fragment.query(int4 *: rowOf))(statement.argument)
+        .map: rows =>
+          val found = rows.groupMap(_._1)(_._2)
+          selected.flatMap { case ((readModel, _), index) => found.get(index).tupleLeft(readModel.id) }.toMap
+
+  /** The query for the rows of `readModel` at `keys`, each once and after `index`, with one `text[]` per key column as
+    * its arguments. The planner counts an array's elements, as it doesn't a `jsonb`'s, so it finds a single key through
+    * the primary key, whatever the size of the table.
+    */
+  private def selecting(index: Int, readModel: Backend.ReadModel, keys: List[List[String]]): AppliedFragment =
     val columns = readModel.keys.map(column => s"stored.${quote(snake(column))}")
     val rows =
-      sql"SELECT #${key(readModel)}, stored.state, stored.position FROM #${table(readModel)} stored".apply(Void)
-    val statement =
-      // A global read model's one row has no key to find it by
-      if columns.isEmpty then rows
-      else
-        rows |+| sql" WHERE (#${columns.mkString(", ")}) IN (SELECT * FROM ".apply(Void) |+|
-          keys.transpose.map(values => sql"${_text}".apply(Arr(values*))).foldSmash(void"unnest(", void", ", void"))")
-    if keys.isEmpty then F.pure(Nil) else session.execute(statement.fragment.query(rowOf))(statement.argument)
+      sql"SELECT #${index.toString}, #${key(readModel)}, stored.state, stored.position FROM #${table(readModel)} stored"
+        .apply(Void)
+    // A global read model's one row has no key to find it by
+    if columns.isEmpty then rows
+    else
+      rows |+| sql" WHERE (#${columns.mkString(", ")}) IN (SELECT * FROM ".apply(Void) |+|
+        keys.transpose.map(values => sql"${_text}".apply(Arr(values*))).foldSmash(void"unnest(", void", ", void"))")
 
-  /** Writes `rows` of `readModel`, each only over a row whose position is below its own, the fold-once rule, unless
-    * they `overwrite` what is there. A state written as JSON `null`, such as an empty `Option`, is stored as that,
-    * where `jsonb_to_recordset` would read it as SQL `NULL`.
+  /** The command that writes `rows` of `readModel`, each only over a row whose position is below its own, the fold-once
+    * rule, unless they `overwrite` what is there. A state written as JSON `null`, such as an empty `Option`, is stored
+    * as that, where `jsonb_to_recordset` would read it as SQL `NULL`.
     */
-  private def upsert(
-      session: Session[F],
+  private def upserting(
       readModel: Backend.ReadModel,
       rows: NonEmptyList[Backend.Folded],
       overwrite: Boolean
-  ): F[Unit] =
+  ): AppliedFragment =
     val columns = readModel.keys.map(column => quote(snake(column)))
     val derived = readModel.columns.map(derived => quote(column(derived.path)))
     val selected = columns.indices.map(index => s"incoming.key$index") ++
@@ -415,15 +440,11 @@ final private class PostgresBackend[F[_]](
     val types = (recordset(columns.size) :: derived.indices.map(index => s"column$index jsonb").toList :::
       "state jsonb" :: "position bigint" :: Nil).filter(_.nonEmpty)
     val updated = ("state" :: "position" :: derived).map(column => s"$column = excluded.$column")
-    val statement =
-      sql"""INSERT INTO #${table(readModel)} AS stored (#${(columns ++ derived :+ "state" :+ "position").mkString(
-          ", "
-        )})
+    sql"""INSERT INTO #${table(readModel)} AS stored (#${(columns ++ derived :+ "state" :+ "position").mkString(", ")})
           SELECT #${(selected :+ "coalesce(incoming.state, 'null')" :+ "incoming.position").mkString(", ")}
           FROM jsonb_to_recordset($jsonb) AS incoming(#${types.mkString(", ")})
           ON CONFLICT #$target DO UPDATE SET #${updated.mkString(", ")}
           #${if overwrite then "" else "WHERE stored.position < excluded.position"}""".apply(json)
-    session.execute(statement.fragment.command)(statement.argument).void
 
   private def table(readModel: Backend.ReadModel): String = PostgresBackend.table(config.schema, readModel)
 

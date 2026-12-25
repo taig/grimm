@@ -23,7 +23,8 @@ object TestPostgres:
   // Suites run their cases in parallel, and each case's store opens a pool of its own
   private lazy val started: PostgreSQLContainer =
     val container = new PostgreSQLContainer(image)
-    // Commit timestamps show the order appends committed in, which the load test compares with their positions
+    // Commit timestamps show the order appends committed in, which the load test compares with their positions.
+    // Statements are only counted in a `counting` database
     container.withCommand(
       "postgres",
       "-c",
@@ -31,7 +32,11 @@ object TestPostgres:
       "-c",
       "max_connections=500",
       "-c",
-      "track_commit_timestamp=on"
+      "track_commit_timestamp=on",
+      "-c",
+      "shared_preload_libraries=pg_stat_statements",
+      "-c",
+      "pg_stat_statements.track=none"
     )
     container.start()
     extensions.foreach(name => psql(container, container.getDatabaseName, s"CREATE EXTENSION IF NOT EXISTS $name"))
@@ -52,6 +57,32 @@ object TestPostgres:
       container <- container
       _ <- ZIO.attemptBlocking(psql(container, container.getDatabaseName, s"CREATE DATABASE ${config.schema}"))
     yield config.copy(database = config.schema)
+
+  /** Settings for a database of its own, as [[bare]] ones are, in which Postgres counts the statements it executes. */
+  def counting: Task[PostgresConfig] =
+    for
+      config <- bare
+      container <- container
+      _ <- ZIO.attemptBlocking:
+        psql(
+          container,
+          config.database,
+          s"""CREATE EXTENSION pg_stat_statements;
+              ALTER DATABASE ${config.database} SET pg_stat_statements.track = 'top'"""
+        )
+    yield config
+
+  /** How many statements on the tables of `config`'s schema Postgres executed so far, in a [[counting]] database. */
+  def executed(config: PostgresConfig): Task[Int] =
+    container.flatMap: container =>
+      ZIO.attemptBlocking:
+        psql(
+          container,
+          config.database,
+          s"""SELECT coalesce(sum(calls), 0) FROM pg_stat_statements
+              JOIN pg_database ON pg_database.oid = dbid
+              WHERE datname = '${config.database}' AND query LIKE '%"${config.schema}".%'"""
+        ).toInt
 
   /** Settings for a schema no other case uses, on the shared container. */
   val fresh: Task[PostgresConfig] = container.map: container =>

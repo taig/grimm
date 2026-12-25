@@ -156,16 +156,22 @@ object Backend:
       */
     def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]]
 
-    /** The rows of `readModel`'s version at `keys`, those that exist, as [[Backend.rows]] answers them. */
-    def rows(readModel: ReadModel, keys: List[List[String]]): F[List[Row]]
+    /** The rows that `selections` select, of each read model's version at the keys beside it, those that exist, as
+      * [[Backend.rows]] answers them. They come by their read model's id, which has no entry if none of its rows exist.
+      * Each read model is given once, and one may have no keys.
+      */
+    def rows(selections: NonEmptyList[(ReadModel, List[List[String]])]): F[Map[io.taig.grimm.ReadModel.Id, List[Row]]]
 
     /** Upserts `rows` of `readModel`'s version, each only over a stored row whose position is below its own (the
       * fold-once rule), unless they `overwrite` what is stored.
       */
     def write(readModel: ReadModel, rows: List[Folded], overwrite: Boolean): F[Unit]
 
-    /** Moves the checkpoint of `readModel`'s version to `to`, unless it is past it already. */
-    def advance(readModel: ReadModel, to: Position): F[Unit]
+    /** Upserts the rows that several read models `folded`, those of each one's version beside it, keeping the fold-once
+      * rule as [[write]] does, and moves the checkpoint of every one of these versions to `to`, unless it is past it
+      * already. Each read model is given once, and one that folded into no row only has its checkpoint moved.
+      */
+    def advance(folded: NonEmptyList[(ReadModel, List[Folded])], to: Position): F[Unit]
 
     /** Moves the checkpoint of `readModel`'s version from `from` to `to` and clears its failure: true if it moved.
       * False, writing nothing, if the checkpoint isn't `from` or the version isn't registered. Two transactions that
