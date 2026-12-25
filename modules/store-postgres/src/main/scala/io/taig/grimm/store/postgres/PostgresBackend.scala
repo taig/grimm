@@ -25,6 +25,7 @@ import io.taig.grimm.store.Names
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.StoredEvent
+import io.taig.grimm.store.Tagging
 import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
 import skunk.*
@@ -41,12 +42,12 @@ import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events in one Postgres schema, in `event`, each read model version in a `<name>_v<n>`
-  * table, the current one behind a `view_<name>` view, what those versions are in `read_model`, and the registry of
-  * every checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031). A version's table has
-  * a column per path its lookups use, named after the path and written with the row: of the scalar its schema writes, a
-  * `cube` of a point's unit vector, a `tstzrange` of a span, or `jsonb`. It has an index per lookup and index method,
-  * created before the version is made current, which holds a text by its first characters and `jsonb` by its hash, so a
-  * value of any length fits it (ADR 0039).
+  * table, the current one behind a `view_<name>` view, what those versions are in `read_model`, the registry of every
+  * checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031), and the tagging of each
+  * event type in `event_type` (ADR 0048). A version's table has a column per path its lookups use, named after the path
+  * and written with the row: of the scalar its schema writes, a `cube` of a point's unit vector, a `tstzrange` of a
+  * span, or `jsonb`. It has an index per lookup and index method, created before the version is made current, which
+  * holds a text by its first characters and `jsonb` by its hash, so a value of any length fits it (ADR 0039).
   *
   * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
   * its read models' indexes or columns need.
@@ -74,6 +75,9 @@ final private class PostgresBackend[F[_]](
 
   /** The registry of the runners' checkpoints. */
   private val checkpoints: String = s"${quote(config.schema)}.checkpoint"
+
+  /** The tagging of every event type. */
+  private val eventTypeTable: String = s"${quote(config.schema)}.event_type"
 
   /** The position of the last event, or 0 while there is none. */
   private val last: skunk.Query[Void, Long] = sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8)
@@ -144,6 +148,17 @@ final private class PostgresBackend[F[_]](
                 WHERE (kind, name, version) = ($runner) AND position = $int8""".command
         )((to.value, RunnerId.ReadModel(readModel.id), from.value))
         .map(_ == Completion.Update(1))
+
+    /** One statement. `jsonb_each` returns the names in one order, so of two nodes that record at once, one waits for
+      * the other, and never each for a row of the other's.
+      */
+    override def record(taggings: Map[String, Tagging]): F[Unit] =
+      session
+        .execute(
+          sql"""INSERT INTO #$eventTypeTable (name, tags) SELECT key, value FROM jsonb_each($jsonb)
+                ON CONFLICT (name) DO UPDATE SET tags = excluded.tags""".command
+        )(taggings.asJson)
+        .void
 
   /** A transaction on `session` that holds the store-wide lock, so it can insert events. */
   private class Appending(session: Session[F]) extends Transaction(session) with Backend.Appending[F]:
@@ -316,6 +331,20 @@ final private class PostgresBackend[F[_]](
               session.unique(
                 sql"SELECT NOT EXISTS (SELECT FROM #$checkpoints WHERE (kind, name, version) = ($runner))".query(bool)
               )(id)
+
+  /** One statement, so an event type's tagging and whether there is an event of it are as of one snapshot. The first
+    * type from an event type's name on is that name only if there is an event of it. Asked for that way, Postgres
+    * probes the index on `type` and `position` once per event type. For a plain `EXISTS`, it reads the whole table for
+    * each event type that has no event, if the table holds events of a few types only.
+    */
+  override val eventTypes: F[List[Backend.EventType]] =
+    sessions.use(
+      _.execute(
+        sql"""SELECT name, tags, name IS NOT DISTINCT FROM
+                (SELECT event.type FROM #$table event WHERE event.type >= name ORDER BY event.type LIMIT 1)
+              FROM #$eventTypeTable""".query(eventType)
+      )
+    )
 
   /** One statement, judging the lease at `at`, never by the database's clock: inserts the lock, or takes it over if it
     * is `node`'s or expired before `at`.
@@ -557,6 +586,10 @@ object PostgresBackend:
   private val version: Decoder[Backend.Version] =
     (text *: int4 *: text *: bool).map: (name, version, fingerprint, current) =>
       Backend.Version(ReadModel.Id(name, version), Fingerprint.stored(fingerprint), current)
+
+  /** A row of `event_type`, and whether there is an event of it. */
+  private val eventType: Decoder[Backend.EventType] =
+    (text *: jsonb[Tagging] *: bool).map((name, tagging, holds) => Backend.EventType(name, tagging, holds))
 
   /** A runner's identity, as the `kind`, `name` and `version` columns of the registry: a read model version by its read
     * model's name and its version, the erasure runner by the fingerprint of what it erases, and an automation by its

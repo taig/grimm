@@ -1,6 +1,7 @@
 package io.taig.grimm.store
 
 import cats.data.NonEmptyList
+import cats.data.NonEmptySet
 import cats.effect.Async
 import cats.effect.Resource
 import cats.effect.Sync
@@ -1025,6 +1026,8 @@ object Store:
     * [[Defect.Unnameable]], and settings that give an automation a concurrency window of no event, as a
     * [[Defect.Windowless]], all before it acquires the backend. Then:
     *
+    *   1. refuses to start if an event type of which the store holds an event declares other tags than were recorded
+    *      for it last, as a [[Defect.Retagged]]
     *   1. refuses to start if a declared read model's stored version has another fingerprint, as a
     *      [[Defect.Unversioned]]
     *   1. reports every stored version of a read model that isn't declared, as a [[Signal.Startup.Undeclared]], and
@@ -1039,6 +1042,7 @@ object Store:
     *   1. registers every declared automation that isn't registered at the head, so it ignores what came before, keeps
     *      the checkpoint of one that is, whatever changed in its declaration, and deletes the registration of every
     *      automation that isn't declared, so one added again later starts at the head
+    *   1. records the [[Tagging]] of every declared event type, which the next start is held to
     *
     * One code version writes to a store at a time (ADR 0010): nodes of the old code are stopped before this runs.
     * `signals` receives everything the store reports: what acquiring reports, and later a command's retried conflicts
@@ -1087,9 +1091,68 @@ object Store:
       opened <- backend.open(declared)
       // What the store commits to its backend, folding the read models it keeps with its reveal pass
       commits = Commits(opened, declared, reveal)
+      eventTypes <- Resource.eval(opened.eventTypes)
+      _ <- Resource.eval(refuseRetagged(opened, model, reveal, eventTypes))
       _ <- Resource.eval(acquire(opened, commits, declared, settings, signal))
       _ <- Resource.eval(register(opened, ErasureRunner.id(model.erasing), model.automations.map(_.name), settings))
+      // An import that wasn't finished before is now, as registering waits for it, and recorded taggings of its own
+      imported <- Resource.eval(opened.eventTypes.map(_.diff(eventTypes)))
+      _ <- Resource.eval(refuseRetagged(opened, model, reveal, imported))
+      // Only once nothing refuses the start anymore, so a refused one never holds the release before it to these tags
+      _ <- Resource.eval(opened.transaction(_.record(Tagging.of(model))))
     yield new Store(model, opened, declared, keys, reveal, commits, settings, signal, random)
+
+  /** Refuses the event types of `model` whose tags changed since `stored` was recorded, if `backend` holds events of
+    * them, as a [[Defect.Retagged]]. One that has no tagging recorded is new, or its store was last started before it
+    * recorded any, so it is taken as it is declared.
+    *
+    * A tag that is derived from another field is only refused if it gives an event stored another tag. A new version
+    * may keep the same value in another field, which its upcaster knows and a path doesn't tell.
+    */
+  private def refuseRetagged[F[_]](
+      backend: Backend[F],
+      model: EventModel[?, ?, ?, ?, ?, ?, ?],
+      reveal: Encryption.Reveal[F],
+      stored: List[Backend.EventType]
+  )(using F: Async[F]): F[Unit] =
+    val recorded = stored.filter(_.holds).map(eventType => eventType.name -> eventType.tagging).toMap
+    model.events.types
+      .traverseFilter: eventType =>
+        recorded
+          .get(eventType.name)
+          .toList
+          .flatMap(_.changes(Tagging(eventType)))
+          .filterA:
+            case Defect.Retagged.Change.Moved(tagType, _, _) => moves(backend, model, reveal, eventType, tagType)
+            case _                                           => F.pure(true)
+          .map(NonEmptyList.fromList(_).map(Defect.Retagged.Changed(eventType.name, _)))
+      .flatMap(NonEmptyList.fromList(_).traverse_(changed => F.raiseError(Defect.Retagged(changed))))
+
+  /** Whether `backend` holds an event of `eventType`, one of `model`, that carries other tags of the tag type `tagType`
+    * than its data gives it now. Reads them up to the first one that does, and all of them if none does.
+    */
+  private def moves[F[_], A](
+      backend: Backend[F],
+      model: EventModel[?, ?, ?, ?, ?, ?, ?],
+      reveal: Encryption.Reveal[F],
+      eventType: EventType[?, A, ?],
+      tagType: String
+  )(using F: Async[F]): F[Boolean] =
+    val query = Query.Items(NonEmptyList.one(QueryItem(NonEmptySet.one(eventType.name: String), tags = Set.empty)))
+    def tags(tags: List[Tag]): Set[Tag] = tags.filter(_.tagType == tagType).toSet
+    backend.head.flatMap: head =>
+      backend
+        .read(query, after = Position.start, upTo = head)
+        .chunks
+        .evalMap(reveal)
+        .unchunks
+        .evalMap: event =>
+          upcast(eventType, model.events.metadata, event.version, event.data, event.metadata, event.id, event.recorded)
+            .bimap(Defect.Undecodable(event.position, _), (data, _) => tags(eventType.tagsOf(data)) != tags(event.tags))
+            .liftTo[F]
+        .exists(identity)
+        .compile
+        .lastOrError
 
   /** Registers the erasure runner `erasure` at the start unless it is registered, then deletes the registrations that
     * aren't declared, any other erasure runner's and those of the automations that aren't among `automations`, so one

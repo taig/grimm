@@ -88,6 +88,7 @@ object Conformance:
       lookups(database),
       Omissions(database),
       versions(database),
+      Taggings(database),
       catchUps(database),
       Fetches(database),
       Refusals(database),

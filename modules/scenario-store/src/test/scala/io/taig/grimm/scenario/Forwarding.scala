@@ -8,6 +8,7 @@ import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
+import io.taig.grimm.store.Tagging
 import zio.Task
 
 import java.time.Instant
@@ -33,6 +34,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def registry = backend.registry
   override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
     backend.swap(id, from, next)
+  override def eventTypes = backend.eventTypes
   override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration) = backend.takeRunnerLock(node, at, lease)
   override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
   override def runnerLockHolder(at: Instant) = backend.runnerLockHolder(at)
@@ -54,3 +56,4 @@ object Forwarding:
       transaction.advance(folded, to)
     override def move(readModel: Backend.ReadModel, from: Position, to: Position) =
       transaction.move(readModel, from, to)
+    override def record(taggings: Map[String, Tagging]) = transaction.record(taggings)
