@@ -21,11 +21,11 @@ object Rejection:
   final class Plain[N <: String] private[grimm] (val name: N, val description: Option[String])
       extends Rejection[N],
         Rejected[N]:
-    override def rejection: Rejection[N] = this
+    override val rejection: Rejection[N] = this
 
     def description(text: String): Plain[N] = Plain(name, Some(text))
 
-    override def toString: String = name
+    override val toString: String = name
 
   /** A rejection carrying an `A`, written through its schema wherever it has to be serialized. */
   final class Of[N <: String, A] private[grimm] (val name: N, val schema: Json[A], val description: Option[String])
@@ -34,7 +34,7 @@ object Rejection:
 
     def description(text: String): Of[N, A] = Of(name, schema, Some(text))
 
-    override def toString: String = name
+    override val toString: String = name
 
   /** What `decide` returns for a single declared rejection or a tuple of them, as a union. */
   type Values[X] <: Rejected[String] = X match

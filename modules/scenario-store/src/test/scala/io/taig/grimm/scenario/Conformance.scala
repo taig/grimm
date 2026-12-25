@@ -1307,7 +1307,7 @@ object Conformance:
           val node = committing(factory, Store.readModels(Deliveries.model))
           (Store[Task](Deliveries.model, factory), node, node).tupled.use:
             case (store, (failing, commits), (other, _)) =>
-              def failure = other.registry.map(_.get(RunnerId.ReadModel(Mentions.id)).flatMap(_.failure))
+              val failure = other.registry.map(_.get(RunnerId.ReadModel(Mentions.id)).flatMap(_.failure))
               for
                 _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
                 head <- failing.head

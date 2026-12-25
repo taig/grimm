@@ -10,7 +10,7 @@ import zio.test.*
   * Docker can leave it out.
   */
 object PostgresKeyStoreTest extends ZIOSpecDefault:
-  override def spec: Spec[TestEnvironment, Any] =
+  override val spec: Spec[TestEnvironment, Any] =
     KeyStores(
       Resource
         .eval(TestPostgres.fresh)

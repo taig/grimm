@@ -204,7 +204,7 @@ object Backend:
     def map(change: Backend[F] => Backend[F]): Factory[F] = Factory(keys, open.andThen(_.map(change)))
 
     /** The backend alone, keeping no read models. */
-    def backend: Resource[F, Backend[F]] = open(Nil)
+    val backend: Resource[F, Backend[F]] = open(Nil)
 
   /** Why stepping a row with an event failed, as `reason` says, and what was thrown, if anything was. */
   final case class Unstepped(reason: String, cause: Option[Throwable] = None)
@@ -263,12 +263,12 @@ object Backend:
     */
   final case class Lookup(name: String, filters: List[Part], ordering: Option[Part]):
     /** The filters and then the ordering, unless it is one of them. */
-    def parts: List[Part] = filters ++ ordering.filterNot(filters.contains)
+    val parts: List[Part] = filters ++ ordering.filterNot(filters.contains)
 
     /** The index of the argument the ordering measures distances from, if it is a filter as well, as a nearness part
       * is.
       */
-    def measuredFrom: Option[Int] = ordering.map(filters.indexOf).filter(_ >= 0)
+    val measuredFrom: Option[Int] = ordering.map(filters.indexOf).filter(_ >= 0)
 
   /** A part of the lookup kind `kind` over the derived column at `column`, the path into the state it is named after.
     */
@@ -409,4 +409,4 @@ object Backend:
     def lookup(name: String): Option[Lookup] = lookups.find(_.name == name)
 
     /** Whether the store folds this read model inside the append. */
-    def inline: Boolean = delivery == Delivery.Inline
+    val inline: Boolean = delivery == Delivery.Inline

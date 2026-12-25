@@ -51,7 +51,7 @@ object ReactionTest extends ZIOSpecDefault:
   ):
     val log: ListBuffer[String] = ListBuffer.empty
 
-    def trigger: Event[Any, Author] = history.last
+    val trigger: Event[Any, Author] = history.last
 
     def read(items: NonEmptyList[QueryItem]): Attempt[List[Event[Any, Author]]] =
       log += "read"
@@ -160,7 +160,7 @@ object ReactionTest extends ZIOSpecDefault:
         unreactable == Unreactable(automation, Position(position))(boom) && (unreactable.cause eq boom)
       case _ => false
 
-  override def spec: Spec[TestEnvironment, Any] = suite("ReactionTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("ReactionTest")(
     test("an event without a bare tag that narrows the trigger is idle and calls nothing"):
       val recording = Recording(stored(donated(Donated(BookId("1"), front, donors = Set(alice), rare = false))))
       assertTrue(recording.step(noticeRareGifts) == Right(Reaction.Idle), recording.log.isEmpty)

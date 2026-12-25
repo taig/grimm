@@ -23,7 +23,7 @@ import zio.test.*
 object StoreRunnerTest extends ZIOSpecDefault:
   import LibraryScenarios.library
 
-  override def spec: Spec[TestEnvironment, Any] = suite("StoreRunnerTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("StoreRunnerTest")(
     test("every scenario runs on a fresh store"):
       val runner = StoreRunner(library, Store.memory[Task](library))
       // Takes the shelf's only place, so a second run on the same store would find it full

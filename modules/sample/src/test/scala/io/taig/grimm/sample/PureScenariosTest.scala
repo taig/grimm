@@ -5,4 +5,4 @@ import zio.test.*
 
 /** The sample's scenarios, decided by the pure interpreter. */
 object PureScenariosTest extends ZIOSpecDefault:
-  override def spec: Spec[TestEnvironment, Any] = Scenarios.pure(conferenceModel)(SampleScenarios.pure*)
+  override val spec: Spec[TestEnvironment, Any] = Scenarios.pure(conferenceModel)(SampleScenarios.pure*)

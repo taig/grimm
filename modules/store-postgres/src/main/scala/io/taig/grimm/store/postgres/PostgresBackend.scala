@@ -78,7 +78,7 @@ final private class PostgresBackend[F[_]](
   /** The position of the last event, or 0 while there is none. */
   private val last: skunk.Query[Void, Long] = sql"SELECT coalesce(max(position), 0) FROM #$table".query(int8)
 
-  override def head: F[Position] = sessions.use(_.unique(last)).map(Position(_))
+  override val head: F[Position] = sessions.use(_.unique(last)).map(Position(_))
 
   /** One database transaction, which takes no store-wide lock. */
   override def transaction[A](body: Backend.Transaction[F] => F[A]): F[A] =
@@ -100,7 +100,7 @@ final private class PostgresBackend[F[_]](
 
   /** A transaction on `session`, inside its database transaction, which can't insert events. */
   private class Transaction(session: Session[F]) extends Backend.Transaction[F]:
-    override def head: F[Position] =
+    override val head: F[Position] =
       session.unique(last).map(Position(_))
 
     override def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]] =
@@ -131,7 +131,7 @@ final private class PostgresBackend[F[_]](
     /** Locks `checkpoint` against every write until the transaction ends, and only then reads it, so what another one
       * registered before the lock was taken is in it. Reads of it go on.
       */
-    override def registry: F[Map[RunnerId, Backend.Registration]] =
+    override val registry: F[Map[RunnerId, Backend.Registration]] =
       session.execute(sql"LOCK TABLE #$checkpoints IN SHARE MODE".command) *> registrations(session)
 
     /** One statement, which finds the ids stored already as it inserts, and inserts nothing if it finds any, so the
@@ -238,7 +238,7 @@ final private class PostgresBackend[F[_]](
       )((upTo.value, RunnerId.ReadModel(readModel.id)))
       .void
 
-  override def versions: F[List[Backend.Version]] =
+  override val versions: F[List[Backend.Version]] =
     sessions.use(_.execute(sql"SELECT name, version, fingerprint, current FROM #$versionTable".query(version)))
 
   override def register(readModel: Backend.ReadModel): F[Unit] =
@@ -260,7 +260,7 @@ final private class PostgresBackend[F[_]](
             .whenA(inserted == Completion.Insert(1))
         yield ()
 
-  override def registry: F[Map[RunnerId, Backend.Registration]] = sessions.use(registrations)
+  override val registry: F[Map[RunnerId, Backend.Registration]] = sessions.use(registrations)
 
   /** Every registration in the registry: one statement on `session`. */
   private def registrations(session: Session[F]): F[Map[RunnerId, Backend.Registration]] =

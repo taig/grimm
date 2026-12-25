@@ -7,4 +7,4 @@ import zio.interop.catz.*
 import zio.test.*
 
 object MemoryKeyStoreTest extends ZIOSpecDefault:
-  override def spec: Spec[TestEnvironment, Any] = KeyStores(Resource.eval(MemoryKeyStore.empty[Task]))
+  override val spec: Spec[TestEnvironment, Any] = KeyStores(Resource.eval(MemoryKeyStore.empty[Task]))

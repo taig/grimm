@@ -244,7 +244,7 @@ object Imports:
               backend.head.flatMap(backend.read(Query.All, Position.start, _).map(_.data.noSpaces).compile.toList)
             )
             read <- Store[Task](Erasing.model, factory).use: store =>
-              def names =
+              val names =
                 ZIO.foreach(List(Erasing.ada, Erasing.grace))(store.get(Erasing.Directory, _).map(_.map(_.name)))
               for
                 before <- names

@@ -16,7 +16,7 @@ object PersonalJsonTest extends ZIOSpecDefault:
 
   def envelope(fields: (String, Json)*): Json = Json.obj("$personal" -> Json.obj(fields*))
 
-  override def spec: Spec[TestEnvironment, Any] = suite("PersonalJsonTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("PersonalJsonTest")(
     test("a revealed value is written under $personal with its subject's tag, and read back"):
       val written = JsonCirce.encoder(name)(Revealed(MemberId("ada"), "Ada"))
       assertTrue(

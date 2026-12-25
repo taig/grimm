@@ -75,6 +75,13 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** The erasure runner over this store's keys and the read models it keeps. */
   private val erasure: ErasureRunner[F] = ErasureRunner(backend, commits, keys, model.erasing, readModels)
 
+  /** The read models delivered asynchronously, which the runners catch up. */
+  private val asynchronous: List[Backend.ReadModel] = readModels.filterNot(_.inline)
+
+  /** The automations that the settings don't switch off, which the runners and [[settle]] run. */
+  private val enabled: List[Automation[?, ?, ?, ?, ?, ?, ?, ?, ?]] =
+    model.automations.filter(automation => settings.automation(automation.name).enabled)
+
   /** `events` as every append stores them, sealed under this store's keys. */
   private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] = Store.seal(keys, random)(events)
 
@@ -346,7 +353,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * first one after its checkpoint. Who holds the runner lock and how long that event has waited since it was recorded
     * are both judged at one time, read from this node's clock.
     */
-  def status: F[Status] =
+  val status: F[Status] =
     val ids = asynchronous.map(readModel => RunnerId.ReadModel(readModel.id)) ++
       model.automations.map(automation => RunnerId.Automation(automation.name)) :+ erasure.id
     for
@@ -390,13 +397,6 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   private def oldestPending(checkpoint: Position, head: Position): F[Option[Instant]] =
     if checkpoint >= head then F.pure(None)
     else backend.read(Query.All, checkpoint, head).head.map(_.recorded).compile.last
-
-  /** The read models delivered asynchronously, which the runners catch up. */
-  private val asynchronous: List[Backend.ReadModel] = readModels.filterNot(_.inline)
-
-  /** The automations that the settings don't switch off, which the runners and [[settle]] run. */
-  private def enabled: List[Automation[?, ?, ?, ?, ?, ?, ?, ?, ?]] =
-    model.automations.filter(automation => settings.automation(automation.name).enabled)
 
   /** The runner of `automation`, which handles every event that triggers it through its window, calling its port
     * through `handlers`. It fails at the event it stopped at, the event what the automation declares threw at, with the
@@ -635,7 +635,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** Runs the erasure runner, then catches every async read model up to the head, as a scenario does before it observes
     * what the store answers, never running an automation.
     */
-  private[grimm] def settleReadModels: F[Unit] =
+  private[grimm] val settleReadModels: F[Unit] =
     erasure.settle *> backend.head.flatMap: head =>
       asynchronous.traverse_(commits.catchUpTo(_, head, settings.batch, _ => F.unit))
 

@@ -299,7 +299,7 @@ object Roundtrips:
           val store = Store[Task](using standing(time))(model, factory)
           (store, Conformance.committing(factory, Store.readModels(model))).tupled.use:
             case (store, (backend, commits)) =>
-              def rows = ZIO.foreach(sensors)(store.get(Installations, _)).map(_.map(_.recorded))
+              val rows = ZIO.foreach(sensors)(store.get(Installations, _)).map(_.map(_.recorded))
               for
                 accepted <- store.execute(install)(Installed("a"), "ada")
                 _ <- store.seed(List(scenarios))

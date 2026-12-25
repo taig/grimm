@@ -9,7 +9,7 @@ import zio.test.*
 
 /** What an import asks of the in-memory backend alone. */
 object MemoryImportTest extends ZIOSpecDefault:
-  override def spec: Spec[TestEnvironment, Any] =
+  override val spec: Spec[TestEnvironment, Any] =
     suite("An import in memory")(
       test("takes any number of batches"):
         // Far more than calls fit a stack, were each batch to nest one in the commit

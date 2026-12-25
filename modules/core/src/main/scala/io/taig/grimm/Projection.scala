@@ -87,7 +87,7 @@ final class KeyedProjection[N <: String, S, K <: String, V, E <: String, M] priv
     val untyped = handler.asInstanceOf[(S, Event[Any, M], Any) => S]
     KeyedProjection(name, by, initial, handlers.updated(eventType.name, Projection.Handler(eventType, untyped)))
 
-  override def keptBy: List[TagType[?, ?]] = List(by)
+  override val keptBy: List[TagType[?, ?]] = List(by)
 
   /** The tag this projection folds the events of for `key`. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
@@ -111,9 +111,9 @@ final class KeyedProjection[N <: String, S, K <: String, V, E <: String, M] priv
     val item = NonEmptySet.fromSet(SortedSet.from(handles)).map(QueryItem(_, Set(tag(key))))
     Fold.OfProjection(this, key, item, initial)
 
-  override private[grimm] def projections: List[Projection[?, ?, ?, M]] = List(this)
+  override private[grimm] val projections: List[Projection[?, ?, ?, M]] = List(this)
 
-  override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = Nil
+  override private[grimm] val constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = Nil
 
 /** A projection kept by no tag type: one state, folded from every event of the event types it consumes. A decision
   * model reads it as it is, without a key:
@@ -132,7 +132,7 @@ final class GlobalProjection[N <: String, S, E <: String, M] private[grimm] (
     val untyped = GlobalProjection.untyped(handler)
     GlobalProjection(name, initial, handlers.updated(eventType.name, Projection.Handler(eventType, untyped)))
 
-  override def keptBy: List[TagType[?, ?]] = Nil
+  override val keptBy: List[TagType[?, ?]] = Nil
 
   override private[grimm] def key(key: List[String]): Either[String, Any] =
     Either.cond(key.isEmpty, (), s"The global projection $name has no key, but was given ${key.size} values")
@@ -144,11 +144,11 @@ final class GlobalProjection[N <: String, S, E <: String, M] private[grimm] (
     val item = NonEmptySet.fromSet(SortedSet.from(handles)).map(QueryItem(_, Set.empty))
     Fold.OfProjection(this, (), item, initial)
 
-  override private[grimm] def projections: List[Projection[?, ?, ?, M]] = List(this)
+  override private[grimm] val projections: List[Projection[?, ?, ?, M]] = List(this)
 
-  override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = Nil
+  override private[grimm] val constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = Nil
 
-  override private[grimm] def models: List[DecisionModel[?, ?, ?, M]] = Nil
+  override private[grimm] val models: List[DecisionModel[?, ?, ?, M]] = Nil
 
 object GlobalProjection:
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))

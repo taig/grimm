@@ -40,7 +40,7 @@ final class MemoryBackend[F[_]] private (
     extends Backend[F]:
   private val state = database.state
 
-  override def head: F[Position] = state.get.map(_.head)
+  override val head: F[Position] = state.get.map(_.head)
 
   override def transaction[A](body: Backend.Transaction[F] => F[A]): F[A] =
     transact(working => body(MemoryBackend.Transaction(working)))
@@ -94,7 +94,7 @@ final class MemoryBackend[F[_]] private (
             .map(_._2)
           limit.fold(rows)(rows.take)
 
-  override def versions: F[List[Backend.Version]] =
+  override val versions: F[List[Backend.Version]] =
     state.get.map(_.versions.toList.map((id, version) => Backend.Version(id, version.fingerprint, version.current)))
 
   override def register(readModel: Backend.ReadModel): F[Unit] =
@@ -109,7 +109,7 @@ final class MemoryBackend[F[_]] private (
               .updated(RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None))
           )
 
-  override def registry: F[Map[RunnerId, Backend.Registration]] = state.get.map(_.registry)
+  override val registry: F[Map[RunnerId, Backend.Registration]] = state.get.map(_.registry)
 
   override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
     Backend.unswappable(id, from, next) match
@@ -190,7 +190,7 @@ object MemoryBackend:
     protected def inspect[A](inspection: MemoryDatabase.State => A): F[A] =
       working.get.map(current => inspection(current.state))
 
-    override def head: F[Position] = inspect(_.head)
+    override val head: F[Position] = inspect(_.head)
 
     override def events(query: Query, after: Position, upTo: Position, limit: Option[Int]): F[List[StoredEvent]] =
       inspect: state =>
@@ -225,7 +225,7 @@ object MemoryBackend:
       extends Transaction[F](working)
       with Backend.Appending[F]:
     /** Whatever changes the registry takes the store-wide lock, which this transaction holds. */
-    override def registry: F[Map[RunnerId, Backend.Registration]] = inspect(_.registry)
+    override val registry: F[Map[RunnerId, Backend.Registration]] = inspect(_.registry)
 
     override def insert(
         events: NonEmptyList[NewEvent],

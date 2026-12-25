@@ -73,13 +73,13 @@ object TagIndexBenchmark extends ZIOSpecDefault:
   /** Timings in order, shortest first. */
   final case class Measured(timings: List[Duration]):
     /** The timing that half of the others are shorter than. */
-    def median: Duration = timings(timings.size / 2)
+    val median: Duration = timings(timings.size / 2)
 
     /** The timing that 95 percent of the others are shorter than. */
-    def p95: Duration = timings((timings.size * 95) / 100)
+    val p95: Duration = timings((timings.size * 95) / 100)
 
     /** Both, in microseconds. */
-    def describe: String = s"median ${median.toNanos / 1000} µs, p95 ${p95.toNanos / 1000} µs"
+    val describe: String = s"median ${median.toNanos / 1000} µs, p95 ${p95.toNanos / 1000} µs"
 
   /** The plan Postgres picks for `statement` with its arguments, as `EXPLAIN` prints it. */
   def plan(config: PostgresConfig, statement: AppliedFragment): Task[String] =
@@ -89,7 +89,7 @@ object TagIndexBenchmark extends ZIOSpecDefault:
       .use(_.use(_.execute(explained.fragment.query(text))(explained.argument)))
       .map(_.mkString("\n"))
 
-  override def spec: Spec[TestEnvironment, Any] = suite("TagIndexBenchmark")(
+  override val spec: Spec[TestEnvironment, Any] = suite("TagIndexBenchmark")(
     test("reads by tag and append conditions go through an index at a million events, the GIN unless near the head"):
       for
         config <- TestPostgres.fresh

@@ -24,7 +24,7 @@ object EventModelTest extends ZIOSpecDefault:
   val placed = event("Placed")(JsonComponent.field("shelf", shelfId).toRecord.to[Placed])
     .tags(event => Shelf.of(event.shelf))
 
-  override def spec: Spec[TestEnvironment, Any] = suite("EventModelTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("EventModelTest")(
     test("the decision models and projections are reached through the commands, each once, in declaration order"):
       assertTrue(
         library.commands.map(_.name) == List("Borrow", "Move", "Peek"),

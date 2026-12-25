@@ -82,7 +82,7 @@ object Path:
         Selectable:
     type Fields = NamedTuple.Map[NamedTuple.From[A], [x] =>> Path[R, F[x]]]
 
-    override private[grimm] def read: R => F[A] = selecting(identity)
+    override private[grimm] val read: R => F[A] = selecting(identity)
 
     inline def selectDynamic(name: String): Path[R, F[Any]] =
       Path.selectingThrough(this, name, constValueTuple[NamedTuple.Names[NamedTuple.From[A]]])
