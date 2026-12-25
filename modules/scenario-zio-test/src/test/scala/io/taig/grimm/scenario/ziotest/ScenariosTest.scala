@@ -22,7 +22,7 @@ object ScenariosTest extends ZIOSpecDefault:
 
   val rejected: Outcome = Outcome.Rejected("ShelfFull", data = None)
 
-  override def spec: Spec[TestEnvironment, Any] = suite("ScenariosTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("ScenariosTest")(
     test("a passed scenario is a successful assertion"):
       assertTrue(Scenarios.assertion(Result.Passed).isSuccess)
     ,

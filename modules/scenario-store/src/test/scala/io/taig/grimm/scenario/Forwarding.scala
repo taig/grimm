@@ -42,6 +42,7 @@ object Forwarding:
   /** `transaction` with every operation forwarded to it, for a test to change the one it observes. */
   open class Appending(transaction: Backend.Appending[Task]) extends Backend.Appending[Task]:
     override def head: Task[Position] = transaction.head
+    override def registry = transaction.registry
     override def events(query: Query, after: Position, upTo: Position, limit: Option[Int]) =
       transaction.events(query, after, upTo, limit)
     override def insert(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]) =

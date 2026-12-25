@@ -12,7 +12,7 @@ import zio.test.*
   * leave it out with `-ignore-tags postgres`.
   */
 object PostgresScenariosTest extends ZIOSpecDefault:
-  override def spec: Spec[TestEnvironment, Any] =
+  override val spec: Spec[TestEnvironment, Any] =
     Scenarios.store(
       conferenceModel,
       Resource.eval(TestPostgres.fresh).flatMap(Store.postgres[Task](conferenceModel, _))

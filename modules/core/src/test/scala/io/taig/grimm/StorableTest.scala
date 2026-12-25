@@ -27,7 +27,7 @@ object StorableTest extends ZIOSpecDefault:
     Json.obj("nested" -> Json.arr(Json.obj("value" -> json)))
   )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("StorableTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("StorableTest")(
     test("a text is held if it has no U+0000 and UTF-8 can write it"):
       check(Gen.stringBounded(0, 6)(Gen.elements('a', '\u0000', '\u0001', '\uffff', high, low))): text =>
         assertTrue(Storable.text(text) == Right(text) == (written(text) && !text.contains('\u0000')))

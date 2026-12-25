@@ -37,30 +37,30 @@ final class EventModel[
   /** The automation named `name`, if the model has one. */
   def automation(name: String): Option[Automation[?, ?, ?, ?, ?, ?, ?, ?, M]] = automations.find(_.name == name)
 
+  /** The decision models the commands and then the automations read, as they bind them. */
+  private val bound: List[DecisionModel.Bound[?, ?, ?, M]] =
+    commands.flatMap(_.model.toList) ++ automations.flatMap(_.model.toList)
+
   /** Every port an automation calls, once, in the order the automations are declared. */
-  def ports: List[Port[?, ?, ?]] = once(automations.flatMap(_.port))
+  val ports: List[Port[?, ?, ?]] = once(automations.flatMap(_.port))
 
   /** Every decision model a command or an automation reads, and every model those nest, once: the commands' in the
     * order they are declared, then the automations', each model before the ones it nests.
     */
-  def decisionModels: List[DecisionModel[?, ?, ?, M]] = once(bound.flatMap(_.model.reached))
+  val decisionModels: List[DecisionModel[?, ?, ?, M]] = once(bound.flatMap(_.model.reached))
 
   /** Every projection a decision model or a read model reads, once: the decision models' in the order they are reached,
     * then the read models'.
     */
-  def projections: List[Projection[?, ?, ?, M]] = once(
+  val projections: List[Projection[?, ?, ?, M]] = once(
     bound.flatMap(_.model.projections) ++ readModels.map(_.projection)
   )
 
   /** The subjects each erasure event type of the event set erases, by the event type's name: the tag types whose tags
     * among an erasure event's tags name the data subjects it erases.
     */
-  def erasing: Map[String, Set[String]] =
+  val erasing: Map[String, Set[String]] =
     events.types.filter(_.erasing.nonEmpty).map(eventType => (eventType.name: String) -> eventType.erasing.toSet).toMap
-
-  /** The decision models the commands and then the automations read, as they bind them. */
-  private def bound: List[DecisionModel.Bound[?, ?, ?, M]] =
-    commands.flatMap(_.model.toList) ++ automations.flatMap(_.model.toList)
 
   /** The constraints that guard `command`: those it can take out of their bound, with a claim of an at-most-one value
     * or a release of an at-least-one value on an event type it emits.
@@ -97,13 +97,29 @@ final class EventModel[
   private def clashingTagTypes: List[EventModel.Violation] =
     clashing(tagTypeReferences)(_.name).map(EventModel.Violation.DuplicateTagType(_, _))
 
+  /** Every constraint the model registers, and then every one a decision model reads the holders of, once. */
+  private val reachedConstraints: List[Constraint[?, ?, ?, ?, ?, ?]] =
+    once(constraints ++ decisionModels.flatMap(_.constraints))
+
+  /** Every element that refers to event types, by its id, with the ones it refers to: the event set, as `events`, by
+    * those it holds, a command by those it emits, a constraint by those that claim and release its values, a projection
+    * by those it handles, and an automation by those that trigger it.
+    */
+  private val eventTypeReferences: List[(String, List[EventType[?, ?, ?]])] =
+    val emitting = commands.map(command => s"command:${command.name}" -> command.emits)
+    val constrained = reachedConstraints
+      .map(constraint => s"constraint:${constraint.name}" -> constraint.edges.map(_.eventType))
+    val projected = projections.map(projection => s"projection:${projection.name}" -> projection.eventTypes)
+    val triggered = automations.map(automation => s"automation:${automation.name}" -> automation.triggers)
+    ("events" -> events.types) :: emitting ++ constrained ++ projected ++ triggered
+
   /** The names that different event types share. An event is stored and found under its event type's name alone, so
     * what one of them wrote is read as the other, which may have other data or other tags.
     *
     * Unlike a tag type, an event type is only the same as itself: its upcasters, and what converts a record to its
     * data, are functions, so nothing else could tell that two of them agree (ADR 0042).
     */
-  private def clashingEventTypes: List[EventModel.Violation] =
+  private val clashingEventTypes: List[EventModel.Violation] =
     clashing(eventTypeReferences)(_.name).map(EventModel.Violation.DuplicateEventType(_, _))
 
   /** The names that several different ones of the things `references` holds share, each with the elements that refer to
@@ -121,22 +137,6 @@ final class EventModel[
           .distinct
           .map(different => named.collect { case (thing, element) if thing == different => element }.distinct)
       .filter((_, elements) => elements.sizeIs > 1)
-
-  /** Every element that refers to event types, by its id, with the ones it refers to: the event set, as `events`, by
-    * those it holds, a command by those it emits, a constraint by those that claim and release its values, a projection
-    * by those it handles, and an automation by those that trigger it.
-    */
-  private def eventTypeReferences: List[(String, List[EventType[?, ?, ?]])] =
-    val emitting = commands.map(command => s"command:${command.name}" -> command.emits)
-    val constrained = reachedConstraints
-      .map(constraint => s"constraint:${constraint.name}" -> constraint.edges.map(_.eventType))
-    val projected = projections.map(projection => s"projection:${projection.name}" -> projection.eventTypes)
-    val triggered = automations.map(automation => s"automation:${automation.name}" -> automation.triggers)
-    ("events" -> events.types) :: emitting ++ constrained ++ projected ++ triggered
-
-  /** Every constraint the model registers, and then every one a decision model reads the holders of, once. */
-  private def reachedConstraints: List[Constraint[?, ?, ?, ?, ?, ?]] =
-    once(constraints ++ decisionModels.flatMap(_.constraints))
 
   /** Every element that refers to tag types, by its id, with the ones it refers to: an event type by its tags, the
     * subjects it erases and those of its personal values, and a read model by those of its rows. What a command takes
@@ -227,7 +227,7 @@ final class EventModel[
     outside ++ undeclared.distinct
 
   /** A constraint whose holders a decision model reads, but which the model doesn't register, so nothing guards it. */
-  private def unregistered: List[EventModel.Violation] =
+  private val unregistered: List[EventModel.Violation] =
     once(decisionModels.flatMap(_.constraints))
       .filterNot(constraint => constraints.exists(_ eq constraint))
       .map(constraint => EventModel.Violation.UnregisteredConstraint(s"constraint:${constraint.name}"))

@@ -10,7 +10,7 @@ import zio.test.*
 
 /** The in-memory store and the Postgres store answer every lookup kind alike. */
 object AgreementTest extends ZIOSpecDefault:
-  override def spec: Spec[TestEnvironment, Any] =
+  override val spec: Spec[TestEnvironment, Any] =
     Agreement(
       Store.memory[Task](Agreement.model),
       Resource.eval(TestPostgres.fresh).flatMap(Store.postgres[Task](Agreement.model, _))

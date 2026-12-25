@@ -69,18 +69,18 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
     DecisionModel.Bound(this, parameters.map(_._1).zip(paths))
 
   /** Every read of every step, in declaration order. */
-  private def all: List[Read[Nothing, ?, M]] = reads.map(_._2) ++ furtherSteps.flatMap(_.map(_._2))
+  private val all: List[Read[Nothing, ?, M]] = reads.map(_._2) ++ furtherSteps.flatMap(_.map(_._2))
 
   /** Every projection this model reads, in any step and through every model it nests, in declaration order. */
-  private[grimm] def projections: List[Projection[?, ?, ?, M]] = all.flatMap(_.projections)
+  private[grimm] val projections: List[Projection[?, ?, ?, M]] = all.flatMap(_.projections)
 
   /** Every constraint whose holders this model reads, in any step and through every model it nests, in declaration
     * order.
     */
-  private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = all.flatMap(_.constraints)
+  private[grimm] val constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = all.flatMap(_.constraints)
 
   /** Every decision model this one reaches, itself first, then each it nests, depth first in declaration order. */
-  private[grimm] def reached: List[DecisionModel[?, ?, ?, M]] = this :: all.flatMap(_.models)
+  private[grimm] val reached: List[DecisionModel[?, ?, ?, M]] = this :: all.flatMap(_.models)
 
   /** The reads of every step, started from the values of the `parameters`, giving their states in declaration order. */
   private[grimm] def start(parameters: Tuple): Fold[M, Tuple] =

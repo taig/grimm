@@ -39,11 +39,11 @@ object Read:
       val cardinality: Parameter.Cardinality,
       private[grimm] val keys: R => Option[Set[Any]]
   ) extends Read[R, S, M]:
-    override private[grimm] def projections: List[Projection[?, ?, ?, M]] = keyed.projections
+    override private[grimm] val projections: List[Projection[?, ?, ?, M]] = keyed.projections
 
-    override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = keyed.constraints
+    override private[grimm] val constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = keyed.constraints
 
-    override private[grimm] def models: List[DecisionModel[?, ?, ?, M]] = Nil
+    override private[grimm] val models: List[DecisionModel[?, ?, ?, M]] = Nil
 
     override private[grimm] def start(root: R): Fold[M, S] =
       shaped(cardinality, keys(root).map(_.toList.map(key => key -> keyed.folding(key))))
@@ -57,11 +57,11 @@ object Read:
       val cardinality: Parameter.Cardinality,
       val bindings: List[(String, DecisionModel.Binding[R])]
   ) extends Read[R, S, M]:
-    override private[grimm] def projections: List[Projection[?, ?, ?, M]] = model.projections
+    override private[grimm] val projections: List[Projection[?, ?, ?, M]] = model.projections
 
-    override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = model.constraints
+    override private[grimm] val constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = model.constraints
 
-    override private[grimm] def models: List[DecisionModel[?, ?, ?, M]] = model.reached
+    override private[grimm] val models: List[DecisionModel[?, ?, ?, M]] = model.reached
 
     override private[grimm] def start(root: R): Fold[M, S] =
       // At most one parameter is bound to several values, which the states are then under
@@ -139,7 +139,7 @@ private[grimm] object Fold:
       item: Option[QueryItem],
       state: S
   ) extends Fold[M, S]:
-    override def items: List[QueryItem] = item.toList
+    override val items: List[QueryItem] = item.toList
 
     override def step(event: Event[Any, M]): Fold[M, S] =
       if item.exists(_.matches(event.eventType, event.tags)) then copy(state = projection.fold(state, event, key))
@@ -154,7 +154,7 @@ private[grimm] object Fold:
       value: List[Tag],
       state: Vector[Constraint.Holding]
   ) extends Fold[M, Vector[Constraint.Holding]]:
-    override def items: List[QueryItem] = constraint.items(value, state.map(_.tag))
+    override val items: List[QueryItem] = constraint.items(value, state.map(_.tag))
 
     override def step(event: Event[Any, M]): OfHolders[M] =
       if items.exists(_.matches(event.eventType, event.tags)) then

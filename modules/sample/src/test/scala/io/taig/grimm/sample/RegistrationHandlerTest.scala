@@ -72,7 +72,7 @@ object RegistrationHandlerTest extends ZIOSpecDefault:
         yield response
     yield response
 
-  override def spec: Spec[TestEnvironment, Any] = suite("RegistrationHandlerTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("RegistrationHandlerTest")(
     suite("memory")(
       handler(Store.memory[Task](conferenceModel)),
       test("answers a lost race as busy, not as a refusal, so the user can try again"):

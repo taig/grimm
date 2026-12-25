@@ -20,7 +20,8 @@ import scala.concurrent.duration.*
   *   the most connections the key store holds open at once, besides the store's, so an append holding the store-wide
   *   lock can always fetch its keys
   * @param lockTimeout
-  *   how long an append waits for the store-wide lock before it fails as a [[io.taig.grimm.store.Defect.LockTimeout]]
+  *   how long an append, a rebuild or an import waits for the store-wide lock before it fails as a
+  *   [[io.taig.grimm.store.Defect.LockTimeout]]
   * @param batchSize
   *   how many events one statement of a read fetches
   */

@@ -45,14 +45,6 @@ object TestPostgres:
     val result = container.execInContainer("psql", "-U", container.getUsername, "-d", database, "-tAc", sql)
     if result.getExitCode == 0 then result.getStdout.trim else throw new IllegalStateException(result.getStderr)
 
-  /** Settings for a database of its own on the shared container, which has no extension. */
-  def bare: Task[PostgresConfig] =
-    for
-      config <- fresh
-      container <- container
-      _ <- ZIO.attemptBlocking(psql(container, container.getDatabaseName, s"CREATE DATABASE ${config.schema}"))
-    yield config.copy(database = config.schema)
-
   /** Settings for a schema no other case uses, on the shared container. */
   val fresh: Task[PostgresConfig] = container.map: container =>
     PostgresConfig(
@@ -64,3 +56,11 @@ object TestPostgres:
       schema = "grimm_" + UUID.randomUUID().toString.replace("-", ""),
       poolSize = 4
     )
+
+  /** Settings for a database of its own on the shared container, which has no extension. */
+  val bare: Task[PostgresConfig] =
+    for
+      config <- fresh
+      container <- container
+      _ <- ZIO.attemptBlocking(psql(container, container.getDatabaseName, s"CREATE DATABASE ${config.schema}"))
+    yield config.copy(database = config.schema)

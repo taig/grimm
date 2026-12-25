@@ -64,14 +64,14 @@ sealed class TagType[N <: String, V] @publicInBinary private[grimm] (
     )
 
   /** This tag type as a decision model's parameter that takes at most one value: `(voucher = Voucher.optional)`. */
-  def optional: TagType.Optional[N, V] = TagType.Optional(this)
+  val optional: TagType.Optional[N, V] = TagType.Optional(this)
 
   /** This tag type as a decision model's parameter that takes a set of values: `(donors = User.each)`. */
-  def each: TagType.Each[N, V] = TagType.Each(this)
+  val each: TagType.Each[N, V] = TagType.Each(this)
 
   def description(text: String): TagType[N, V] = TagType(name, schema, Some(text))
 
-  private[grimm] def reference: TagType.Reference = TagType.Reference(name, Some(schema))
+  private[grimm] val reference: TagType.Reference = TagType.Reference(name, Some(schema))
 
 object TagType:
   /** A tag type as an element of an event model refers to it: its name, and the schema its values are printed and read
@@ -105,7 +105,7 @@ final class BareTagType[N <: String] @publicInBinary private[grimm] (val name: N
   val tag: Tag = Tag(name, None)
 
   /** Tags every event of the event type. */
-  def always: TagSelector[Any, N] = TagSelector(name, Nil, TagSelector.Cardinality.Always, None, _ => List(tag))
+  val always: TagSelector[Any, N] = TagSelector(name, Nil, TagSelector.Cardinality.Always, None, _ => List(tag))
 
   /** Tags the events whose field at `path` is true. */
   def when[R](path: Path[R, Boolean]): TagSelector[R, N] =
@@ -119,7 +119,7 @@ final class BareTagType[N <: String] @publicInBinary private[grimm] (val name: N
 
   def description(text: String): BareTagType[N] = BareTagType(name, Some(text))
 
-  private[grimm] def reference: TagType.Reference = TagType.Reference(name, schema = None)
+  private[grimm] val reference: TagType.Reference = TagType.Reference(name, schema = None)
 
 object BareTagType:
   /** The name of a bare tag type. */
@@ -136,7 +136,7 @@ final class TagSelector[-R, N <: String] private[grimm] (
     private[grimm] val schema: Option[Json.Primitive.Text.Reader[?]],
     private[grimm] val derive: R => List[Tag]
 ):
-  private[grimm] def reference: TagType.Reference = TagType.Reference(tagType, schema)
+  private[grimm] val reference: TagType.Reference = TagType.Reference(tagType, schema)
 
 object TagSelector:
   /** How many tags a selector derives from the field at its path. */

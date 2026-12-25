@@ -46,7 +46,7 @@ object NormalFormTest extends ZIOSpecDefault:
     fields => fields.keys.toList :: fields.values.toList.flatMap(keys)
   )
 
-  override def spec: Spec[TestEnvironment, Any] = suite("NormalFormTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("NormalFormTest")(
     test("shorter keys come first, counted in the bytes of UTF-8, and those of one length by their bytes"):
       val texts = Gen
         .listOfBounded(0, 3)(Gen.elements("a", "Z", "\u0001", "ä", "\uffff", "\ud83d\ude00"))

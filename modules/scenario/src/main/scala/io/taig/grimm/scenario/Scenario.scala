@@ -39,7 +39,7 @@ object Scenario:
       when: When,
       expected: Outcome.Decided
   ) extends Scenario:
-    override def element: String = s"command:$command"
+    override val element: String = s"command:$command"
 
   object Command:
     val schema: otter.Json.Record[Scenario.Command] =
@@ -53,7 +53,7 @@ object Scenario:
     * and the current version's data it decodes to, through the version's reader and every upcaster after it.
     */
   final case class Decode(title: String, stored: Given, expected: Outcome.Decoded) extends Scenario:
-    override def element: String = s"eventType:${stored.eventType}"
+    override val element: String = s"eventType:${stored.eventType}"
 
   object Decode:
     val schema: otter.Json.Record[Scenario.Decode] =
@@ -65,7 +65,7 @@ object Scenario:
     */
   final case class Read(readModel: String, title: String, history: List[Given], expected: Outcome.Read)
       extends Scenario:
-    override def element: String = s"readModel:$readModel"
+    override val element: String = s"readModel:$readModel"
 
   object Read:
     val schema: otter.Json.Record[Scenario.Read] =
@@ -85,7 +85,7 @@ object Scenario:
       when: Trigger,
       expected: Outcome.Reacted
   ) extends Scenario:
-    override def element: String = s"automation:$automation"
+    override val element: String = s"automation:$automation"
 
   object Reaction:
     val schema: otter.Json.Record[Scenario.Reaction] =

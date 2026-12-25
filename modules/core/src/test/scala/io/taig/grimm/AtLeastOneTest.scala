@@ -68,7 +68,7 @@ object AtLeastOneTest extends ZIOSpecDefault:
 
   def assigned(shelf: ShelfId, member: MemberId): Emitted[String] = curatorAssigned(CuratorAssigned(shelf, member))
 
-  override def spec: Spec[TestEnvironment, Any] = suite("AtLeastOneTest")(
+  override val spec: Spec[TestEnvironment, Any] = suite("AtLeastOneTest")(
     test("releasing a value another holder still holds is accepted"):
       assertTrue(
         deciding(remove, CuratorRemoved(front, alice), assigned(front, alice), assigned(front, bob)).isRight,

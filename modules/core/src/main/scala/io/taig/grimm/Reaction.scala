@@ -87,7 +87,7 @@ object Reaction:
       case (true, None)                  => Left(s"$name calls no port, so it makes no request")
       case (false, Some(port)) if issued => Left(s"$name calls ${port.name} before it issues its command")
       case _                             => Right(())
-    def command = automation.command.toRight(s"$name issues no command")
+    val command = automation.command.toRight(s"$name issues no command")
     ending match
       case Ending.Issued(requested, emitted) =>
         for

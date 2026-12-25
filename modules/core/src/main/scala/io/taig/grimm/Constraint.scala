@@ -39,16 +39,16 @@ final class Constraint[N <: String, X, H, C <: Tuple, R <: String, M] private[gr
     Constraint.Holder(this)
 
   /** Every claim and release, each naming its event type and the paths it selects through. */
-  private[grimm] def edges: List[Constraint.Edge] = claims ++ releases
+  private[grimm] val edges: List[Constraint.Edge] = claims ++ releases
 
   /** The tag types of its values and of its holders, a bare one as its claims and releases select it. */
-  private[grimm] def tagTypes: List[TagType.Reference] =
+  private[grimm] val tagTypes: List[TagType.Reference] =
     ((keys :+ holderType).map(_.reference) ++ edges.flatMap(_.value.toList.flatten).map(_.tagType)).distinct
 
   /** The claims or releases whose event types can break the bound: the claims of an at-most-one value, the releases of
     * an at-least-one value.
     */
-  private[grimm] def breaking: List[Constraint.Edge] = bound match
+  private[grimm] val breaking: List[Constraint.Edge] = bound match
     case Constraint.Bound.AtMostOne  => claims
     case Constraint.Bound.AtLeastOne => releases
 
@@ -219,7 +219,7 @@ object Constraint:
     /** Every tag type this claim or release selects through, with its path, or none for a bare tag type, which may be
       * carried through any selector of it.
       */
-    def selected: List[(String, Option[List[String]])] =
+    val selected: List[(String, Option[List[String]])] =
       value.toList.flatten.map(part => (part.tagType.name, part.path)) :+ (holder.tagType.name, Some(holder.path))
 
   /** One part of a value that a claim or release selects in an event's data, as its tag and its typed component: a
@@ -265,7 +265,7 @@ object Constraint:
     */
   final class Holder[K <: String, V, H, M] private[grimm] (val constraint: Constraint[?, ?, H, ?, ?, M])
       extends Keyed[K, V, Option[H], M]:
-    override def by: TagType[?, ?] = constraint.keys.head
+    override val by: TagType[?, ?] = constraint.keys.head
 
     @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     override private[grimm] def folding(key: Any): Fold[M, Option[H]] =
@@ -275,9 +275,9 @@ object Constraint:
         states => states.headOption.flatMap(_.asInstanceOf[Vector[Holding]].headOption).map(_.holder.asInstanceOf[H])
       )
 
-    override private[grimm] def projections: List[Projection[?, ?, ?, M]] = Nil
+    override private[grimm] val projections: List[Projection[?, ?, ?, M]] = Nil
 
-    override private[grimm] def constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = List(constraint)
+    override private[grimm] val constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = List(constraint)
 
   /** A constraint being declared, before it has its rejection. `G` says whether its claims or its releases can break
     * its bound.
