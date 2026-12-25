@@ -99,11 +99,11 @@ One clause of a query: an event matches it when its type is one of the item's ev
 _Avoid_: Criterion
 
 **Append Condition**:
-A query and a sequence position that make an append fail when any matching event exists after that position. Reading from the beginning is reading after the start position.
+A query and a sequence position that make an append fail when any matching event exists after that position. Reading from the beginning is reading after the start position. The last attempt of a command appends without one, because nothing can be appended while it holds the store-wide lock.
 _Avoid_: Expected version, precondition, lock
 
 **Conflict**:
-The failure of an append because its append condition matched events appended after the decision model was read. It says nothing about whether the command is allowed.
+The failure of an append because its append condition matched events appended after the decision model was read. It says nothing about whether the command is allowed, so the command reads and decides again and its caller never sees the conflict. The last attempt holds the store-wide lock while it reads, decides and appends, so it can't conflict.
 _Avoid_: Concurrency exception, optimistic lock failure, rejection
 
 **Constraint**:
@@ -169,7 +169,7 @@ A lease, one per store, that lets the node holding it run every runner. Its hold
 _Avoid_: Leader election, mutex, runner lease
 
 **Store-Wide Lock**:
-The lock that every append holds while it writes its events and folds them into the inline read models, so positions are commit order. An import holds it from its first batch to its last. A rebuild holds it only to fold the events appended while it built. A catch-up needn't hold it: the fold-once rule keeps it from folding an event twice.
+The lock that every append holds while it writes its events and folds them into the inline read models, so positions are commit order. The last attempt of a command takes it before it reads, so nothing it decides on changes before it appends. An import holds it from its first batch to its last. A rebuild holds it only to fold the events appended while it built. A catch-up needn't hold it: the fold-once rule keeps it from folding an event twice.
 _Avoid_: Append lock, global lock, table lock
 
 **Rebuild**:
@@ -181,11 +181,11 @@ A hash of the part of the event model a read model's rows depend on: its name, t
 _Avoid_: Checksum, signature, schema hash
 
 **Automation**:
-A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops what the command ended in, a listed rejection or a conflict. Each step leads to a reaction. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.
+A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops the rejection the command ended in, if it lists it. Each step leads to a reaction. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.
 _Avoid_: Process step, processor, policy, saga, process manager
 
 **Reaction**:
-What one step of an automation led to for one event: nothing triggered it, it skipped the event, it called its port, its port didn't answer, or it issued its command, which was accepted, or ended in a rejection or conflict that it drops or doesn't. Every reaction after the port was called holds the request it made. Both the scenario runners and the store take this step the same way. Which reactions an automation can reach follows from its declaration, at the level of names, and the step leads to no other. A declared function that throws is a defect, not a reaction.
+What one step of an automation led to for one event: nothing triggered it, it skipped the event, it called its port, its port didn't answer, or it issued its command, which was accepted, or ended in a rejection that it drops or doesn't. Every reaction after the port was called holds the request it made. Both the scenario runners and the store take this step the same way. Which reactions an automation can reach follows from its declaration, at the level of names, and the step leads to no other. A declared function that throws is a defect, not a reaction.
 _Avoid_: Step result, outcome (what a scenario expects), result
 
 **Concurrency Window**:

@@ -1,6 +1,6 @@
 # A decision reads in steps, each keyed by what the steps before it found
 
-Amends ADR 0008, under which everything a decision model reads is keyed by its parameters, and everything a command's or an automation's inline model reads by the input or the triggering event's data. Amends #59, which lets a nested model's parameter be bound to one of the same cardinality only. Builds on the rounds of ADR 0016, which read a value's holders the same way.
+Amends ADR 0008, under which everything a decision model reads is keyed by its parameters, and everything a command's or an automation's inline model reads by the input or the triggering event's data. Amends #59, which lets a nested model's parameter be bound to one of the same cardinality only. Builds on the rounds of ADR 0016, which read a value's holders the same way. Amended by ADR 0049: the last attempt of a command appends without a condition, because it holds the store-wide lock while it reads every step.
 
 A command names a member, the member's events name their clubs, and each club's events name its shelf. Without steps, the input has to carry the clubs and the shelves, and the decision has to check what the caller claims, or a projection has to be kept by a tag its events don't carry. So a decision model reads in one or more steps:
 

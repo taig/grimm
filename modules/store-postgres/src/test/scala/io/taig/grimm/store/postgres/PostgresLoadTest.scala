@@ -7,6 +7,7 @@ import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.Tag
 import io.taig.grimm.scenario.Conformance.event
+import io.taig.grimm.scenario.Corrections
 import io.taig.grimm.scenario.Members
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Key
@@ -27,7 +28,7 @@ import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.duration.MILLISECONDS
 
 /** The store-wide lock under load: appends at once from many fibers, an append held open in the middle of its
-  * transaction, and a store pool that the appends exhaust.
+  * transaction, and a store pool that the appends, or the commands that read under the lock, exhaust.
   */
 object PostgresLoadTest extends ZIOSpecDefault:
   import Members.*
@@ -184,4 +185,20 @@ object PostgresLoadTest extends ZIOSpecDefault:
               ZIO.foreach(members)(store.get(Names, _))
           .timeout(30.seconds)
       yield assertTrue(names == Some(members.map(member => Some(Revealed(member, member.value)))))
+    ,
+    test("commands that hold the lock while they read need no other connection of the pool"):
+      for
+        config <- TestPostgres.fresh.map(_.copy(poolSize = 1, keyPoolSize = 1))
+        // Each reads the name revealed, and corrects it if nobody did before
+        results <- Store
+          .postgres[Task](Corrections.model, config, Store.Settings(retries = 0))
+          .use: store =>
+            store.seed(author)(introduce(ada, "Ada")) *>
+              ZIO.foreachPar(List.range(0, 8)): number =>
+                store.execute(Corrections.correct)(Corrections.of(ada, "Ada", s"Ada $number"), author)
+          .timeout(30.seconds)
+      yield assertTrue(
+        results.map(_.count(_.isRight)) == Some(1),
+        results.map(_.flatMap(_.left.toOption)) == Some(List.fill(7)(Corrections.Outdated))
+      )
   ) @@ TestAspect.tag("postgres") @@ TestAspect.withLiveClock

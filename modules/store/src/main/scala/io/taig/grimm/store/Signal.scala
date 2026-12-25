@@ -18,8 +18,9 @@ object Signal:
 
   /** What executing a command reports. */
   enum Command extends Signal:
-    /** The attempt numbered `attempt` at the command named `command` conflicted, so it reads and decides again. The
-      * attempt that conflicts with no retries left isn't reported: it returns as a [[Conflict]].
+    /** The attempt numbered `attempt` at the command named `command` conflicted, because something it read changed
+      * before it appended, so the command reads and decides again. The last attempt never conflicts, as it holds the
+      * store-wide lock (ADR 0049), so this counts how often attempts without the lock were in vain.
       */
     case Retried(command: String, attempt: Int)
 
@@ -43,9 +44,9 @@ object Signal:
   /** What a step of an automation reports, on the node that takes it, beside issuing its command. */
   enum Automation extends Signal:
     /** The automation named `automation` issued its command for the event at `position`, which ended in the rejection
-      * or the conflict named `outcome`, which the automation drops, so it moved on past the event.
+      * named `rejection`, which the automation drops, so it moved on past the event.
       */
-    case Dropped(automation: String, position: Position, outcome: String)
+    case Dropped(automation: String, position: Position, rejection: String)
 
     /** The automation named `automation` built no input from the event at `position` and its state, so it issued
       * nothing for it.

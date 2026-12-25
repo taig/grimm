@@ -47,7 +47,7 @@ object ReactionTest extends ZIOSpecDefault:
       history: List[Event[Any, Author]],
       reading: Option[Throwable] = None,
       answering: Any => Attempt[Any] = _ => Right(()),
-      ending: Attempt[Either[Rejected[String] | Conflict, Unit]] = Right(Right(()))
+      ending: Attempt[Either[Rejected[String], Unit]] = Right(Right(()))
   ):
     val log: ListBuffer[String] = ListBuffer.empty
 
@@ -65,7 +65,7 @@ object ReactionTest extends ZIOSpecDefault:
         command: Command[?, ?, ?, ?, ?, ?, ?, Author],
         input: Any,
         metadata: Author
-    ): Attempt[Either[Rejected[String] | Conflict, (String, Any, Author)]] =
+    ): Attempt[Either[Rejected[String], (String, Any, Author)]] =
       log += "execute"
       ending.map(_.map(_ => (command.name, input, metadata)))
 
@@ -121,8 +121,7 @@ object ReactionTest extends ZIOSpecDefault:
   )
 
   /** Every reaction a step of `automation` returns over each of [[histories]], its port answering or raising, and its
-    * command decided with `supplied` over the history or ending in a conflict, each with whether [[Reaction.reaches]]
-    * accepts its ending.
+    * command decided with `supplied` over the history, each with whether [[Reaction.reaches]] accepts its ending.
     */
   def law[A, S, I, E <: String, Sup <: NamedTuple.AnyNamedTuple](
       model: EventModel[?, ?, ?, ?, ?, ?, Author],
@@ -132,7 +131,6 @@ object ReactionTest extends ZIOSpecDefault:
     for
       history <- histories
       answering <- List[Any => Attempt[Any]](_ => Right(()), _ => Left(boom))
-      conflicting <- List(false, true)
     yield
       def read(items: NonEmptyList[QueryItem]): Attempt[List[Event[Any, Author]]] =
         Right(history.filter(event => items.exists(_.matches(event.eventType, event.tags))))
@@ -140,12 +138,10 @@ object ReactionTest extends ZIOSpecDefault:
           command: Command[?, I, ?, ?, E, ?, Sup, Author],
           input: I,
           metadata: Author
-      ): Attempt[Either[Rejected[String] | Conflict, List[Emitted[E]]]] =
-        if conflicting then Right(Left(Conflict(attempts = 3)))
-        else
-          Right(Interpreter.decide(model)(command)(input, supplied, metadata, history) match
-            case Right(accept)   => Right(accept.events)
-            case Left(rejection) => Left(rejection))
+      ): Attempt[Either[Rejected[String], List[Emitted[E]]]] =
+        Right(Interpreter.decide(model)(command)(input, supplied, metadata, history) match
+          case Right(accept)   => Right(accept.events)
+          case Left(rejection) => Left(rejection))
       val reaction = Reaction.step(automation, history.last)(read, answering, execute)
       val verdict = reaction.fold(
         cause => Left(cause.toString),
@@ -229,16 +225,6 @@ object ReactionTest extends ZIOSpecDefault:
         undropped == Right(Reaction.Undropped(Some(BookId("1")), NoMember(alice))),
         dropped.exists(!_.stops),
         undropped.exists(_.stops)
-      )
-    ,
-    test("a conflict is dropped by an automation that lists it, and undropped by one that doesn't"):
-      val history = stored(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))
-      val dropping = Recording(history, ending = Right(Left(Conflict(attempts = 3))))
-      val undropping = Recording(history, ending = Right(Left(Conflict(attempts = 3))))
-      assertTrue(
-        dropping.step(noticeLoans) == Right(Reaction.Dropped(None, Conflict(attempts = 3))),
-        undropping.step(ringing(undropping.log)) ==
-          Right(Reaction.Undropped(Some(BookId("2")), Conflict(attempts = 3)))
       )
     ,
     test("what the request, the input or the metadata throws is unreactable at the event's position"):
@@ -379,10 +365,6 @@ object ReactionTest extends ZIOSpecDefault:
         reactions.exists:
           case Reaction.Issued(_, emitted) => emitted.nonEmpty
           case _                           => false
-        ,
-        reactions.exists:
-          case Reaction.Undropped(_, _: Rejected[?]) => true
-          case _                                     => false
       )
     ,
     test("an automation reaches no request unless it calls a port, and always one if it calls it before issuing"):
@@ -401,7 +383,7 @@ object ReactionTest extends ZIOSpecDefault:
       assertTrue(
         Reaction.reaches(bells, ringLoans)(Reaction.Ending.Issued(requested = true, emitted = Nil)) ==
           Left("RingLoans issues no command"),
-        Reaction.reaches(bells, ringLoans)(Reaction.Ending.Dropped(requested = true, outcome = "AlreadyNoticed")) ==
+        Reaction.reaches(bells, ringLoans)(Reaction.Ending.Dropped(requested = true, rejection = "AlreadyNoticed")) ==
           Left("RingLoans issues no command"),
         Reaction.reaches(bells, ringLoans)(Reaction.Ending.Skipped(requested = true)) ==
           Left("RingLoans issues no command, so it skips only before it calls its port"),
@@ -419,19 +401,19 @@ object ReactionTest extends ZIOSpecDefault:
     ,
     test("an automation drops only what it drops, and stops only at its command's rejections it doesn't drop"):
       assertTrue(
-        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Dropped(requested = false, outcome = "NoMember")) ==
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Dropped(requested = false, rejection = "NoMember")) ==
           Left("NoticeLoans doesn't drop NoMember"),
-        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Dropped(requested = false, outcome = "Conflict")) ==
+        Reaction.reaches(model, noticeLoans)(
+          Reaction.Ending.Dropped(requested = false, rejection = "AlreadyNoticed")
+        ) ==
           Right(()),
         Reaction.reaches(model, noticeLoans)(
-          Reaction.Ending.Undropped(requested = false, outcome = "AlreadyNoticed")
+          Reaction.Ending.Undropped(requested = false, rejection = "AlreadyNoticed")
         ) ==
           Left("NoticeLoans drops AlreadyNoticed, so it never stops at it"),
-        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, outcome = "Lost")) ==
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, rejection = "Lost")) ==
           Left("Notice has no rejection Lost"),
-        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, outcome = "NoMember")) ==
-          Right(()),
-        Reaction.reaches(model, noticeRareGifts)(Reaction.Ending.Undropped(requested = false, outcome = "Conflict")) ==
+        Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, rejection = "NoMember")) ==
           Right(())
       )
     ,
@@ -442,7 +424,7 @@ object ReactionTest extends ZIOSpecDefault:
         .issues(Lockers.take)((event, _, _) => Some(Lockers.Take(event.data.locker, event.data.member)))
         .metadata(_.metadata)
       val unregistered = EventModel("Lockers")(Lockers.events, commands = Lockers.take)
-      val occupied = Reaction.Ending.Undropped(requested = false, outcome = "LockerOccupied")
+      val occupied = Reaction.Ending.Undropped(requested = false, rejection = "LockerOccupied")
       assertTrue(
         Reaction.reaches(Lockers.model, retaking)(occupied) == Right(()),
         Reaction.reaches(unregistered, retaking)(occupied) == Left("Take has no rejection LockerOccupied")

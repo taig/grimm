@@ -320,12 +320,12 @@ object EventModelTest extends ZIOSpecDefault:
       val dropping = automation("NoticeLoans")
         .triggeredBy(borrowed)
         .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
-        .drops(AlreadyNoticed, ShelfFull, Conflict)
+        .drops(AlreadyNoticed, ShelfFull)
         .metadata(_ => automaton)
       val model = EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple, dropping)
       assertTrue(
         model.validate == List(Violation.UnreturnedRejection("automation:NoticeLoans", "Notice", "ShelfFull")),
-        dropping.dropped == List("AlreadyNoticed", "ShelfFull", "Conflict")
+        dropping.dropped == List("AlreadyNoticed", "ShelfFull")
       )
     ,
     test("an automation's inline model is named after it, so it can't share a name with another decision model"):

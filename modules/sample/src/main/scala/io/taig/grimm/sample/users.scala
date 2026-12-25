@@ -36,7 +36,7 @@ val UserIdentity = unique("UserIdentity", value = Identity, holder = User)
 final case class SignIn(identity: IdentityId, name: String, email: String)
 
 /** Create-or-find: replies with the user that holds the identity, appending nothing, or signs a new user up. Two first
-  * sign-ins of one identity both claim it, so one of them conflicts, is decided again and finds the other's user.
+  * sign-ins of one identity both claim it, so one of them is decided again and finds the other's user.
   */
 val signIn = command(
   "SignIn",

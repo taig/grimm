@@ -105,7 +105,7 @@ val Translator = port(
 
 /** Has every abstract translated into German. It reads the abstract before the paid call, so one that changed since is
   * skipped. One that changes during the call makes `RecordTranslation` reject the translation as `AbstractChanged`,
-  * which it drops, as it does a conflict: the new abstract is translated in turn.
+  * which it drops: the new abstract is translated in turn.
   */
 val translateAbstract = automation("TranslateAbstract")
   .triggeredBy(abstractSubmitted)
@@ -114,7 +114,7 @@ val translateAbstract = automation("TranslateAbstract")
     Option.when(state.current.hash.contains(event.data.hash))(TranslationRequest(event.data.text, language = "de"))
   .issues(recordTranslation): (event, _, translation) =>
     Some(RecordTranslation(event.data.session, event.data.hash, language = "de", translation.text))
-  .drops(AbstractChanged, Conflict)
+  .drops(AbstractChanged)
   .metadata(_ => Author(user = None))
 
 // Mails: every registration is confirmed, and one that a cancelled session ends is announced, to the address the user

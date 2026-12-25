@@ -1,6 +1,6 @@
 # Operating a store
 
-How to import a history into a Grimm store on Postgres, and how to deploy, roll back and size one. Grimm v0 lets one
+How to import a history into a Grimm store on Postgres, and how to deploy, roll back, size and watch one. Grimm v0 lets one
 code version write to a store at a time (ADR 0010), and most of what follows comes from that.
 
 ## Importing a history
@@ -119,8 +119,9 @@ Every node that acquires a store opens two pools of its own (ADR 0005), set in `
 
 - the store's pool, of `poolSize` connections (10 by default), which serves commands, reads, lookups, waits and the
   runners
-- the key store's pool, of `keyPoolSize` connections (2 by default), kept apart so an append that holds the store-wide
-  lock can always fetch its keys, even while every connection of the store's pool waits for that lock
+- the key store's pool, of `keyPoolSize` connections (2 by default), kept apart so an append, or the last attempt
+  of a command, that holds the store-wide lock can always fetch its keys, even while every connection of the store's
+  pool waits for that lock
 
 Your application connects to the same database with pools of its own, for its tables and any SQL over the read models'
 views. Grimm shares no connection with them. So the database's `max_connections` has to hold, at once:
@@ -137,6 +138,22 @@ connections before anything else connects. Postgres allows 100 by default.
 
 Count the nodes as they run during a deploy. Old and new nodes don't overlap, so a deploy needs no more connections than
 the larger of the two versions.
+
+## Commands that change the same thing at once
+
+A command that lost a race, because another one changed what it had read, reads and decides again, three times by
+default (`Store.Settings.retries`). Its last attempt holds the store-wide lock while it reads, so it can't lose again,
+and every other append waits until it is done (ADR 0049). Commands that don't meet never get that far.
+
+- **Watch `Signal.Command.Retried`.** Its `attempt` equals `retries` when the next attempt holds the lock. If that
+  happens often for one command, many callers compete for the same thing. How long each of them holds up the store
+  depends on how many events the command reads.
+- **`Defect.LockTimeout` means the lock wasn't free in time,** within five seconds by default
+  (`PostgresConfig.lockTimeout`). The command changed nothing and isn't tried again. Something holds the lock for long,
+  or more commands wait for it than the store gets through. Each of them keeps a connection of the store's pool while it
+  waits, so other reads may wait as well.
+- **With `retries` at 0, every command holds the lock from its first read.** No command decides twice, but all of them
+  wait for each other. More retries keep commands off the lock for longer, at the price of deciding in vain more often.
 
 ## Finding out why a statement failed
 

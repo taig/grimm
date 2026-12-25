@@ -39,11 +39,19 @@ final private[grimm] class Commits[F[_]](
       events: NonEmptyList[NewEvent],
       condition: Option[AppendCondition]
   ): F[Either[Backend.Conflict, NonEmptyList[Position]]] =
-    backend.appending: transaction =>
-      transaction
-        .insert(events, condition)
-        .flatTap(_.traverse_(deliver(transaction, _)))
-        .map(_.map(_.map(_.position)))
+    backend.appending(append(_)(events, condition))
+
+  /** Appends `events` inside `transaction`, as [[append]] does in one of its own: for a command that read what it
+    * decided on in the same transaction, while it holds the store-wide lock.
+    */
+  def append(transaction: Backend.Appending[F])(
+      events: NonEmptyList[NewEvent],
+      condition: Option[AppendCondition]
+  ): F[Either[Backend.Conflict, NonEmptyList[Position]]] =
+    transaction
+      .insert(events, condition)
+      .flatTap(_.traverse_(deliver(transaction, _)))
+      .map(_.map(_.map(_.position)))
 
   /** The head once every append in progress has committed or rolled back: it waits for the store-wide lock, as an
     * append does, and reads the head while it holds it. Every append that revealed a personal value before this was

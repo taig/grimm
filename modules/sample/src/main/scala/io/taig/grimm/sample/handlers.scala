@@ -3,7 +3,6 @@ package io.taig.grimm.sample
 import cats.Monad
 import cats.effect.Resource
 import cats.syntax.all.*
-import io.taig.grimm.Conflict
 import io.taig.grimm.Rejected
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.Timeout
@@ -20,9 +19,6 @@ enum RegistrationResponse:
   /** The domain refused the registration, for the reason a rejection names. */
   case Refused(reason: String)
 
-  /** Other registrations kept taking the seats being decided on. Trying again may succeed. */
-  case Busy
-
 /** Registers `user` for `session` of `conference` and answers with their agenda. My agenda is an inline read model, so
   * fetching it right after `execute` returns reads the registration the command just appended.
   */
@@ -36,7 +32,6 @@ def handleRegistration[F[_]: Monad](store: Store[F, conferenceModel.type])(
     .flatMap:
       case Right(accepted) =>
         store.get(MyAgenda, user).map(page => RegistrationResponse.Created(accepted.reply, page.sessions))
-      case Left(Conflict(_))           => RegistrationResponse.Busy.pure[F].widen
       case Left(rejected: Rejected[?]) => RegistrationResponse.Refused(rejected.rejection.name).pure[F].widen
 
 /** Every session `user` holds a seat in, as the public schedule shows it. The agenda names the sessions, and one call
@@ -56,9 +51,6 @@ enum SchedulingResponse:
 
   /** The domain refused to schedule the session, for the reason a rejection names. */
   case Refused(reason: String)
-
-  /** Other commands kept changing the conference being decided on. Trying again may succeed. */
-  case Busy
 
 /** Schedules a session of `conference` for its chair `user`, and answers with the conference's schedule. The public
   * schedule is an async read model, so the handler awaits the position the command wrote before it looks the schedule
@@ -82,7 +74,6 @@ def handleScheduling[F[_]: Monad](store: Store[F, conferenceModel.type])(
                 .lookup(PublicSchedule.byConference)(conference)
                 .map(rows => SchedulingResponse.Scheduled(accepted.reply, rows.map(_.key)))
             case Left(Timeout(_)) => SchedulingResponse.Pending(accepted.reply).pure[F].widen
-      case Left(Conflict(_))           => SchedulingResponse.Busy.pure[F].widen
       case Left(rejected: Rejected[?]) => SchedulingResponse.Refused(rejected.rejection.name).pure[F].widen
 
 /** Runs the store's runners, with the translator and the mail server the automations call, while the resource is in

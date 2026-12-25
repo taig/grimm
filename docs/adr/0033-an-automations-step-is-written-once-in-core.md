@@ -1,6 +1,6 @@
 # An automation's step is written once, in core, and both runners run it
 
-Amends ADR 0031, under which a scenario puts an automation back at the head with one swap: a scenario no longer touches an automation's checkpoint, so that swap, `reregister`, is gone.
+Amends ADR 0031, under which a scenario puts an automation back at the head with one swap: a scenario no longer touches an automation's checkpoint, so that swap, `reregister`, is gone. Amended by ADR 0049: a command never ends in a conflict, so an automation drops rejections only, and no conflict is left to encode.
 
 What one step of an automation does with one event that triggers it is written once, as `Reaction.step` in `core`, and the Pure runner and the store both run it. Before, it was written twice, in `Pure.reaction` and in the store's `handle`, and two more places mapped results back by hand: the Store runner turned the store's `Step` and exceptions back into a scenario's outcome through a captured request and a sentinel exception, and `Resolve.expected` listed the outcomes an automation can reach. The copies had drifted. The Pure runner let what a declared function threw escape raw, though it says it never throws, while the store wrapped it, and only the store could drop a conflict.
 
