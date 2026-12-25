@@ -243,7 +243,8 @@ object Outcome:
 
   /** The states of the rows the read model's lookup named `lookup` finds with `arguments`, one per filter: at most one
     * for a `single` lookup, and those of every page, one after another, for a `paged` one. In order if the lookup
-    * orders its rows, and a set if it doesn't.
+    * orders its rows, and a set if it doesn't. The argument of a filter that can be left out is `{"value": …}`, or
+    * `null` if it is.
     */
   final case class Found(lookup: String, arguments: List[Json], states: List[Json]) extends Read:
     /** This outcome with its states in an order that only depends on what they are, so two sets of rows compare equal

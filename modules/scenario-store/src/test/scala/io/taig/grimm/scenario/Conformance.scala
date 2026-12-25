@@ -85,6 +85,7 @@ object Conformance:
       Steps(database),
       readModels(database),
       lookups(database),
+      Omissions(database),
       versions(database),
       catchUps(database),
       Fetches(database),

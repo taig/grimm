@@ -1,6 +1,6 @@
 # A lookup filter names the schema of its argument
 
-Amended by ADR 0020: a column of a scalar has that scalar's SQL type rather than `jsonb`, and a list answers in its ordering's order before its keys'. Amended by ADR 0022: two parts over one path also conflict if they read it as different values, a point or a span besides a value, or a span from different paths within it. Amended by ADR 0027: names are checked across every read model of the schema, and against Grimm's own `grimm_` prefix. Amended by ADR 0028: that prefix is gone, and no name is refused for a prefix.
+Amended by ADR 0020: a column of a scalar has that scalar's SQL type rather than `jsonb`, and a list answers in its ordering's order before its keys'. Amended by ADR 0022: two parts over one path also conflict if they read it as different values, a point or a span besides a value, or a span from different paths within it. Amended by ADR 0027: names are checked across every read model of the schema, and against Grimm's own `grimm_` prefix. Amended by ADR 0028: that prefix is gone, and no name is refused for a prefix. Amended by ADR 0050: a filter can be declared so that a caller may leave it out, and doing so needs no version bump, unlike any other change to a lookup.
 
 Implements lookups (#65) for the closed set of ADR 0011, amending the spec's `.lookup("bySlug")(Equal(_.slug))` (#54) to `.lookup("bySlug")(s => Equal(s.slug, Slug.schema))`.
 

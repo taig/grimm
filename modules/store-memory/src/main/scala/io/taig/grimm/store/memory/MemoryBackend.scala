@@ -69,7 +69,7 @@ final class MemoryBackend[F[_]] private (
   override def lookup(
       id: ReadModel.Id,
       lookup: String,
-      arguments: List[Json],
+      arguments: List[Option[Json]],
       after: Option[Backend.After],
       limit: Option[Int]
   ): F[List[Backend.Row]] =
@@ -269,11 +269,13 @@ object MemoryBackend:
               )
 
   /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument
-    * with. A row without a value in a filter's column matches no argument.
+    * with. A row without a value in a filter's column matches no argument, but every row matches a filter that is left
+    * out.
     */
-  private def matches(lookup: Backend.Lookup, arguments: List[Json])(row: Backend.Folded): Boolean =
+  private def matches(lookup: Backend.Lookup, arguments: List[Option[Json]])(row: Backend.Folded): Boolean =
     lookup.filters
       .zip(arguments)
+      .collect { case (filter, Some(argument)) => (filter, argument) }
       .forall: (filter, argument) =>
         row.columns
           .get(filter.column)
@@ -324,9 +326,10 @@ object MemoryBackend:
   /** What rows of `lookup` are ordered by, given their ordering's column `value`: the value itself, or, for a nearness
     * ordering, the chord between the point and its argument's center.
     */
-  private def orderedBy(lookup: Backend.Lookup, arguments: List[Json])(value: Json): Json =
+  private def orderedBy(lookup: Backend.Lookup, arguments: List[Option[Json]])(value: Json): Json =
     lookup.measuredFrom
       .flatMap(arguments.lift)
+      .flatten
       .flatMap(center)
       .fold(value): center =>
         Sphere.Vector.read(value).map(point => Json.fromDoubleOrNull(Sphere.chord(point, center))).getOrElse(Json.Null)

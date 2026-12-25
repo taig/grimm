@@ -12,7 +12,7 @@ import scala.compiletime.error
   * what it is fetched by: a value of the kept-by tag type, or `Unit` for a global projection.
   *
   * A row is its key, the state as JSON through `schema`, and the position of the last event folded into it. Every
-  * change to the declaration is a new `version`.
+  * change to the declaration is a new `version`, but for its delivery and for which filters of a lookup are optional.
   *
   * Its lookups `L` are its members, each under its name: `Directory.bySlug`.
   */
