@@ -5,6 +5,7 @@ import cats.data.NonEmptyList
 import cats.effect.Concurrent
 import cats.effect.MonadCancelThrow
 import cats.effect.Ref
+import cats.effect.Resource
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.Json
@@ -53,6 +54,8 @@ final class MemoryBackend[F[_]] private (
 
   override def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A] =
     transact(working => body(MemoryBackend.TakingOver(working)))
+
+  override val building: Resource[F, Unit] = database.build.lock
 
   /** It never changes: a database in memory is gone before another release of Grimm could open it. */
   override val format: Int = 1
@@ -169,7 +172,8 @@ object MemoryBackend:
     def changing(change: MemoryDatabase.State => MemoryDatabase.State): Decision[Unit] = Decision((), change)
 
   /** A transaction on the copy in `working`, which can't insert events. */
-  private class Transaction[F[_]](working: Ref[F, Working])(using MonadCancelThrow[F]) extends Backend.Transaction[F]:
+  private class Transaction[F[_]](working: Ref[F, Working])(using F: MonadCancelThrow[F])
+      extends Backend.Transaction[F]:
     /** Returns the result of what `decision` decides on the copy and makes its change, or fails with what it fails
       * with, leaving the copy as it is.
       */
@@ -243,7 +247,10 @@ object MemoryBackend:
             Decision.changing: current =>
               current.copy(
                 versions = current.versions
-                  .updated(readModel.id, MemoryDatabase.Version(readModel.fingerprint, current = false, Map.empty)),
+                  .updated(
+                    readModel.id,
+                    MemoryDatabase.Version(readModel.fingerprint, current = false, maintained = false, Map.empty)
+                  ),
                 registry = current.registry
                   .updated(RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None))
               )
@@ -256,19 +263,13 @@ object MemoryBackend:
           case None                                                     =>
             Right(Decision(true, current => current.copy(registry = current.registry.updatedWith(id)(_ => next))))
 
-    override def replace(readModel: Backend.ReadModel): F[Unit] =
-      val dropped = (id: ReadModel.Id) => id.name == readModel.id.name && id != readModel.id
-      decide: _ =>
-        Right:
-          Decision.changing: current =>
-            current
-              .copy(
-                versions = current.versions.filterNot((id, _) => dropped(id)),
-                registry = current.registry.filterNot:
-                  case (RunnerId.ReadModel(id), _) => dropped(id)
-                  case _                           => false
-              )
-              .version(readModel.id)(_.copy(current = true))
+    /** Nothing to do: a lookup scans the rows. */
+    override def index(readModel: Backend.ReadModel): F[Unit] = F.unit
+
+    override def discard(id: ReadModel.Id): F[Unit] =
+      decide: state =>
+        val unfinished = state.versions.get(id).exists(!_.current)
+        Right(if unfinished then Decision.changing(_.dropped(_ == id)) else Decision.unchanged(()))
 
     override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
       decide: state =>
@@ -325,6 +326,25 @@ object MemoryBackend:
     override val versions: F[List[Backend.Version]] = inspect(_.stored)
 
     override val eventTypes: F[List[Backend.EventType]] = inspect(_.eventTypes)
+
+    override val registry: F[Map[RunnerId, Backend.Registration]] = inspect(_.registry)
+
+    override def replace(readModel: Backend.ReadModel): F[Unit] =
+      decide: _ =>
+        Right:
+          Decision.changing:
+            _.dropped(id => id.name == readModel.id.name && id != readModel.id)
+              .version(readModel.id)(_.copy(current = true))
+
+    override def maintain(readModels: List[Backend.ReadModel]): F[Unit] =
+      val maintained = readModels.map(_.id).toSet
+      decide: _ =>
+        Right:
+          Decision.changing: current =>
+            current.copy(versions = current.versions.map: (id, version) =>
+              id -> version.copy(maintained = version.current && maintained(id)))
+
+    override val freeRunnerLock: F[Unit] = decide(_ => Right(Decision.changing(_.copy(runnerLock = None))))
 
     override def begin(version: Fingerprint): F[Backend.Tenure] =
       decide: state =>

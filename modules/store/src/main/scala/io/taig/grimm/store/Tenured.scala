@@ -5,24 +5,27 @@ import cats.effect.Concurrent
 import cats.effect.Ref
 import cats.syntax.all.*
 
-/** `backend` as a store writes to it that was opened in the tenure numbered `tenure`: every transaction first compares
-  * that with the tenure that holds the store, and is refused as a [[Defect.Replaced]] once another application version
-  * took it over (ADR 0056). As a takeover waits for the transactions that read the tenure, whatever this one commits,
-  * it commits before the next version starts from it.
+/** `backend` as an application version writes to it for as long as the tenure numbered `tenure` holds the store, or
+  * none does: every transaction first compares that with the tenure that holds the store now, and is refused as
+  * `refusal` says once another application version took it over (ADR 0056). As a takeover waits for the transactions
+  * that read the tenure, whatever this one commits, it commits before the next version starts from it.
   *
   * The rule is written here alone, for every backend and every write. What only reads is never refused, and neither is
   * releasing the runner lock, which holds nobody up.
   *
-  * The first refusal is reported to `signal`, once it left its transaction, and no other one is.
+  * The first refusal of a store that was opened is reported to `signal`, once it left its transaction, and no other one
+  * is.
   */
 final private[grimm] class Tenured[F[_]] private (
     backend: Backend[F],
-    tenure: Long,
+    tenure: Option[Long],
+    refusal: Long => Defect,
     reported: Ref[F, Boolean],
     signal: Signal => F[Unit]
 )(using F: Concurrent[F])
     extends Backend[F]:
   export backend.{
+    building,
     count,
     countPer,
     eventTypes,
@@ -48,10 +51,12 @@ final private[grimm] class Tenured[F[_]] private (
 
   /** Refuses `transaction` unless the store is still held in this tenure. */
   private def holding(transaction: Backend.Transaction[F]): F[Unit] =
-    transaction.tenure.flatMap:
-      case Some(current) if current.number == tenure => F.unit
-      case Some(current)                             => F.raiseError(Defect.Replaced(tenure, by = current.number))
-      case None => F.raiseError(IllegalStateException(s"The store lost its tenure, which was numbered $tenure"))
+    transaction.tenure
+      .map(_.map(_.number))
+      .flatMap:
+        case current if current == tenure => F.unit
+        case Some(current)                => F.raiseError(refusal(current))
+        case None                         => F.raiseError(IllegalStateException("The store lost its tenure"))
 
   /** `writing`, reporting its refusal if it is the first one. Once it started, reporting can't be cancelled: a runner
     * that is refused next stops the others, and one of them may be reporting.
@@ -62,10 +67,20 @@ final private[grimm] class Tenured[F[_]] private (
         F.uncancelable(_ => reported.getAndSet(true).flatMap(signal(Signal.Tenure.Replaced(tenure, by)).unlessA(_)))
 
 private[grimm] object Tenured:
-  /** `backend` as a store writes to it in `tenure`, reporting to `signal` once that ended. */
+  /** `backend` as a store writes to it that was opened in `tenure`: refused as a [[Defect.Replaced]] once that ended,
+    * which it reports to `signal`.
+    */
   def apply[F[_]](backend: Backend[F], tenure: Backend.Tenure, signal: Signal => F[Unit])(using
       Concurrent[F]
-  ): F[Backend[F]] = Ref.of[F, Boolean](false).map(new Tenured(backend, tenure.number, _, signal))
+  ): F[Backend[F]] =
+    val refusal = Defect.Replaced(tenure.number, _)
+    Ref.of[F, Boolean](false).map(new Tenured(backend, Some(tenure.number), refusal, _, signal))
+
+  /** `backend` as the application version writes to it that is about to end the tenure `before`, or to begin the first
+    * one: refused as a [[Defect.Overtaken]] once yet another version took the store over.
+    */
+  def building[F[_]](backend: Backend[F], before: Option[Backend.Tenure])(using Concurrent[F]): F[Backend[F]] =
+    Ref.of[F, Boolean](false).map(new Tenured(backend, before.map(_.number), Defect.Overtaken(_), _, Signal.ignore))
 
   /** `writing`, or `failed` if it fails, but for a [[Defect.Replaced]], which no attempt ever gets past. */
   def unlessReplaced[F[_], A](writing: F[A], failed: A)(using F: MonadThrow[F]): F[A] =

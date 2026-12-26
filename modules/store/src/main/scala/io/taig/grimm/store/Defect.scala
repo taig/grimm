@@ -72,7 +72,7 @@ object Defect:
       extends Defect(s"Waited longer than $timeout for a lock on the store")
 
   /** The store's own tables are at internal version `version`, which a newer release of Grimm migrated them to, while
-    * this one knows versions up to `latest` only. Rolling back is a deploy of the old code (ADR 0010), but not onto
+    * this one knows versions up to `latest` only. Rolling back is a deploy of the old code (ADR 0057), but not onto
     * tables that the new code changed.
     */
   final case class UnknownSchemaVersion(version: Int, latest: Int)
@@ -140,6 +140,16 @@ object Defect:
           s"tenure $by now. Take this process out of service, and don't start it again, or it takes the store back"
       )
 
+  /** Another application version took the store over in the tenure numbered `by`, while this one built its read models
+    * beside the one that held it before (ADR 0057). Acquiring the store was refused, and what the other version holds
+    * is as that one left it. Starting this one again takes the store over from it.
+    */
+  final case class Overtaken(by: Long)
+      extends Defect(
+        s"Yet another version of the application took the store over in tenure $by, while this one built its read " +
+          "models. Nothing was changed. Start this one again if it is the one to hold the store"
+      )
+
   /** The tags of the event types `changed` say aren't what they were, and the store holds events of each. An event
     * keeps the tags it was appended with, so whatever looks for the ones declared now would miss those events without a
     * word (ADR 0048). Acquiring the store refused to start, and left its events, read models and runners as they were.
@@ -192,8 +202,8 @@ object Defect:
           .mkString(" and ")
 
   /** The view of a read model, or the table of a version it replaces, `relation`, can't be replaced or dropped, because
-    * `dependents`, which the application created, depend on it. Grimm never drops them with `CASCADE`: the new version
-    * isn't made current, and the old one stays.
+    * `dependents`, which the application created, depend on it. Grimm never drops them with `CASCADE`: acquiring the
+    * store is refused, and the application version that holds it goes on with the version that is current.
     */
   final case class InUse(relation: String, dependents: NonEmptyList[String])
       extends Defect(

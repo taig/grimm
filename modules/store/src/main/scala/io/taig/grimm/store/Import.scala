@@ -70,16 +70,17 @@ object Import:
               // So that the first store opened on these events is held to the tags they were given (ADR 0048)
               transaction.record(Tagging.of(model))
 
-  /** Raises a [[Defect.Unimportable]] unless the store was never opened and holds no event. Opening a store begins a
-    * tenure before anything else, so only one that was never opened has none, but for one last opened before stores had
-    * tenures (ADR 0056): that one has its erasure runner registered, whatever else its event model declares. A takeover
-    * waits for `transaction` to end, so this holds for every batch.
+  /** Raises a [[Defect.Unimportable]] unless the store was never opened and holds no event. A store that was opened has
+    * a tenure, unless that was before stores had tenures (ADR 0056): then it has an erasure runner registered, whatever
+    * else its event model declares. A read model version alone is what a start left that never got to open the store. A
+    * takeover waits for `transaction` to end, so this holds for every batch.
     */
   private def ensureUnopened[F[_]](transaction: Backend.Appending[F])(using F: MonadThrow[F]): F[Unit] =
     for
       tenure <- transaction.tenure
       registry <- transaction.registry
-      _ <- F.raiseWhen(tenure.isDefined || registry.nonEmpty)(Defect.Unimportable("it was opened before"))
+      erasing = registry.keySet.exists { case _: RunnerId.Erasure => true; case _ => false }
+      _ <- F.raiseWhen(tenure.isDefined || erasing)(Defect.Unimportable("it was opened before"))
       head <- transaction.head
       _ <- F.raiseWhen(head > Position.start)(Defect.Unimportable("it holds events"))
     yield ()

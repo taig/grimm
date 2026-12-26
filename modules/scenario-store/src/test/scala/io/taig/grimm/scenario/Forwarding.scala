@@ -1,6 +1,7 @@
 package io.taig.grimm.scenario
 
 import cats.data.NonEmptyList
+import cats.effect.Resource
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
@@ -22,6 +23,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def transaction[A](body: Backend.Transaction[Task] => Task[A]) = backend.transaction(body)
   override def appending[A](body: Backend.Appending[Task] => Task[A]) = backend.appending(body)
   override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = backend.takingOver(body)
+  override def building: Resource[Task, Unit] = backend.building
   override def format: Int = backend.format
   override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
   override def rows(id: ReadModel.Id, keys: List[List[String]]) = backend.rows(id, keys)
@@ -60,7 +62,8 @@ object Forwarding:
     override def register(readModel: Backend.ReadModel) = transaction.register(readModel)
     override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
       transaction.swap(id, from, next)
-    override def replace(readModel: Backend.ReadModel) = transaction.replace(readModel)
+    override def index(readModel: Backend.ReadModel) = transaction.index(readModel)
+    override def discard(id: ReadModel.Id) = transaction.discard(id)
     override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration) =
       transaction.takeRunnerLock(node, at, lease)
 
@@ -78,4 +81,8 @@ object Forwarding:
       with Backend.TakingOver[Task]:
     override def versions = transaction.versions
     override def eventTypes = transaction.eventTypes
+    override def registry = transaction.registry
+    override def replace(readModel: Backend.ReadModel) = transaction.replace(readModel)
+    override def maintain(readModels: List[Backend.ReadModel]) = transaction.maintain(readModels)
+    override def freeRunnerLock: Task[Unit] = transaction.freeRunnerLock
     override def begin(version: Fingerprint) = transaction.begin(version)

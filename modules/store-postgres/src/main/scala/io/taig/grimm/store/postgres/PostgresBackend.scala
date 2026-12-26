@@ -60,6 +60,7 @@ import scala.concurrent.duration.FiniteDuration
   */
 final private class PostgresBackend[F[_]](
     sessions: Resource[F, Session[F]],
+    separate: Resource[F, Session[F]],
     config: PostgresConfig,
     readModels: List[Backend.ReadModel]
 )(using F: Async[F])
@@ -102,21 +103,42 @@ final private class PostgresBackend[F[_]](
           session.unique(configure)(s"${config.lockTimeout.toMillis}ms") *>
             session.unique(lock)((Lock.Append, config.schema)) *>
             body(Appending(session))
-      .adaptError:
-        case failure: StatementFailure if failure.code.contains(SqlState.LockNotAvailable.code) =>
-          Defect.LockTimeout(config.lockTimeout)
+      .adaptError(timedOut(config.lockTimeout))
 
   /** One database transaction that takes the store-wide advisory lock and then the tenure lock, waiting for each as
     * long as it takes. An appending transaction holds the first one, any other one that read the tenure shares the
     * second, and neither takes both, so they never wait for each other in a circle.
+    *
+    * Every append waits from then on, so it waits for any other lock only half as long as an append waits for it, and
+    * fails with a [[Defect.LockTimeout]] before the first append does: the application's own SQL may read a view or a
+    * table that it replaces or drops for as long as it wants.
     */
   override def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A] =
-    sessions.use: session =>
-      session.transaction.use: _ =>
-        session.unique(configure)("0") *>
-          session.unique(lock)((Lock.Append, config.schema)) *>
-          session.unique(lock)((Lock.Tenure, config.schema)) *>
-          body(TakingOver(session))
+    val patience = config.lockTimeout / 2
+    sessions
+      .use: session =>
+        session.transaction.use: _ =>
+          session.unique(configure)("0") *>
+            session.unique(lock)((Lock.Append, config.schema)) *>
+            session.unique(lock)((Lock.Tenure, config.schema)) *>
+            session.unique(configure)(s"${patience.toMillis.max(1)}ms") *>
+            body(TakingOver(session))
+      .adaptError(timedOut(patience))
+
+  /** An advisory lock of the session, on a connection of its own: one of the pool goes back between two transactions,
+    * and if the pool has only one, nothing could be built while it is held. It asks for the lock again and again
+    * instead of waiting for it in Postgres, as a statement that waits can't be cancelled. The pause between is
+    * Postgres's own, so it takes no clock. Losing the connection only gives the lock up early, so it fails nothing at
+    * the end.
+    */
+  override val building: Resource[F, Unit] =
+    def take(session: Session[F]): F[Unit] =
+      session
+        .unique(tryLock)((Lock.Build, config.schema))
+        .flatMap(taken => (session.unique(pause) *> take(session)).unlessA(taken))
+    separate.flatMap: session =>
+      Resource.makeFull[F, Unit](poll => poll(session.unique(enduring) *> take(session))): _ =>
+        session.unique(unlock)((Lock.Build, config.schema)).void.voidError
 
   override val format: Int = Migrations.version
 
@@ -188,10 +210,13 @@ final private class PostgresBackend[F[_]](
     override def register(readModel: Backend.ReadModel): F[Unit] =
       for
         _ <- session.unique(lock)((Lock.Ddl, config.schema))
+        others <- others(session, readModel)
+        _ <- unused(session, view(readModel), besides = view(readModel))
+        _ <- others.traverse_(other => unused(session, table(other), besides = view(readModel)))
         _ <- tables(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command))
         inserted <- session.execute(
           sql"""INSERT INTO #$versionTable (name, version, fingerprint, current)
-                VALUES ($id, $text, false) ON CONFLICT DO NOTHING""".command
+                VALUES ($versionId, $text, false) ON CONFLICT DO NOTHING""".command
         )((readModel.id, readModel.fingerprint.value))
         // Only with the version it registers, so a version stored already keeps its checkpoint
         _ <- session
@@ -236,41 +261,20 @@ final private class PostgresBackend[F[_]](
                 sql"SELECT NOT EXISTS (SELECT FROM #$checkpoints WHERE (kind, name, version) = ($runner))".query(bool)
               )(id)
 
-    /** Under the DDL lock: unless `readModel`'s version is current already, creates its lookups' indexes, now that its
-      * rows are built, and replaces the view, then drops every other version of its name and makes this one current.
-      * Refuses if the application's objects depend on the view or on a table it drops.
+    /** Takes no DDL lock, which a node that starts would wait for as long as this takes: only the one that builds the
+      * version creates its indexes.
       */
-    override def replace(readModel: Backend.ReadModel): F[Unit] =
-      val view = s"${quote(config.schema)}.${quote(Names.view(readModel))}"
+    override def index(readModel: Backend.ReadModel): F[Unit] =
+      indexes(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command))
+
+    /** Under the DDL lock, and only if deleting its row in `read_model` finds the version, not current. */
+    override def discard(id: ReadModel.Id): F[Unit] =
       for
         _ <- session.unique(lock)((Lock.Ddl, config.schema))
-        current <- session.unique(sql"SELECT current FROM #$versionTable WHERE (name, version) = ($id)".query(bool))(
-          readModel.id
-        )
-        others <- session.execute(
-          sql"SELECT version FROM #$versionTable WHERE name = $text AND version <> $int4".query(int4)
-        )((readModel.id.name, readModel.id.version))
-        _ <- F.unlessA(current):
-          val columns = Names.columns(readModel).map(quote).mkString(", ")
-          indexes(config.schema, readModel).traverse_(statement => session.execute(sql"#$statement".command)) *>
-            unused(session, view) *>
-            session.execute(sql"DROP VIEW IF EXISTS #$view".command) *>
-            session.execute(sql"CREATE VIEW #$view AS SELECT #$columns FROM #${table(readModel)}".command)
-        // Once the view no longer reads them, so it isn't among what depends on them
-        _ <- others.traverse_ : other =>
-          val replaced = s"${quote(config.schema)}.${quote(Names.table(readModel.id.name, other))}"
-          unused(session, replaced) *>
-            session.execute(sql"DROP TABLE #$replaced".command) *>
-            session.execute(sql"DELETE FROM #$versionTable WHERE (name, version) = ($id)".command)(
-              ReadModel.Id(readModel.id.name, other)
-            ) *>
-            session.execute(sql"DELETE FROM #$checkpoints WHERE (kind, name, version) = ($runner)".command)(
-              RunnerId.ReadModel(ReadModel.Id(readModel.id.name, other))
-            )
-        // Only now that the version it replaces is gone, so the index of current versions never sees two
-        _ <- session.execute(sql"UPDATE #$versionTable SET current = true WHERE (name, version) = ($id)".command)(
-          readModel.id
-        )
+        deleted <- session.execute(
+          sql"DELETE FROM #$versionTable WHERE (name, version) = ($versionId) AND NOT current".command
+        )(id)
+        _ <- drop(session, id).whenA(deleted == Completion.Delete(1))
       yield ()
 
     /** One statement, judging the lease at `at`, never by the database's clock: inserts the lock, or takes it over if
@@ -334,6 +338,42 @@ final private class PostgresBackend[F[_]](
     override val versions: F[List[Backend.Version]] = storedVersions(session)
 
     override val eventTypes: F[List[Backend.EventType]] = recorded(session)
+
+    override val registry: F[Map[RunnerId, Backend.Registration]] = registrations(session)
+
+    /** Under the DDL lock: replaces the view, then drops every other version of its name and makes this one current.
+      * Refuses if the application's objects depend on the view or on a table it drops.
+      */
+    override def replace(readModel: Backend.ReadModel): F[Unit] =
+      val columns = Names.columns(readModel).map(quote).mkString(", ")
+      for
+        _ <- session.unique(lock)((Lock.Ddl, config.schema))
+        others <- others(session, readModel)
+        _ <- unused(session, view(readModel), besides = view(readModel))
+        _ <- session.execute(sql"DROP VIEW IF EXISTS #${view(readModel)}".command)
+        _ <- session.execute(sql"CREATE VIEW #${view(readModel)} AS SELECT #$columns FROM #${table(readModel)}".command)
+        // Once the view no longer reads them, so it isn't among what depends on them
+        _ <- others.traverse_ : other =>
+          session.execute(sql"DELETE FROM #$versionTable WHERE (name, version) = ($versionId)".command)(other) *>
+            drop(session, other)
+        // Only now that the version it replaces is gone, so the index of current versions never sees two
+        _ <- session.execute(
+          sql"UPDATE #$versionTable SET current = true WHERE (name, version) = ($versionId)".command
+        )(
+          readModel.id
+        )
+      yield ()
+
+    /** One statement over every version stored. */
+    override def maintain(readModels: List[Backend.ReadModel]): F[Unit] =
+      session
+        .execute(
+          sql"""UPDATE #$versionTable
+                SET maintained = current AND (name, version) IN (SELECT * FROM unnest(${_text}, ${_int4}))""".command
+        )((Arr(readModels.map(_.id.name)*), Arr(readModels.map(_.id.version)*)))
+        .void
+
+    override val freeRunnerLock: F[Unit] = session.execute(sql"DELETE FROM #$runnerLock".command).void
 
     override def begin(version: Fingerprint): F[Backend.Tenure] =
       session
@@ -450,7 +490,7 @@ final private class PostgresBackend[F[_]](
 
   /** Every read model version stored: one statement on `session`. */
   private def storedVersions(session: Session[F]): F[List[Backend.Version]] =
-    session.execute(sql"SELECT name, version, fingerprint, current FROM #$versionTable".query(version))
+    session.execute(sql"SELECT name, version, fingerprint, current, maintained FROM #$versionTable".query(version))
 
   override val registry: F[Map[RunnerId, Backend.Registration]] = sessions.use(registrations)
 
@@ -482,10 +522,28 @@ final private class PostgresBackend[F[_]](
   override def runnerLockHolder(at: Instant): F[Option[UUID]] =
     sessions.use(_.option(sql"SELECT holder FROM #$runnerLock WHERE expires >= $instant".query(uuid))(at))
 
-  /** Raises [[Defect.InUse]] if anything depends on the quoted `relation`, so it is never dropped from under them. */
-  private def unused(session: Session[F], relation: String): F[Unit] =
+  /** The versions stored of `readModel`'s name besides its own. */
+  private def others(session: Session[F], readModel: Backend.ReadModel): F[List[ReadModel.Id]] =
+    session.execute(
+      sql"SELECT name, version FROM #$versionTable WHERE name = $text AND version <> $int4".query(versionId)
+    )((readModel.id.name, readModel.id.version))
+
+  /** Drops the table of the read model version `id` and its registration, unless the application's objects depend on
+    * it.
+    */
+  private def drop(session: Session[F], id: ReadModel.Id): F[Unit] =
+    unused(session, table(id), besides = table(id)) *>
+      session.execute(sql"DELETE FROM #$checkpoints WHERE (kind, name, version) = ($runner)".command)(
+        RunnerId.ReadModel(id)
+      ) *>
+      session.execute(sql"DROP TABLE #${table(id)}".command).void
+
+  /** Raises [[Defect.InUse]] if anything depends on the quoted `relation` `besides` the quoted view of that name, so it
+    * is never dropped from under them.
+    */
+  private def unused(session: Session[F], relation: String, besides: String): F[Unit] =
     session
-      .execute(PostgresBackend.dependents)(relation)
+      .execute(PostgresBackend.dependents)((relation, besides))
       .flatMap(found => NonEmptyList.fromList(found).traverse_(found => F.raiseError(Defect.InUse(relation, found))))
 
   /** The rows that `selections` select, of each read model at the keys beside it, each once, by the read model's id:
@@ -557,6 +615,13 @@ final private class PostgresBackend[F[_]](
           #${if overwrite then "" else "WHERE stored.position < excluded.position"}""".apply(json)
 
   private def table(readModel: Backend.ReadModel): String = PostgresBackend.table(config.schema, readModel)
+
+  /** The table of the read model version `id`, declared or not. */
+  private def table(id: ReadModel.Id): String = s"${quote(config.schema)}.${quote(Names.table(id.name, id.version))}"
+
+  /** The view of `readModel`'s current version. */
+  private def view(readModel: Backend.ReadModel): String =
+    s"${quote(config.schema)}.${quote(Names.view(readModel))}"
 
   /** The condition under which a row of `readModel`, aliased `stored`, matches every filter of `lookup` that
     * `arguments` has one for, each with its own of the `jsonb` array `request.arguments`: always, if there is none.
@@ -653,11 +718,14 @@ final private class PostgresBackend[F[_]](
     )
 
 object PostgresBackend:
-  /** The first keys of the two-int advisory locks a store takes, each with `hashtext` of its schema as the second. */
+  /** The first keys of the two-int advisory locks a store takes, each with `hashtext` of its schema as the second. All
+    * of them are a transaction's, but for that of the build, which is a session's.
+    */
   private[postgres] object Lock:
     val Append: Int = 0x6772696d
     val Ddl: Int = 0x6772696e
     val Tenure: Int = 0x6772696f
+    val Build: Int = 0x67726970
 
   /** What an entry of an index has room for: the bytes of its columns, besides its own header of up to 16, and how many
     * columns there are. A B-tree takes entries of up to 2704 bytes, and a GiST page of 8152 has to hold two, each with
@@ -681,16 +749,42 @@ object PostgresBackend:
   private val shared: skunk.Query[(Int, String), Boolean] =
     sql"SELECT true FROM pg_advisory_xact_lock_shared($int4, hashtext($text))".query(bool)
 
+  /** Takes the session's lock if it is free, and says whether it did. */
+  private val tryLock: skunk.Query[(Int, String), Boolean] =
+    sql"SELECT pg_try_advisory_lock($int4, hashtext($text))".query(bool)
+
+  /** Gives the session's lock up, and says whether it held it. */
+  private val unlock: skunk.Query[(Int, String), Boolean] =
+    sql"SELECT pg_advisory_unlock($int4, hashtext($text))".query(bool)
+
+  /** How long a session waits before it asks for a lock again that it didn't get. */
+  private val pause: skunk.Query[Void, Boolean] = sql"SELECT true FROM pg_sleep(0.1)".query(bool)
+
+  /** Keeps a session that does nothing for long, and has Postgres notice within half a minute that its node is gone. */
+  private val enduring: skunk.Query[Void, String] =
+    sql"""SELECT concat(
+            set_config('idle_session_timeout', '0', false),
+            set_config('tcp_keepalives_idle', '15', false),
+            set_config('tcp_keepalives_interval', '5', false),
+            set_config('tcp_keepalives_count', '3', false)
+          )""".query(text)
+
+  /** A lock that wasn't free within `timeout`, as Postgres's `lock_timeout` says, as a [[Defect.LockTimeout]]. */
+  private def timedOut(timeout: FiniteDuration): PartialFunction[Throwable, Throwable] =
+    case failure: StatementFailure if failure.code.contains(SqlState.LockNotAvailable.code) =>
+      Defect.LockTimeout(timeout)
+
   /** A time, as the `timestamptz` that holds it to the microsecond. */
   private val instant: Encoder[Instant] = timestamptz.contramap(_.atOffset(ZoneOffset.UTC))
 
   /** A read model version's identity, as the `name` and `version` columns of `read_model`. */
-  private val id: Encoder[ReadModel.Id] = (text *: int4).contramap(id => (id.name, id.version))
+  private val versionId: Codec[ReadModel.Id] =
+    (text *: int4).imap((name, version) => ReadModel.Id(name, version))(id => (id.name, id.version))
 
   /** A row of `read_model`. */
   private val version: Decoder[Backend.Version] =
-    (text *: int4 *: text *: bool).map: (name, version, fingerprint, current) =>
-      Backend.Version(ReadModel.Id(name, version), Fingerprint.stored(fingerprint), current)
+    (versionId *: text *: bool *: bool).map: (id, fingerprint, current, maintained) =>
+      Backend.Version(id, Fingerprint.stored(fingerprint), current, maintained)
 
   /** A row of `event_type`, and whether there is an event of it. */
   private val eventType: Decoder[Backend.EventType] =
@@ -732,11 +826,11 @@ object PostgresBackend:
           (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
         )
 
-  /** What depends on the table or view the argument names, or on its row type, other than the view itself: views by
-    * their names, anything else, such as a function returning its rows, as Postgres describes it. Nothing if there is
-    * no such relation.
+  /** What depends on the table or view the first argument names, or on its row type, other than the view itself and the
+    * one the second argument names: views by their names, anything else, such as a function returning its rows, as
+    * Postgres describes it. Nothing if there is no such relation.
     */
-  private val dependents: skunk.Query[String, String] =
+  private val dependents: skunk.Query[(String, String), String] =
     sql"""WITH target AS (SELECT oid, reltype FROM pg_class WHERE oid = to_regclass($text))
           SELECT DISTINCT coalesce(rewrite.ev_class::regclass::text, pg_describe_object(dependency.classid, dependency.objid, dependency.objsubid))
           FROM target
@@ -746,6 +840,7 @@ object PostgresBackend:
           )
           LEFT JOIN pg_rewrite rewrite ON dependency.classid = 'pg_rewrite'::regclass AND rewrite.oid = dependency.objid
           WHERE rewrite.ev_class IS DISTINCT FROM target.oid
+            AND (rewrite.ev_class IS NULL OR rewrite.ev_class IS DISTINCT FROM to_regclass($text))
           ORDER BY 1""".query(text)
 
   private val row: Decoder[StoredEvent] =
@@ -1055,7 +1150,16 @@ object PostgresBackend:
     pool(config, config.poolSize)
       .evalTap(_.use(missing(_, readModels)))
       .evalTap(_.use(migrate(_, config.schema)))
-      .map(new PostgresBackend(_, config, readModels))
+      .map(new PostgresBackend(_, separate(config), config, readModels))
+
+  /** A connection of its own, outside of any pool that is used for anything else. Closing it fails nothing: if it is
+    * lost already, there is nothing left to close.
+    */
+  private def separate[F[_]](config: PostgresConfig)(using F: Async[F]): Resource[F, Session[F]] =
+    Resource
+      .makeFull[F, (Session[F], F[Unit])](poll => poll(pool(config, size = 1).flatten.allocated)): (_, close) =>
+        close.voidError
+      .map((session, _) => session)
 
   /** Raises [[Defect.MissingExtensions]] with a statement per extension `readModels` need that the database lacks. */
   private def missing[F[_]](session: Session[F], readModels: List[Backend.ReadModel])(using F: Async[F]): F[Unit] =

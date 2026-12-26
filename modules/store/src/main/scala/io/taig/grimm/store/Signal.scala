@@ -63,14 +63,17 @@ object Signal:
       */
     case Skipped(automation: String, position: Position)
 
-  /** What acquiring a store reports. */
+  /** What acquiring a store reports, if it takes it over from another application version, or is the first to open it.
+    */
   enum Startup extends Signal:
     /** A batch of building the version `readModel`, which isn't current yet, moved its checkpoint to `reached`, on its
-      * way to `head`, the head it is built up to before the store serves.
+      * way to `head`, the head when it was begun. What is appended meanwhile is folded without a report.
       */
     case BuildProgress(readModel: ReadModel.Id, reached: Position, head: Position)
 
-    /** The version `readModel` wasn't current, and is now built from the event store and current. */
+    /** The version `readModel` wasn't current, and is now built from the event store and current. Reported once the
+      * store is taken over.
+      */
     case Built(readModel: ReadModel.Id)
 
     /** The version `readModel` is stored, but the event model declares no read model of its name. It is kept as it is:

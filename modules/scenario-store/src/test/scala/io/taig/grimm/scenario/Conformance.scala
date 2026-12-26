@@ -95,6 +95,7 @@ object Conformance:
       versions(database),
       Taggings(database),
       Takeovers(database),
+      Deploys(database),
       catchUps(database),
       Fetches(database),
       Refusals(database),
@@ -249,7 +250,7 @@ object Conformance:
         yield assertTrue(
           registered == Map(id -> Backend.Registration(Position.start, failure = None)),
           again == Map(id -> Backend.Registration(head, failure = None)),
-          versions == List(Backend.Version(first.id, first.fingerprint, current = false))
+          versions == List(Backend.Version(first.id, first.fingerprint, current = false, maintained = false))
         )
       ,
       test("an append moves the checkpoint of every inline read model version that folds it to where it ends"):

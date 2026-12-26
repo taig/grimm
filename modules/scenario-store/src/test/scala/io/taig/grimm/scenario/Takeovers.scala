@@ -273,6 +273,24 @@ object Takeovers:
   def tenure(factory: Backend.Factory[Task]): Task[Option[Backend.Tenure]] =
     factory.backend.use(_.transaction(_.tenure))
 
+  val ada: Tag = Tag("Member", "ada")
+
+  /** Everything the store that `factory` opens holds that a node of the first version could write. */
+  def contents(factory: Backend.Factory[Task]): Task[List[Any]] =
+    (factory.keys, factory.open(Store.readModels(model))).tupled.use: (keys, backend) =>
+      List(
+        backend.head,
+        backend.registry,
+        backend.versions.map(_.toSet),
+        backend.eventTypes.map(_.toSet),
+        backend.runnerLockHolder(Instant.EPOCH),
+        backend.runnerLockHolder(Instant.EPOCH.plusSeconds(70)),
+        backend.rows(Popularity.id, List(List("emma"))),
+        backend.rows(Guestbook.id, List(List("ada"))),
+        keys.get(Set(ada)).map(_.get(ada).contains(KeyStore.Entry.Tombstone)),
+        backend.transaction(_.tenure)
+      ).sequence
+
   private val refusal = Defect.Replaced(tenure = 1, by = 2)
 
   private val replaced = Exit.fail(refusal)
@@ -345,8 +363,6 @@ object Takeovers:
     ](first: X, second: Y) =
       test(changed)(tenures(first, second, identity).map(numbers => assertTrue(numbers == List(1L, 1L))))
 
-    val ada = Tag("Member", "ada")
-
     /** Thanks as the first version stores them. */
     val stored = NewEvent(
       UUID(0, 1),
@@ -357,22 +373,6 @@ object Takeovers:
       metadata = io.circe.Json.fromString("ada"),
       recorded = Instant.EPOCH
     )
-
-    /** Everything the store that `factory` opens holds that a node of the first version could write. */
-    def contents(factory: Backend.Factory[Task]): Task[List[Any]] =
-      (factory.keys, factory.open(Store.readModels(model))).tupled.use: (keys, backend) =>
-        List(
-          backend.head,
-          backend.registry,
-          backend.versions.map(_.toSet),
-          backend.eventTypes.map(_.toSet),
-          backend.runnerLockHolder(Instant.EPOCH),
-          backend.runnerLockHolder(Instant.EPOCH.plusSeconds(70)),
-          backend.rows(Popularity.id, List(List("emma"))),
-          backend.rows(Guestbook.id, List(List("ada"))),
-          keys.get(Set(ada)).map(_.get(ada).contains(KeyStore.Entry.Tombstone)),
-          backend.transaction(_.tenure)
-        ).sequence
 
     /** What a node of the first version `writes` is refused once the second version took its store over, and nothing of
       * it is stored. The store holds a loan, whose runners ran before the takeover, and what the second version
@@ -696,7 +696,7 @@ object Takeovers:
             refused == replaced,
             holder.isEmpty
           ),
-        on("stop even if they stand by, never trying to take the lock again"): factory =>
+        on("stop even if they stand by, never trying to take the lock that the takeover freed"): factory =>
           for
             (record, recorded) <- Conformance.recording
             transactions <- Ref.make(0)
@@ -717,7 +717,7 @@ object Takeovers:
                   yield (stopped, after)
                 holder <- store.status.map(_.runnerLock)
               yield (stopped, after, holder)
-          yield assertTrue(after == stopped, holder.contains(node)),
+          yield assertTrue(after == stopped, holder.isEmpty),
         on("stop even if they fail on what the other version deleted, and never back off"): factory =>
           for
             (record, recorded) <- Conformance.recording
