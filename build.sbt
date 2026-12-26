@@ -13,8 +13,9 @@ def module(identifier: Option[String], jvmOnly: Boolean = false): CrossProject =
     .build()
     .settings(
       Compile / console / scalacOptions -= "-Wunused:all",
-      Compile / scalacOptions ++= "-source:future" :: "-rewrite" :: "-new-syntax" :: "-Wunused:all" ::
-        "-Xmax-inlines" :: "64" :: Nil,
+      // No limit of the compiler is raised here, such as `-Xmax-inlines`: Grimm's checks are expanded in the build of an
+      // application, which has the default limits, and Grimm's own tests have to run into them first
+      Compile / scalacOptions ++= "-source:future" :: "-rewrite" :: "-new-syntax" :: "-Wunused:all" :: Nil,
       // Every suite in every module runs on zio-test, so the framework is wired once here rather than per module
       libraryDependencies ++=
         "dev.zio" %% "zio-test" % Version.Zio % Test ::

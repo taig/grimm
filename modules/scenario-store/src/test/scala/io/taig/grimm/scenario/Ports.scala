@@ -175,7 +175,7 @@ object Ports:
           import io.taig.grimm.Noticing.*
           def run(store: io.taig.grimm.store.Store[zio.Task, model.type]) = (store.runners, store.step(noticeLoans))
         """)
-        val message = "The port Bell isn't bound"
+        val message = "The port (\"Bell\" : String) isn't bound"
         assertTrue(
           bound.isEmpty,
           unbound.exists(_.message.contains("which nothing binds")),
@@ -183,6 +183,14 @@ object Ports:
           mistyped.exists(_.message.contains(message)),
           unported.isEmpty
         )
+      ,
+      test("a hundred automations that call a port have it bound"):
+        val bound = typeCheckErrors("""
+          import io.taig.grimm.Hundred
+          def run(store: io.taig.grimm.store.Store[zio.Task, Hundred.model.type], ring: Hundred.Bell.Handler[zio.Task]) =
+            (store.runners((Bell = ring)), store.settle((Bell = ring)))
+        """)
+        assertTrue(bound.map(_.message) == Nil)
     )
 
   /** A handler of the bell that records the books it rings for in `rung`. */

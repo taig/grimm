@@ -3,12 +3,10 @@ package io.taig.grimm
 import cats.data.NonEmptySet
 
 import scala.NamedTuple.AnyNamedTuple
+import scala.annotation.implicitNotFound
 import scala.annotation.publicInBinary
 import scala.collection.immutable.SortedSet
-import scala.compiletime.constValue
-import scala.compiletime.erasedValue
-import scala.compiletime.error
-import scala.compiletime.summonFrom
+import scala.compiletime.summonAll
 
 /** A declared reaction to the events that trigger it, as they occur: a permanent literal name `N`, the event types it
   * is triggered by, whose names are the union `T` and whose data is `A`, narrowed by bare tags it may name, the
@@ -154,18 +152,22 @@ object Automation:
       carried[Several.Tupled[X], Tuple.Union[Tuple.Map[Several.Tupled[B], BareTagType.Name]]]
       Triggered(name, schema, several.toList(eventTypes), bare.toList(tags))
 
-  /** Fails to compile unless every event type of `Ts` declares every bare tag type named in `B`. */
-  private inline def carried[Ts <: Tuple, B]: Unit = inline erasedValue[Ts] match
-    case _: EmptyTuple  => ()
-    case _: (h *: rest) => carriedBy[h, rest, B]
+  /** Fails to compile unless every event type of `Ts` declares every bare tag type named in `B`. The proofs are
+    * summoned at once, as those that [[EventModel]] checks its commands by are, to stay within the compiler's limit of
+    * successive inlines.
+    */
+  private inline def carried[Ts <: Tuple, B]: Unit =
+    // Only their existence is the proof
+    val _ = summonAll[Tuple.Map[Ts, [T] =>> Narrowed[EventType.Name[T], B, EventType.Tags[T]]]]
 
-  private inline def carriedBy[H, Rest <: Tuple, B]: Unit = summonFrom:
-    case _: Carries[EventType.Name[H], B, EventType.Tags[H]] => carried[Rest, B]
-    case _                                                   =>
-      error(
-        "The event type " + constValue[EventType.Name[H]] +
-          " doesn't declare every bare tag type the automation is narrowed by, so its trigger can't name both"
-      )
+  /** Proof that the event type `E` declares every bare tag type named in `B`, which its tag type names `T` include. */
+  @implicitNotFound(
+    "The event type ${E} doesn't declare every bare tag type the automation is narrowed by, ${B}, so its trigger can't name both"
+  )
+  sealed trait Narrowed[E, B, T]
+
+  object Narrowed:
+    given [E, B, T] => (B <:< T) => Narrowed[E, B, T] = new Narrowed[E, B, T] {}
 
   /** What an automation reacts to and with what: what triggers it, and the decision model giving the state `S` it
     * reads, if any. It isn't an automation yet, until it calls a port, issues a command, or both.

@@ -45,11 +45,8 @@ import java.util.UUID
 import scala.NamedTuple.AnyNamedTuple
 import scala.annotation.implicitNotFound
 import scala.annotation.publicInBinary
-import scala.compiletime.constValue
 import scala.compiletime.constValueTuple
-import scala.compiletime.erasedValue
-import scala.compiletime.error
-import scala.compiletime.summonFrom
+import scala.compiletime.summonAll
 import scala.concurrent.duration.*
 
 /** The typed store of the event model `X` over a [[Backend]]: everything the application does with its events and read
@@ -1319,19 +1316,27 @@ object Store:
       // A named tuple is a tuple at run time, and each of its values is a handler of the port of its name
       names.zip(Several.elements(ports.asInstanceOf[Tuple]).map(_.asInstanceOf[Any => F[Any]])).toMap
 
-    /** Fails to compile unless the values `Vs`, named `Ns`, hold a handler in `F` for every port of `Ps`. */
-    private inline def bound[Ps <: Tuple, Ns <: Tuple, Vs <: Tuple, F[_]]: Unit = inline erasedValue[Ps] match
-      case _: EmptyTuple  => ()
-      case _: (h *: rest) => binds[Port.Name[h], Port.Request[h], Port.Response[h], rest, Ns, Vs, F]
+    /** Fails to compile unless the values `Vs`, named `Ns`, hold a handler in `F` for every port of `Ps`, which holds
+      * one per automation that calls a port. The proofs are summoned at once, because this is expanded where the ports
+      * are given: an inline method that calls itself once per port would run into the compiler's limit of 32 successive
+      * inlines there.
+      */
+    private inline def bound[Ps <: Tuple, Ns <: Tuple, Vs <: Tuple, F[_]]: Unit =
+      // Only their existence is the proof
+      val _ = summonAll[Tuple.Map[Ps, [P] =>> Binding[P, Ns, Vs, F]]]
 
-    // The port by its match types, as the types an inline match binds in a pattern take no part in implicit search
-    private inline def binds[N <: String, Q, R, Rest <: Tuple, Ns <: Tuple, Vs <: Tuple, F[_]]: Unit = summonFrom:
-      case _: (Handler[Ns, Vs, N] <:< (Q => F[R])) => bound[Rest, Ns, Vs, F]
-      case _                                       =>
-        error(
-          "The port " + constValue[N] + " isn't bound: name a handler of its requests among the ports, as (" +
-            constValue[N] + " = handler)"
-        )
+    /** The proof that the values `Vs`, named `Ns`, hold a handler in `F` for the port `P`. */
+    type Binding[P, Ns <: Tuple, Vs <: Tuple, F[_]] = P match
+      case Port[n, q, r] => Binds[n, Handler[Ns, Vs, n], q => F[r]]
+
+    /** Proof that `H`, the value named after the port `N`, is of the type `T` of a handler of its requests. */
+    @implicitNotFound(
+      "The port ${N} isn't bound: name a handler of its requests among the ports, as (Name = handler)"
+    )
+    sealed trait Binds[N, H, T]
+
+    object Binds:
+      given [N, H, T] => (H <:< T) => Binds[N, H, T] = new Binds[N, H, T] {}
 
     /** The value named `N` among the values `Vs`, named `Ns`, or [[Unbound]] if none is named `N`. */
     type Handler[Ns <: Tuple, Vs <: Tuple, N] = (Ns, Vs) match
