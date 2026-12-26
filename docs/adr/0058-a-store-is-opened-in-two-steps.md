@@ -1,6 +1,6 @@
 # A store is opened in two steps, and waits for the version before to let go
 
-Implements #147. Amends ADR 0057, under which a start builds and takes over in one go, and drops what it built if the takeover fails. Amends ADR 0056, under which another version is replaced while it still serves. Amends ADR 0005: every node holds one connection besides its pools. Amends ADR 0032: a backend knows its nodes, by which of them builds and which have a store open.
+Implements #147. Amends ADR 0057, under which a start builds and takes over in one go, and drops what it built if the takeover fails. Amends ADR 0056, under which another version is replaced while it still serves. Amends ADR 0005: every node holds one connection besides its pools. Amends ADR 0032: a backend knows its nodes, by which of them builds and which have a store open. Amended by ADR 0059, under which `prepare` builds nothing if Grimm's own tables have to be migrated first: then `open` migrates, builds and takes over.
 
 A new version builds beside the running one and takes the store over in one transaction (ADR 0057). That takes the build out of the downtime, but not the takeover: from then on, the old nodes are refused every write, and they still get requests. No order of steps outside of Grimm avoids it. The new version can't report healthy before it holds the store, and what routes the requests only sends them to a version that is healthy.
 
