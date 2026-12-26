@@ -4,8 +4,10 @@ import cats.effect.Async
 import cats.effect.Ref
 import cats.effect.Resource
 import cats.effect.Temporal
+import cats.effect.Unique
 import cats.effect.std.Mutex
 import cats.syntax.all.*
+import fs2.concurrent.SignallingRef
 import io.taig.grimm.EventModel
 import io.taig.grimm.Position
 import io.taig.grimm.Query
@@ -22,13 +24,15 @@ import java.time.Instant
 import java.util.UUID
 
 /** What in-memory stores keep, outliving every store acquired over it, as a Postgres schema outlives the nodes that
-  * serve it: the events, every read model version with its rows, the store-wide lock, the lock of the node that builds,
-  * and the key store. Acquiring a store over it again is a deploy: what changed is built before the store serves.
+  * serve it: the events, every read model version with its rows, the store-wide lock, what the nodes that serve it tell
+  * each other, and the key store. Acquiring a store over it again is a deploy: what changed is built before the store
+  * serves. A test that opens the next application version while a store of the one before is open waits for
+  * [[Store.Settings.handover]], by the effect's clock, unless it closes that one or sets it to zero.
   */
 final class MemoryDatabase[F[_]] private (
     private[memory] val state: Ref[F, MemoryDatabase.State],
     private[memory] val lock: Mutex[F],
-    private[memory] val build: Mutex[F],
+    private[memory] val nodes: SignallingRef[F, MemoryDatabase.Nodes],
     val keys: MemoryKeyStore[F]
 ):
   /** The store of `model` over this database, reporting what acquiring it does to `signals`. */
@@ -61,10 +65,20 @@ object MemoryDatabase:
         )
       ),
       Mutex[F],
-      Mutex[F],
+      SignallingRef.of[F, Nodes](Nodes(builder = None, tenures = Map.empty)),
       MemoryKeyStore.empty[F]
     )
       .mapN(new MemoryDatabase(_, _, _, _))
+
+  /** What the nodes that have the database open tell each other, each known by a token: which one has the right to
+    * build, and the number of the tenure that each one with an open store occupies.
+    */
+  final private[memory] case class Nodes(builder: Option[Unique.Token], tenures: Map[Unique.Token, Long]):
+    /** These nodes without the one known by `token`. */
+    def without(token: Unique.Token): Nodes = Nodes(builder.filterNot(_ == token), tenures.removed(token))
+
+    /** Whether any of them occupies the tenure numbered `tenure`. */
+    def occupied(tenure: Long): Boolean = tenures.valuesIterator.contains(tenure)
 
   /** A read model version: its fingerprint, whether it is current and maintained, and its rows by key. Its checkpoint
     * is its registration in the registry.

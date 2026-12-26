@@ -9,7 +9,7 @@ import io.taig.grimm.store.Store
 extension (store: Store.type)
   /** The store of `model` in the Postgres schema `config` names, which it creates and migrates on acquire, reporting
     * what acquiring it does to `signals`. It opens its own pools, the store's and the key store's, and releasing the
-    * store closes them.
+    * store closes them. To open it in two steps, [[Store.prepare]] it over a [[PostgresBackend.factory]].
     */
   def postgres[F[_]](using
       Async[F]

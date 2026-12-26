@@ -137,11 +137,21 @@ object Deploys:
               new Forwarding.Transaction(transaction):
                 override def discard(id: ReadModel.Id) = ZIO.fail(broken)
 
-  /** `factory`, whose backends let any number of nodes build at once, as nodes do that lost their lock. */
-  def unguarded(factory: Backend.Factory[Task]): Backend.Factory[Task] =
+  /** `factory`, whose nodes are changed by `change`. */
+  def noding(factory: Backend.Factory[Task])(
+      change: Backend.Node[Task] => Backend.Node[Task]
+  ): Backend.Factory[Task] =
     factory.map: backend =>
       new Forwarding(backend):
-        override def building: Resource[Task, Unit] = Resource.unit
+        override def node: Resource[Task, Backend.Node[Task]] = backend.node.map(change)
+
+  /** `factory`, whose backends let any number of nodes build at once, as nodes do that lost their lock. */
+  def unguarded(factory: Backend.Factory[Task]): Backend.Factory[Task] =
+    noding(factory): node =>
+      new Forwarding.Node(node):
+        override def takeBuild: Task[Boolean] = ZIO.succeed(true)
+        override def awaitBuild: Task[Unit] = ZIO.unit
+        override def endBuild: Task[Unit] = ZIO.unit
 
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
     def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
@@ -185,7 +195,7 @@ object Deploys:
             _ <- store.seed("ada")(borrowed("ada"))
             _ <- store.settle
             count <- store.get(Popularity, "emma")
-            read <- Store[Task](Next.model, factory).use: next =>
+            read <- Store[Task](Next.model, factory, impatient).use: next =>
               next.get(Next.Popularity, "emma") <*> next.get(Next.Guestbook, "ada")
             versions <- versions(factory)
           yield assertTrue(
@@ -202,7 +212,7 @@ object Deploys:
         change: Backend.TakingOver[Task] => Backend.TakingOver[Task]
     ) =
       undone(name, { case raised if raised == failure => () }): (factory, building) =>
-        interleaved(takingOver(factory)(change))(written = building).flatMap(Store[Task](Next.model, _).use_)
+        interleaved(takingOver(factory)(change))(written = building).flatMap(Store[Task](Next.model, _, impatient).use_)
 
     val inUse = Defect.InUse("view_notes", NonEmptyList.one("report"))
 
@@ -217,7 +227,7 @@ object Deploys:
               counts <- Ref.make(List.empty[Int])
               serving = lending.flatMap(count => counts.update(_ :+ count))
               building <- interleaved(factory)(written = serving, built = serving)
-              read <- Store[Task](Next.model, building).use: next =>
+              read <- Store[Task](Next.model, building, impatient).use: next =>
                 next.get(Next.Popularity, "emma") <*> next.get(Next.Guestbook, "ada")
               counts <- counts.get
               refused <- lending.exit
@@ -266,7 +276,10 @@ object Deploys:
         val forbidden = ZIO.fail(IllegalStateException("A node that shares a store built or registered something"))
         val reading = factory.map: backend =>
           new Forwarding(backend):
-            override def building: Resource[Task, Unit] = Resource.eval(forbidden)
+            override def node: Resource[Task, Backend.Node[Task]] = backend.node.map: node =>
+              new Forwarding.Node(node):
+                override def takeBuild: Task[Boolean] = forbidden
+                override def awaitBuild: Task[Unit] = forbidden
             override def appending[A](body: Backend.Appending[Task] => Task[A]) = forbidden
             override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = forbidden
             override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
@@ -300,10 +313,9 @@ object Deploys:
             counted = (backend: Backend.Factory[Task]) =>
               Store[Task](Next.model, backend, signals = record).use: next =>
                 next.seed("ada")(borrowed("ada")) *> next.get(Next.Popularity, "emma")
-            asking = factory.map: backend =>
-              new Forwarding(backend):
-                override def building: Resource[Task, Unit] =
-                  Resource.eval(waiting.succeed(()).unit) *> backend.building
+            asking = noding(factory): node =>
+              new Forwarding.Node(node):
+                override def awaitBuild: Task[Unit] = waiting.succeed(()) *> node.awaitBuild
             joining = ZIO.foreach(List(asking, asking))(counted(_).forkDaemon).flatMap(others.set) *> waiting.await
             building <- interleaved(factory)(written = joining)
             _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed("ada")))
@@ -321,18 +333,20 @@ object Deploys:
           )
       ,
       on("one node at a time builds, and another one that waits for it can give up"): factory =>
-        val building = factory.backend.flatMap(_.building)
-        for
-          (givenUp, waiting) <- building.surround:
-            for
-              givenUp <- building.use_.timeout(zio.Duration.fromMillis(300))
-              waiting <- building.use_.fork
-              _ <- ZIO.sleep(zio.Duration.fromMillis(300))
-              running <- waiting.poll.map(_.isEmpty)
-            yield (givenUp, (waiting, running))
-          (fiber, running) = waiting
-          _ <- fiber.join
-        yield assertTrue(givenUp.isEmpty, running)
+        val node = factory.backend.flatMap(_.node)
+        (node, node).tupled.use: (first, second) =>
+          for
+            taken <- first.takeBuild <*> second.takeBuild <*> first.takeBuild
+            givenUp <- second.awaitBuild.timeout(zio.Duration.fromMillis(300))
+            waiting <- second.awaitBuild.fork
+            _ <- ZIO.sleep(zio.Duration.fromMillis(300))
+            running <- waiting.poll.map(_.isEmpty)
+            _ <- first.endBuild *> waiting.join
+            ended <- first.takeBuild
+            _ <- second.endBuild *> second.endBuild
+            released <- node.use(_.takeBuild)
+            again <- first.takeBuild
+          yield assertTrue(taken == (true, false, true), givenUp.isEmpty, running, !ended, released, again)
       ,
       on("someone erased before, during or after the build is unreadable once the erasure runner is at the head"):
         factory =>
@@ -345,7 +359,7 @@ object Deploys:
               // Appended before the build, and handled during it
               _ <- store.seed("ada")(forgotten(Forgotten("ada")))
               building <- interleaved(factory)(written = store.settle *> erase("grace"), built = erase("mary"))
-              (readable, erased) <- Store[Task](Next.model, building).use: next =>
+              (readable, erased) <- Store[Task](Next.model, building, impatient).use: next =>
                 val notes = members.traverse(next.get(Next.Guestbook, _))
                 notes <* next.settle <*> notes
             yield assertTrue(readable == members.map(note), erased == members.map(shredded))
@@ -380,7 +394,7 @@ object Deploys:
           for
             _ <- lending *> lending *> store.settle *> lending
             building <- interleaved(factory)(written = lending *> store.settle *> lending, built = lending)
-            _ <- Store[Task](Next.model, building).use(next =>
+            _ <- Store[Task](Next.model, building, impatient).use(next =>
               next.settle *> next.seed("ada")(borrowed("ada")) *> next.settle
             )
             thanks <- factory.backend.use: backend =>
@@ -394,7 +408,7 @@ object Deploys:
             for
               first <- store.get(Popularity, "emma")
               building <- interleaved(factory)(written = store.seed("ada")(borrowed("ada")))
-              second <- Store[Task](Next.model, building).use(_.get(Next.Popularity, "emma"))
+              second <- Store[Task](Next.model, building, impatient).use(_.get(Next.Popularity, "emma"))
             yield (first, second)
         yield assertTrue(counts == (3, 4)),
       on("a history can still be imported after the first node of a new store died while it built"): factory =>

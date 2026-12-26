@@ -3,6 +3,7 @@ package io.taig.grimm.store.postgres
 import cats.Show
 import cats.data.NonEmptyList
 import cats.effect.Async
+import cats.effect.Ref
 import cats.effect.Resource
 import cats.effect.std.Console
 import cats.syntax.all.*
@@ -125,20 +126,51 @@ final private class PostgresBackend[F[_]](
             body(TakingOver(session))
       .adaptError(timedOut(patience))
 
-  /** An advisory lock of the session, on a connection of its own: one of the pool goes back between two transactions,
-    * and if the pool has only one, nothing could be built while it is held. It asks for the lock again and again
-    * instead of waiting for it in Postgres, as a statement that waits can't be cancelled. The pause between is
-    * Postgres's own, so it takes no clock. Losing the connection only gives the lock up early, so it fails nothing at
-    * the end.
+  /** A connection of its own, whose session holds the node's advisory locks, so Postgres frees them once it is gone.
+    * One of the pool goes back between two transactions, and if the pool has only one, nothing else could run while it
+    * is held.
     */
-  override val building: Resource[F, Unit] =
-    def take(session: Session[F]): F[Unit] =
-      session
-        .unique(tryLock)((Lock.Build, config.schema))
-        .flatMap(taken => (session.unique(pause) *> take(session)).unlessA(taken))
-    separate.flatMap: session =>
-      Resource.makeFull[F, Unit](poll => poll(session.unique(enduring) *> take(session))): _ =>
-        session.unique(unlock)((Lock.Build, config.schema)).void.voidError
+  override val node: Resource[F, Backend.Node[F]] =
+    separate.evalMap(session => session.unique(enduring) *> Ref.of[F, Boolean](false).map(Node(session, _)))
+
+  /** The node whose locks are those of `session`, and which has the right to build if it is `building`. */
+  private class Node(session: Session[F], building: Ref[F, Boolean]) extends Backend.Node[F]:
+    /** A session that takes a lock twice has to give it up twice, so it asks for this one only if it doesn't have it.
+      * If it does, it makes sure that it still has the connection.
+      */
+    override val takeBuild: F[Boolean] = F.uncancelable: _ =>
+      building.get.flatMap:
+        case true  => session.unique(alive)
+        case false => session.unique(tryLock)((Lock.Build, config.schema)).flatTap(building.set)
+
+    /** Asks for the lock again and again instead of waiting for it in Postgres, as a statement that waits can't be
+      * cancelled. The pause between is Postgres's own, so it takes no clock.
+      */
+    override val awaitBuild: F[Unit] =
+      takeBuild.flatMap(taken => (session.unique(pause) *> awaitBuild).unlessA(taken))
+
+    override val endBuild: F[Unit] = F.uncancelable: _ =>
+      building.getAndSet(false).flatMap(session.unique(unlock)((Lock.Build, config.schema)).void.whenA(_))
+
+    /** Whoever asks whether the tenure is occupied takes this lock alone, but only for that one statement, so this
+      * never waits for longer.
+      */
+    override def occupy(tenure: Long): F[Unit] =
+      session.unique(occupying)((Lock.Occupancy, occupancy(config.schema, tenure))).void
+
+  override def occupied(tenure: Long): F[Boolean] = sessions.use(occupied(_, tenure))
+
+  /** Takes the lock that the nodes in the tenure share, for itself and only if it is free. That is a transaction of its
+    * own, so it gives the lock up again as it ends.
+    */
+  private def occupied(session: Session[F], tenure: Long): F[Boolean] =
+    session.unique(tryAlone)((Lock.Occupancy, occupancy(config.schema, tenure))).map(!_)
+
+  /** Asks again and again, as [[Backend.Node.awaitBuild]] does, each time on a connection that it gives back. */
+  override def vacated(tenure: Long): F[Unit] =
+    sessions
+      .use(session => occupied(session, tenure).flatTap(session.unique(pause).whenA(_)))
+      .flatMap(vacated(tenure).whenA(_))
 
   override val format: Int = Migrations.version
 
@@ -719,13 +751,18 @@ final private class PostgresBackend[F[_]](
 
 object PostgresBackend:
   /** The first keys of the two-int advisory locks a store takes, each with `hashtext` of its schema as the second. All
-    * of them are a transaction's, but for that of the build, which is a session's.
+    * of them are a transaction's, but for those of a node, which its session holds: that it builds, and, with
+    * `hashtext` of its [[occupancy]] as the second key, which tenure it has a store open in.
+    *
+    * No later release may change what names a lock: nodes of two of them run beside each other during a deploy, and
+    * only wait for each other if they ask for the same one.
     */
   private[postgres] object Lock:
     val Append: Int = 0x6772696d
     val Ddl: Int = 0x6772696e
     val Tenure: Int = 0x6772696f
     val Build: Int = 0x67726970
+    val Occupancy: Int = 0x67726971
 
   /** What an entry of an index has room for: the bytes of its columns, besides its own header of up to 16, and how many
     * columns there are. A B-tree takes entries of up to 2704 bytes, and a GiST page of 8152 has to hold two, each with
@@ -753,9 +790,25 @@ object PostgresBackend:
   private val tryLock: skunk.Query[(Int, String), Boolean] =
     sql"SELECT pg_try_advisory_lock($int4, hashtext($text))".query(bool)
 
+  /** Takes the session's lock beside every other session that shares it. */
+  private val occupying: skunk.Query[(Int, String), Boolean] =
+    sql"SELECT true FROM pg_advisory_lock_shared($int4, hashtext($text))".query(bool)
+
+  /** Takes the lock if no session has it, until the transaction ends, and says whether it did. */
+  private val tryAlone: skunk.Query[(Int, String), Boolean] =
+    sql"SELECT pg_try_advisory_xact_lock($int4, hashtext($text))".query(bool)
+
+  /** What names the lock that the nodes share which have a store of `schema` open in the tenure numbered `tenure`. No
+    * later release may change it, as for every [[Lock]].
+    */
+  private[postgres] def occupancy(schema: String, tenure: Long): String = s"$schema $tenure"
+
   /** Gives the session's lock up, and says whether it held it. */
   private val unlock: skunk.Query[(Int, String), Boolean] =
     sql"SELECT pg_advisory_unlock($int4, hashtext($text))".query(bool)
+
+  /** Succeeds while the session has its connection. */
+  private val alive: skunk.Query[Void, Boolean] = sql"SELECT true".query(bool)
 
   /** How long a session waits before it asks for a lock again that it didn't get. */
   private val pause: skunk.Query[Void, Boolean] = sql"SELECT true FROM pg_sleep(0.1)".query(bool)

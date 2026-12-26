@@ -23,7 +23,9 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def transaction[A](body: Backend.Transaction[Task] => Task[A]) = backend.transaction(body)
   override def appending[A](body: Backend.Appending[Task] => Task[A]) = backend.appending(body)
   override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = backend.takingOver(body)
-  override def building: Resource[Task, Unit] = backend.building
+  override def node: Resource[Task, Backend.Node[Task]] = backend.node
+  override def occupied(tenure: Long): Task[Boolean] = backend.occupied(tenure)
+  override def vacated(tenure: Long): Task[Unit] = backend.vacated(tenure)
   override def format: Int = backend.format
   override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
   override def rows(id: ReadModel.Id, keys: List[List[String]]) = backend.rows(id, keys)
@@ -45,6 +47,13 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def runnerLockHolder(at: Instant) = backend.runnerLockHolder(at)
 
 object Forwarding:
+  /** `node` with every operation forwarded to it, for a test to change the one it interferes with. */
+  open class Node(node: Backend.Node[Task]) extends Backend.Node[Task]:
+    override def takeBuild: Task[Boolean] = node.takeBuild
+    override def awaitBuild: Task[Unit] = node.awaitBuild
+    override def endBuild: Task[Unit] = node.endBuild
+    override def occupy(tenure: Long): Task[Unit] = node.occupy(tenure)
+
   /** `transaction` with every operation forwarded to it, for a test to change the one it interferes with. */
   open class Transaction(transaction: Backend.Transaction[Task]) extends Backend.Transaction[Task]:
     override def tenure: Task[Option[Backend.Tenure]] = transaction.tenure

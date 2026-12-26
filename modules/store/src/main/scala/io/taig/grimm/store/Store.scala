@@ -1075,6 +1075,9 @@ object Store:
     *   how long a failing runner waits before it tries again
     * @param timeout
     *   how long [[Store.await]] waits before it gives up as a [[Timeout]]
+    * @param handover
+    *   how long [[Prepared.open]] waits for every store of the application version that holds the store to close,
+    *   before it takes the store over anyway
     * @param automations
     *   the settings of the automations, by name: one not named here runs one event at a time
     */
@@ -1085,6 +1088,7 @@ object Store:
       lease: FiniteDuration = 30.seconds,
       backoff: Settings.Backoff = Settings.Backoff(),
       timeout: FiniteDuration = 10.seconds,
+      handover: FiniteDuration = 1.minute,
       automations: Map[String, Settings.Automation] = Map.empty
   ):
     /** The settings of the automation named `name`: its own, or the defaults. */
@@ -1092,7 +1096,7 @@ object Store:
 
   object Settings:
     /** Every setting at its default: three retries, batches of a thousand events, polling four times a second, a lease
-      * of half a minute, a backoff from a second up to a minute, and waits of ten seconds.
+      * of half a minute, a backoff from a second up to a minute, waits of ten seconds, and a handover of a minute.
       */
     val default: Settings = Settings()
 
@@ -1117,18 +1121,36 @@ object Store:
       def after(failures: Int): FiniteDuration =
         Iterator.iterate(initial.min(limit))(wait => (wait * 2).min(limit)).drop((failures - 1).max(0).min(64)).next()
 
-  /** The store of `model` over the key store and the backend `backend` builds, the backend opened for the model's read
-    * models, which the store folds with the reveal pass over those keys, ready to serve. Refuses an event model that
-    * [[EventModel#validate]] finds violations in, a read model with two parts that would write one column in two ways,
-    * as a [[Defect.Conflicting]], one that ranges over or orders by values that aren't scalars, as a
-    * [[Defect.Unorderable]], or read models whose columns, tables, views or indexes can't be named apart, as a
-    * [[Defect.Unnameable]], and settings that give an automation a concurrency window of no event, as a
+  /** The store of `model`, prepared and opened in one go: what [[prepare]] does, and then [[Prepared.open]].
+    *
+    * If another application version holds the store, this waits until every store of it is closed. A deploy that stops
+    * the nodes of that version only once this node serves lets it wait for all of [[Settings.handover]], and has them
+    * refused then. It opens the store in two steps, and reports that it is healthy in between, or sets it to zero.
+    */
+  def apply[F[_]](using
+      F: Async[F]
+  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
+      model: X,
+      backend: Backend.Factory[F],
+      settings: Settings = Settings.default,
+      signals: Signal => F[Unit] = Signal.ignore[F]
+  ): Resource[F, Store[F, X]] = prepare[F](using F)[X](model, backend, settings, signals).evalMap(_.open)
+
+  /** Makes the store of `model` ready to open, over the key store and the backend `backend` builds, the backend opened
+    * for the model's read models, which the store folds with the reveal pass over those keys. It does everything that
+    * the application version that holds the store needn't notice, so the application can report that it is healthy,
+    * have the nodes of that version stopped, and then open the store by [[Prepared.open]] (ADR 0058).
+    *
+    * Refuses an event model that [[EventModel#validate]] finds violations in, a read model with two parts that would
+    * write one column in two ways, as a [[Defect.Conflicting]], one that ranges over or orders by values that aren't
+    * scalars, as a [[Defect.Unorderable]], or read models whose columns, tables, views or indexes can't be named apart,
+    * as a [[Defect.Unnameable]], and settings that give an automation a concurrency window of no event, as a
     * [[Defect.Windowless]], all before it acquires the backend. Then:
     *
-    *   - If this application version holds the store already, it joins the nodes that do, and serves at once.
+    *   - If this application version holds the store already, there is nothing to prepare.
     *   - If another version holds it, or none does yet, it builds the read models of this one beside whatever runs,
-    *     which goes on, and then takes the store over in one transaction (ADR 0057). One node at a time builds, and the
-    *     other nodes of this version wait for it.
+    *     which goes on (ADR 0057). One node at a time builds. If another node of this version does, this one only
+    *     refuses what it would refuse before it builds, and is prepared without waiting for it.
     *
     * What the build does:
     *
@@ -1141,45 +1163,26 @@ object Store:
     *   1. builds each declared version that isn't current from the start, with its indexes, reporting each batch as a
     *      [[Signal.Startup.BuildProgress]]
     *
-    * What the takeover does, once every write that runs already has ended, and before any other one goes on:
-    *
-    *   1. folds what was appended since, makes each declared version current and drops the version it replaces,
-    *      reporting each one that wasn't current as a [[Signal.Startup.Built]]
-    *   1. reports every stored version of a read model that isn't declared, as a [[Signal.Startup.Undeclared]], and
-    *      keeps it
-    *   1. registers the erasure runner for what the event model's erasure event types erase at the start, unless it is
-    *      registered, and deletes the registration of any other erasure runner, so declaring an erasure event type to
-    *      erase anything else starts from the start. One that is registered goes back to where it was when the build
-    *      began, as what was built since may still show whom it erased
-    *   1. registers every declared automation that isn't registered at the head, so it ignores what came before, keeps
-    *      the checkpoint of one that is, whatever changed in its declaration, and deletes the registration of every
-    *      automation that isn't declared, so one added again later starts at the head
-    *   1. records the [[Tagging]] of every declared event type, which the next version is held to
-    *   1. frees the runner lock, and begins the tenure of this version
-    *
-    * If anything of it fails, the store is as it was, and the version that holds it goes on. If yet another version
-    * took the store over meanwhile, that is a [[Defect.Overtaken]].
+    * If anything of it fails, or if the resource is released without the store having been opened, what was built is
+    * dropped, and the version that holds the store never noticed.
     *
     * One application version holds a store at a time (ADR 0056): what the model declares of the store's contents, but
-    * for commands, constraints and what automations do. From the takeover on, every write of a store that was opened by
-    * another version is refused as a [[Defect.Replaced]], and its runners stop for good. It reports that once, as a
-    * [[Signal.Tenure.Replaced]]: its process has to go out of service, and must not be started again, as it would take
-    * the store back.
+    * for commands, constraints and what automations do.
     *
-    * `signals` receives everything the store reports: what acquiring reports, and later each time a command decides
-    * again, what its runners report (ADR 0025), and that another application version took the store over. It is called
-    * inline, and anything it raises is ignored.
+    * `signals` receives everything the store reports: what preparing and opening it reports, and later each time a
+    * command decides again, what its runners report (ADR 0025), and that another application version took the store
+    * over. It is called inline, and anything it raises is ignored.
     */
-  def apply[F[_]](using
+  def prepare[F[_]](using
       F: Async[F]
   )[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
       backend: Backend.Factory[F],
       settings: Settings = Settings.default,
       signals: Signal => F[Unit] = Signal.ignore[F]
-  ): Resource[F, Store[F, X]] =
+  ): Resource[F, Prepared[F, X]] =
     NonEmptyList.fromList(model.validate) match
-      case Some(violations) => Resource.raiseError[F, Store[F, X], Throwable](Defect.InvalidModel(violations))
+      case Some(violations) => Resource.raiseError[F, Prepared[F, X], Throwable](Defect.InvalidModel(violations))
       case None             =>
         val declared = readModels(model)
         model.readModels
@@ -1187,8 +1190,8 @@ object Store:
           .orElse(model.readModels.collectFirstSome(Columns.unorderable))
           .orElse(Names.refusal(declared))
           .orElse(windowless(model, settings)) match
-          case Some(refused) => Resource.raiseError[F, Store[F, X], Throwable](refused)
-          case None          => serve(model, backend, declared, settings, signals)
+          case Some(refused) => Resource.raiseError[F, Prepared[F, X], Throwable](refused)
+          case None          => prepare(model, backend, declared, settings, signals)
 
   /** The first automation of `model` whose settings give it a concurrency window of fewer than one event. */
   private def windowless(model: EventModel[?, ?, ?, ?, ?, ?, ?], settings: Settings): Option[Defect.Windowless] =
@@ -1196,13 +1199,13 @@ object Store:
       .map(automation => automation.name -> settings.automation(automation.name).concurrency)
       .collectFirst { case (name, concurrency) if concurrency < 1 => Defect.Windowless(name, concurrency) }
 
-  private def serve[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](
+  private def prepare[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](
       model: X,
       backend: Backend.Factory[F],
       declared: List[Backend.ReadModel],
       settings: Settings,
       signals: Signal => F[Unit]
-  )(using F: Async[F]): Resource[F, Store[F, X]] =
+  )(using F: Async[F]): Resource[F, Prepared[F, X]] =
     // Anything the handler raises, even before it returns an effect, is ignored
     val signal: Signal => F[Unit] = signal => F.defer(signals(signal)).voidError
     for
@@ -1211,12 +1214,16 @@ object Store:
       // The reveal pass over the store's keys, which every read of events goes through before it decodes them
       reveal = Encryption.reveal(keys)
       unchecked <- backend.open(declared)
-      tenure <- Resource.eval(Takeover(unchecked, model, declared, reveal, settings, signal).tenure)
-      // Only what goes through this one is refused once another application version holds the store
-      opened <- Resource.eval(Tenured(unchecked, tenure, signal))
-      // What the store commits to its backend, folding the read models it keeps with its reveal pass
-      commits = Commits(opened, declared, reveal)
-    yield new Store(model, opened, declared, keys, reveal, commits, settings, signal, random)
+      node <- unchecked.node
+      takeover <- Takeover.prepare(unchecked, node, model, declared, reveal, settings, signal)
+    yield Prepared:
+      for
+        tenure <- takeover.open
+        // Only what goes through this one is refused once another application version holds the store
+        opened <- Tenured(unchecked, tenure, signal)
+        // What the store commits to its backend, folding the read models it keeps with its reveal pass
+        commits = Commits(opened, declared, reveal)
+      yield new Store(model, opened, declared, keys, reveal, commits, settings, signal, random)
 
   /** Proof that a read model delivered by `D` is caught up after the append, so a caller can await it. */
   @implicitNotFound(

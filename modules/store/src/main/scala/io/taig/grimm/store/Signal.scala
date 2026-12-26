@@ -63,9 +63,22 @@ object Signal:
       */
     case Skipped(automation: String, position: Position)
 
-  /** What acquiring a store reports, if it takes it over from another application version, or is the first to open it.
+  /** What preparing and opening a store reports, if this node takes it over from another application version, or is the
+    * first to open it.
     */
   enum Startup extends Signal:
+    /** Every read model is built, but the application version that holds the store in the tenure numbered `tenure`
+      * still has a store open, on this node or another one. This one waits for the last of them to close, for `limit`
+      * at most, and then takes the store over.
+      */
+    case Waiting(tenure: Long, limit: FiniteDuration)
+
+    /** This node took the store over for its application version, which holds it from now on in the tenure numbered
+      * `tenure`. The version before had `vacated` it: every store of it was closed, or there was none. Otherwise some
+      * node of it may still serve requests, and is refused every write.
+      */
+    case TakenOver(tenure: Long, vacated: Boolean)
+
     /** A batch of building the version `readModel`, which isn't current yet, moved its checkpoint to `reached`, on its
       * way to `head`, the head when it was begun. What is appended meanwhile is folded without a report.
       */

@@ -54,11 +54,20 @@ trait Backend[F[_]]:
     */
   def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A]
 
-  /** Held by the one node of the store that builds read model versions beside the application version that holds it,
-    * for as long as that takes, over as many transactions as it takes (ADR 0057). Another node that asks for it waits,
-    * which can be cancelled. A node that dies gives it up, and one that is cut off from the store may lose it unawares.
+  /** This node as it shows itself to the other nodes of the store, for as long as the resource is in use, or until it
+    * dies, however it does. Whatever it holds is given up then.
     */
-  def building: Resource[F, Unit]
+  def node: Resource[F, Backend.Node[F]]
+
+  /** Whether any node [[Backend.Node.occupy]]s the tenure numbered `tenure`. It holds no node up, not even for a
+    * moment.
+    */
+  def occupied(tenure: Long): F[Boolean]
+
+  /** Waits until no node occupies the tenure numbered `tenure`, which can be cancelled. A node that does so meanwhile
+    * doesn't wait for this.
+    */
+  def vacated(tenure: Long): F[Unit]
 
   /** The version of the tables this backend keeps of its own, which two nodes that share a store have to agree on. */
   def format: Int
@@ -158,6 +167,28 @@ object Backend:
   case object Conflict
 
   type Conflict = Conflict.type
+
+  /** What a node of the store holds beside its transactions, over as many of them as it takes, for the other nodes to
+    * see (ADR 0058). It is there to save work and to tell when to go on. A node that is cut off from the store may lose
+    * all of it unawares, so nothing that keeps the store's data right depends on it.
+    */
+  trait Node[F[_]]:
+    /** Takes the right to build read model versions beside the application version that holds the store, which one node
+      * has at a time, unless another one has it (ADR 0057). True if this node has it now, whether it took it just now
+      * or had it before.
+      */
+    def takeBuild: F[Boolean]
+
+    /** Takes the right to build, as [[takeBuild]] does, once no other node has it. Waiting for it can be cancelled. */
+    def awaitBuild: F[Unit]
+
+    /** Gives the right to build up, if this node has it. */
+    def endBuild: F[Unit]
+
+    /** Occupies the tenure numbered `tenure`, beside every other node that does, for as long as this node lasts: it has
+      * a store open that was opened in it, and may still be writing.
+      */
+    def occupy(tenure: Long): F[Unit]
 
   /** What a transaction offers: storage, and nothing that decides (ADR 0032). Everything it reads includes what it
     * wrote before, and nothing it does is seen by others until it commits.

@@ -140,14 +140,14 @@ object Defect:
           s"tenure $by now. Take this process out of service, and don't start it again, or it takes the store back"
       )
 
-  /** Another application version took the store over in the tenure numbered `by`, while this one built its read models
-    * beside the one that held it before (ADR 0057). Acquiring the store was refused, and what the other version holds
-    * is as that one left it. Starting this one again takes the store over from it.
+  /** Another application version took the store over in the tenure numbered `by`, since this one was prepared to take
+    * it over from the one that held it before (ADR 0058). Preparing or opening the store was refused, and what the
+    * other version holds is as that one left it. Starting this one again takes the store over from it.
     */
   final case class Overtaken(by: Long)
       extends Defect(
-        s"Yet another version of the application took the store over in tenure $by, while this one built its read " +
-          "models. Nothing was changed. Start this one again if it is the one to hold the store"
+        s"Yet another version of the application took the store over in tenure $by, since this one was prepared to. " +
+          "Nothing was changed. Start this one again if it is the one to hold the store"
       )
 
   /** The tags of the event types `changed` say aren't what they were, and the store holds events of each. An event

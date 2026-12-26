@@ -25,18 +25,20 @@ final private[grimm] class Tenured[F[_]] private (
 )(using F: Concurrent[F])
     extends Backend[F]:
   export backend.{
-    building,
     count,
     countPer,
     eventTypes,
     format,
     head,
     lookup,
+    node,
+    occupied,
     read,
     registry,
     releaseRunnerLock,
     rows,
     runnerLockHolder,
+    vacated,
     versions
   }
 

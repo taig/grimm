@@ -75,7 +75,8 @@ private[postgres] object Migrations:
     ),
     List(
       // The tenure that holds the store: its number, and the fingerprint of the application version it is of. It has no
-      // row until an application version takes the store over (ADR 0056)
+      // row until an application version takes the store over (ADR 0056). No later migration may change this table: a
+      // release that knows none of it reads the number before each of its writes, to notice that it was replaced
       schema => s"""CREATE TABLE $schema.tenure (
                    |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
                    |  number bigint NOT NULL,
