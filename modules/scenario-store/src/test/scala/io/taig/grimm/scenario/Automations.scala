@@ -161,11 +161,15 @@ object Automations:
           val crashing: Backend.Factory[Task] =
             factory.map: backend =>
               new Forwarding(backend):
-                // The first swap that moves a checkpoint crashes
-                override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
-                  if from.isDefined && next.map(_.checkpoint) != from && failing.getAndSet(false) then
-                    ZIO.fail(IllegalStateException("crashed"))
-                  else backend.swap(id, from, next)
+                override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+                  backend.transaction: transaction =>
+                    body:
+                      new Forwarding.Transaction(transaction):
+                        // The first swap that moves a checkpoint crashes
+                        override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
+                          if from.isDefined && next.map(_.checkpoint) != from && failing.getAndSet(false) then
+                            ZIO.fail(IllegalStateException("crashed"))
+                          else transaction.swap(id, from, next)
           Store[Task](model, crashing).use: store =>
             for
               _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))

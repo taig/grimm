@@ -49,7 +49,15 @@ object MemoryDatabase:
   def empty[F[_]](using Async[F]): F[MemoryDatabase[F]] =
     (
       Ref.of[F, State](
-        State(Vector.empty, Set.empty, Map.empty, registry = Map.empty, taggings = Map.empty, runnerLock = None)
+        State(
+          Vector.empty,
+          Set.empty,
+          Map.empty,
+          registry = Map.empty,
+          taggings = Map.empty,
+          runnerLock = None,
+          tenure = None
+        )
       ),
       Mutex[F],
       MemoryKeyStore.empty[F]
@@ -69,8 +77,9 @@ object MemoryDatabase:
       copy(rows = rows.foldLeft(this.rows)((table, folded) => table.updated(folded.row.key, folded)))
 
   /** Everything the database holds: the events in position order, their ids, the read model versions, the registry of
-    * every checkpoint, each read model version's among them, the tagging recorded for each event type, and the node
-    * holding the runner lock with the time its lease expires, by the clock of the node that took it.
+    * every checkpoint, each read model version's among them, the tagging recorded for each event type, the node holding
+    * the runner lock with the time its lease expires, by the clock of the node that took it, and the tenure of the
+    * application version that holds the store.
     */
   final private[memory] case class State(
       events: Vector[StoredEvent],
@@ -78,10 +87,21 @@ object MemoryDatabase:
       versions: Map[ReadModel.Id, Version],
       registry: Map[RunnerId, Backend.Registration],
       taggings: Map[String, Tagging],
-      runnerLock: Option[(UUID, Instant)]
+      runnerLock: Option[(UUID, Instant)],
+      tenure: Option[Backend.Tenure]
   ):
     /** The position of the last event, or the start while there is none. */
     val head: Position = events.lastOption.fold(Position.start)(_.position)
+
+    /** Every read model version stored, as a backend answers them. */
+    def stored: List[Backend.Version] =
+      versions.toList.map((id, version) => Backend.Version(id, version.fingerprint, version.current))
+
+    /** Every event type whose tagging was recorded, and whether there is an event of it. */
+    def eventTypes: List[Backend.EventType] =
+      taggings.toList.map((name, tagging) =>
+        Backend.EventType(name, tagging, holds = events.exists(_.eventType == name))
+      )
 
     /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order. */
     def events(query: Query, after: Position, upTo: Position): Vector[StoredEvent] =

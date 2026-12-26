@@ -13,6 +13,7 @@ import io.taig.grimm.scenario.Fragility
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.scenario.Outage
 import io.taig.grimm.scenario.Ports
+import io.taig.grimm.scenario.takeRunnerLock
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.ErasureRunner

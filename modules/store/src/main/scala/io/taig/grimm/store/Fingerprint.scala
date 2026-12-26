@@ -3,6 +3,7 @@ package io.taig.grimm.store
 import io.circe.Json
 import io.circe.Printer
 import io.circe.syntax.*
+import io.taig.grimm.EventModel
 import io.taig.grimm.Lookup
 import io.taig.grimm.ReadModel
 import io.taig.otter.JsonCirce
@@ -11,11 +12,12 @@ import io.taig.otter.codec.JsonSchemaRenderer
 
 import java.nio.charset.StandardCharsets
 
-/** A hash of the part of the event model a checkpoint depends on: for the erasure runner, the erasure event types with
-  * the tag types each erases ([[Fingerprint.erasure]]), and for a read model, the part its rows depend on: its name,
-  * the tag types it is kept by, the event types it handles, its state schema, its initial state, and its lookups with
-  * the columns they derive, and the paths within a value that a column reads parts of. A version whose fingerprint
-  * changed holds rows the declaration no longer describes, so a store refuses to start on it.
+/** A hash of a part of the event model: for an application version, what the nodes that share a store have to agree on
+  * ([[Fingerprint.application]]), and otherwise the part a checkpoint depends on: for the erasure runner, the erasure
+  * event types with the tag types each erases ([[Fingerprint.erasure]]), and for a read model, the part its rows depend
+  * on: its name, the tag types it is kept by, the event types it handles, its state schema, its initial state, and its
+  * lookups with the columns they derive, and the paths within a value that a column reads parts of. A version whose
+  * fingerprint changed holds rows the declaration no longer describes, so a store refuses to start on it.
   *
   * The handlers are code and can't be hashed, so changing what one computes still needs a version bump by hand. The
   * versions of the event types it handles are left out on purpose: upcasting keeps the current version's shape what a
@@ -58,6 +60,37 @@ object Fingerprint:
     */
   private[grimm] def erasure(erasing: Map[String, Set[String]]): Fingerprint =
     val description = Json.fromFields(erasing.map((eventType, subjects) => eventType := subjects.toList.sorted))
+    hash(description.printWith(Printer.noSpacesSortKeys))
+
+  /** The fingerprint of the application version that `model` declares over a backend whose tables are at `format`: what
+    * two nodes have to agree on to write to one store (ADR 0056), whatever order it is declared in. It is every event
+    * type with its version, schema and tagging, the schema of the metadata, every read model version with its own
+    * fingerprint and its delivery, the names of the automations, what is erased, and `format`.
+    *
+    * Anything else may differ, such as the commands, the constraints and what the automations do: a node that decides
+    * otherwise still appends events that every other node folds alike.
+    */
+  private[store] def application(model: EventModel[?, ?, ?, ?, ?, ?, ?], format: Int): Fingerprint =
+    val eventTypes = model.events.types.map: eventType =>
+      (eventType.name: String) := Json.obj(
+        "version" := eventType.version,
+        "schema" := render(eventType.schema),
+        "tagging" := Tagging(eventType)
+      )
+    val readModels = model.readModels.map: readModel =>
+      (readModel.name: String) := Json.obj(
+        "version" := readModel.id.version,
+        "fingerprint" := Fingerprint(readModel).value,
+        "delivery" := readModel.delivery.toString
+      )
+    val description = Json.obj(
+      "eventTypes" := Json.fromFields(eventTypes),
+      "metadata" := render(model.events.metadata.schema),
+      "readModels" := Json.fromFields(readModels),
+      "automations" := model.automations.map(_.name: String).sorted,
+      "erasing" := erasure(model.erasing).value,
+      "format" := format
+    )
     hash(description.printWith(Printer.noSpacesSortKeys))
 
   /** A lookup's part as the fingerprint describes it: its kind and its path. */

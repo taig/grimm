@@ -24,7 +24,10 @@ object Tagging:
   private[grimm] def apply(eventType: EventType[?, ?, ?]): Tagging =
     eventType.selectors.groupMap(_.tagType: String)(_.path).map((tagType, paths) => tagType -> paths.toSet)
 
-  given Encoder[Tagging] = Encoder[Map[String, Set[List[String]]]]
+  /** Writes the paths in their order, as a set has none, so that two equal taggings are written alike. */
+  given Encoder[Tagging] =
+    Encoder[Map[String, List[List[String]]]].contramap:
+      _.map((tagType, paths) => tagType -> paths.toList.sorted(using Ordering.Implicits.seqOrdering))
 
   given Decoder[Tagging] = Decoder[Map[String, Set[List[String]]]]
 

@@ -62,7 +62,11 @@ final private[grimm] class ErasureRunner[F[_]](
         else
           next(from, head).flatMap:
             case Some(event) =>
-              erase(event).adaptError(ErasureRunner.Failed(event.position, _)) *>
+              val erased = erase(event).adaptError:
+                // The event isn't to blame
+                case replaced: Defect.Replaced => replaced
+                case error                     => ErasureRunner.Failed(event.position, error)
+              erased *>
                 Registry.advance(id, from, event.position).on(backend).map(_ && event.position >= head)
             case None => Registry.advance(id, from, head).on(backend)
     yield idle
@@ -91,7 +95,9 @@ final private[grimm] class ErasureRunner[F[_]](
     NonEmptyList
       .fromList(subjects.distinct)
       .traverse_ : subjects =>
-        subjects.traverse_(keys.destroy) *>
+        // Inside a transaction, which a takeover waits for and a replaced version is refused, as the keys are kept
+        // apart from the store and a destroyed one is gone for good
+        backend.transaction(_ => subjects.traverse_(keys.destroy)) *>
           commits.committedHead.flatMap: head =>
             handled.traverse_ : handled =>
               backend

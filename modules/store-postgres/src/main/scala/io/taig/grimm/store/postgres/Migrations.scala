@@ -72,6 +72,15 @@ private[postgres] object Migrations:
                    |  name text PRIMARY KEY,
                    |  tags jsonb NOT NULL
                    |)""".stripMargin
+    ),
+    List(
+      // The tenure that holds the store: its number, and the fingerprint of the application version it is of. It has no
+      // row until an application version takes the store over (ADR 0056)
+      schema => s"""CREATE TABLE $schema.tenure (
+                   |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+                   |  number bigint NOT NULL,
+                   |  version text NOT NULL
+                   |)""".stripMargin
     )
   )
 

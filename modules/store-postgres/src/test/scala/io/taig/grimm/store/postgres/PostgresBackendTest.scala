@@ -12,6 +12,7 @@ import io.taig.grimm.scenario.Conformance.event
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.scenario.LibraryScenarios
 import io.taig.grimm.scenario.Returns
+import io.taig.grimm.scenario.Takeovers
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Store
@@ -67,6 +68,18 @@ object PostgresBackendTest extends ZIOSpecDefault:
   /** Runs `statement` on `config`'s database, as the application's own SQL would. */
   def execute(config: PostgresConfig)(statement: String): Task[Unit] =
     PostgresBackend.pool[Task](config, config.poolSize).use(_.use(_.execute(sql"#$statement".command))).unit
+
+  /** Creates `config`'s schema as a release left it whose tables were at the internal `version`. */
+  def migrated(config: PostgresConfig, version: Int): Task[Unit] =
+    val schema = PostgresBackend.quote(config.schema)
+    val statements = List(
+      s"CREATE SCHEMA $schema",
+      s"CREATE TABLE $schema.meta (singleton boolean PRIMARY KEY DEFAULT true, version integer NOT NULL)",
+      s"INSERT INTO $schema.meta (version) VALUES ($version)"
+    ) ++ Migrations.all.take(version).flatten.map(_(schema))
+    PostgresBackend
+      .pool[Task](config, config.poolSize)
+      .use(_.use(session => ZIO.foreachDiscard(statements)(statement => session.execute(sql"#$statement".command))))
 
   /** The state of the row at `shelf` that the view of mentions shows, if any. */
   def viewed(config: PostgresConfig, shelf: String): Task[Option[Json]] =
@@ -139,8 +152,8 @@ object PostgresBackendTest extends ZIOSpecDefault:
         none <- statements(Returns.none)(_.seed(Returns.author)(returning))
         one <- statements(Returns.one)(_.seed(Returns.author)(returning))
         eight <- statements(Returns.eight)(_.seed(Returns.author)(returning))
-      // The insert alone, and then the read of the rows and the write that moves the checkpoints
-      yield assertTrue(none == 1, one == 3, eight == 3)
+      // The read of the tenure and the insert, and then the read of the rows and the write that moves the checkpoints
+      yield assertTrue(none == 2, one == 4, eight == 4)
     ,
     test(
       "a row that doesn't decode fails a fetch, and an append folding into it rolls back, naming version and position"
@@ -510,6 +523,18 @@ object PostgresBackendTest extends ZIOSpecDefault:
           List(1 -> true, 2 -> false)
       )
     ,
+    test(
+      "a write that waits for a takeover is refused, whatever isolation the database's transactions have by default"
+    ):
+      for
+        config <- TestPostgres.bare
+        _ <- execute(config)(
+          s"ALTER DATABASE ${config.database} SET default_transaction_isolation TO 'repeatable read'"
+        )
+        factory = PostgresBackend.factory[Task](config)
+        refused <- Takeovers.refusedAfterWaiting(factory)(_.settle)
+      yield refused
+    ,
     test("stores that start together on one new schema all start, and share its events"):
       for
         config <- TestPostgres.fresh
@@ -587,16 +612,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
     test("a store starts on a schema from before event types were recorded, and records them from then on"):
       for
         config <- TestPostgres.fresh
-        schema = PostgresBackend.quote(config.schema)
-        // What the release before migrated a new schema to
-        statements = List(
-          s"CREATE SCHEMA $schema",
-          s"CREATE TABLE $schema.meta (singleton boolean PRIMARY KEY DEFAULT true, version integer NOT NULL)",
-          s"INSERT INTO $schema.meta (version) VALUES (5)"
-        ) ++ Migrations.all.take(5).flatten.map(_(schema))
-        _ <- PostgresBackend
-          .pool[Task](config, config.poolSize)
-          .use(_.use(session => ZIO.foreachDiscard(statements)(statement => session.execute(sql"#$statement".command))))
+        _ <- migrated(config, version = 5)
         factory = PostgresBackend.factory[Task](config)
         before <- factory.backend.use(_.eventTypes)
         _ <- Store[Task](Inventory.model, factory).use_
@@ -605,6 +621,17 @@ object PostgresBackendTest extends ZIOSpecDefault:
         before.isEmpty,
         after.map(_.name).toSet == Inventory.model.events.types.map(_.name: String).toSet
       )
+    ,
+    test("a store starts on a schema from before it had tenures, and begins the first one"):
+      for
+        config <- TestPostgres.fresh
+        _ <- migrated(config, version = 6)
+        factory = PostgresBackend.factory[Task](config)
+        tenure = factory.backend.use(_.transaction(_.tenure)).map(_.map(_.number))
+        before <- tenure
+        _ <- Store[Task](Inventory.model, factory).use_
+        after <- tenure
+      yield assertTrue(before.isEmpty, after == Some(1L))
     ,
     test("a store refuses a schema that a newer release migrated, and leaves its version as it is"):
       val newer = Migrations.version + 1

@@ -9,6 +9,7 @@ import io.taig.grimm.scenario.Agreement
 import io.taig.grimm.scenario.Conformance.event
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.scenario.Members
+import io.taig.grimm.scenario.register
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.Store

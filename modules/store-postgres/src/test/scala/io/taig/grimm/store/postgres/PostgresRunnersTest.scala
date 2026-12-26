@@ -9,6 +9,7 @@ import io.taig.grimm.scenario.Deliveries
 import io.taig.grimm.scenario.Deliveries.*
 import io.taig.grimm.scenario.Forwarding
 import io.taig.grimm.scenario.Inventory
+import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Store
 import zio.*
 import zio.interop.catz.*
@@ -54,8 +55,12 @@ object PostgresRunnersTest extends ZIOSpecDefault:
           // busy machine renews a short lease too late, and until it does, status rightly shows that no node holds it
           lasting = factory.map: backend =>
             new Forwarding(backend):
-              override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): Task[Boolean] =
-                super.takeRunnerLock(node, at, settings.lease).tap(holds => refused.succeed(()).unless(holds))
+              override def transaction[A](body: Backend.Transaction[Task] => Task[A]): Task[A] =
+                backend.transaction: transaction =>
+                  body:
+                    new Forwarding.Transaction(transaction):
+                      override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): Task[Boolean] =
+                        super.takeRunnerLock(node, at, settings.lease).tap(holds => refused.succeed(()).unless(holds))
           standingBy = Store[Task](Deliveries.model, lasting, settings.copy(lease = 300.milliseconds), takingAt(taken))
           (before, stoodBy, after, lock) <- (holding, standingBy).tupled.use: (holder, standby) =>
             for

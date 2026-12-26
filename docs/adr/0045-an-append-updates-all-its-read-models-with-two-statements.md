@@ -1,6 +1,6 @@
 # An append updates all its read models with two statements
 
-Amends ADR 0032, whose transactions read rows, write them and move a checkpoint for one read model at a time.
+Amends ADR 0032, whose transactions read rows, write them and move a checkpoint for one read model at a time. Amended by ADR 0056, under which every append reads the store's tenure first, so the test counts one statement more for each.
 
 An append now folds into all of its inline read models with one read and one write, however many there are. Two operations of `Backend.Transaction` take several read models for that:
 
