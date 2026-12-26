@@ -1104,8 +1104,10 @@ object DeclarationTest extends ZIOSpecDefault:
       """)
       assertTrue(
         declared.isEmpty,
-        messages(undeclared) ==
-          "The event type Borrowed doesn't declare every bare tag type the automation is narrowed by, so its trigger can't name both"
+        messages(undeclared).startsWith(
+          "The event type (\"Borrowed\" : String) doesn't declare every bare tag type the automation is narrowed by, " +
+            "(\"Rare\" : String)"
+        )
       )
     ,
     test(

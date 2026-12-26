@@ -2,8 +2,7 @@ package io.taig.grimm
 
 import scala.annotation.implicitNotFound
 import scala.annotation.publicInBinary
-import scala.compiletime.erasedValue
-import scala.compiletime.summonInline
+import scala.compiletime.summonAll
 
 /** The complete declaration of one bounded context, with a permanent literal name `N`: its event set `T`, its
   * constraints `K`, its commands `C`, its read models `R` and its automations `A`, with the metadata `M`. Decision
@@ -465,23 +464,20 @@ object EventModel:
 
   /** Fails to compile unless every command of `Cs` only emits event types named in `Names`. Checked one command at a
     * time: a union over all of them doesn't reduce once a command that emits nothing contributes `Nothing`.
+    *
+    * The proofs are summoned at once, because this is expanded where the event model is declared: an inline method that
+    * calls itself once per command would run into the compiler's limit of 32 successive inlines there.
     */
-  private inline def emitsOnly[Cs <: Tuple, Names]: Unit = inline erasedValue[Cs] match
-    case _: EmptyTuple => ()
-    case _: (c *: t)   =>
-      // Only its existence is the proof
-      val _ = summonInline[Emits[Command.Name[c], Command.Emits[c], Names]]
-      emitsOnly[t, Names]
+  private inline def emitsOnly[Cs <: Tuple, Names]: Unit =
+    // Only their existence is the proof
+    val _ = summonAll[Tuple.Map[Cs, [C] =>> Emits[Command.Name[C], Command.Emits[C], Names]]]
 
   /** Fails to compile unless every automation of `As` is only triggered by event types named in `Names`, one automation
     * at a time, as [[emitsOnly]] checks commands.
     */
-  private inline def triggeredOnly[As <: Tuple, Names]: Unit = inline erasedValue[As] match
-    case _: EmptyTuple => ()
-    case _: (a *: t)   =>
-      // Only its existence is the proof
-      val _ = summonInline[Triggers[Automation.Name[a], Automation.Triggers[a], Names]]
-      triggeredOnly[t, Names]
+  private inline def triggeredOnly[As <: Tuple, Names]: Unit =
+    // Only their existence is the proof
+    val _ = summonAll[Tuple.Map[As, [A] =>> Triggers[Automation.Name[A], Automation.Triggers[A], Names]]]
 
   /** Proof that the automation `A` is only triggered by event types whose names `E` are among the names `T`. */
   @implicitNotFound(
