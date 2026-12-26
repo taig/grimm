@@ -87,14 +87,16 @@ final private[store] class Takeover[F[_]] private (
     *
     * If it fails, what was built stays, so that it can be tried again. Once it succeeded, it answers with the same
     * tenure again.
+    *
+    * It can be cancelled until its application version holds the store, and not from then on: this node occupies the
+    * tenure then, and gives up the right to build, or the others would wait for it for good.
     */
   val open: F[Backend.Tenure] = opening.lock.surround:
     stage.get.flatMap:
       case Stage.Opened(tenure) => F.pure(tenure)
       case _                    =>
-        joined
-          .flatMap(_.fold(succeed)(F.pure))
-          .flatTap: tenure =>
+        F.uncancelable: poll =>
+          poll(joined.flatMap(_.fold(succeed)(F.pure))).flatTap: tenure =>
             // A node that lost what it holds here is right to serve all the same: it is only not waited for
             stage.set(Stage.Opened(tenure)) *> node.occupy(tenure.number).voidError *> node.endBuild.voidError
 
@@ -241,7 +243,7 @@ final private[store] class Takeover[F[_]] private (
   private val build: F[Unit] =
     val building = for
       build <- backend.outdated.ifM(migrate, begin)
-      _ <- build.due.stale.traverse_(catchUp(_))
+      _ <- build.due.kept.traverse_(catchUp(_))
       _ <- build.due.lacking.traverse_ : readModel =>
         catchUp(readModel, (reached, head) => signal(Signal.Startup.BuildProgress(readModel.id, reached, head))) *>
           // Only now that it has its rows, as an index is filled faster than it is kept up
@@ -292,14 +294,10 @@ final private[store] class Takeover[F[_]] private (
           versions <- transaction.versions
           registry <- transaction.registry
           due = Due.among(declared, versions)
-          // The next append folds into every inline read model, so all of them have to be at the head, even one that was
-          // asynchronous before. An asynchronous one that was kept up goes on from its checkpoint
-          _ <- (due.all ++ declared.filter(_.inline))
-            .distinctBy(_.id)
-            .traverse_ : readModel =>
-              checkpoint(versions, registry, readModel)
-                .liftTo[F]
-                .flatMap(commits.catchUpTo(transaction)(readModel, _, head, settings.batch))
+          _ <- due.all.traverse_ : readModel =>
+            checkpoint(versions, registry, readModel)
+              .liftTo[F]
+              .flatMap(commits.catchUpTo(transaction)(readModel, _, head, settings.batch))
           _ <- due.lacking.traverse_ : readModel =>
             // It has its indexes, unless another node started over with it since this one built it
             transaction.index(readModel) *> transaction.replace(readModel)
@@ -498,16 +496,26 @@ private[store] object Takeover:
     */
   final private case class Build(due: Due, judged: Position, erased: Position)
 
-  /** The declared read models that have to be brought up to the head before the store is taken over: those `lacking` a
-    * current version, and those whose current version is `stale`, because the application version that holds the store
-    * doesn't declare it, so nobody keeps it up.
+  /** The declared read models that have to be at the head once the store is taken over, and so are brought up to it
+    * before: those `lacking` a current version, those whose current version is `stale`, because the application version
+    * that holds the store doesn't declare it, so nobody keeps it up, and those that every append folds into from then
+    * on, but that may be `behind`, as while they were asynchronous. An asynchronous one that was kept up goes on from
+    * its checkpoint.
     */
-  final private case class Due(lacking: List[Backend.ReadModel], stale: List[Backend.ReadModel]):
-    val all: List[Backend.ReadModel] = lacking ++ stale
+  final private case class Due(
+      lacking: List[Backend.ReadModel],
+      stale: List[Backend.ReadModel],
+      behind: List[Backend.ReadModel]
+  ):
+    /** Those that have a current version. */
+    val kept: List[Backend.ReadModel] = stale ++ behind
+
+    val all: List[Backend.ReadModel] = lacking ++ kept
 
   private object Due:
     /** Those of the `declared` read models that are due, given the `versions` stored. */
     def among(declared: List[Backend.ReadModel], versions: List[Backend.Version]): Due =
       val maintained = versions.filter(_.current).map(version => version.id -> version.maintained).toMap
       val (current, lacking) = declared.partition(readModel => maintained.contains(readModel.id))
-      Due(lacking, current.filterNot(readModel => maintained(readModel.id)))
+      val (followed, stale) = current.partition(readModel => maintained(readModel.id))
+      Due(lacking, stale, followed.filter(_.inline))

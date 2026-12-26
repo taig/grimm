@@ -217,6 +217,18 @@ object Handovers:
                 prepared.open.flatMap(_.get(Next.Popularity, "emma"))
           moved <- moved.get
         yield assertTrue(count == 3, moved.distinct == moved),
+      on("an asynchronous read model that lags is folded before the takeover, if every append is to fold into it then"):
+        factory =>
+          for
+            moved <- Ref.make(List.empty[ReadModel.Id])
+            running <- opened(Store[Task](model, factory))
+            _ <- running.store.seed("ada")(borrowed, borrowed, borrowed)
+            read <- Store
+              .prepare[Task](Deploys.Prompt.model, folding(factory, moved), Store.Settings(batch = 1))
+              .use(prepared => running.close *> prepared.open.flatMap(_.get(Deploys.Prompt.Guestbook, "ada")))
+            moved <- moved.get
+          yield assertTrue(read == note("ada"), moved.isEmpty)
+      ,
       on("a second node is prepared while the first one still builds, and opens after it without building anything"):
         factory =>
           for
@@ -417,6 +429,30 @@ object Handovers:
                 count <- prepared.open.flatMap(_.get(Next.Popularity, "emma"))
               yield (appended, count)
         yield assertTrue(appended.isSuccess, count == 1),
+      on("a store whose opening is cancelled once it took over still occupies its tenure and gives up the right to build"):
+        factory =>
+          for
+            taken <- Promise.make[Nothing, Unit]
+            finish <- Promise.make[Nothing, Unit]
+            slow = Deploys.noding(factory): node =>
+              new Forwarding.Node(node):
+                override def occupy(tenure: Long): Task[Unit] =
+                  taken.succeed(()) *> finish.await *> node.occupy(tenure)
+            _ <- Store[Task](model, factory).use_
+            (occupied, free) <- Store
+              .prepare[Task](Next.model, slow)
+              .use: prepared =>
+                for
+                  opening <- prepared.open.fork
+                  _ <- taken.await
+                  cancelling <- opening.interrupt.fork
+                  _ <- meanwhile *> finish.succeed(()) *> cancelling.join
+                  _ <- prepared.open
+                  occupied <- factory.backend.use(_.occupied(2))
+                  free <- factory.backend.flatMap(_.node).use(_.takeBuild)
+                yield (occupied, free)
+          yield assertTrue(occupied, free)
+      ,
       on("a prepared store doesn't take over from a version that took the store over since it was prepared"): factory =>
         val overtaking = Store[Task](later, Deploys.unguarded(factory)).use_
         for
