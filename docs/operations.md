@@ -227,8 +227,9 @@ ones does.
   by itself if you set `idle_in_transaction_session_timeout`, for example to a minute.
 - **An error of the connection** after the database was restarted goes away by itself. Each connection of the store's pool
   that is gone fails one attempt, so call `open` again until it succeeds.
-- **`Defect.Overtaken`** means that yet another version took the store over since this node was prepared: two deploys ran
-  at once, or the node was forgotten in between. It can't be opened anymore. Start the version you want again.
+- **`Defect.Overtaken`** means that yet another version took the store over since this node was prepared: the node was
+  forgotten in between, or two deploys that migrate Grimm's own tables ran at once. It can't be opened anymore. Start the
+  version you want again.
 
 ### When a version was replaced
 
