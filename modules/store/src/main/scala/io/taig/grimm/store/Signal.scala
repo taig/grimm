@@ -67,15 +67,29 @@ object Signal:
     * first to open it.
     */
   enum Startup extends Signal:
-    /** Every read model is built, but the application version that holds the store in the tenure numbered `tenure`
-      * still has a store open, on this node or another one. This one waits for the last of them to close, for `limit`
-      * at most, and then takes the store over.
+    /** Grimm's own tables in the store are those of an older release, which the application version that holds it may
+      * still use, so preparing the store built nothing. Opening it migrates them once that version let go, and builds
+      * everything only then, while nobody serves (ADR 0059).
+      */
+    case Postponed
+
+    /** This node migrated Grimm's own tables, which ended the tenure of the version before, and began the one numbered
+      * `tenure`, in which its application version builds. Nobody serves until that takes the store over, and no older
+      * release of Grimm can open the store anymore. The version before had `vacated` it, as [[TakenOver]] says.
+      */
+    case Migrated(tenure: Long, vacated: Boolean)
+
+    /** The application version that holds the store in the tenure numbered `tenure` still has a store open, on this
+      * node or another one. This one waits for the last of them to close, for `limit` at most, and then takes the store
+      * over. It has built every read model by now, unless that was [[Postponed]]: then it first migrates Grimm's own
+      * tables and builds.
       */
     case Waiting(tenure: Long, limit: FiniteDuration)
 
     /** This node took the store over for its application version, which holds it from now on in the tenure numbered
       * `tenure`. The version before had `vacated` it: every store of it was closed, or there was none. Otherwise some
-      * node of it may still serve requests, and is refused every write.
+      * node of it may still serve requests, and is refused every write. After a [[Migrated]], which says that of the
+      * version before, nobody was left to do so.
       */
     case TakenOver(tenure: Long, vacated: Boolean)
 

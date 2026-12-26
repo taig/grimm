@@ -128,8 +128,11 @@ object Deploys:
       override def begin(version: Fingerprint) = transaction.begin(version) *> ZIO.fail(broken)
 
   /** `factory`, whose backends fail in the last step of a takeover, and give up nothing of what they built. */
-  def dying(factory: Backend.Factory[Task]): Backend.Factory[Task] =
-    takingOver(factory)(failing).map: backend =>
+  def dying(factory: Backend.Factory[Task]): Backend.Factory[Task] = keeping(takingOver(factory)(failing))
+
+  /** `factory`, whose backends give up nothing of what they built, as a node does that is gone. */
+  def keeping(factory: Backend.Factory[Task]): Backend.Factory[Task] =
+    factory.map: backend =>
       new Forwarding(backend):
         override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
           backend.transaction: transaction =>
@@ -153,6 +156,10 @@ object Deploys:
         override def awaitBuild: Task[Unit] = ZIO.unit
         override def endBuild: Task[Unit] = ZIO.unit
 
+  /** The read model versions stored in the database `factory` opens, and whether each is current. */
+  def versions(factory: Backend.Factory[Task]): Task[Set[(ReadModel.Id, Boolean)]] =
+    factory.backend.use(_.versions).map(_.map(version => version.id -> version.current).toSet)
+
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
     def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
@@ -162,10 +169,6 @@ object Deploys:
     def note(member: String): Option[Personal[String, String]] = Some(Revealed(member, "for Grace"))
 
     def shredded(member: String): Option[Personal[String, String]] = Some(Shredded(member))
-
-    /** The read model versions stored in the database `factory` opens, and whether each is current. */
-    def versions(factory: Backend.Factory[Task]): Task[Set[(ReadModel.Id, Boolean)]] =
-      factory.backend.use(_.versions).map(_.map(version => version.id -> version.current).toSet)
 
     /** Imports a history of three loans. */
     def importing(factory: Backend.Factory[Task]): Task[Unit] =

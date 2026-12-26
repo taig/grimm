@@ -23,7 +23,8 @@ import scala.concurrent.duration.*
   * @param lockTimeout
   *   how long an append, the last attempt of a command, a rebuild or an import waits for the store-wide lock before it
   *   fails as a [[io.taig.grimm.store.Defect.LockTimeout]]. The takeover by a new application version, which every
-  *   append waits for, waits half as long for whoever still reads a view or a table that it replaces
+  *   append waits for, waits half as long for whoever still reads a view or a table that it replaces, and so does a
+  *   migration of Grimm's own tables
   * @param batchSize
   *   how many events one statement of a read fetches
   */

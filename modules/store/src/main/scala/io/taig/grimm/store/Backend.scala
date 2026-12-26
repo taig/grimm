@@ -47,10 +47,11 @@ trait Backend[F[_]]:
     */
   def appending[A](body: Backend.Appending[F] => F[A]): F[A]
 
-  /** Runs `body` against a transaction, as [[transaction]] does, that can begin a tenure (ADR 0056). It waits until no
-    * [[appending]] transaction runs, and no other one that read its [[Backend.Transaction.tenure]], however long that
-    * takes, as an import may take long. Those that start meanwhile wait for it, so it waits only briefly for anything
-    * else, and fails as a [[Defect.LockTimeout]] if that isn't free by then.
+  /** Runs `body` against a transaction, as [[transaction]] does, that can begin a tenure (ADR 0056) and migrate the
+    * tables that this backend keeps of its own (ADR 0059). It waits until no [[appending]] transaction runs, and no
+    * other one that read its [[Backend.Transaction.tenure]], however long that takes, as an import may take long. Those
+    * that start meanwhile wait for it, so it waits only briefly for anything else, and fails as a
+    * [[Defect.LockTimeout]] if that isn't free by then.
     */
   def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A]
 
@@ -71,6 +72,20 @@ trait Backend[F[_]]:
 
   /** The version of the tables this backend keeps of its own, which two nodes that share a store have to agree on. */
   def format: Int
+
+  /** Whether the tables this backend keeps of its own are those of an older release, which [[TakingOver.migrate]]
+    * brings to this one's [[format]]. It finds none in a new store and creates its own there, so that one never is.
+    *
+    * While they are, the version that holds the store may still use them, and this release can't tell what is in them.
+    * So nothing else may be asked for until they are migrated, but for the [[tenure]] and whether it is [[occupied]] or
+    * [[vacated]], a [[node]], and what [[takingOver]] offers, which has to migrate them first (ADR 0059).
+    */
+  def outdated: F[Boolean]
+
+  /** The tenure that holds the store, or none if no application version took it over yet, as a [[transaction]] reads
+    * it, and as well if the tables are [[outdated]].
+    */
+  def tenure: F[Option[Backend.Tenure]]
 
   /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order, as they are
     * stored: their personal values encrypted. Read up to a head, it returns the same events every time.
@@ -287,6 +302,11 @@ object Backend:
     * it begins starts from.
     */
   trait TakingOver[F[_]] extends Transaction[F]:
+    /** Brings the tables that this backend keeps of its own to its [[Backend.format]], if they are
+      * [[Backend.outdated]]. Everything else that this transaction offers needs that done, but for the [[tenure]].
+      */
+    def migrate: F[Unit]
+
     /** Every read model version stored, as [[Backend.versions]] answers them. */
     def versions: F[List[Version]]
 
@@ -369,7 +389,8 @@ object Backend:
 
   /** The time an application version holds a store, from its takeover to the next one's. Tenures are numbered in the
     * order they began, and `version` is the [[Fingerprint]] of the application version. An application version that
-    * comes back, as after a rollback, gets a tenure of its own (ADR 0056).
+    * comes back, as after a rollback, gets a tenure of its own (ADR 0056). So does one that migrated the tables, under
+    * another fingerprint, until it has built its read models (ADR 0059).
     */
   final case class Tenure(number: Long, version: Fingerprint)
 

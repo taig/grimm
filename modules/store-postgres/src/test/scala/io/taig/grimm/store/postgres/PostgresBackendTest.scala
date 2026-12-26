@@ -19,6 +19,8 @@ import io.taig.grimm.scenario.Returns
 import io.taig.grimm.scenario.Takeovers
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
+import io.taig.grimm.store.Import
+import io.taig.grimm.store.Imported
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import skunk.circe.codec.all.jsonb
@@ -85,17 +87,29 @@ object PostgresBackendTest extends ZIOSpecDefault:
           AND objid = (hashtext('$name')::bigint & 4294967295)::oid; END $$$$"""
     )
 
-  /** Creates `config`'s schema as a release left it whose tables were at the internal `version`. */
-  def migrated(config: PostgresConfig, version: Int): Task[Unit] =
-    val schema = PostgresBackend.quote(config.schema)
-    val statements = List(
-      s"CREATE SCHEMA $schema",
-      s"CREATE TABLE $schema.meta (singleton boolean PRIMARY KEY DEFAULT true, version integer NOT NULL)",
-      s"INSERT INTO $schema.meta (version) VALUES ($version)"
-    ) ++ Migrations.all.take(version).flatten.map(_(schema))
+  /** How the next release of Grimm opens the schema `config` names, whose own tables `migration` changes, a statement
+    * after another, each given the quoted schema.
+    */
+  def upgraded(config: PostgresConfig)(migration: (String => String)*): Backend.Factory[Task] =
+    PostgresBackend.factory[Task](config, Migrations.all :+ migration.toList)
+
+  /** Every column and index in `config`'s schema, each described on a line of its own, and the version of its tables.
+    */
+  def structure(config: PostgresConfig): Task[List[String]] =
     PostgresBackend
       .pool[Task](config, config.poolSize)
-      .use(_.use(session => ZIO.foreachDiscard(statements)(statement => session.execute(sql"#$statement".command))))
+      .use:
+        _.use: session =>
+          session
+            .execute(
+              sql"""SELECT concat_ws(' ', table_name, column_name, data_type, is_nullable, column_default)
+                    FROM information_schema.columns WHERE table_schema = ${skunk.codec.all.text}
+                    UNION ALL
+                    SELECT indexdef FROM pg_indexes WHERE schemaname = ${skunk.codec.all.text}
+                    UNION ALL
+                    SELECT concat('version ', version) FROM #${PostgresBackend.quote(config.schema)}.meta
+                    ORDER BY 1""".query(skunk.codec.all.text)
+            )((config.schema, config.schema))
 
   /** The state of the row at `shelf` that the view of mentions shows, if any. */
   def viewed(config: PostgresConfig, shelf: String): Task[Option[Json]] =
@@ -811,29 +825,172 @@ object PostgresBackendTest extends ZIOSpecDefault:
         created == 0L
       )
     ,
-    test("a store starts on a schema from before event types were recorded, and records them from then on"):
+    test("a release of Grimm changes nothing in the schema as it is prepared, and migrates it once it is opened"):
       for
         config <- TestPostgres.fresh
-        _ <- migrated(config, version = 5)
         factory = PostgresBackend.factory[Task](config)
-        before <- factory.backend.use(_.eventTypes)
-        _ <- Store[Task](Inventory.model, factory).use_
-        after <- factory.backend.use(_.eventTypes)
+        running <- Handovers.opened(Store[Task](Takeovers.model, factory))
+        lending = running.store.seed("ada")(Takeovers.lent(Takeovers.loan)) *>
+          running.store.get(Takeovers.Popularity, "emma")
+        first <- lending
+        before <- structure(config)
+        (prepared, second, count) <- Store
+          .prepare[Task](
+            Deploys.Next.model,
+            upgraded(config)(
+              schema => s"ALTER TABLE $schema.event ADD COLUMN origin text",
+              schema => s"CREATE TABLE $schema.origin (name text PRIMARY KEY)"
+            )
+          )
+          .use: prepared =>
+            for
+              structure <- structure(config)
+              second <- lending
+              _ <- running.close
+              count <- prepared.open.flatMap(_.get(Deploys.Next.Popularity, "emma"))
+            yield (structure, second, count)
+        after <- structure(config)
       yield assertTrue(
-        before.isEmpty,
-        after.map(_.name).toSet == Inventory.model.events.types.map(_.name: String).toSet
+        prepared == before,
+        List(first, second) == List(1, 2),
+        count == 2,
+        List("event origin text YES", "origin name text NO", s"version ${Migrations.version + 1}")
+          .forall(after.contains)
       )
     ,
-    test("a store starts on a schema from before it had tenures, and begins the first one"):
+    test("a new schema has the tables of its release and of its read models once a store on it is prepared"):
       for
         config <- TestPostgres.fresh
-        _ <- migrated(config, version = 6)
+        upgraded = this.upgraded(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
+        (prepared, count) <- Store
+          .prepare[Task](Takeovers.model, upgraded)
+          .use: prepared =>
+            structure(config) <*> prepared.open.flatMap: store =>
+              store.seed("ada")(Takeovers.lent(Takeovers.loan)) *> store.get(Takeovers.Popularity, "emma")
+      yield assertTrue(
+        List("event origin text YES", "lendings_v1 state jsonb NO", s"version ${Migrations.version + 1}")
+          .forall(prepared.contains),
+        count == 1
+      )
+    ,
+    test("a migration that fails leaves the schema as it was, and nodes of the running version go on and restart"):
+      for
+        config <- TestPostgres.fresh
         factory = PostgresBackend.factory[Task](config)
-        tenure = factory.backend.use(_.transaction(_.tenure)).map(_.map(_.number))
-        before <- tenure
-        _ <- Store[Task](Inventory.model, factory).use_
-        after <- tenure
-      yield assertTrue(before.isEmpty, after == Some(1L))
+        upgraded = this.upgraded(config)(
+          schema => s"ALTER TABLE $schema.event ADD COLUMN origin text",
+          schema => s"ALTER TABLE $schema.event DROP COLUMN missing"
+        )
+        (failed, before, after, count) <- Store[Task](Takeovers.model, factory).use: store =>
+          for
+            before <- structure(config)
+            failed <- Store[Task](Deploys.Next.model, upgraded, Takeovers.impatient).use_.either
+            after <- structure(config)
+            _ <- store.seed("ada")(Takeovers.lent(Takeovers.loan))
+            count <- Store[Task](Takeovers.model, factory).use(_.get(Takeovers.Popularity, "emma"))
+          yield (failed, before, after, count)
+      yield assertTrue(
+        failed.left.exists { case failure: StatementFailure => failure.code.contains("42703"); case _ => false },
+        after == before,
+        count == 1
+      )
+    ,
+    test("once a release migrated, the running version is refused and can't start again, even if the build failed"):
+      for
+        config <- TestPostgres.fresh
+        factory = PostgresBackend.factory[Task](config)
+        upgraded = this.upgraded(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
+        (failed, refused, restarted, count) <- Store[Task](Takeovers.model, factory).use: store =>
+          val lending = store.seed("ada")(Takeovers.lent(Takeovers.loan))
+          for
+            _ <- lending
+            failed <- Store[Task](Deploys.Next.unbuildable, upgraded, Takeovers.impatient).use_.either
+            refused <- lending.exit
+            restarted <- Store[Task](Takeovers.model, factory).use_.exit
+            count <- Store[Task](Deploys.Next.model, upgraded).use(_.get(Deploys.Next.Popularity, "emma"))
+          yield (failed, refused, restarted, count)
+      yield assertTrue(
+        failed.left.exists { case _: Defect.Unfoldable => true; case _ => false },
+        refused == Exit.fail(Defect.Replaced(tenure = 1, by = 2)),
+        restarted == Exit.fail(Defect.UnknownSchemaVersion(Migrations.version + 1, Migrations.version)),
+        count == 1
+      )
+    ,
+    test("a migration gives up on a table that is still read before any append does, and the running version goes on"):
+      for
+        config <- TestPostgres.fresh.map(_.copy(lockTimeout = FiniteDuration(2, SECONDS)))
+        upgraded = this.upgraded(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
+        (refused, appended) <- Store[Task](Takeovers.model, PostgresBackend.factory[Task](config)).use: store =>
+          PostgresBackend
+            .pool[Task](config, size = 1)
+            .use(_.use: session =>
+              session.transaction.use: _ =>
+                for
+                  _ <- session.execute(sql"SELECT position FROM #${config.schema}.event".query(int8))
+                  waiting <- Promise.make[Nothing, Unit]
+                  migrating <- Deploys.interleaved(upgraded)(built = waiting.succeed(()))
+                  starting <- Store[Task](Deploys.Next.model, migrating, Takeovers.impatient).use_.fork
+                  // Long enough after the migration began that this append waits for it
+                  _ <- waiting.await *> ZIO.sleep(Duration.fromMillis(300))
+                  appended <- store.seed("ada")(Takeovers.lent(Takeovers.loan)).exit
+                  refused <- starting.join.exit
+                yield (refused, appended))
+        count <- Store[Task](Deploys.Next.model, upgraded).use(_.get(Deploys.Next.Popularity, "emma"))
+      yield assertTrue(
+        refused == Exit.fail(Defect.LockTimeout(FiniteDuration(1, SECONDS))),
+        appended.isSuccess,
+        count == 1
+      )
+    ,
+    test("a store starts on the tables of every release before, whichever of them those lack"):
+      ZIO
+        .foreach(List.range(1, Migrations.version)): version =>
+          for
+            config <- TestPostgres.fresh
+            _ <- PostgresBackend.factory[Task](config, Migrations.all.take(version)).backend.use_
+            before <- PostgresBackend.factory[Task](config).backend.use(_.outdated)
+            factory = PostgresBackend.factory[Task](config)
+            count <- Store[Task](Takeovers.model, factory).use: store =>
+              store.seed("ada")(Takeovers.lent(Takeovers.loan)) *> store.get(Takeovers.Popularity, "emma")
+            eventTypes <- factory.backend.use(_.eventTypes)
+            after <- factory.backend.use(_.outdated)
+          yield assertTrue(
+            before,
+            count == 1,
+            eventTypes.map(_.name).toSet == Takeovers.events.types.map(_.name: String).toSet,
+            !after
+          )
+        .map(_.reduce(_ && _))
+    ,
+    test("a history is imported into the tables of every release before that opened no store on them"):
+      val history = fs2.Stream(
+        List(Imported(Takeovers.lent(Takeovers.loan), recorded = java.time.Instant.EPOCH, metadata = "ada"))
+      )
+      ZIO
+        .foreach(List.range(1, Migrations.version)): version =>
+          for
+            config <- TestPostgres.fresh
+            _ <- PostgresBackend.factory[Task](config, Migrations.all.take(version)).backend.use_
+            factory = PostgresBackend.factory[Task](config)
+            _ <- Import[Task](Takeovers.model, factory, since = java.time.Instant.EPOCH)(history)
+            count <- Store[Task](Takeovers.model, factory).use(_.get(Takeovers.Popularity, "emma"))
+          yield assertTrue(count == 1)
+        .map(_.reduce(_ && _))
+    ,
+    test("the tables that every older release reads, on whatever a newer one left, keep their form"):
+      for
+        config <- TestPostgres.fresh
+        _ <- PostgresBackend.factory[Task](config).backend.use_
+        structure <- structure(config)
+      yield assertTrue(
+        structure.filter(line => line.startsWith("tenure ") || line.startsWith("meta ")) == List(
+          "meta singleton boolean NO true",
+          "meta version integer NO",
+          "tenure number bigint NO",
+          "tenure singleton boolean NO true",
+          "tenure version text NO"
+        )
+      )
     ,
     test("a store refuses a schema that a newer release migrated, and leaves its version as it is"):
       val newer = Migrations.version + 1

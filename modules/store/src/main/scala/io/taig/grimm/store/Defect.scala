@@ -65,15 +65,16 @@ object Defect:
       )
 
   /** An append, the last attempt of a command, a rebuild or an import waited longer than `timeout` for the store-wide
-    * lock, or an import for whatever was registering something at that moment. Never retried: a store that can't take
-    * its lock in time is overloaded, or something holds the lock, and a retry would only add to the queue.
+    * lock, an import for whatever was registering something at that moment, or a takeover or a migration for whoever
+    * read a table or a view that it changes. Never retried: a store that can't take its lock in time is overloaded, or
+    * something holds the lock, and a retry would only add to the queue.
     */
   final case class LockTimeout(timeout: FiniteDuration)
       extends Defect(s"Waited longer than $timeout for a lock on the store")
 
   /** The store's own tables are at internal version `version`, which a newer release of Grimm migrated them to, while
-    * this one knows versions up to `latest` only. Rolling back is a deploy of the old code (ADR 0057), but not onto
-    * tables that the new code changed.
+    * this one knows versions up to `latest` only. Rolling back is a deploy of the old code (ADR 0057), which has to be
+    * built with that newer Grimm then (ADR 0059).
     */
   final case class UnknownSchemaVersion(version: Int, latest: Int)
       extends Defect(

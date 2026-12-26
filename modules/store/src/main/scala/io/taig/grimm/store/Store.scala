@@ -1077,7 +1077,7 @@ object Store:
     *   how long [[Store.await]] waits before it gives up as a [[Timeout]]
     * @param handover
     *   how long [[Prepared.open]] waits for every store of the application version that holds the store to close,
-    *   before it takes the store over anyway
+    *   before it takes the store over anyway, or migrates Grimm's own tables if it has to
     * @param automations
     *   the settings of the automations, by name: one not named here runs one event at a time
     */
@@ -1125,7 +1125,8 @@ object Store:
     *
     * If another application version holds the store, this waits until every store of it is closed. A deploy that stops
     * the nodes of that version only once this node serves lets it wait for all of [[Settings.handover]], and has them
-    * refused then. It opens the store in two steps, and reports that it is healthy in between, or sets it to zero.
+    * refused then. It opens the store in two steps, and reports that it is healthy in between, or sets it to zero. The
+    * read models are built before that wait, unless Grimm's own tables have to be migrated: then both come after it.
     */
   def apply[F[_]](using
       F: Async[F]
@@ -1151,6 +1152,10 @@ object Store:
     *   - If another version holds it, or none does yet, it builds the read models of this one beside whatever runs,
     *     which goes on (ADR 0057). One node at a time builds. If another node of this version does, this one only
     *     refuses what it would refuse before it builds, and is prepared without waiting for it.
+    *   - If Grimm's own tables are those of an older release, whatever runs may still use them. So it leaves the store
+    *     as it is, reports a [[Signal.Startup.Postponed]], and is prepared at once. It is [[Prepared.open]] that
+    *     migrates them and builds then (ADR 0059). A new store has no tables, so they are created here, and it is built
+    *     like any other.
     *
     * What the build does:
     *

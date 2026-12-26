@@ -37,6 +37,9 @@ object Import:
     * does. A store that is opened while the import runs waits for it to end, whether it succeeds or fails. One that is
     * opened afterwards is held to the tags that `model` declares, as if it had been started with it.
     *
+    * If an import with an older release of Grimm failed on the store, its tables are still there. They are migrated
+    * first, in a commit of their own (ADR 0059).
+    *
     * `since` is as far back as the history goes, such as the day the old application went live. An event recorded
     * before it, or after the moment it is imported, is a [[Defect.Untimely]]: old tables hold dates that stand for no
     * date, such as 1970-01-01 or 9999-12-31, and once such a time is imported, it can't be corrected.
@@ -57,8 +60,8 @@ object Import:
       case Some(violations) => F.raiseError(Defect.InvalidModel(violations))
       case None             =>
         acquired.use: (keys, random, opened) =>
-          opened.appending: transaction =>
-            ensureUnopened(transaction) *>
+          migrate(opened) *> opened.appending: transaction =>
+            transaction.registry.flatMap(ensureUnopened(transaction, _)) *>
               history
                 .map(NonEmptyList.fromList)
                 // An empty batch never reaches the backend
@@ -70,17 +73,32 @@ object Import:
               // So that the first store opened on these events is held to the tags they were given (ADR 0048)
               transaction.record(Tagging.of(model))
 
-  /** Raises a [[Defect.Unimportable]] unless the store was never opened and holds no event. A store that was opened has
-    * a tenure, unless that was before stores had tenures (ADR 0056): then it has an erasure runner registered, whatever
-    * else its event model declares. A read model version alone is what a start left that never got to open the store. A
-    * takeover waits for `transaction` to end, so this holds for every batch.
+  /** Brings the tables that an older release left in the store that `backend` opens to this one's, such as after an
+    * import that failed, unless the store was opened: then nothing is migrated, as it isn't imported into either.
     */
-  private def ensureUnopened[F[_]](transaction: Backend.Appending[F])(using F: MonadThrow[F]): F[Unit] =
+  private def migrate[F[_]](backend: Backend[F])(using F: MonadThrow[F]): F[Unit] =
+    val migrating = backend.takingOver: transaction =>
+      ensureUntenured(transaction) *> transaction.migrate *>
+        transaction.registry.flatMap(ensureUnopened(transaction, _))
+    backend.outdated.flatMap(migrating.whenA(_))
+
+  /** Raises a [[Defect.Unimportable]] if an application version holds or held the store. */
+  private def ensureUntenured[F[_]](transaction: Backend.Transaction[F])(using F: MonadThrow[F]): F[Unit] =
+    transaction.tenure.flatMap(tenure => F.raiseWhen(tenure.isDefined)(Defect.Unimportable("it was opened before")))
+
+  /** Raises a [[Defect.Unimportable]] unless the store was never opened and holds no event. A store that was opened has
+    * a tenure, unless that was before stores had tenures (ADR 0056): then it has an erasure runner in the `registry`,
+    * whatever else its event model declares. A read model version alone is what a start left that never got to open the
+    * store. A takeover waits for `transaction` to end, so this holds for every batch.
+    */
+  private def ensureUnopened[F[_]](
+      transaction: Backend.Transaction[F],
+      registry: Map[RunnerId, Backend.Registration]
+  )(using F: MonadThrow[F]): F[Unit] =
+    val erasing = registry.keySet.exists { case _: RunnerId.Erasure => true; case _ => false }
     for
-      tenure <- transaction.tenure
-      registry <- transaction.registry
-      erasing = registry.keySet.exists { case _: RunnerId.Erasure => true; case _ => false }
-      _ <- F.raiseWhen(tenure.isDefined || erasing)(Defect.Unimportable("it was opened before"))
+      _ <- ensureUntenured(transaction)
+      _ <- F.raiseWhen(erasing)(Defect.Unimportable("it was opened before"))
       head <- transaction.head
       _ <- F.raiseWhen(head > Position.start)(Defect.Unimportable("it holds events"))
     yield ()

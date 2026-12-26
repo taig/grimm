@@ -51,8 +51,9 @@ import scala.concurrent.duration.FiniteDuration
   * texts, or `jsonb`. It has an index per lookup and index method, created before the version is made current, which
   * holds a text by its first characters and `jsonb` by its hash, so a value of any length fits it (ADR 0039).
   *
-  * It never creates an extension: acquiring it refuses, as a [[Defect.MissingExtensions]], a database that lacks one
-  * its read models' indexes or columns need.
+  * Acquiring it creates its own tables in a schema that has none, and never changes those that are there: a takeover
+  * migrates them (ADR 0059). It never creates an extension either: acquiring it refuses, as a
+  * [[Defect.MissingExtensions]], a database that lacks one its read models' indexes or columns need.
   *
   * A transaction is one database transaction, and an appending one first takes the store-wide advisory lock, under
   * which an insert is a single statement that inserts nothing when its condition selects an event. A read is a series
@@ -63,7 +64,8 @@ final private class PostgresBackend[F[_]](
     sessions: Resource[F, Session[F]],
     separate: Resource[F, Session[F]],
     config: PostgresConfig,
-    readModels: List[Backend.ReadModel]
+    readModels: List[Backend.ReadModel],
+    migrations: List[Migrations.Migration]
 )(using F: Async[F])
     extends Backend[F]:
   import PostgresBackend.*
@@ -172,7 +174,14 @@ final private class PostgresBackend[F[_]](
       .use(session => occupied(session, tenure).flatTap(session.unique(pause).whenA(_)))
       .flatMap(vacated(tenure).whenA(_))
 
-  override val format: Int = Migrations.version
+  override val format: Int = migrations.size
+
+  override val outdated: F[Boolean] = sessions.use(stored(_, config.schema, format)).map(_.exists(_ < format))
+
+  /** A transaction of its own, as [[Transaction.tenure]] reads it. */
+  override val tenure: F[Option[Backend.Tenure]] =
+    sessions.use: session =>
+      session.transaction.use(_ => session.unique(shared)((Lock.Tenure, config.schema)) *> recognized(session))
 
   /** A transaction on `session`, inside its database transaction, which can't insert events. */
   private class Transaction(session: Session[F]) extends Backend.Transaction[F]:
@@ -365,7 +374,14 @@ final private class PostgresBackend[F[_]](
     * tenure runs.
     */
   private class TakingOver(session: Session[F]) extends Transaction(session) with Backend.TakingOver[F]:
-    override val tenure: F[Option[Backend.Tenure]] = tenured(session)
+    override val tenure: F[Option[Backend.Tenure]] = recognized(session)
+
+    /** Under the DDL lock, as a new schema is created under it as well. */
+    override val migrate: F[Unit] =
+      session.unique(lock)((Lock.Ddl, config.schema)) *>
+        stored(session, config.schema, format).flatMap(version =>
+          migrating(session, config.schema, migrations, from = version.getOrElse(0))
+        )
 
     override val versions: F[List[Backend.Version]] = storedVersions(session)
 
@@ -419,6 +435,12 @@ final private class PostgresBackend[F[_]](
   /** The tenure that holds the store: one statement on `session`. */
   private def tenured(session: Session[F]): F[Option[Backend.Tenure]] =
     session.option(sql"SELECT number, version FROM #$tenureTable".query(PostgresBackend.tenure))
+
+  /** The tenure that holds the store, as [[tenured]] reads it, or none if the schema's tables are from before there was
+    * any.
+    */
+  private def recognized(session: Session[F]): F[Option[Backend.Tenure]] =
+    session.unique(exists)((config.schema, "tenure")).ifM(tenured(session), F.pure(None))
 
   override def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent] =
     Stream.unfoldChunkEval(Option(after)):
@@ -802,6 +824,16 @@ object PostgresBackend:
     * later release may change it, as for every [[Lock]].
     */
   private[postgres] def occupancy(schema: String, tenure: Long): String = s"$schema $tenure"
+
+  /** Whether the schema that the first argument names has the table that the second one names. It reads the catalog as
+    * any table is read, so a transaction that waited for a lock finds what was committed meanwhile. `to_regclass`
+    * answers from a cache that may be older than that.
+    */
+  private val exists: skunk.Query[(String, String), Boolean] =
+    sql"""SELECT EXISTS (
+            SELECT FROM pg_class JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+            WHERE pg_namespace.nspname = $text AND pg_class.relname = $text
+          )""".query(bool)
 
   /** Gives the session's lock up, and says whether it held it. */
   private val unlock: skunk.Query[(Int, String), Boolean] =
@@ -1190,20 +1222,31 @@ object PostgresBackend:
 
   /** How a store opens the schema `config` names: over a [[PostgresKeyStore]] on a pool of its own, and as a backend.
     */
-  def factory[F[_]](config: PostgresConfig)(using Async[F]): Backend.Factory[F] =
-    Backend.Factory(PostgresKeyStore(config), PostgresBackend(config, _))
+  def factory[F[_]](config: PostgresConfig)(using Async[F]): Backend.Factory[F] = factory(config, Migrations.all)
 
-  /** A backend on its own pool of `config.poolSize` connections, keeping the rows of `readModels`, once its schema is
-    * created and migrated. Refuses a database that lacks an extension the read models need, before it creates or
-    * migrates anything.
+  /** How a store opens the schema `config` names, as a release of Grimm does whose tables are made by `migrations`. */
+  private[postgres] def factory[F[_]](config: PostgresConfig, migrations: List[Migrations.Migration])(using
+      Async[F]
+  ): Backend.Factory[F] = Backend.Factory(PostgresKeyStore(config), PostgresBackend(config, _, migrations))
+
+  /** A backend on its own pool of `config.poolSize` connections, keeping the rows of `readModels`. If its schema has no
+    * tables yet, it creates them first, and otherwise it leaves them as they are, even if they are
+    * [[Backend.outdated]]. Refuses a database that lacks an extension the read models need, before it creates anything,
+    * and a schema that a newer release migrated.
     */
   def apply[F[_]](config: PostgresConfig, readModels: List[Backend.ReadModel])(using
       Async[F]
-  ): Resource[F, Backend[F]] =
+  ): Resource[F, Backend[F]] = PostgresBackend(config, readModels, Migrations.all)
+
+  private def apply[F[_]](
+      config: PostgresConfig,
+      readModels: List[Backend.ReadModel],
+      migrations: List[Migrations.Migration]
+  )(using Async[F]): Resource[F, Backend[F]] =
     pool(config, config.poolSize)
       .evalTap(_.use(missing(_, readModels)))
-      .evalTap(_.use(migrate(_, config.schema)))
-      .map(new PostgresBackend(_, separate(config), config, readModels))
+      .evalTap(_.use(create(_, config.schema, migrations)))
+      .map(new PostgresBackend(_, separate(config), config, readModels, migrations))
 
   /** A connection of its own, outside of any pool that is used for anything else. Closing it fails nothing: if it is
     * lost already, there is nothing left to close.
@@ -1263,33 +1306,60 @@ object PostgresBackend:
     override def error[A](value: A)(using Show[A]): F[Unit] = F.unit
     override def errorln[A](value: A)(using Show[A]): F[Unit] = F.unit
 
-  /** Creates the schema `name` and applies every migration it lacks, under the DDL lock, so stores that start together
-    * on one schema migrate it once. Refuses a schema that a newer release migrated, leaving it as it is.
+  /** The table that says which internal version the tables of the schema `name` are at. */
+  private def meta(name: String): String = s"${quote(name)}.meta"
+
+  /** The internal version that the tables of the schema `name` are at, or none if it has none yet. Refuses a schema
+    * that a newer release migrated, which this one, that only knows versions up to `latest`, can't use.
     */
-  private def migrate[F[_]](session: Session[F], name: String)(using
+  private def stored[F[_]](session: Session[F], name: String, latest: Int)(using F: Async[F]): F[Option[Int]] =
+    session
+      .unique(exists)((name, "meta"))
+      .ifM(session.option(sql"SELECT version FROM #${meta(name)}".query(int4)), F.pure(None))
+      .flatTap(_.filter(_ > latest).traverse_(newer => F.raiseError(Defect.UnknownSchemaVersion(newer, latest))))
+
+  /** Creates the schema `name` with the tables that `migrations` make, unless it has some, whichever release made them.
+    * No version of the application holds a store there yet, so none is held up. It is done under the DDL lock, so of
+    * stores that start together on one schema, one creates it.
+    */
+  private def create[F[_]](session: Session[F], name: String, migrations: List[Migrations.Migration])(using
       F: Async[F]
   ): F[Unit] =
-    val schema = quote(name)
-    val metaTable = s"$schema.meta"
-    session.transaction.use: _ =>
-      for
-        _ <- session.unique(lock)((Lock.Ddl, name))
-        _ <- session.execute(sql"CREATE SCHEMA IF NOT EXISTS #$schema".command)
-        _ <- session.execute(sql"""CREATE TABLE IF NOT EXISTS #$metaTable (
-                                     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-                                     version integer NOT NULL
-                                   )""".command)
-        current <- session.option(sql"SELECT version FROM #$metaTable".query(int4)).map(_.getOrElse(0))
-        _ <- F.raiseWhen(current > Migrations.version)(Defect.UnknownSchemaVersion(current, Migrations.version))
-        _ <- Migrations.all
-          .drop(current)
-          .flatten
-          .traverse_(statement => session.execute(sql"#${statement(schema)}".command))
-        _ <- session.execute(
-          sql"""INSERT INTO #$metaTable (version) VALUES ($int4)
+    val creating = session.transaction.use: _ =>
+      session.unique(lock)((Lock.Ddl, name)) *>
+        stored(session, name, migrations.size).flatMap: version =>
+          val tables =
+            for
+              _ <- session.execute(sql"CREATE SCHEMA IF NOT EXISTS #${quote(name)}".command)
+              // No later release may change this table: an older one reads it to refuse a schema it doesn't know
+              _ <- session.execute(sql"""CREATE TABLE #${meta(name)} (
+                                           singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+                                           version integer NOT NULL
+                                         )""".command)
+              _ <- migrating(session, name, migrations, from = 0)
+            yield ()
+          tables.whenA(version.isEmpty)
+    stored(session, name, migrations.size).flatMap(version => creating.whenA(version.isEmpty))
+
+  /** Runs those of `migrations` that the tables of the schema `name` lack, which are at the internal version `from`,
+    * and records that they are at the latest one then.
+    */
+  private def migrating[F[_]](
+      session: Session[F],
+      name: String,
+      migrations: List[Migrations.Migration],
+      from: Int
+  )(using F: Async[F]): F[Unit] =
+    migrations
+      .drop(from)
+      .flatten
+      .traverse_(statement => session.execute(sql"#${statement(quote(name))}".command)) *>
+      session
+        .execute(
+          sql"""INSERT INTO #${meta(name)} (version) VALUES ($int4)
                 ON CONFLICT (singleton) DO UPDATE SET version = excluded.version""".command
-        )(Migrations.version)
-      yield ()
+        )(migrations.size)
+        .void
 
   /** The statements that create the table of `readModel` in the schema `schema` if it doesn't exist, with a text key
     * column per kept-by tag type and a column per path its lookups use, of what it holds. Its primary key is named as

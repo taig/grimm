@@ -3,9 +3,10 @@ package io.taig.grimm.store
 import io.taig.grimm.EventModel
 
 /** A store that [[Store.prepare]] made ready to open: every read model of its event model is built, or another node of
-  * its application version builds them. The application version that holds the store by then, if another one does,
-  * still reads and writes, and knows nothing of it (ADR 0058). Either open it or release it: a node that built keeps
-  * the other nodes of its version waiting until it did one of them.
+  * its application version builds them, or none does yet, because Grimm's own tables have to be migrated first. The
+  * application version that holds the store by then, if another one does, still reads and writes, and knows nothing of
+  * it (ADR 0058). Either open it or release it: a node that built keeps the other nodes of its version waiting until it
+  * did one of them.
   */
 final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private[store] (opening: F[Store[F, X]]):
   /** The store, ready to serve until this prepared one is released, once its application version holds it:
@@ -17,6 +18,9 @@ final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private[store] 
     *     reports as a [[Signal.Startup.Waiting]]. It folds what that version appends meanwhile. After
     *     [[Store.Settings.handover]], it goes on anyway. Then it takes the store over, in one transaction (ADR 0057),
     *     and reports a [[Signal.Startup.TakenOver]].
+    *   - If preparing it was [[Signal.Startup.Postponed]], the first node to be opened waits in the same way, migrates
+    *     Grimm's own tables, reports a [[Signal.Startup.Migrated]], builds the read models as [[Store.prepare]] says,
+    *     and takes the store over then. Nobody serves meanwhile (ADR 0059).
     *
     * What the takeover does, once every write that runs already has ended, and before any other one goes on:
     *
@@ -34,13 +38,19 @@ final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private[store] 
     *   1. records the [[Tagging]] of every declared event type, which the next version is held to
     *   1. frees the runner lock, and begins the tenure of this version
     *
-    * From then on, every write of a store that was opened by the version before is refused as a [[Defect.Replaced]],
-    * and its runners stop for good. It reports that once, as a [[Signal.Tenure.Replaced]]: its process has to go out of
-    * service, and must not be started again, as it would take the store back.
+    * From then on, or from the migration on if there is one, every write of a store that was opened by the version
+    * before is refused as a [[Defect.Replaced]], and its runners stop for good. It reports that once, as a
+    * [[Signal.Tenure.Replaced]]: its process has to go out of service, and must not be started again, as it would take
+    * the store back.
     *
     * If anything of it fails, the store is as it was, and the version that holds it goes on, if it is still there. What
     * was built is kept, so it can be opened again. Only if yet another version took the store over since it was
     * prepared, that is a [[Defect.Overtaken]] each time. Opening it again once it is open gives another store of the
     * same tenure.
+    *
+    * A migration is one transaction as well. Whatever [[Store.prepare]] refuses before it builds is refused in it, and
+    * leaves the tables as they were. Once it is done, no older release of Grimm can open the store anymore. If building
+    * fails after that, the version before doesn't come back, and nobody serves until this one, or a later one, is
+    * opened, which builds anew.
     */
   val open: F[Store[F, X]] = opening

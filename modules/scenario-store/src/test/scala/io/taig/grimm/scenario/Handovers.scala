@@ -39,6 +39,7 @@ import scala.concurrent.duration.*
   */
 object Handovers:
   import Deploys.Next
+  import Deploys.versions
   import Takeovers.*
 
   /** A store that a test closes when it wants to. */
@@ -84,10 +85,6 @@ object Handovers:
     /** The versions of the next release's read models, each current or not. */
     def replacing(current: Boolean): Set[(ReadModel.Id, Boolean)] =
       Set(Next.Popularity.id -> current, Next.Guestbook.id -> current)
-
-    /** The read model versions stored in the database `factory` opens, and whether each is current. */
-    def versions(factory: Backend.Factory[Task]): Task[Set[(ReadModel.Id, Boolean)]] =
-      factory.backend.use(_.versions).map(_.map(version => version.id -> version.current).toSet)
 
     /** Whether both read models of the next release are at the head of the database `factory` opens. */
     def caughtUp(factory: Backend.Factory[Task]): Task[Boolean] =

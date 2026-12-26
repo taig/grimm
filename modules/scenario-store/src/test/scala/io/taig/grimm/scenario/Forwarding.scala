@@ -27,6 +27,8 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def occupied(tenure: Long): Task[Boolean] = backend.occupied(tenure)
   override def vacated(tenure: Long): Task[Unit] = backend.vacated(tenure)
   override def format: Int = backend.format
+  override def outdated: Task[Boolean] = backend.outdated
+  override def tenure: Task[Option[Backend.Tenure]] = backend.tenure
   override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
   override def rows(id: ReadModel.Id, keys: List[List[String]]) = backend.rows(id, keys)
   override def lookup(
@@ -88,6 +90,7 @@ object Forwarding:
   open class TakingOver(transaction: Backend.TakingOver[Task])
       extends Transaction(transaction)
       with Backend.TakingOver[Task]:
+    override def migrate: Task[Unit] = transaction.migrate
     override def versions = transaction.versions
     override def eventTypes = transaction.eventTypes
     override def registry = transaction.registry

@@ -97,6 +97,7 @@ object Conformance:
       Takeovers(database),
       Deploys(database),
       Handovers(database),
+      Upgrades(database),
       catchUps(database),
       Fetches(database),
       Refusals(database),

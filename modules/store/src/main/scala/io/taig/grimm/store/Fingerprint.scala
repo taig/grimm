@@ -123,6 +123,12 @@ object Fingerprint:
     /** The fingerprint as 16 hexadecimal digits, as a backend stores it. */
     def value: String = fingerprint
 
+    /** What this application version holds a store as whose tables it migrated, until it has built its read models and
+      * takes the store over (ADR 0059). A node that finds it can tell that its own version is about to hold the store,
+      * and that it doesn't yet, and to every other version, it is another one.
+      */
+    private[store] def unbuilt: Fingerprint = hash(s"$fingerprint unbuilt")
+
   /** 64-bit FNV-1a of `text`'s UTF-8 bytes, as 16 hexadecimal digits. Collisions only need to be unlikely between two
     * declarations of one read model, and this is pure, so it runs alike on the JVM and on JS.
     */

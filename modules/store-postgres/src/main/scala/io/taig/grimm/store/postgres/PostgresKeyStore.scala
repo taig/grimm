@@ -100,9 +100,8 @@ final private class PostgresKeyStore[F[_]] private (
 
 object PostgresKeyStore:
   /** A key store on its own pool of `config.keyPoolSize` connections to the schema `config` names. It touches the
-    * database only once it is used, and needs the schema migrated by then, which acquiring a store's backend does: a
-    * store acquires its key store first, and refuses a database without the extensions it needs before either touches
-    * it.
+    * database only once it is used, and needs its table by then, which acquiring a store's backend creates: a store
+    * acquires its key store first, and refuses a database without the extensions it needs before either touches it.
     */
   def apply[F[_]](config: PostgresConfig)(using Async[F]): Resource[F, KeyStore[F]] =
     for

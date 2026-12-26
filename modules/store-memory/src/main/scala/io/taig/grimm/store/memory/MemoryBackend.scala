@@ -70,6 +70,10 @@ final class MemoryBackend[F[_]] private (
   /** It never changes: a database in memory is gone before another release of Grimm could open it. */
   override val format: Int = 1
 
+  override val outdated: F[Boolean] = F.pure(false)
+
+  override val tenure: F[Option[Backend.Tenure]] = transaction(_.tenure)
+
   /** Runs `body` under the store-wide lock on a copy of the state, and at commit applies only the changes it made to
     * the current state, never the copy, so a runner lock released meanwhile, which doesn't wait for the lock, stays
     * released.
@@ -347,9 +351,11 @@ object MemoryBackend:
     state.versions.get(id).toList.flatMap(_.rows.values).filter(matches(lookup, arguments))
 
   /** A transaction on the copy in `working` that can begin a tenure. */
-  final private class TakingOver[F[_]](working: Ref[F, Working])(using MonadCancelThrow[F])
+  final private class TakingOver[F[_]](working: Ref[F, Working])(using F: MonadCancelThrow[F])
       extends Transaction[F](working)
       with Backend.TakingOver[F]:
+    override val migrate: F[Unit] = F.unit
+
     override val versions: F[List[Backend.Version]] = inspect(_.stored)
 
     override val eventTypes: F[List[Backend.EventType]] = inspect(_.eventTypes)

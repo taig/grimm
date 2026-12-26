@@ -6,7 +6,7 @@ import zio.*
 import zio.interop.catz.*
 import zio.test.*
 
-/** The key store suite on a fresh schema each case, which a backend migrates first. Tagged `postgres`, so a run without
+/** The key store suite on a fresh schema each case, which a backend creates first. Tagged `postgres`, so a run without
   * Docker can leave it out.
   */
 object PostgresKeyStoreTest extends ZIOSpecDefault:
