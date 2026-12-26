@@ -1,7 +1,8 @@
 # Operating a store
 
 How to import a history into a Grimm store on Postgres, and how to deploy, roll back, size and watch one. Grimm v0 lets one
-application version write to a store at a time (ADR 0010, ADR 0056), and most of what follows comes from that.
+application version write to a store at a time (ADR 0056), and most of what follows comes from that. A new one builds what
+it needs beside the running one, and then takes the store over (ADR 0057).
 
 ## Importing a history
 
@@ -80,43 +81,63 @@ something else: give its read model a new version, or old and new nodes write di
 
 One that changes anything else about the event model is another **application version**: an event type, its schema or
 tags, the metadata, a read model, the name of an automation or what is erased. So is one with a Grimm that changed its
-own tables. The first of its nodes to start takes the store over, and from then on every write of the old nodes is
-refused as `Defect.Replaced` (ADR 0056). Until the new version is built, nobody writes to the store: that is the
-deploy's downtime.
+own tables. The first of its nodes to start builds the new read models while the old nodes go on, however long that takes,
+and then takes the store over in one transaction (ADR 0057). From then on every write of the old nodes is refused as
+`Defect.Replaced`. So writes are only down from the takeover until your requests reach a new node.
 
 > **The first deploy of a Grimm that keeps versions apart** needs all old nodes stopped before the first new one starts,
 > and all of them released from the store. A node of an older Grimm doesn't notice that it was replaced: what it appends
 > is missing from the new read models for good.
 
-1. **Make sure that a replaced process isn't started again.** To the store, an old node that restarts is another
-   version that starts, so it takes the store back, and the new nodes are refused. Have old nodes report the signal and
-   stop serving, as [below](#when-a-version-was-replaced), and don't leave a mix of old and new nodes running. If you
-   can't be sure, stop every old node before you start a new one.
-2. **Start the new nodes.** Acquiring the store does everything a deploy needs before the node serves:
+1. **Make sure that a replaced process isn't started again.** To the store, an old node that restarts after the takeover is
+   another version that starts, so it builds and takes the store back, and the new nodes are refused. Have old nodes
+   report the signal and stop serving, as [below](#when-a-version-was-replaced), and don't leave a mix of old and new
+   nodes running. An old node that restarts before the takeover does no harm. It opens at once, unless the new nodes
+   brought a Grimm that changed its own tables: an older one refuses to start on those (`Defect.UnknownSchemaVersion`).
+2. **Give the new nodes time and room.** Acquiring the store takes as long as the build, and a node that is killed
+   meanwhile, such as by a probe that expects it to serve sooner, starts over from nothing. The database needs room for
+   the old and the new version of each read model at once, and has the build's load beside its own.
+3. **Start the new nodes, and leave the old ones running.** Acquiring the store does everything a deploy needs before the
+   node serves. First, beside the old nodes:
    - It applies Grimm's own forward-only migrations to the schema, under a lock that only one node holds at a time.
    - It refuses an event type whose tags changed, as `Defect.Retagged`, if the store holds an event of it. See
      [When a start is refused for changed tags](#when-a-start-is-refused-for-changed-tags).
    - It refuses a read model whose declaration changed without a new version, as `Defect.Unversioned`.
-   - It takes the store over, once the writes that run have ended. A start that was refused before leaves the store to
-     the old nodes, and they go on.
-   - It builds every read model version that is new, folding every event that version handles, and catches every other
-     version up to the head. Each batch is reported as `Signal.Startup.BuildProgress`.
+   - It refuses to replace a view or a table that your own database objects depend on, as `Defect.InUse`, naming them.
+     Grimm never drops them for you.
+   - It builds every read model version that is new, folding every event that version handles. Each batch is reported as
+     `Signal.Startup.BuildProgress`. Only one node builds, and the others wait for it.
+
+   Then, in one transaction that every append waits for, usually for less than a second:
+   - It folds what the old nodes appended since.
    - It makes each declared version current: its view now shows the new version, and the version it replaces is
-     dropped. A view or table that your own database objects depend on is refused as `Defect.InUse`, naming them. Grimm
-     never drops them for you.
+     dropped.
    - It registers every automation that is new at the head, so it handles only events appended from now on, and
      forgets every automation the new code no longer declares.
+   - It ends the old version's hold on the store, and frees the runner lock.
+4. **Send requests to the new nodes as soon as they serve, and stop the old ones.** Old nodes may still answer reads, but
+   some fail, as their read models are dropped.
 
-   The downtime lasts from the takeover, or from stopping the last old node if that was earlier, until the first new
-   node finishes building. A new version of a large read model can take a while: build it before the deploy on a copy of
-   the database to know how long.
+Automations are at least once (ADR 0004). An event an automation was handling at the takeover, or when its node stopped,
+is handled again after the deploy, so it may call its port again.
 
-   If the start fails after the takeover, as `Defect.InUse` or because a read model can't fold an event
-   (`Defect.Unfoldable`), the old nodes are refused already. Start the old version again to go on with it.
-3. **Stop the old nodes** that still run. They may still answer reads, but some fail once their read models are dropped.
+If someone was erased while the new version was built, its read models may show them until the erasure runner has erased
+them again. It does so right after the takeover, and `store.status` shows how far it is.
 
-Automations are at least once (ADR 0004). An event an automation was handling when its node stopped is handled again
-after the deploy, so it may call its port again.
+### When a start fails
+
+A start that fails changed nothing, and the old nodes go on. Fix the cause and start the new nodes again. They build
+from nothing.
+
+- **`Defect.InUse`** names what depends on a view or a table. Drop it, and create it again on the new view after the
+  deploy.
+- **`Defect.Unfoldable`** names the event that a read model couldn't fold. As the read model never became current, you
+  can fix it without giving it another version.
+- **`Defect.LockTimeout`** in the takeover mostly means that a long query of yours still read a view it had to replace.
+  A takeover waits for it no longer than half of `PostgresConfig.lockTimeout`, because every append waits as well. Find
+  such a query in `pg_stat_activity`, and deploy when none runs.
+- **`Defect.Overtaken`** means that yet another version took the store over in the meantime, so two deploys ran at once.
+  Start the one you want again.
 
 ### When a version was replaced
 
@@ -148,9 +169,9 @@ the next command that would append something, or that fails on what the new vers
 
 ## Rolling back
 
-A rollback is a deploy of the old code, with the same downtime. Old nodes that still run stay replaced, so start new
-ones. Grimm keeps no read model version for a rollback, so the old code builds its versions again from the events, as a
-deploy of new code would.
+A rollback is a deploy of the old code. Old nodes that still run stay replaced, so start new ones. Grimm keeps no read
+model version for a rollback, so the old code builds its versions again from the events, beside the new code, as any deploy
+does. A read model that the new code didn't declare is still there, and only catches up.
 
 A rollback can't undo what the new code wrote:
 
@@ -174,9 +195,9 @@ A rollback can't undo what the new code wrote:
 Every `Lent` in the store was appended without the tag `Branch`. Nothing that looks for a branch would find them, so the
 store doesn't start (ADR 0048).
 
-1. **Keep the release before it running, or start it again.** The refused start changed nothing about events, read
-   models or automations, and didn't take the store over. Only a newer Grimm may have migrated its own tables by then,
-   which an older Grimm refuses (see [Rolling back](#rolling-back)).
+1. **Keep the release before it running.** The refused start changed nothing about events, read models or automations,
+   and didn't take the store over. Only a newer Grimm may have migrated its own tables by then, which an older Grimm
+   refuses when it starts (see [Rolling back](#rolling-back)).
 2. **Give `Lent` its old tags back:** add what the message says it lost, remove what it gained, and derive the others
    from the fields it names after `instead of`.
 3. **Declare a new event type for the new tags,** such as `LentAtBranch`, and have commands emit it from now on. What
@@ -201,11 +222,15 @@ Every node that acquires a store opens two pools of its own (ADR 0005), set in `
   of a command, that holds the store-wide lock can always fetch its keys, even while every connection of the store's
   pool waits for that lock
 
+The node that builds the read models of a new version opens one more connection for as long as that takes, and every node
+that waits for it does as well.
+
 Your application connects to the same database with pools of its own, for its tables and any SQL over the read models'
 views. Grimm shares no connection with them. So the database's `max_connections` has to hold, at once:
 
 ```
 nodes × (poolSize + keyPoolSize)
++ 1 for each new node, during a deploy
 + every pool of your application, on every node
 + whatever else connects: migrations, consoles, monitoring, backups
 + superuser_reserved_connections (3 by default)
@@ -214,8 +239,8 @@ nodes × (poolSize + keyPoolSize)
 For example, three nodes with the defaults, each with an application pool of 10, need 3 × (10 + 2) + 3 × 10 + 3 = 69
 connections before anything else connects. Postgres allows 100 by default.
 
-Count the nodes as they run during a deploy. If old and new nodes overlap, each of them has its pools, the replaced ones
-included, until they are stopped.
+Count the nodes as they run during a deploy. Old and new nodes overlap for as long as the new version is built, and each
+of them has its pools, the replaced ones included, until they are stopped.
 
 ## Commands that change the same thing at once
 

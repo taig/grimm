@@ -73,7 +73,7 @@ An event whose type is declared to erase the data subjects among its tags.
 _Avoid_: Forgotten event, deletion event, tombstone
 
 **Erasure Runner**:
-The runner that erases the data subjects that erasure events name, one event at a time and in order: it destroys each subject's key, then rebuilds every read model row that held one of their personal values. Until it passes an erasure event, the subjects it names still read revealed. It is identified by what it erases, each erasure event type with the tag types of the subjects it erases, so declaring anything else makes a new erasure runner that starts from the start.
+The runner that erases the data subjects that erasure events name, one event at a time and in order: it destroys each subject's key, then rebuilds every read model row that held one of their personal values. Until it passes an erasure event, the subjects it names still read revealed. It is identified by what it erases, each erasure event type with the tag types of the subjects it erases, so declaring anything else makes a new erasure runner that starts from the start. A takeover moves it back to where it stood when the build began, so that it erases from the rows built meanwhile, too.
 _Avoid_: Shredder, eraser, erasure job
 
 **Revealed**:
@@ -157,7 +157,7 @@ The part of a decision model's reads that is keyed by the same thing: the first 
 _Avoid_: Round, stage, join, step (on its own, an automation's)
 
 **Read Model**:
-Durable state kept up to date by a projection, one row per combination of values of the tag types the projection is kept by, or a single row for a global projection, so the application can answer lookups and fetches by key. A row holds its key, the state, and the position of the last event folded into it, and an event is only folded into a row whose position is below its own. Every change to what its fingerprint covers makes a new version, built from the event store before the store serves, which replaces the old one.
+Durable state kept up to date by a projection, one row per combination of values of the tag types the projection is kept by, or a single row for a global projection, so the application can answer lookups and fetches by key. A row holds its key, the state, and the position of the last event folded into it, and an event is only folded into a row whose position is below its own. Every change to what its fingerprint covers makes a new version, which is built from the event store beside the current one and replaces it at the takeover. A version is current from then on, and is kept up as long as the application version that holds the store declares it.
 _Avoid_: View, query model, materialized view
 
 **Delivery**:
@@ -173,11 +173,11 @@ A consumer that processes the event store from its own checkpoint, such as an as
 _Avoid_: Worker, processor, subscription, consumer group
 
 **Runner Lock**:
-A lease, one per store, that lets the node holding it run every runner. Its holder renews it, and each node judges its expiry by its own clock, never the store's; a node that stands by takes it once it is released or expired.
+A lease, one per store, that lets the node holding it run every runner. Its holder renews it, and each node judges its expiry by its own clock, never the store's; a node that stands by takes it once it is released or expired. A takeover frees it.
 _Avoid_: Leader election, mutex, runner lease
 
 **Store-Wide Lock**:
-The lock that every append holds while it writes its events and folds them into the inline read models, so positions are commit order. The last attempt of a command takes it before it reads, so nothing it decides on changes before it appends. An import holds it from its first batch to its last. A rebuild holds it only to fold the events appended while it built. A takeover holds it, so it waits for the appends that run. A catch-up needn't hold it: the fold-once rule keeps it from folding an event twice.
+The lock that every append holds while it writes its events and folds them into the inline read models, so positions are commit order. The last attempt of a command takes it before it reads, so nothing it decides on changes before it appends. An import holds it from its first batch to its last. A rebuild holds it only to fold the events appended while it built. A takeover holds it from its first step to its last, so it waits for the appends that run, and later ones wait for it. A build doesn't hold it. A catch-up needn't hold it: the fold-once rule keeps it from folding an event twice.
 _Avoid_: Append lock, global lock, table lock
 
 **Rebuild**:
@@ -185,7 +185,7 @@ Computing a read model version, or some of its rows, again from the event store.
 _Avoid_: Replay, reprojection, reset
 
 **Fingerprint**:
-A hash by which a store notices that a declaration changed. A read model's covers what its rows depend on: its name, the tag types it is kept by, the event types it handles, its state schema, its initial state, and its lookups with the columns they derive. A store refuses to start on a stored version whose fingerprint differs from its declaration's, because that change needs a new version. An application version's covers all that its nodes have to agree on, and the start of one with another fingerprint takes the store over.
+A hash by which a store notices that a declaration changed. A read model's covers what its rows depend on: its name, the tag types it is kept by, the event types it handles, its state schema, its initial state, and its lookups with the columns they derive. A store refuses to start on a current version whose fingerprint differs from its declaration's, because that change needs a new version. An application version's covers all that its nodes have to agree on, and the start of one with another fingerprint takes the store over.
 _Avoid_: Checksum, signature, schema hash
 
 **Application Version**:
@@ -196,9 +196,13 @@ _Avoid_: Release (it may leave the application version as it is), code version, 
 The time an application version holds a store, from its takeover to the next one's, numbered in order. Every write belongs to the tenure its store was opened in, and is refused once that ended. An application version that comes back, as after a rollback, begins a tenure of its own.
 _Avoid_: Term, epoch, generation, fencing token, lease
 
+**Build**:
+What a new application version does before its takeover, beside the version that holds the store, which goes on as if nothing happened: it folds the events up to the head into every read model version that isn't current, and creates its indexes. One node at a time builds. A build that no takeover follows is dropped, by the start that gave it up or by the next one.
+_Avoid_: Backfill, migration, warm-up, deploy (that is the whole of it, with the takeover)
+
 **Takeover**:
-The beginning of a tenure: the start of an application version other than the one that holds the store. It waits for the writes that run already, and comes before anything is built. The version before is replaced: it writes nothing anymore, and its runners stop for good.
-_Avoid_: Failover, promotion, migration
+The one transaction in which an application version other than the one that holds the store begins its tenure, after its build. It waits for the writes that run already, folds what was appended since the build, makes the declared read model versions current, drops those they replace and registers the runners. If any of it fails, none of it happened. Once it commits, the version before is replaced: it writes nothing anymore, and its runners stop for good.
+_Avoid_: Failover, promotion, migration, switch, cutover
 
 **Automation**:
 A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops the rejection the command ended in, if it lists it. Each step leads to a reaction. Anything it doesn't drop, and a port that fails to answer, stops it at that event. The command's fresh identifiers are derived from the event's id, so an event delivered again mints the same ones. It can be switched off, which keeps its checkpoint.

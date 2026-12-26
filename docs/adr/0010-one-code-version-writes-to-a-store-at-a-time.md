@@ -1,6 +1,6 @@
 # One code version writes to a store at a time
 
-Supersedes ADR 0002. Amended by ADR 0056, under which a store knows which application version holds it, and refuses the writes of one that another version replaced.
+Superseded by ADR 0057, under which a new version builds beside the running one, so a deploy no longer stops the old nodes first. Supersedes ADR 0002. Amended by ADR 0056, under which a store knows which application version holds it, and refuses the writes of one that another version replaced.
 
 Grimm v0 promises correctness only while every node that serves or runs against a store runs the same code. A deploy stops the old nodes and then starts the new ones. Acquiring the store registers every declared read model version, builds any new one from the event store, catches the others up to the head, makes each declared version current and drops the version it replaces, all before the node serves. Inline delivery folds the appended events into each inline read model that handles them, inside the append and under the store-wide lock. We chose this over ADR 0002's catch-up inside the append, which existed so that nodes running different code could share a store during a rolling deploy or a rollback. The simplification review of the v0 spec (#27) found that this promise did not hold and was the root of most of its correctness bugs:
 

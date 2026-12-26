@@ -1,6 +1,6 @@
 # A read model's fingerprint covers its declared data only
 
-Implements the fingerprint of ADR 0015 for the acquire lifecycle of ADR 0010 (#64), replacing the list #38 gave.
+Implements the fingerprint of ADR 0015 for the acquire lifecycle of ADR 0010 (#64), replacing the list #38 gave. Amended by ADR 0057: only a version that is current is held to its fingerprint. One that was built but never became current is dropped by the next start and built anew, so it may change without a bump, against what the fourth consequence says. The version of the fifth one, which wasn't declared for a while, is still caught up, and the erasure runner starts over for it.
 
 A read model's **fingerprint** hashes its name, the tag types it is kept by, the event types it handles, its state schema (as otter renders it to JSON Schema) and its initial state (encoded through that schema). Acquiring a store refuses to start, naming each read model, if a stored version's fingerprint differs from its declaration's at the same version. We chose this over also hashing the versions or schemas of the event types it handles, because upcasting exists so that every handler sees the current version's shape, and an event schema change is the normal deploy (about three a week, #6): rebuilding every read model that handles the type on each of them would make deploys slow for no change in the rows. The delivery is left out as well, because acquire catches every version up to the head whatever its delivery.
 

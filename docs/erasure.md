@@ -46,6 +46,11 @@ whoever is responsible for data protection in your organisation.
   values still read revealed. Commands can still write new ones. A value written in that window is encrypted under the
   key about to be destroyed, so it reads `Shredded` once it is. `store.status` shows the erasure runner's lag, and
   `store.awaitErasure(position)` waits until it has passed an erasure.
+- **A deploy.** Someone erased while a new version builds its read models may read revealed in them until the erasure
+  runner has erased them again, which it does right after the takeover (ADR 0057).
+- **Read models that the event model no longer declares.** Such a read model stays in the database as it was, and no
+  later erasure reaches it until it is declared again. The start that takes the store over names each one as
+  `Signal.Startup.Undeclared`.
 - **The ciphertext itself.** The events keep the ciphertext for good. Destroying the key makes it unreadable for as long
   as AES-256-GCM holds and the key never leaked. It doesn't make the data disappear.
 - **Identifiers.** A subject's id, its tag and every other value not declared `personal` stay readable. The id is
