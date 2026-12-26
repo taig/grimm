@@ -422,8 +422,13 @@ object Takeovers:
       Seq(Popularity.id, Guestbook.id).map(id => Store.readModels(model).find(_.id == id).get): @unchecked
     val notify = RunnerId.Automation("Notify")
 
+    /** How long a test waits for what has to happen, only so that one that hangs fails. What takes runners milliseconds
+      * alone may take them many seconds beside tests that keep every core busy.
+      */
+    val patience = 3.minutes
+
     /** Polling every few milliseconds, so the runners notice a takeover soon. */
-    val polling = Store.Settings(poll = 10.milliseconds, lease = 300.milliseconds)
+    val polling = Store.Settings(poll = 10.milliseconds, lease = 300.milliseconds, timeout = patience)
 
     /** A time that no lease expires before, by the clock these tests run on. */
     val farOff = Instant.parse("9000-01-01T00:00:00Z")
@@ -432,11 +437,11 @@ object Takeovers:
       case _: Signal.Tenure.Replaced => true
       case _                         => false
 
-    /** Waits until `condition` holds, for as long as a busy machine may take. */
+    /** Waits until `condition` holds. */
     def until(condition: Task[Boolean]): Task[Unit] =
       condition
         .repeat(Schedule.spaced(zio.Duration.fromScala(polling.poll)) *> Schedule.recurUntil[Boolean](identity))
-        .timeoutFail(IllegalStateException("The runners didn't notice the takeover"))(zio.Duration.fromSeconds(30))
+        .timeoutFail(IllegalStateException("The runners didn't notice the takeover"))(zio.Duration.fromScala(patience))
         .unit
 
     val node = UUID(1, 1)
@@ -767,7 +772,7 @@ object Takeovers:
                       case _ => ZIO.unit
                 )
                 .exit
-                .timeout(zio.Duration.fromSeconds(30))
+                .timeout(zio.Duration.fromScala(patience))
                 .zip(stepping.get)
           yield assertTrue(ended == (Some(Exit.unit), 0))
       ) @@ TestAspect.withLiveClock
