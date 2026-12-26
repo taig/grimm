@@ -108,21 +108,38 @@ final private[grimm] class Commits[F[_]](
     * append or a rebuild folds no event twice. Moving the checkpoint clears the failure its registration records.
     */
   def catchUp(readModel: Backend.ReadModel, from: Position, upTo: Position, maxBatch: Int): F[Option[Position]] =
-    backend.transaction: transaction =>
-      for
-        head <- transaction.head
-        _ <- Commits.refusal(upTo, maxBatch, head).traverse_(F.raiseError[Unit])
-        events <- Commits
-          .handled(readModel)
-          .fold(F.pure(List.empty[StoredEvent]))(transaction.events(_, from, upTo, Some(maxBatch)))
-        reached = Commits.reached(events, maxBatch, upTo)
-        moved <- transaction.move(readModel, from, reached)
-        // Only a batch whose checkpoint moved, and that holds an event, is revealed, with the keys as they are now
-        _ <- reveal(Chunk.from(events))
-          .flatMap(revealed => fold(transaction, NonEmptyList.one(readModel), revealed.toList))
-          .flatMap(_.traverse_(transaction.write(_, _, overwrite = false)))
-          .whenA(moved && events.nonEmpty)
-      yield Option.when(moved)(reached)
+    backend.transaction(catchUp(_)(readModel, from, upTo, maxBatch))
+
+  /** Folds one batch of `readModel` inside `transaction`, as [[catchUp]] does in one of its own. */
+  private def catchUp(
+      transaction: Backend.Transaction[F]
+  )(readModel: Backend.ReadModel, from: Position, upTo: Position, maxBatch: Int): F[Option[Position]] =
+    for
+      head <- transaction.head
+      _ <- Commits.refusal(upTo, maxBatch, head).traverse_(F.raiseError[Unit])
+      events <- Commits
+        .handled(readModel)
+        .fold(F.pure(List.empty[StoredEvent]))(transaction.events(_, from, upTo, Some(maxBatch)))
+      reached = Commits.reached(events, maxBatch, upTo)
+      moved <- transaction.move(readModel, from, reached)
+      // Only a batch whose checkpoint moved, and that holds an event, is revealed, with the keys as they are now
+      _ <- reveal(Chunk.from(events))
+        .flatMap(revealed => fold(transaction, NonEmptyList.one(readModel), revealed.toList))
+        .flatMap(_.traverse_(transaction.write(_, _, overwrite = false)))
+        .whenA(moved && events.nonEmpty)
+    yield Option.when(moved)(reached)
+
+  /** Catches `readModel` up from its checkpoint `from` to `upTo` inside `transaction`, which nothing else that catches
+    * it up runs beside, in batches of at most `batch` events.
+    */
+  def catchUpTo(
+      transaction: Backend.TakingOver[F]
+  )(readModel: Backend.ReadModel, from: Position, upTo: Position, batch: Int): F[Unit] =
+    if from >= upTo then F.unit
+    else
+      catchUp(transaction)(readModel, from, upTo, batch)
+        .flatMap(_.liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} moved during a takeover")))
+        .flatMap(catchUpTo(transaction)(readModel, _, upTo, batch))
 
   /** Catches `readModel` up to `upTo` in [[catchUp]]s of at most `batch` events, from its checkpoint, handing
     * `progress` where each one moved the checkpoint to. A catch-up that finds the checkpoint moved by another goes on

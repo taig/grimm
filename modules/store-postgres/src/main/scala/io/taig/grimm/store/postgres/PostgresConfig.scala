@@ -15,13 +15,16 @@ import scala.concurrent.duration.*
   *   the one store this schema holds, created if it doesn't exist. A second store in the same database needs a schema
   *   of its own
   * @param poolSize
-  *   the most connections the store holds open at once
+  *   the most connections the store's pool holds open at once. Besides them, a node holds one more for as long as it
+  *   has the store prepared or open, by which the other nodes see that it does (ADR 0058)
   * @param keyPoolSize
   *   the most connections the key store holds open at once, besides the store's, so an append holding the store-wide
   *   lock can always fetch its keys
   * @param lockTimeout
   *   how long an append, the last attempt of a command, a rebuild or an import waits for the store-wide lock before it
-  *   fails as a [[io.taig.grimm.store.Defect.LockTimeout]]
+  *   fails as a [[io.taig.grimm.store.Defect.LockTimeout]]. The takeover by a new application version, which every
+  *   append waits for, waits as long for the writes that run already, and half as long for whoever still reads a view
+  *   or a table that it replaces, and so does a migration of Grimm's own tables
   * @param batchSize
   *   how many events one statement of a read fetches
   */

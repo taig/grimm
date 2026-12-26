@@ -1,6 +1,6 @@
 # A store refuses an event type whose tags changed
 
-Enforces what ADR 0012 says: an event type's tags never change, and other tags mean a new event type. Amends ADR 0032: a transaction records what event types are tagged by, and a backend reads it. Extends ADR 0044: an import records it as well. Amended by ADR 0056: a start judges the tags before it takes the store over, and again if it waited for an import, so one that is refused has registered nothing.
+Enforces what ADR 0012 says: an event type's tags never change, and other tags mean a new event type. Amends ADR 0032: a transaction records what event types are tagged by, and a backend reads it. Extends ADR 0044: an import records it as well. Amended by ADR 0056: a start judges the tags before it takes the store over, and again if it waited for an import, so one that is refused has registered nothing. Amended by ADR 0057: a start judges the tags before and after it builds, and what was appended since in the takeover, which records them.
 
 An event keeps the tags it was appended with. If a release declares another tag for an event type, every older event goes without it, and whatever looks for that tag misses them without a word: a constraint takes a value that is already taken, a decision doesn't see half of its history, a read model leaves out rows. Nothing fails, so nobody notices.
 

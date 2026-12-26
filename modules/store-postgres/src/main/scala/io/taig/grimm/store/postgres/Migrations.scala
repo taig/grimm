@@ -1,13 +1,20 @@
 package io.taig.grimm.store.postgres
 
 /** Grimm's own tables, as forward-only migrations: the `n`th entry takes a schema from internal version `n` to `n + 1`.
-  * A released migration is never edited, only followed by another one. Each statement is given the quoted schema.
+  * A released migration is never edited, only followed by another one.
+  *
+  * All of them that a schema lacks run in the transaction that ends the tenure of the version before (ADR 0059), so
+  * every append waits for them. That transaction may read personal values through the key store, over a connection of
+  * its own. So a migration that locks `key` against reads would wait for itself, and needs another way first.
   *
   * No name these tables, their indexes and constraints are given, or that Postgres gives them, may start with `view_`
   * or hold `_v` followed by a digit: those are the names of the read models' views and versions (ADR 0028).
   */
 private[postgres] object Migrations:
-  val all: List[List[String => String]] = List(
+  /** What one migration runs: statements, each of which is given the quoted schema. */
+  type Migration = List[String => String]
+
+  val all: List[Migration] = List(
     List(
       schema => s"""CREATE TABLE $schema.event (
                    |  position bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -75,12 +82,18 @@ private[postgres] object Migrations:
     ),
     List(
       // The tenure that holds the store: its number, and the fingerprint of the application version it is of. It has no
-      // row until an application version takes the store over (ADR 0056)
+      // row until an application version takes the store over (ADR 0056). No later migration may change this table: a
+      // release that knows none of it reads the number before each of its writes, to notice that it was replaced
       schema => s"""CREATE TABLE $schema.tenure (
                    |  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
                    |  number bigint NOT NULL,
                    |  version text NOT NULL
                    |)""".stripMargin
+    ),
+    List(
+      // Whether the application version that holds the store declares this version, and so keeps it up (ADR 0057). Which
+      // ones the last one before this column declared isn't known, so none of them is taken to be
+      schema => s"ALTER TABLE $schema.read_model ADD COLUMN maintained boolean NOT NULL DEFAULT false"
     )
   )
 

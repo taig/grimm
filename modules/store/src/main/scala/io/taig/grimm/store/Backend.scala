@@ -47,14 +47,50 @@ trait Backend[F[_]]:
     */
   def appending[A](body: Backend.Appending[F] => F[A]): F[A]
 
-  /** Runs `body` against a transaction, as [[transaction]] does, that can begin a tenure (ADR 0056). It waits until no
-    * [[appending]] transaction runs, and no other one that read its [[Backend.Transaction.tenure]], however long that
-    * takes, as an import may take long. Those that start meanwhile wait for it.
+  /** Waits until no [[appending]] transaction runs, however long that takes, as an import may take long. It holds none
+    * up, and can be cancelled.
+    */
+  def idle: F[Unit]
+
+  /** Runs `body` against a transaction, as [[transaction]] does, that can begin a tenure (ADR 0056) and migrate the
+    * tables that this backend keeps of its own (ADR 0059). It waits until no [[appending]] transaction runs, and no
+    * other one that read its [[Backend.Transaction.tenure]], and those that start meanwhile wait for it. So it waits
+    * for nothing for long: a transaction may never end, such as that of a process that froze. If one doesn't in time,
+    * or if anything else isn't free that `body` needs, it fails as a [[Defect.LockTimeout]].
     */
   def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A]
 
+  /** This node, of the application version `version`, as it shows itself to the other nodes of the store, for as long
+    * as the resource is in use, or until it dies, however it does. Whatever it holds is given up then.
+    */
+  def node(version: Fingerprint): Resource[F, Backend.Node[F]]
+
+  /** Whether any node [[Backend.Node.occupy]]s the tenure numbered `tenure`. It holds no node up, not even for a
+    * moment.
+    */
+  def occupied(tenure: TenureNumber): F[Boolean]
+
+  /** Waits until no node occupies the tenure numbered `tenure`, which can be cancelled. A node that does so meanwhile
+    * doesn't wait for this.
+    */
+  def vacated(tenure: TenureNumber): F[Unit]
+
   /** The version of the tables this backend keeps of its own, which two nodes that share a store have to agree on. */
   def format: Int
+
+  /** Whether the tables this backend keeps of its own are those of an older release, which [[TakingOver.migrate]]
+    * brings to this one's [[format]]. It finds none in a new store and creates its own there, so that one never is.
+    *
+    * While they are, the version that holds the store may still use them, and this release can't tell what is in them.
+    * So nothing else may be asked for until they are migrated, but for the [[tenure]] and whether it is [[occupied]] or
+    * [[vacated]], a [[node]], and what [[takingOver]] offers, which has to migrate them first (ADR 0059).
+    */
+  def outdated: F[Boolean]
+
+  /** The tenure that holds the store, or none if no application version took it over yet, as a [[transaction]] reads
+    * it, and as well if the tables are [[outdated]].
+    */
+  def tenure: F[Option[Backend.Tenure]]
 
   /** The events `query` selects whose positions are after `after` and at most `upTo`, in position order, as they are
     * stored: their personal values encrypted. Read up to a head, it returns the same events every time.
@@ -152,6 +188,42 @@ object Backend:
 
   type Conflict = Conflict.type
 
+  /** Which node has the right to build, as another one, or the same, finds it. */
+  enum Builder:
+    /** The node that asks. */
+    case Self
+
+    /** Another node of its application version. */
+    case Sibling
+
+    /** A node of another application version. */
+    case Other
+
+  /** What a node of the store holds beside its transactions, over as many of them as it takes, for the other nodes to
+    * see (ADR 0058). It is there to save work and to tell when to go on. A node that is cut off from the store may lose
+    * all of it unawares, so nothing that keeps the store's data right depends on it. Once it asks for something again,
+    * it is connected again, without what it held before.
+    */
+  trait Node[F[_]]:
+    /** Asks for the right to build read model versions beside the application version that holds the store, which one
+      * node has at a time (ADR 0057), and answers who has it now. That is this node if no other one had it, whether it
+      * took it just now or had it before.
+      */
+    def takeBuild: F[Builder]
+
+    /** Asks for the right to build, as [[takeBuild]] does, again and again until who has it is `accepted`. It can be
+      * cancelled, and holds up no other node that asks.
+      */
+    def awaitBuild(accepted: Builder => Boolean): F[Builder]
+
+    /** Gives the right to build up, if this node has it. */
+    def endBuild: F[Unit]
+
+    /** Occupies the tenure numbered `tenure`, beside every other node that does, for as long as this node lasts: it has
+      * a store open that was opened in it, and may still be writing.
+      */
+    def occupy(tenure: TenureNumber): F[Unit]
+
   /** What a transaction offers: storage, and nothing that decides (ADR 0032). Everything it reads includes what it
     * wrote before, and nothing it does is seen by others until it commits.
     */
@@ -198,7 +270,9 @@ object Backend:
     def record(taggings: Map[String, Tagging]): F[Unit]
 
     /** Stores `readModel`'s version with its fingerprint, without rows and not current, and inserts its registration in
-      * the [[registry]] at the start, in one step, unless the version is stored already.
+      * the [[registry]] at the start, in one step, unless the version is stored already. If the application's own
+      * objects depend on what it would replace once it is made current, that is refused as a [[Defect.InUse]] now
+      * already, before anything is built.
       */
     def register(readModel: Backend.ReadModel): F[Unit]
 
@@ -212,12 +286,13 @@ object Backend:
       */
     def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean]
 
-    /** Makes `readModel`'s version the current one of its name, so the read model's view shows it, and drops every
-      * other stored version of that name with its registration, all in one step. Its version is [[register]]ed. What
-      * the application's own objects depend on is never replaced or dropped, but refused as a [[Defect.InUse]], leaving
-      * everything as it was.
+    /** Creates the indexes that the lookups of `readModel`'s version need, unless they exist. Its version is
+      * [[register]]ed, and answers its lookups without them as well.
       */
-    def replace(readModel: Backend.ReadModel): F[Unit]
+    def index(readModel: Backend.ReadModel): F[Unit]
+
+    /** Drops the read model version `id` with its rows and its registration, if it is stored and isn't current. */
+    def discard(id: io.taig.grimm.ReadModel.Id): F[Unit]
 
     /** Takes the runner lock for `node` at `at`, or renews it if `node` holds it already, until `lease` after `at`.
       * True if `node` holds it now: if nobody held it, its lease expired before `at`, or `node` held it already. `at`
@@ -246,11 +321,31 @@ object Backend:
     * it begins starts from.
     */
   trait TakingOver[F[_]] extends Transaction[F]:
+    /** Brings the tables that this backend keeps of its own to its [[Backend.format]], if they are
+      * [[Backend.outdated]]. Everything else that this transaction offers needs that done, but for the [[tenure]].
+      */
+    def migrate: F[Unit]
+
     /** Every read model version stored, as [[Backend.versions]] answers them. */
     def versions: F[List[Version]]
 
     /** Every event type whose tagging was recorded, as [[Backend.eventTypes]] answers them. */
     def eventTypes: F[List[EventType]]
+
+    /** Every registration in the registry, as [[Backend.registry]] answers them. */
+    def registry: F[Map[RunnerId, Registration]]
+
+    /** Makes `readModel`'s version the current one of its name, so the read model's view shows it, and drops every
+      * other stored version of that name with its registration. Its version is [[Transaction.register]]ed. What the
+      * application's own objects depend on is never replaced or dropped, but refused as a [[Defect.InUse]].
+      */
+    def replace(readModel: Backend.ReadModel): F[Unit]
+
+    /** Marks the current versions of `readModels` as [[Version.maintained]], and every other version stored as not. */
+    def maintain(readModels: List[Backend.ReadModel]): F[Unit]
+
+    /** Frees the runner lock, whichever node holds it, so any other one can take it right away. */
+    def freeRunnerLock: F[Unit]
 
     /** Begins the tenure of the application version `version` and returns it. Its number is one above that of the
       * tenure it ends, or 1 if there was none.
@@ -290,10 +385,21 @@ object Backend:
     /** Folds `event` into the row at `key`, whose state is `state`, or the initial one if there is no row yet. */
     def step(state: Option[S], event: StoredEvent, key: List[String]): Either[Unstepped, Stepped[S]]
 
-  /** A read model version as a backend stores it: its `fingerprint`, and whether it is the `current` one of its name,
-    * which at most one version is. Its checkpoint is its registration in the registry.
+  /** A read model version as a backend stores it. Its checkpoint is its registration in the registry.
+    *
+    * @param current
+    *   whether it is the one of its name that the read model's view shows, which at most one version is. One that isn't
+    *   is being built, or its build was given up
+    * @param maintained
+    *   whether the application version that holds the store declares it, so its events are folded into it and the
+    *   erasure runner reaches its rows. A current version that isn't stays as it was when it was last declared
     */
-  final case class Version(id: io.taig.grimm.ReadModel.Id, fingerprint: Fingerprint, current: Boolean)
+  final case class Version(
+      id: io.taig.grimm.ReadModel.Id,
+      fingerprint: Fingerprint,
+      current: Boolean,
+      maintained: Boolean
+  )
 
   /** An event type as a backend stores it: the `tagging` recorded for it last, and whether the store `holds` an event
     * of it.
@@ -302,9 +408,10 @@ object Backend:
 
   /** The time an application version holds a store, from its takeover to the next one's. Tenures are numbered in the
     * order they began, and `version` is the [[Fingerprint]] of the application version. An application version that
-    * comes back, as after a rollback, gets a tenure of its own (ADR 0056).
+    * comes back, as after a rollback, gets a tenure of its own (ADR 0056). So does one that migrated the tables, under
+    * another fingerprint, until it has built its read models (ADR 0059).
     */
-  final case class Tenure(number: Long, version: Fingerprint)
+  final case class Tenure(number: TenureNumber, version: Fingerprint)
 
   /** A runner as the registry stores it, or a read model version, inline ones included: the `checkpoint` up to which it
     * processed the event store, and why its runner failed, if it hasn't advanced since.

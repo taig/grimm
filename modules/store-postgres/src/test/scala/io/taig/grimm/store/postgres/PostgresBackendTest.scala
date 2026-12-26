@@ -8,14 +8,23 @@ import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 import io.taig.grimm.scenario.BeforeAppend
+import io.taig.grimm.scenario.Conformance
 import io.taig.grimm.scenario.Conformance.event
+import io.taig.grimm.scenario.Deploys
+import io.taig.grimm.scenario.Forwarding
+import io.taig.grimm.scenario.Handovers
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.scenario.LibraryScenarios
 import io.taig.grimm.scenario.Returns
 import io.taig.grimm.scenario.Takeovers
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
+import io.taig.grimm.store.Fingerprint
+import io.taig.grimm.store.Import
+import io.taig.grimm.store.Imported
+import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.TenureNumber
 import skunk.circe.codec.all.jsonb
 import skunk.codec.all.bool
 import skunk.codec.all.int4
@@ -27,6 +36,7 @@ import zio.test.*
 
 import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.duration.MILLISECONDS
+import scala.concurrent.duration.SECONDS
 
 /** What only Postgres can get wrong: its store-wide lock, and a schema that several nodes start on. */
 object PostgresBackendTest extends ZIOSpecDefault:
@@ -69,17 +79,49 @@ object PostgresBackendTest extends ZIOSpecDefault:
   def execute(config: PostgresConfig)(statement: String): Task[Unit] =
     PostgresBackend.pool[Task](config, config.poolSize).use(_.use(_.execute(sql"#$statement".command))).unit
 
-  /** Creates `config`'s schema as a release left it whose tables were at the internal `version`. */
-  def migrated(config: PostgresConfig, version: Int): Task[Unit] =
-    val schema = PostgresBackend.quote(config.schema)
-    val statements = List(
-      s"CREATE SCHEMA $schema",
-      s"CREATE TABLE $schema.meta (singleton boolean PRIMARY KEY DEFAULT true, version integer NOT NULL)",
-      s"INSERT INTO $schema.meta (version) VALUES ($version)"
-    ) ++ Migrations.all.take(version).flatten.map(_(schema))
+  /** Ends the sessions that hold the advisory lock `lock` named `name`, as Postgres does once their node is gone, and
+    * waits until they are.
+    */
+  def terminate(config: PostgresConfig)(lock: Int, name: String): Task[Unit] =
+    execute(config)(
+      s"""DO $$$$ BEGIN PERFORM pg_terminate_backend(pid, 10000) FROM pg_locks
+          WHERE locktype = 'advisory' AND classid = $lock
+          AND objid = (hashtext('$name')::bigint & 4294967295)::oid; END $$$$"""
+    )
+
+  /** Ends every connection to `config`'s database, as a restart of it does. */
+  def restarted(config: PostgresConfig): Task[Unit] =
+    execute(config)(
+      """DO $$ BEGIN PERFORM pg_terminate_backend(pid, 10000) FROM pg_stat_activity
+         WHERE datname = current_database() AND pid <> pg_backend_pid(); END $$"""
+    )
+
+  /** How often an application calls `open` again until it gives up. */
+  val patiently: Schedule[Any, Any, Any] = Schedule.recurs(20) && Schedule.spaced(Duration.fromMillis(100))
+
+  /** How the next release of Grimm opens the schema `config` names, whose own tables `migration` changes, a statement
+    * after another, each given the quoted schema.
+    */
+  def ahead(config: PostgresConfig)(migration: (String => String)*): Backend.Factory[Task] =
+    PostgresBackend.factory[Task](config, Migrations.all :+ migration.toList)
+
+  /** Every column and index in `config`'s schema, each described on a line of its own, and the version of its tables.
+    */
+  def structure(config: PostgresConfig): Task[List[String]] =
     PostgresBackend
       .pool[Task](config, config.poolSize)
-      .use(_.use(session => ZIO.foreachDiscard(statements)(statement => session.execute(sql"#$statement".command))))
+      .use:
+        _.use: session =>
+          session
+            .execute(
+              sql"""SELECT concat_ws(' ', table_name, column_name, data_type, is_nullable, column_default)
+                    FROM information_schema.columns WHERE table_schema = ${skunk.codec.all.text}
+                    UNION ALL
+                    SELECT indexdef FROM pg_indexes WHERE schemaname = ${skunk.codec.all.text}
+                    UNION ALL
+                    SELECT concat('version ', version) FROM #${PostgresBackend.quote(config.schema)}.meta
+                    ORDER BY 1""".query(skunk.codec.all.text)
+            )((config.schema, config.schema))
 
   /** The state of the row at `shelf` that the view of mentions shows, if any. */
   def viewed(config: PostgresConfig, shelf: String): Task[Option[Json]] =
@@ -489,7 +531,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         report,
         shown.contains(Json.fromInt(1)),
         versions.filter(_.id.name == "Mentions").map(version => version.id.version -> version.current).sorted ==
-          List(1 -> true, 2 -> false),
+          List(1 -> true),
         mentions == 1
       )
     ,
@@ -520,8 +562,333 @@ object PostgresBackendTest extends ZIOSpecDefault:
         ),
         shown.isEmpty,
         versions.filter(_.id.name == "Mentions").map(version => version.id.version -> version.current).sorted ==
-          List(1 -> true, 2 -> false)
+          List(1 -> true)
       )
+    ,
+    test("what depends on the view is found before anything is built, and again if it was created since"):
+      for
+        config <- TestPostgres.fresh
+        factory = PostgresBackend.factory[Task](config)
+        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
+        report = execute(config)(
+          s"CREATE VIEW ${config.schema}.report AS SELECT state FROM ${config.schema}.view_notes"
+        )
+        start = (written: Task[Any]) =>
+          for
+            wrote <- Ref.make(false)
+            building <- Deploys.interleaved(factory)(written = wrote.set(true) *> written)
+            refused <- Store[Task](Deploys.Next.model, building).use_.exit
+            wrote <- wrote.get
+          yield (refused, wrote)
+        (created, late) <- start(report)
+        (refused, early) <- start(ZIO.unit)
+        inUse = Exit.fail(
+          Defect.InUse(s"\"${config.schema}\".\"view_notes\"", NonEmptyList.one(s"${config.schema}.report"))
+        )
+      yield assertTrue(created == inUse, late, refused == inUse, !early)
+    ,
+    test("a store whose pool has one connection builds and takes over beside another one"):
+      for
+        config <- TestPostgres.fresh.map(_.copy(poolSize = 1))
+        factory = PostgresBackend.factory[Task](config)
+        count <- Store[Task](Takeovers.model, factory).use: store =>
+          store.seed("ada")(Takeovers.borrowed) *>
+            Store[Task](Deploys.Next.model, factory, Takeovers.impatient).use(_.get(Deploys.Next.Popularity, "emma"))
+      yield assertTrue(count == 1)
+    ,
+    test("a store whose pool has one connection waits beside another one, and follows what that one appends"):
+      for
+        config <- TestPostgres.fresh.map(_.copy(poolSize = 1))
+        factory = PostgresBackend.factory[Task](config)
+        (record, recorded) <- Conformance.recording
+        running <- Handovers.opened(Store[Task](Takeovers.model, factory))
+        lending = running.store.seed("ada")(Takeovers.borrowed)
+        count <- Store
+          .prepare[Task](Deploys.Next.model, factory, signals = record)
+          .use: prepared =>
+            for
+              _ <- lending
+              opening <- prepared.open.fork
+              _ <- Handovers
+                .eventually(
+                  recorded.map(_.contains(Signal.Startup.Waiting(TenureNumber(1), Store.Settings.default.handover)))
+                )
+              _ <- lending *> running.close
+              next <- opening.join
+              count <- next.get(Deploys.Next.Popularity, "emma")
+            yield count
+      yield assertTrue(count == 2)
+    ,
+    test("a store opens as soon as the process of the running version is gone, although it never closed its store"):
+      for
+        config <- TestPostgres.fresh
+        factory = PostgresBackend.factory[Task](config)
+        (record, recorded) <- Conformance.recording
+        waiting <- Store[Task](Takeovers.model, factory).surround:
+          Store
+            .prepare[Task](Deploys.Next.model, factory, signals = record)
+            .use: prepared =>
+              for
+                opening <- prepared.open.fork
+                waiting <- Handovers.pending(opening)
+                _ <- terminate(config)(
+                  PostgresBackend.Lock.Occupancy,
+                  PostgresBackend.occupancy(config.schema, TenureNumber(1))
+                )
+                _ <- opening.join
+              yield waiting
+        reported <- recorded
+      yield assertTrue(
+        waiting,
+        reported.contains(Signal.Startup.TakenOver(tenure = TenureNumber(2), vacated = true))
+      )
+    ,
+    test("if the process of the node that built is gone, another one builds everything anew and takes over"):
+      for
+        config <- TestPostgres.fresh
+        factory = PostgresBackend.factory[Task](config)
+        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
+        (record, recorded) <- Conformance.recording
+        (waiting, count) <- Store
+          .prepare[Task](Deploys.Next.model, factory)
+          .use: first =>
+            Store
+              .prepare[Task](Deploys.Next.model, factory, signals = record)
+              .use: second =>
+                for
+                  opening <- second.open.fork
+                  waiting <- Handovers.pending(opening)
+                  _ <- terminate(config)(PostgresBackend.Lock.Build, config.schema)
+                  next <- opening.join
+                  // It only lost its connection, and finds that its version holds the store
+                  joined <- first.open
+                  _ <- joined.seed("ada")(Takeovers.borrowed)
+                  count <- next.get(Deploys.Next.Popularity, "emma")
+                yield (waiting, count)
+        reported <- recorded
+      yield assertTrue(
+        waiting,
+        count == 2,
+        reported.collect { case Signal.Startup.BuildProgress(readModel, _, _) => readModel }.toSet ==
+          Set(Deploys.Next.Popularity.id, Deploys.Next.Guestbook.id),
+        reported.contains(Signal.Startup.TakenOver(tenure = TenureNumber(2), vacated = true))
+      )
+    ,
+    test("a takeover creates the indexes that are missing, as another node may have built anew what this one built"):
+      import io.taig.grimm.scenario.Visitors
+      for
+        config <- TestPostgres.fresh
+        factory = PostgresBackend.factory[Task](config)
+        // Builds up to its indexes, which come last
+        unindexed = factory.map: backend =>
+          new Forwarding(backend):
+            override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+              backend.transaction: transaction =>
+                body:
+                  new Forwarding.Transaction(transaction):
+                    override def index(readModel: Backend.ReadModel) = ZIO.unit
+        indexes = definitions(config, "visiting_v1_lookup%").map(_.size)
+        before <- Ref.make(0)
+        // Right before the takeover, when it is too late to ask who has the right to build
+        losing <- Deploys.interleaved(factory)(built =
+          terminate(config)(PostgresBackend.Lock.Build, config.schema) *>
+            Store.prepare[Task](Visitors.model, Deploys.keeping(unindexed)).use_ *>
+            indexes.flatMap(before.set)
+        )
+        _ <- Store[Task](Visitors.model, losing).use_
+        before <- before.get
+        after <- indexes
+      yield assertTrue(before == 0, after == 7)
+    ,
+    test("a node that loses the connection it builds on gives up the right to build, and still takes the store over"):
+      for
+        config <- TestPostgres.fresh
+        factory = PostgresBackend.factory[Task](config)
+        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
+        free <- Ref.make(false)
+        lose = terminate(config)(PostgresBackend.Lock.Build, config.schema)
+        taking = factory.backend
+          .flatMap(_.node(Fingerprint.stored("another")))
+          .use(_.awaitBuild(_ == Backend.Builder.Self))
+          .timeout(Duration.fromSeconds(10))
+          .map(_.isDefined)
+        building <- Deploys.interleaved(factory)(written = lose *> taking.flatMap(free.set))
+        count <- Store[Task](Deploys.Next.model, building).use(_.get(Deploys.Next.Popularity, "emma"))
+        free <- free.get
+      yield assertTrue(free, count == 1)
+    ,
+    test("a node that only waits for its turn can still be opened after the database was restarted"):
+      for
+        config <- TestPostgres.bare
+        factory = PostgresBackend.factory[Task](config)
+        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
+        first <- Handovers.opened(Store.prepare[Task](Deploys.Next.model, factory))
+        count <- Store
+          .prepare[Task](Deploys.Next.model, factory)
+          .use: second =>
+            first.close *> restarted(config) *>
+              // Every connection of the store's pool that is gone fails one attempt
+              second.open.retry(patiently).flatMap(_.get(Deploys.Next.Popularity, "emma"))
+      yield assertTrue(count == 1)
+    ,
+    test("a node waits for its turn although it loses its connection meanwhile, and gets it"):
+      for
+        config <- TestPostgres.fresh
+        factory = PostgresBackend.factory[Task](config)
+        node = factory.backend.flatMap(_.node(Fingerprint.stored("next")))
+        (waiting, taken) <- node.use: first =>
+          node.use: second =>
+            for
+              _ <- first.takeBuild *> second.occupy(TenureNumber(7))
+              asking <- second.awaitBuild(_ == Backend.Builder.Self).fork
+              _ <- terminate(config)(
+                PostgresBackend.Lock.Occupancy,
+                PostgresBackend.occupancy(config.schema, TenureNumber(7))
+              )
+              waiting <- Handovers.pending(asking)
+              _ <- first.endBuild *> asking.join
+              taken <- first.takeBuild
+            yield (waiting, taken)
+      yield assertTrue(waiting, taken == Backend.Builder.Sibling)
+    ,
+    test("nodes of one version that ask at once who builds never take each other for the one that does"):
+      for
+        config <- TestPostgres.fresh
+        backend = PostgresBackend.factory[Task](config).backend
+        builders <- backend.use: backend =>
+          backend
+            .node(Fingerprint.stored("next"))
+            .use: building =>
+              val asking = backend.node(Fingerprint.stored("after")).use(_.takeBuild.replicateZIO(200))
+              building.takeBuild *> ZIO.foreachPar(List.range(0, 8))(_ => asking)
+      yield assertTrue(builders.flatten.toSet == Set(Backend.Builder.Other))
+    ,
+    test("a node that built opens after the database was restarted, and builds nothing again"):
+      for
+        config <- TestPostgres.bare
+        factory = PostgresBackend.factory[Task](config)
+        (record, recorded) <- Conformance.recording
+        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
+        (occupied, count) <- Store
+          .prepare[Task](Deploys.Next.model, factory, signals = record)
+          .use: prepared =>
+            for
+              _ <- restarted(config)
+              next <- prepared.open.retry(patiently)
+              count <- next.get(Deploys.Next.Popularity, "emma")
+              occupied <- factory.backend.use(_.occupied(TenureNumber(2)))
+            yield (occupied, count)
+        reported <- recorded
+      yield assertTrue(
+        // By its new connection, so that the next takeover waits for it
+        occupied,
+        count == 1,
+        reported.collect { case Signal.Startup.BuildProgress(readModel, _, _) => readModel }.sortBy(_.name) ==
+          List(Deploys.Next.Popularity.id, Deploys.Next.Guestbook.id)
+      )
+    ,
+    test("a takeover gives up on a view that is still read before any append does, and the running version goes on"):
+      for
+        config <- TestPostgres.fresh.map(_.copy(lockTimeout = FiniteDuration(2, SECONDS)))
+        factory = PostgresBackend.factory[Task](config)
+        (refused, appended) <- Store[Task](Takeovers.model, factory).use: store =>
+          val lending = store.seed("ada")(Takeovers.borrowed)
+          PostgresBackend
+            .pool[Task](config, size = 1)
+            .use(_.use: session =>
+              session.transaction.use: _ =>
+                for
+                  _ <- lending
+                  _ <- session.execute(sql"SELECT state FROM #${config.schema}.view_lendings".query(jsonb))
+                  waiting <- Promise.make[Nothing, Unit]
+                  building <- Deploys.interleaved(factory)(built = waiting.succeed(()))
+                  starting <- Store[Task](Deploys.Next.model, building, Takeovers.impatient).use_.fork
+                  // Long enough after the takeover began that this append waits for it
+                  appended <- waiting.await *> ZIO.sleep(Duration.fromMillis(300)) *> lending.exit
+                  refused <- starting.join.exit
+                yield (refused, appended))
+        count <- Store[Task](Deploys.Next.model, factory).use(_.get(Deploys.Next.Popularity, "emma"))
+      yield assertTrue(
+        refused == Exit.fail(Defect.LockTimeout(FiniteDuration(1, SECONDS))),
+        appended.isSuccess,
+        count == 2
+      )
+    ,
+    suite(
+      "a takeover gives up on a process of the running version that froze in a transaction, and can be tried again"
+    )(
+      List[(String, Backend[Task] => Task[Unit] => Task[Unit])](
+        "as one of its runners, while every append goes on" -> (backend =>
+          freeze => backend.transaction(_.tenure *> freeze)
+        ),
+        "as one of its appends" -> (backend => freeze => backend.appending(_ => freeze))
+      ).map: (name, freezing) =>
+        test(name):
+          for
+            config <- TestPostgres.fresh.map(_.copy(lockTimeout = FiniteDuration(2, SECONDS)))
+            factory = PostgresBackend.factory[Task](config)
+            (appended, refused, count) <- Store[Task](Takeovers.model, factory).use: store =>
+              val lending = store.seed("ada")(Takeovers.borrowed)
+              for
+                _ <- lending
+                waiting <- Promise.make[Nothing, Unit]
+                taking <- Deploys.interleaved(factory)(built = waiting.succeed(()))
+                frozen <- Promise.make[Nothing, Unit]
+                freezing <- factory.backend
+                  .use(freezing(_)(frozen.succeed(()) *> ZIO.sleep(Duration.fromSeconds(8))))
+                  .fork
+                _ <- frozen.await
+                results <- Store
+                  .prepare[Task](Deploys.Next.model, taking, Takeovers.impatient)
+                  .use: prepared =>
+                    for
+                      opening <- prepared.open.fork
+                      // Long enough after the takeover began that this append waits for whatever that one holds
+                      _ <- waiting.await *> ZIO.sleep(Duration.fromMillis(300))
+                      appended <- lending.timeout(Duration.fromSeconds(1)).either
+                      refused <- opening.join.either
+                      _ <- freezing.interrupt
+                      count <- prepared.open.flatMap(_.get(Deploys.Next.Popularity, "emma"))
+                    yield (appended, refused, count)
+              yield results
+          yield assertTrue(
+            refused == Left(Defect.LockTimeout(FiniteDuration(2, SECONDS))),
+            name.startsWith("as one of its appends") || (appended == Right(Some(())) && count == 2)
+          )
+    ),
+    test("a store that is opened during an import waits for it longer than for any other lock"):
+      for
+        config <- TestPostgres.fresh.map(_.copy(lockTimeout = timeout))
+        factory = PostgresBackend.factory[Task](config)
+        importing <- Promise.make[Nothing, Unit]
+        history = fs2.Stream
+          .eval(importing.succeed(()) *> ZIO.sleep(Duration.fromSeconds(1)))
+          .as(List(Imported(Takeovers.borrowed, recorded = java.time.Instant.EPOCH, metadata = "ada")))
+        imported <- Import[Task](Takeovers.model, factory, since = java.time.Instant.EPOCH)(history).fork
+        _ <- importing.await
+        count <- Store[Task](Takeovers.model, factory).use(_.get(Takeovers.Popularity, "emma"))
+        _ <- imported.join
+      yield assertTrue(count == 1)
+    ,
+    test("a node of the running version opens while the next one creates an index"):
+      for
+        config <- TestPostgres.fresh
+        factory = PostgresBackend.factory[Task](config)
+        opened <- Ref.make(List.empty[Boolean])
+        opening = Store[Task](Takeovers.model, factory).use_
+          .timeout(Duration.fromSeconds(10))
+          .flatMap(opening => opened.update(opening.isDefined :: _))
+        indexing = factory.map: backend =>
+          new Forwarding(backend):
+            override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+              backend.transaction: transaction =>
+                body:
+                  new Forwarding.Transaction(transaction):
+                    override def index(readModel: Backend.ReadModel) = transaction.index(readModel) *> opening
+        _ <- Store[Task](Takeovers.model, factory).use_
+        _ <- Store[Task](Deploys.Next.model, indexing).use_
+        opened <- opened.get
+      yield assertTrue(opened.nonEmpty, opened.forall(identity))
     ,
     test(
       "a write that waits for a takeover is refused, whatever isolation the database's transactions have by default"
@@ -609,29 +976,172 @@ object PostgresBackendTest extends ZIOSpecDefault:
         created == 0L
       )
     ,
-    test("a store starts on a schema from before event types were recorded, and records them from then on"):
+    test("a release of Grimm changes nothing in the schema as it is prepared, and migrates it once it is opened"):
       for
         config <- TestPostgres.fresh
-        _ <- migrated(config, version = 5)
         factory = PostgresBackend.factory[Task](config)
-        before <- factory.backend.use(_.eventTypes)
-        _ <- Store[Task](Inventory.model, factory).use_
-        after <- factory.backend.use(_.eventTypes)
+        running <- Handovers.opened(Store[Task](Takeovers.model, factory))
+        lending = running.store.seed("ada")(Takeovers.borrowed) *>
+          running.store.get(Takeovers.Popularity, "emma")
+        first <- lending
+        before <- structure(config)
+        (prepared, second, count) <- Store
+          .prepare[Task](
+            Deploys.Next.model,
+            ahead(config)(
+              schema => s"ALTER TABLE $schema.event ADD COLUMN origin text",
+              schema => s"CREATE TABLE $schema.origin (name text PRIMARY KEY)"
+            )
+          )
+          .use: prepared =>
+            for
+              structure <- structure(config)
+              second <- lending
+              _ <- running.close
+              count <- prepared.open.flatMap(_.get(Deploys.Next.Popularity, "emma"))
+            yield (structure, second, count)
+        after <- structure(config)
       yield assertTrue(
-        before.isEmpty,
-        after.map(_.name).toSet == Inventory.model.events.types.map(_.name: String).toSet
+        prepared == before,
+        List(first, second) == List(1, 2),
+        count == 2,
+        List("event origin text YES", "origin name text NO", s"version ${Migrations.version + 1}")
+          .forall(after.contains)
       )
     ,
-    test("a store starts on a schema from before it had tenures, and begins the first one"):
+    test("a new schema has the tables of its release and of its read models once a store on it is prepared"):
       for
         config <- TestPostgres.fresh
-        _ <- migrated(config, version = 6)
+        newer = ahead(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
+        (prepared, count) <- Store
+          .prepare[Task](Takeovers.model, newer)
+          .use: prepared =>
+            structure(config) <*> prepared.open.flatMap: store =>
+              store.seed("ada")(Takeovers.borrowed) *> store.get(Takeovers.Popularity, "emma")
+      yield assertTrue(
+        List("event origin text YES", "lendings_v1 state jsonb NO", s"version ${Migrations.version + 1}")
+          .forall(prepared.contains),
+        count == 1
+      )
+    ,
+    test("a migration that fails leaves the schema as it was, and nodes of the running version go on and restart"):
+      for
+        config <- TestPostgres.fresh
         factory = PostgresBackend.factory[Task](config)
-        tenure = factory.backend.use(_.transaction(_.tenure)).map(_.map(_.number))
-        before <- tenure
-        _ <- Store[Task](Inventory.model, factory).use_
-        after <- tenure
-      yield assertTrue(before.isEmpty, after == Some(1L))
+        newer = ahead(config)(
+          schema => s"ALTER TABLE $schema.event ADD COLUMN origin text",
+          schema => s"ALTER TABLE $schema.event DROP COLUMN missing"
+        )
+        (failed, before, after, count) <- Store[Task](Takeovers.model, factory).use: store =>
+          for
+            before <- structure(config)
+            failed <- Store[Task](Deploys.Next.model, newer, Takeovers.impatient).use_.either
+            after <- structure(config)
+            _ <- store.seed("ada")(Takeovers.borrowed)
+            count <- Store[Task](Takeovers.model, factory).use(_.get(Takeovers.Popularity, "emma"))
+          yield (failed, before, after, count)
+      yield assertTrue(
+        failed.left.exists { case failure: StatementFailure => failure.code.contains("42703"); case _ => false },
+        after == before,
+        count == 1
+      )
+    ,
+    test("once a new version migrated, the running one is refused and can't start again, even if the build failed"):
+      for
+        config <- TestPostgres.fresh
+        factory = PostgresBackend.factory[Task](config)
+        newer = ahead(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
+        (failed, refused, restarted, count) <- Store[Task](Takeovers.model, factory).use: store =>
+          val lending = store.seed("ada")(Takeovers.borrowed)
+          for
+            _ <- lending
+            failed <- Store[Task](Deploys.Next.unbuildable, newer, Takeovers.impatient).use_.either
+            refused <- lending.exit
+            restarted <- Store[Task](Takeovers.model, factory).use_.exit
+            count <- Store[Task](Deploys.Next.model, newer).use(_.get(Deploys.Next.Popularity, "emma"))
+          yield (failed, refused, restarted, count)
+      yield assertTrue(
+        failed.left.exists { case _: Defect.Unfoldable => true; case _ => false },
+        refused == Exit.fail(Defect.Replaced(tenure = TenureNumber(1), by = TenureNumber(2))),
+        restarted == Exit.fail(Defect.UnknownSchemaVersion(Migrations.version + 1, Migrations.version)),
+        count == 1
+      )
+    ,
+    test("a migration gives up on a table that is still read before any append does, and the running version goes on"):
+      for
+        config <- TestPostgres.fresh.map(_.copy(lockTimeout = FiniteDuration(2, SECONDS)))
+        newer = ahead(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
+        (refused, appended) <- Store[Task](Takeovers.model, PostgresBackend.factory[Task](config)).use: store =>
+          PostgresBackend
+            .pool[Task](config, size = 1)
+            .use(_.use: session =>
+              session.transaction.use: _ =>
+                for
+                  _ <- session.execute(sql"SELECT position FROM #${config.schema}.event".query(int8))
+                  waiting <- Promise.make[Nothing, Unit]
+                  migrating <- Deploys.interleaved(newer)(built = waiting.succeed(()))
+                  starting <- Store[Task](Deploys.Next.model, migrating, Takeovers.impatient).use_.fork
+                  // Long enough after the migration began that this append waits for it
+                  _ <- waiting.await *> ZIO.sleep(Duration.fromMillis(300))
+                  appended <- store.seed("ada")(Takeovers.borrowed).exit
+                  refused <- starting.join.exit
+                yield (refused, appended))
+        count <- Store[Task](Deploys.Next.model, newer).use(_.get(Deploys.Next.Popularity, "emma"))
+      yield assertTrue(
+        refused == Exit.fail(Defect.LockTimeout(FiniteDuration(1, SECONDS))),
+        appended.isSuccess,
+        count == 1
+      )
+    ,
+    test("a store starts on the tables of every release before, whichever of them those lack"):
+      ZIO
+        .foreach(List.range(1, Migrations.version)): version =>
+          for
+            config <- TestPostgres.fresh
+            _ <- PostgresBackend.factory[Task](config, Migrations.all.take(version)).backend.use_
+            before <- PostgresBackend.factory[Task](config).backend.use(_.outdated)
+            factory = PostgresBackend.factory[Task](config)
+            count <- Store[Task](Takeovers.model, factory).use: store =>
+              store.seed("ada")(Takeovers.borrowed) *> store.get(Takeovers.Popularity, "emma")
+            eventTypes <- factory.backend.use(_.eventTypes)
+            after <- factory.backend.use(_.outdated)
+          yield assertTrue(
+            before,
+            count == 1,
+            eventTypes.map(_.name).toSet == Takeovers.events.types.map(_.name: String).toSet,
+            !after
+          )
+        .map(_.reduce(_ && _))
+    ,
+    test("a history is imported into the tables of every release before that opened no store on them"):
+      val history = fs2.Stream(
+        List(Imported(Takeovers.borrowed, recorded = java.time.Instant.EPOCH, metadata = "ada"))
+      )
+      ZIO
+        .foreach(List.range(1, Migrations.version)): version =>
+          for
+            config <- TestPostgres.fresh
+            _ <- PostgresBackend.factory[Task](config, Migrations.all.take(version)).backend.use_
+            factory = PostgresBackend.factory[Task](config)
+            _ <- Import[Task](Takeovers.model, factory, since = java.time.Instant.EPOCH)(history)
+            count <- Store[Task](Takeovers.model, factory).use(_.get(Takeovers.Popularity, "emma"))
+          yield assertTrue(count == 1)
+        .map(_.reduce(_ && _))
+    ,
+    test("the tables that every older release reads, on whatever a newer one left, keep their form"):
+      for
+        config <- TestPostgres.fresh
+        _ <- PostgresBackend.factory[Task](config).backend.use_
+        structure <- structure(config)
+      yield assertTrue(
+        structure.filter(line => line.startsWith("tenure ") || line.startsWith("meta ")) == List(
+          "meta singleton boolean NO true",
+          "meta version integer NO",
+          "tenure number bigint NO",
+          "tenure singleton boolean NO true",
+          "tenure version text NO"
+        )
+      )
     ,
     test("a store refuses a schema that a newer release migrated, and leaves its version as it is"):
       val newer = Migrations.version + 1

@@ -1,6 +1,6 @@
 # A store keeps every checkpoint in one registry
 
-Amended by ADR 0032: `catchUp` is no longer a backend operation; inside a backend's transaction, `move` and `advance` move a read model version's checkpoint together with the rows the store writes. Amended by ADR 0033: a scenario no longer touches an automation's checkpoint, so it no longer puts one back at the head. Amended by ADR 0056: `swap` runs inside a transaction, which is refused once another application version holds the store.
+Amended by ADR 0032: `catchUp` is no longer a backend operation; inside a backend's transaction, `move` and `advance` move a read model version's checkpoint together with the rows the store writes. Amended by ADR 0033: a scenario no longer touches an automation's checkpoint, so it no longer puts one back at the head. Amended by ADR 0056: `swap` runs inside a transaction, which is refused once another application version holds the store. Amended by ADR 0057: a start makes every swap of its registrations in the transaction that takes the store over, `replace` is part of that alone, and the erasure runner may be moved back.
 
 Amends ADR 0024, which keeps a read model version's checkpoint and failure in `read_model` beside its fingerprint and plans a `grimm_checkpoint` for the runners that aren't read models, and ADR 0026, which gives the erasure runner a registry row of its own that records its erasure event types and starts it over when they change. Continues ADR 0030 in narrowing the `Backend` port to storage that decides nothing.
 

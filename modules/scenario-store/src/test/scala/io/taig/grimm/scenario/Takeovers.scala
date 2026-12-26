@@ -37,6 +37,7 @@ import io.taig.grimm.store.Runners
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.Tagging
+import io.taig.grimm.store.TenureNumber
 import io.taig.grimm.store.Tenured
 import io.taig.grimm.subject
 import io.taig.grimm.tagType
@@ -128,7 +129,13 @@ object Takeovers:
     automations = thankBorrowers
   )
 
+  /** Settings under which a store takes over at once, although a store of the version before is still open. */
+  val impatient: Store.Settings = Store.Settings(handover = Duration.Zero)
+
   val loan: Lent = Lent(book = "emma", member = "ada", note = Revealed("ada", "for Grace"))
+
+  /** What a store appends when a member borrows the book. */
+  val borrowed = lent(loan)
 
   /** The second version, which also knows when the library closed: whatever the first one writes would fit its tables.
     */
@@ -273,7 +280,25 @@ object Takeovers:
   def tenure(factory: Backend.Factory[Task]): Task[Option[Backend.Tenure]] =
     factory.backend.use(_.transaction(_.tenure))
 
-  private val refusal = Defect.Replaced(tenure = 1, by = 2)
+  val ada: Tag = Tag("Member", "ada")
+
+  /** Everything the store that `factory` opens holds that a node of the first version could write. */
+  def contents(factory: Backend.Factory[Task]): Task[List[Any]] =
+    (factory.keys, factory.open(Store.readModels(model))).tupled.use: (keys, backend) =>
+      List(
+        backend.head,
+        backend.registry,
+        backend.versions.map(_.toSet),
+        backend.eventTypes.map(_.toSet),
+        backend.runnerLockHolder(Instant.EPOCH),
+        backend.runnerLockHolder(Instant.EPOCH.plusSeconds(70)),
+        backend.rows(Popularity.id, List(List("emma"))),
+        backend.rows(Guestbook.id, List(List("ada"))),
+        keys.get(Set(ada)).map(_.get(ada).contains(KeyStore.Entry.Tombstone)),
+        backend.transaction(_.tenure)
+      ).sequence
+
+  private val refusal = Defect.Replaced(tenure = TenureNumber(1), by = TenureNumber(2))
 
   private val replaced = Exit.fail(refusal)
 
@@ -304,9 +329,9 @@ object Takeovers:
               body(_) <* began.succeed(()) *> asked.await *> ZIO.sleep(zio.Duration.fromMillis(500))
       written <- Store[Task](model, observed).use: store =>
         for
-          _ <- store.seed("ada")(lent(loan))
+          _ <- store.seed("ada")(borrowed)
           _ <- asking.set(asked.succeed(()).unit)
-          starting <- Store[Task](later, paused).use_.fork
+          starting <- Store[Task](later, paused, impatient).use_.fork
           _ <- began.await *> committed.set(0)
           written <- writes(store).exit
           _ <- starting.join
@@ -324,7 +349,7 @@ object Takeovers:
         first: X,
         second: Y,
         change: Backend.Factory[Task] => Backend.Factory[Task]
-    ): Task[List[Long]] =
+    ): Task[List[TenureNumber]] =
       for
         factory <- database
         before <- Store[Task](first, factory).use(_ => tenure(factory))
@@ -336,16 +361,18 @@ object Takeovers:
         X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton,
         Y <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton
     ](first: X, second: Y, change: Backend.Factory[Task] => Backend.Factory[Task] = identity) =
-      test(changed)(tenures(first, second, change).map(numbers => assertTrue(numbers == List(1L, 2L))))
+      test(changed)(
+        tenures(first, second, change).map(numbers => assertTrue(numbers == List(1, 2).map(TenureNumber(_))))
+      )
 
     /** `second` shares the store with `first`. */
     def sharing(changed: String)[
         X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton,
         Y <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton
     ](first: X, second: Y) =
-      test(changed)(tenures(first, second, identity).map(numbers => assertTrue(numbers == List(1L, 1L))))
-
-    val ada = Tag("Member", "ada")
+      test(changed)(
+        tenures(first, second, identity).map(numbers => assertTrue(numbers == List(1, 1).map(TenureNumber(_))))
+      )
 
     /** Thanks as the first version stores them. */
     val stored = NewEvent(
@@ -358,22 +385,6 @@ object Takeovers:
       recorded = Instant.EPOCH
     )
 
-    /** Everything the store that `factory` opens holds that a node of the first version could write. */
-    def contents(factory: Backend.Factory[Task]): Task[List[Any]] =
-      (factory.keys, factory.open(Store.readModels(model))).tupled.use: (keys, backend) =>
-        List(
-          backend.head,
-          backend.registry,
-          backend.versions.map(_.toSet),
-          backend.eventTypes.map(_.toSet),
-          backend.runnerLockHolder(Instant.EPOCH),
-          backend.runnerLockHolder(Instant.EPOCH.plusSeconds(70)),
-          backend.rows(Popularity.id, List(List("emma"))),
-          backend.rows(Guestbook.id, List(List("ada"))),
-          keys.get(Set(ada)).map(_.get(ada).contains(KeyStore.Entry.Tombstone)),
-          backend.transaction(_.tenure)
-        ).sequence
-
     /** What a node of the first version `writes` is refused once the second version took its store over, and nothing of
       * it is stored. The store holds a loan, whose runners ran before the takeover, and what the second version
       * `appended`.
@@ -384,9 +395,9 @@ object Takeovers:
       on(name): factory =>
         Store[Task](model, factory, settings).use: store =>
           for
-            _ <- store.seed("ada")(lent(loan))
+            _ <- store.seed("ada")(borrowed)
             _ <- store.settle
-            _ <- Store[Task](later, factory).use(_.seed("ada")(appended*))
+            _ <- Store[Task](later, factory, impatient).use(_.seed("ada")(appended*))
             before <- contents(factory)
             written <- writes(store).exit
             after <- contents(factory)
@@ -402,7 +413,7 @@ object Takeovers:
       on(name): factory =>
         val readModels = Store.readModels(model)
         for
-          _ <- Store[Task](model, factory).use(_.seed("ada")(lent(loan)))
+          _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed))
           tenure <- tenure(factory).someOrFail(IllegalStateException("No version holds the store"))
           (written, before, after) <- (
             factory.keys,
@@ -411,7 +422,7 @@ object Takeovers:
             .use: (keys, backend) =>
               for
                 _ <- prepared(backend)
-                _ <- Store[Task](later, factory).use(_.seed("ada")(lent(loan)))
+                _ <- Store[Task](later, factory).use(_.seed("ada")(borrowed))
                 before <- contents(factory)
                 written <- commits(backend, Commits(backend, readModels, Encryption.reveal(keys))).exit
                 after <- contents(factory)
@@ -476,7 +487,7 @@ object Takeovers:
                         transaction.begin(version) <* order.update(_ :+ "taken over")
           (written, started) <- Store[Task](model, paused).use: store =>
             for
-              _ <- store.seed("ada")(lent(loan))
+              _ <- store.seed("ada")(borrowed)
               // Long enough after the attempt that the takeover would be done, unless it waits. A store in memory
               // waits before that, as every transaction there waits for every other one, so the attempt never comes
               _ <- interleave.set:
@@ -484,7 +495,7 @@ object Takeovers:
                   ZIO.sleep(zio.Duration.fromMillis(500)) *> order.update(_ :+ "committed")
               writing <- writes(store).fork
               _ <- opened.await
-              started <- Store[Task](later, observed).use_.exit
+              started <- Store[Task](later, observed, impatient).use_.exit
               written <- writing.join.exit
             yield (written, started)
           order <- order.get
@@ -501,11 +512,11 @@ object Takeovers:
       on(name): factory =>
         Store[Task](model, factory).use: store =>
           for
-            _ <- store.seed("ada")(lent(loan))
+            _ <- store.seed("ada")(borrowed)
             before <- contents(factory)
             refused <- Store[Task](release, factory).use_.either
             after <- contents(factory)
-            appended <- store.seed("ada")(lent(loan)).exit
+            appended <- store.seed("ada")(borrowed).exit
           yield assertTrue(refused.left.exists(refusal.isDefinedAt), after == before, appended.isSuccess)
 
     /** `release` gives other tags to the loan that a node of the first version appends once the release judged the
@@ -516,17 +527,17 @@ object Takeovers:
         Store[Task](Loans.model, factory).use: store =>
           for
             _ <- store.seed("ada")(before.map(lent(_))*)
-            interleave <- Ref.make(store.seed("ada")(lent(loan)))
+            interleave <- Ref.make(store.seed("ada")(borrowed))
             overtaking = factory.map: backend =>
               new Forwarding(backend):
                 override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) =
                   interleave.getAndSet(ZIO.unit).flatten *> backend.takingOver(body)
-            refused <- Store[Task](release, overtaking).use_.either
+            refused <- Store[Task](release, overtaking, impatient).use_.either
             tenure <- tenure(factory)
-            appended <- store.seed("ada")(lent(loan)).exit
+            appended <- store.seed("ada")(borrowed).exit
           yield assertTrue(
             refused.left.exists { case _: Defect.Retagged => true; case _ => false },
-            tenure.map(_.number) == Some(1L),
+            tenure.map(_.number) == Some(TenureNumber(1)),
             appended.isSuccess
           )
 
@@ -538,12 +549,17 @@ object Takeovers:
             results <- List(first, second, first).traverse(_.execute(lend)(loan, "ada"))
             after <- tenure(factory)
             count <- second.get(Popularity, "emma")
-          yield assertTrue(began.map(_.number) == Some(1L), after == began, results.forall(_.isRight), count == 3),
+          yield assertTrue(
+            began.map(_.number) == Some(TenureNumber(1)),
+            after == began,
+            results.forall(_.isRight),
+            count == 3
+          ),
       on("nodes of one version that start at once on a new store begin one tenure"): factory =>
         for
           _ <- ZIO.foreachParDiscard(List.range(0, 4))(_ => Store[Task](model, factory).use_)
           tenure <- tenure(factory)
-        yield assertTrue(tenure.map(_.number) == Some(1L)),
+        yield assertTrue(tenure.map(_.number) == Some(TenureNumber(1))),
       suite("Another application version is one that changed")(
         parting("which event types there are")(Loans.model, Loans.thanks),
         parting("the version of an event type")(Loans.model, Loans.versioned),
@@ -569,10 +585,10 @@ object Takeovers:
         sharing("what an automation does")(model, Kept.automations)
       ),
       suite("Once another version took the store over, the one before is refused")(
-        refused("an append")()(_.seed("ada")(lent(loan))),
+        refused("an append")()(_.seed("ada")(borrowed)),
         refused("a command")()(_.execute(lend)(loan, "ada")),
         refused("the last attempt of a command", Store.Settings(retries = 0))()(_.execute(lend)(loan, "ada")),
-        refused("the command of an automation")(lent(loan))(_.step(thankBorrowers)),
+        refused("the command of an automation")(borrowed)(_.step(thankBorrowers)),
         refused("moving the checkpoint of an automation")(thanked(Thanked("ada")))(_.step(thankBorrowers)),
         refused("an erasure, which destroys no key")(forgotten(Forgotten("ada")))(_.settle),
         uncommitted("a catch-up")((_, commits) => commits.stepTowardsHead(guestbook, batch = 10)),
@@ -596,48 +612,50 @@ object Takeovers:
             // Lends the book until it is refused, and says how often it was lent and what ended it
             def lendingAgain(count: Int): Task[(Int, Exit[Throwable, Unit])] =
               store
-                .seed("ada")(lent(loan))
+                .seed("ada")(borrowed)
                 .exit
                 .flatMap(result => if result.isSuccess then lendingAgain(count + 1) else ZIO.succeed((count, result)))
             for
               lenders <- ZIO.foreach(List.range(0, 4))(_ => lendingAgain(0).fork)
               takenOver <- until(store.get(Popularity, "emma").map(_ > 0)) *>
-                Store[Task](Changed.version, factory).use: next =>
+                Store[Task](Changed.version, factory, impatient).use: next =>
                   ZIO.foreach(lenders)(_.join).flatMap(ended => next.get(Changed.Recounted, "emma").map((ended, _)))
               (ended, recounted) = takenOver
             yield assertTrue(ended.forall((_, result) => result == replaced), recounted == ended.map(_._1).sum)
         ,
-        awaited("an append", ends = _.isSuccess)(_.seed("ada")(lent(loan))),
+        awaited("an append", ends = _.isSuccess)(_.seed("ada")(borrowed)),
         awaited("a runner", ends = result => result.isSuccess || result == replaced)(_.settle),
-        waiting("an append")(_.seed("ada")(lent(loan))),
+        waiting("an append")(_.seed("ada")(borrowed)),
         waiting("a step of a runner")(_.settle)
       ) @@ TestAspect.withLiveClock,
       on("a command that fails on what the other version appended is refused, and its store reports that"): factory =>
         for
           (record, recorded) <- Conformance.recording
           refused <- Store[Task](Loans.exclusive, factory, signals = record).use: store =>
-            Store[Task](Loans.versioned, factory).use(_.seed("ada")(Loans.revised(loan))) *>
+            Store[Task](Loans.versioned, factory, impatient).use(_.seed("ada")(Loans.revised(loan))) *>
               store.execute(lend)(loan, "ada").exit
           signals <- recorded
         yield assertTrue(
           refused == replaced,
-          signals.filter(isReplaced) == List(Signal.Tenure.Replaced(tenure = 1, by = 2))
+          signals.filter(isReplaced) == List(Signal.Tenure.Replaced(tenure = TenureNumber(1), by = TenureNumber(2)))
         ),
       on("a version that comes back begins a tenure of its own, and the one it replaced is refused"): factory =>
-        (Store[Task](model, factory), Store[Task](later, factory), Store[Task](model, factory)).tupled.use:
-          (first, second, back) =>
-            for
-              refusedFirst <- first.seed("ada")(lent(loan)).exit
-              refusedSecond <- second.seed("ada")(lent(loan)).exit
-              accepted <- back.seed("ada")(lent(loan)).exit
-              tenure <- tenure(factory).map(_.map(_.number))
-            yield assertTrue(
-              refusedFirst == Exit.fail(Defect.Replaced(tenure = 1, by = 3)),
-              refusedSecond == Exit.fail(Defect.Replaced(tenure = 2, by = 3)),
-              accepted.isSuccess,
-              tenure == Some(3L)
-            )
-      ,
+        (
+          Store[Task](model, factory),
+          Store[Task](later, factory, impatient),
+          Store[Task](model, factory, impatient)
+        ).tupled.use: (first, second, back) =>
+          for
+            refusedFirst <- first.seed("ada")(borrowed).exit
+            refusedSecond <- second.seed("ada")(borrowed).exit
+            accepted <- back.seed("ada")(borrowed).exit
+            tenure <- tenure(factory).map(_.map(_.number))
+          yield assertTrue(
+            refusedFirst == Exit.fail(Defect.Replaced(tenure = TenureNumber(1), by = TenureNumber(3))),
+            refusedSecond == Exit.fail(Defect.Replaced(tenure = TenureNumber(2), by = TenureNumber(3))),
+            accepted.isSuccess,
+            tenure == Some(TenureNumber(3))
+          ),
       on("a store that was opened before it had tenures is taken over by the next start"): factory =>
         val readModels = Store.readModels(model)
         for
@@ -649,8 +667,8 @@ object Takeovers:
                 commits.append(NonEmptyList.one(stored), condition = None)
           before <- tenure(factory)
           (after, appended) <- Store[Task](model, factory).use: store =>
-            (tenure(factory), store.seed("ada")(lent(loan)).exit).tupled
-        yield assertTrue(before.isEmpty, after.map(_.number) == Some(1L), appended.isSuccess)
+            (tenure(factory), store.seed("ada")(borrowed).exit).tupled
+        yield assertTrue(before.isEmpty, after.map(_.number) == Some(TenureNumber(1)), appended.isSuccess)
       ,
       suite("A start that is refused leaves the store to the version that holds it")(
         kept("if a read model changed without a new version")(Refused.unversioned) { case _: Defect.Unversioned =>
@@ -663,7 +681,7 @@ object Takeovers:
         )
       ),
       on("a history can't be imported once an application version took the store over"): factory =>
-        val history = Stream(List(Imported(lent(loan), recorded = Instant.EPOCH, metadata = "ada")))
+        val history = Stream(List(Imported(borrowed, recorded = Instant.EPOCH, metadata = "ada")))
         for
           _ <- factory.backend.use(_.takingOver(_.begin(Fingerprint.erasure(Map.empty))))
           refused <- Import[Task](model, factory, since = Instant.EPOCH)(history).exit
@@ -678,7 +696,9 @@ object Takeovers:
                 for
                   accepted <- store.execute(lend)(loan, "ada").accepted
                   caughtUp <- store.await(Guestbook, accepted.position)
-                  _ <- Store[Task](later, factory).use(_.seed("ada")(lent(loan), forgotten(Forgotten("ada"))))
+                  _ <- Store[Task](later, factory, impatient).use(
+                    _.seed("ada")(borrowed, forgotten(Forgotten("ada")))
+                  )
                   _ <- until(recorded.map(_.exists(isReplaced)))
                   refused <- store.execute(lend)(loan, "ada").exit
                   // As long as they take to renew their lock and to step many times over
@@ -691,12 +711,12 @@ object Takeovers:
             others = signals.dropWhile(!isReplaced(_)).filter { case _: Signal.Runner => true; case _ => false }
           yield assertTrue(
             caughtUp.isRight,
-            signals.filter(isReplaced) == List(Signal.Tenure.Replaced(tenure = 1, by = 2)),
+            signals.filter(isReplaced) == List(Signal.Tenure.Replaced(tenure = TenureNumber(1), by = TenureNumber(2))),
             others.isEmpty,
             refused == replaced,
             holder.isEmpty
           ),
-        on("stop even if they stand by, never trying to take the lock again"): factory =>
+        on("stop even if they stand by, never trying to take the lock that the takeover freed"): factory =>
           for
             (record, recorded) <- Conformance.recording
             transactions <- Ref.make(0)
@@ -709,7 +729,7 @@ object Takeovers:
                 _ <- factory.backend.use(_.takeRunnerLock(node, farOff, 1.minute))
                 (stopped, after) <- store.runners.surround:
                   for
-                    _ <- Store[Task](later, factory).use_
+                    _ <- Store[Task](later, factory, impatient).use_
                     _ <- until(recorded.map(_.exists(isReplaced)))
                     stopped <- transactions.get
                     _ <- ZIO.sleep(zio.Duration.fromScala(polling.lease * 3))
@@ -717,7 +737,7 @@ object Takeovers:
                   yield (stopped, after)
                 holder <- store.status.map(_.runnerLock)
               yield (stopped, after, holder)
-          yield assertTrue(after == stopped, holder.contains(node)),
+          yield assertTrue(after == stopped, holder.isEmpty),
         on("stop even if they fail on what the other version deleted, and never back off"): factory =>
           for
             (record, recorded) <- Conformance.recording
@@ -728,7 +748,7 @@ object Takeovers:
                   accepted <- store.execute(lend)(loan, "ada").accepted
                   _ <- store.await(Guestbook, accepted.position)
                   _ <- store.awaitErasure(accepted.position)
-                  _ <- Store[Task](Changed.automations, factory).use_
+                  _ <- Store[Task](Changed.automations, factory, impatient).use_
                   _ <- until(recorded.map(_.exists(isReplaced)))
                 yield ()
             signals <- recorded

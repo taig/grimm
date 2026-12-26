@@ -16,7 +16,7 @@ extension (backend: Backend[Task])
   def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): Task[Boolean] =
     backend.transaction(_.swap(id, from, next))
 
-  def replace(readModel: Backend.ReadModel): Task[Unit] = backend.transaction(_.replace(readModel))
+  def replace(readModel: Backend.ReadModel): Task[Unit] = backend.takingOver(_.replace(readModel))
 
   def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): Task[Boolean] =
     backend.transaction(_.takeRunnerLock(node, at, lease))

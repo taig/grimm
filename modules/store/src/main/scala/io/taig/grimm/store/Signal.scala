@@ -49,7 +49,7 @@ object Signal:
       * again, as it would take the store back. The refused write waits for the handler, so the handler only tells
       * whatever does that.
       */
-    case Replaced(tenure: Long, by: Long)
+    case Replaced(tenure: TenureNumber, by: TenureNumber)
 
   /** What a step of an automation reports, on the node that takes it, beside issuing its command. */
   enum Automation extends Signal:
@@ -63,14 +63,49 @@ object Signal:
       */
     case Skipped(automation: String, position: Position)
 
-  /** What acquiring a store reports. */
+  /** What preparing and opening a store reports, if this node takes it over from another application version, or is the
+    * first to open it.
+    */
   enum Startup extends Signal:
+    /** A node of yet another application version has the right to build, so this one waits until that node took the
+      * store over, was released or is gone, and builds nothing before. If that node is stuck, stop it.
+      */
+    case Blocked
+
+    /** Grimm's own tables in the store are those of an older release, which the application version that holds it may
+      * still use, so preparing the store built nothing. Opening it migrates them once that version let go, and builds
+      * everything only then, while nobody serves (ADR 0059).
+      */
+    case Postponed
+
+    /** This node migrated Grimm's own tables, which ended the tenure of the version before, and began the one numbered
+      * `tenure`, in which its application version builds. Nobody serves until that takes the store over, and no older
+      * release of Grimm can open the store anymore. The version before had `vacated` it, as [[TakenOver]] says.
+      */
+    case Migrated(tenure: TenureNumber, vacated: Boolean)
+
+    /** The application version that holds the store in the tenure numbered `tenure` still has a store open, on this
+      * node or another one. This one waits for the last of them to close, for `limit` at most, and then takes the store
+      * over. It has built every read model by now, unless that was [[Postponed]]: then it first migrates Grimm's own
+      * tables and builds.
+      */
+    case Waiting(tenure: TenureNumber, limit: FiniteDuration)
+
+    /** This node took the store over for its application version, which holds it from now on in the tenure numbered
+      * `tenure`. The version before had `vacated` it: every store of it was closed, or there was none. Otherwise some
+      * node of it may still serve requests, and is refused every write. After a [[Migrated]], which says that of the
+      * version before, nobody was left to do so.
+      */
+    case TakenOver(tenure: TenureNumber, vacated: Boolean)
+
     /** A batch of building the version `readModel`, which isn't current yet, moved its checkpoint to `reached`, on its
-      * way to `head`, the head it is built up to before the store serves.
+      * way to `head`, the head when it was begun. What is appended meanwhile is folded without a report.
       */
     case BuildProgress(readModel: ReadModel.Id, reached: Position, head: Position)
 
-    /** The version `readModel` wasn't current, and is now built from the event store and current. */
+    /** The version `readModel` wasn't current, and is now built from the event store and current. Reported once the
+      * store is taken over.
+      */
     case Built(readModel: ReadModel.Id)
 
     /** The version `readModel` is stored, but the event model declares no read model of its name. It is kept as it is:

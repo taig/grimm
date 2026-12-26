@@ -4,8 +4,10 @@ import cats.effect.Async
 import cats.effect.Ref
 import cats.effect.Resource
 import cats.effect.Temporal
+import cats.effect.Unique
 import cats.effect.std.Mutex
 import cats.syntax.all.*
+import fs2.concurrent.SignallingRef
 import io.taig.grimm.EventModel
 import io.taig.grimm.Position
 import io.taig.grimm.Query
@@ -17,17 +19,21 @@ import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.StoredEvent
 import io.taig.grimm.store.Tagging
+import io.taig.grimm.store.TenureNumber
 
 import java.time.Instant
 import java.util.UUID
 
 /** What in-memory stores keep, outliving every store acquired over it, as a Postgres schema outlives the nodes that
-  * serve it: the events, every read model version with its rows, the store-wide lock, and the key store. Acquiring a
-  * store over it again is a deploy: what changed is built before the store serves.
+  * serve it: the events, every read model version with its rows, the store-wide lock, what the nodes that serve it tell
+  * each other, and the key store. Acquiring a store over it again is a deploy: what changed is built before the store
+  * serves. A test that opens the next application version while a store of the one before is open waits for
+  * [[Store.Settings.handover]], by the effect's clock, unless it closes that one or sets it to zero.
   */
 final class MemoryDatabase[F[_]] private (
     private[memory] val state: Ref[F, MemoryDatabase.State],
     private[memory] val lock: Mutex[F],
+    private[memory] val nodes: SignallingRef[F, MemoryDatabase.Nodes],
     val keys: MemoryKeyStore[F]
 ):
   /** The store of `model` over this database, reporting what acquiring it does to `signals`. */
@@ -60,16 +66,33 @@ object MemoryDatabase:
         )
       ),
       Mutex[F],
+      SignallingRef.of[F, Nodes](Nodes(builder = None, tenures = Map.empty)),
       MemoryKeyStore.empty[F]
     )
-      .mapN(new MemoryDatabase(_, _, _))
+      .mapN(new MemoryDatabase(_, _, _, _))
 
-  /** A read model version: its fingerprint, whether it is current, and its rows by key. Its checkpoint is its
-    * registration in the registry.
+  /** What the nodes that have the database open tell each other, each known by a token: which one has the right to
+    * build, with the application version that it builds, and the number of the tenure that each one with an open store
+    * occupies.
+    */
+  final private[memory] case class Nodes(
+      builder: Option[(Unique.Token, Fingerprint)],
+      tenures: Map[Unique.Token, TenureNumber]
+  ):
+    /** These nodes without the one known by `token`. */
+    def without(token: Unique.Token): Nodes =
+      Nodes(builder.filterNot((holder, _) => holder == token), tenures.removed(token))
+
+    /** Whether any of them occupies the tenure numbered `tenure`. */
+    def occupied(tenure: TenureNumber): Boolean = tenures.valuesIterator.contains(tenure)
+
+  /** A read model version: its fingerprint, whether it is current and maintained, and its rows by key. Its checkpoint
+    * is its registration in the registry.
     */
   final private[memory] case class Version(
       fingerprint: Fingerprint,
       current: Boolean,
+      maintained: Boolean,
       rows: Map[List[String], Backend.Folded]
   ):
     /** This version with `rows` replacing its old ones at their keys. */
@@ -95,7 +118,9 @@ object MemoryDatabase:
 
     /** Every read model version stored, as a backend answers them. */
     def stored: List[Backend.Version] =
-      versions.toList.map((id, version) => Backend.Version(id, version.fingerprint, version.current))
+      versions.toList.map((id, version) =>
+        Backend.Version(id, version.fingerprint, version.current, version.maintained)
+      )
 
     /** Every event type whose tagging was recorded, and whether there is an event of it. */
     def eventTypes: List[Backend.EventType] =
@@ -115,6 +140,15 @@ object MemoryDatabase:
     /** This state with the version `id` changed by `change`, if it is stored. */
     def version(id: ReadModel.Id)(change: Version => Version): State =
       copy(versions = versions.updatedWith(id)(_.map(change)))
+
+    /** This state without the read model versions whose ids are `dropped`, and without their registrations. */
+    def dropped(dropped: ReadModel.Id => Boolean): State =
+      copy(
+        versions = versions.filterNot((id, _) => dropped(id)),
+        registry = registry.filterNot:
+          case (RunnerId.ReadModel(id), _) => dropped(id)
+          case _                           => false
+      )
 
     /** This state with the registration of the read model version `id` changed by `change`, if it is registered. */
     def registration(id: ReadModel.Id)(change: Backend.Registration => Backend.Registration): State =

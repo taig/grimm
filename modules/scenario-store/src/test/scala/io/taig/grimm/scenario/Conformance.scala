@@ -47,6 +47,7 @@ import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.TenureNumber
 import zio.Clock
 import zio.Exit
 import zio.Promise
@@ -95,6 +96,9 @@ object Conformance:
       versions(database),
       Taggings(database),
       Takeovers(database),
+      Deploys(database),
+      Handovers(database),
+      Migrations(database),
       catchUps(database),
       Fetches(database),
       Refusals(database),
@@ -249,7 +253,7 @@ object Conformance:
         yield assertTrue(
           registered == Map(id -> Backend.Registration(Position.start, failure = None)),
           again == Map(id -> Backend.Registration(head, failure = None)),
-          versions == List(Backend.Version(first.id, first.fingerprint, current = false))
+          versions == List(Backend.Version(first.id, first.fingerprint, current = false, maintained = false))
         )
       ,
       test("an append moves the checkpoint of every inline read model version that folds it to where it ends"):
@@ -1298,7 +1302,7 @@ object Conformance:
           reported.contains(Signal.Startup.Undeclared(ReadModel.Id("Mentions", 1))),
           versions == List(ReadModel.Id("Mentions", 1) -> true)
         ),
-      on("acquiring reports each version it made current, and only those"): factory =>
+      on("acquiring reports that it took the store over, and each version it made current, but no other"): factory =>
         for
           signals <- Ref.make(List.empty[Signal])
           record = (signal: Signal) => signals.update(_ :+ signal)
@@ -1307,9 +1311,13 @@ object Conformance:
           _ <- Store[Task](bumped, factory, signals = record).use_
           second <- signals.get
         yield assertTrue(
-          first.toSet == Set(ReadModel.Id("Mentions", 1), ReadModel.Id("Moves", 1), ReadModel.Id("Density", 2))
+          first.headOption == Some(Signal.Startup.TakenOver(tenure = TenureNumber(1), vacated = true)),
+          first.drop(1).toSet == Set(ReadModel.Id("Mentions", 1), ReadModel.Id("Moves", 1), ReadModel.Id("Density", 2))
             .map(Signal.Startup.Built(_)),
-          second == List(Signal.Startup.Built(ReadModel.Id("Mentions", 2)))
+          second == List(
+            Signal.Startup.TakenOver(tenure = TenureNumber(2), vacated = true),
+            Signal.Startup.Built(ReadModel.Id("Mentions", 2))
+          )
         ),
       on("a signal handler that fails doesn't fail acquiring"): factory =>
         Store[Task](Inventory.model, factory, signals = _ => ZIO.fail(new IllegalStateException("handler")))
@@ -1637,7 +1645,7 @@ object Conformance:
           reported.collect { case signal: Signal.Command => signal } == List(Signal.Command.Retried("LimitedMove", 1))
         )
       ,
-      test("acquiring reports how far each batch built a new version, then that it is built"):
+      test("acquiring reports how far each batch built a new version, then that it took over and what it built"):
         val bumped = Versions.TenfoldMentions.id
         for
           (record, recorded) <- recording
@@ -1656,6 +1664,7 @@ object Conformance:
           reported == List(
             Signal.Startup.BuildProgress(bumped, positions(1), positions(2)),
             Signal.Startup.BuildProgress(bumped, positions(2), positions(2)),
+            Signal.Startup.TakenOver(tenure = TenureNumber(2), vacated = true),
             Signal.Startup.Built(bumped)
           )
         )

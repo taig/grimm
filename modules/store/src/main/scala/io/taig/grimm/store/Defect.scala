@@ -65,15 +65,17 @@ object Defect:
       )
 
   /** An append, the last attempt of a command, a rebuild or an import waited longer than `timeout` for the store-wide
-    * lock, or an import for whatever was registering something at that moment. Never retried: a store that can't take
-    * its lock in time is overloaded, or something holds the lock, and a retry would only add to the queue.
+    * lock, an import for whatever was registering something at that moment, or a takeover or a migration for a write
+    * that ran already, or for whoever read a table or a view that it changes. Never retried: a store that can't take
+    * its lock in time is overloaded, or something holds the lock, and a retry would only add to the queue. Whoever
+    * opens a store may try again, by [[Prepared.open]].
     */
   final case class LockTimeout(timeout: FiniteDuration)
       extends Defect(s"Waited longer than $timeout for a lock on the store")
 
   /** The store's own tables are at internal version `version`, which a newer release of Grimm migrated them to, while
-    * this one knows versions up to `latest` only. Rolling back is a deploy of the old code (ADR 0010), but not onto
-    * tables that the new code changed.
+    * this one knows versions up to `latest` only. Rolling back is a deploy of the old code (ADR 0057), which has to be
+    * built with that newer Grimm then (ADR 0059).
     */
   final case class UnknownSchemaVersion(version: Int, latest: Int)
       extends Defect(
@@ -134,10 +136,20 @@ object Defect:
     * which this store was opened in, ended, and it can't write anymore (ADR 0056). Nothing was written. This never
     * passes: the process has to go out of service, and must not be started again, as it would take the store back.
     */
-  final case class Replaced(tenure: Long, by: Long)
+  final case class Replaced(tenure: TenureNumber, by: TenureNumber)
       extends Defect(
-        s"Another version of the application took the store over: this one held it in tenure $tenure, and it is in " +
-          s"tenure $by now. Take this process out of service, and don't start it again, or it takes the store back"
+        s"Another version of the application took the store over: this one held it in tenure ${tenure.value}, and it is in " +
+          s"tenure ${by.value} now. Take this process out of service, and don't start it again, or it takes the store back"
+      )
+
+  /** Another application version took the store over in the tenure numbered `by`, since this one was prepared to take
+    * it over from the one that held it before (ADR 0058). Preparing or opening the store was refused, and what the
+    * other version holds is as that one left it. Starting this one again takes the store over from it.
+    */
+  final case class Overtaken(by: TenureNumber)
+      extends Defect(
+        s"Yet another version of the application took the store over in tenure ${by.value}, since this one was prepared to. " +
+          "Nothing was changed. Start this one again if it is the one to hold the store"
       )
 
   /** The tags of the event types `changed` say aren't what they were, and the store holds events of each. An event
@@ -192,8 +204,8 @@ object Defect:
           .mkString(" and ")
 
   /** The view of a read model, or the table of a version it replaces, `relation`, can't be replaced or dropped, because
-    * `dependents`, which the application created, depend on it. Grimm never drops them with `CASCADE`: the new version
-    * isn't made current, and the old one stays.
+    * `dependents`, which the application created, depend on it. Grimm never drops them with `CASCADE`: acquiring the
+    * store is refused, and the application version that holds it goes on with the version that is current.
     */
   final case class InUse(relation: String, dependents: NonEmptyList[String])
       extends Defect(

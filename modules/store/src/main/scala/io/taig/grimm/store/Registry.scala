@@ -1,5 +1,7 @@
 package io.taig.grimm.store
 
+import cats.MonadThrow
+import cats.syntax.all.*
 import io.taig.grimm.Position
 
 /** Which swaps a store makes on its registry (ADR 0031): where a runner starts, which registrations are undeclared, and
@@ -14,13 +16,25 @@ private[store] object Registry:
     /** Makes this swap on `backend`, in a transaction of its own: true if it wrote. */
     def on[F[_]](backend: Backend[F]): F[Boolean] = backend.transaction(_.swap(id, from, next))
 
+    /** Makes this swap in `transaction`, which nothing else that swaps runs beside, so it finds what it expects. */
+    def in[F[_]](transaction: Backend.TakingOver[F])(using F: MonadThrow[F]): F[Unit] =
+      transaction
+        .swap(id, from, next)
+        .flatMap(F.raiseUnless(_)(IllegalStateException(s"The registration of $id changed during a takeover")))
+
   /** The insert of the erasure runner `erasure` at the start, unless `registry` has it, so it erases what it erases of
-    * every erasure event from the first on.
+    * every erasure event from the first on. If `registry` has it past `again`, it is moved back there, so it erases
+    * once more what it erased of the events after that.
     */
-  def erasure(registry: Map[RunnerId, Backend.Registration], erasure: RunnerId.Erasure): Option[Swap] =
-    Option.unless(registry.contains(erasure))(
-      Swap(erasure, from = None, Some(Backend.Registration(Position.start, failure = None)))
-    )
+  def erasure(
+      registry: Map[RunnerId, Backend.Registration],
+      erasure: RunnerId.Erasure,
+      again: Option[Position]
+  ): Option[Swap] =
+    def at(position: Position) = Some(Backend.Registration(position, failure = None))
+    registry.get(erasure).map(_.checkpoint) match
+      case None             => Some(Swap(erasure, from = None, at(Position.start)))
+      case Some(checkpoint) => again.filter(_ < checkpoint).map(again => Swap(erasure, Some(checkpoint), at(again)))
 
   /** The deletes of every registration in `registry` that isn't declared: an erasure runner other than `erasure`, which
     * erases something else, and an automation that isn't among `automations`, so one declared again later starts at the

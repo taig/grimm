@@ -16,13 +16,14 @@ import java.nio.charset.StandardCharsets
   * ([[Fingerprint.application]]), and otherwise the part a checkpoint depends on: for the erasure runner, the erasure
   * event types with the tag types each erases ([[Fingerprint.erasure]]), and for a read model, the part its rows depend
   * on: its name, the tag types it is kept by, the event types it handles, its state schema, its initial state, and its
-  * lookups with the columns they derive, and the paths within a value that a column reads parts of. A version whose
-  * fingerprint changed holds rows the declaration no longer describes, so a store refuses to start on it.
+  * lookups with the columns they derive, and the paths within a value that a column reads parts of. A current version
+  * whose fingerprint changed holds rows the declaration no longer describes, so a store refuses to start on it.
   *
   * The handlers are code and can't be hashed, so changing what one computes still needs a version bump by hand. The
   * versions of the event types it handles are left out on purpose: upcasting keeps the current version's shape what a
   * handler receives, and a schema change is the normal deploy (#6), which shouldn't rebuild every read model it
-  * touches. The delivery is left out too, because acquiring a store catches every version up to the head either way.
+  * touches. The delivery is left out too, because a takeover catches up every version that appends fold into from then
+  * on, whatever its delivery was before.
   */
 opaque type Fingerprint = String
 
@@ -121,6 +122,12 @@ object Fingerprint:
   extension (fingerprint: Fingerprint)
     /** The fingerprint as 16 hexadecimal digits, as a backend stores it. */
     def value: String = fingerprint
+
+    /** What this application version holds a store as whose tables it migrated, until it has built its read models and
+      * takes the store over (ADR 0059). A node that finds it can tell that its own version is about to hold the store,
+      * and that it doesn't yet, and to every other version, it is another one.
+      */
+    private[store] def unbuilt: Fingerprint = hash(s"$fingerprint unbuilt")
 
   /** 64-bit FNV-1a of `text`'s UTF-8 bytes, as 16 hexadecimal digits. Collisions only need to be unlikely between two
     * declarations of one read model, and this is pure, so it runs alike on the JVM and on JS.
