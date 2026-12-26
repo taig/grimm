@@ -2,10 +2,13 @@ package io.taig.grimm.scenario
 
 import cats.effect.Resource
 import cats.syntax.all.*
+import io.taig.grimm.EventModel
+import io.taig.grimm.Inline
 import io.taig.grimm.Personal
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
+import io.taig.grimm.readModel
 import io.taig.grimm.scenario.Conformance.accepted
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
@@ -13,6 +16,7 @@ import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
+import io.taig.otter.component.JsonComponent.*
 import zio.Clock
 import zio.Exit
 import zio.Fiber
@@ -64,6 +68,25 @@ object Handovers:
 
   /** Whether `fiber` still runs, after it had the time to end. */
   def pending(fiber: Fiber[Any, Any]): Task[Boolean] = meanwhile *> fiber.poll.map(_.isEmpty)
+
+  /** The version after the next one, which has yet another version of how often a book was lent. */
+  object Third:
+    val Popularity = readModel(Lendings, int, version = 3, Inline)
+
+    val model = EventModel("Library")(events, EmptyTuple, (lend, thank), (Popularity, Next.Guestbook), thankBorrowers)
+
+  /** `factory`, whose last node loses the right to build once `lose` runs, as if its connection was gone. */
+  final case class Losing(factory: Backend.Factory[Task], lose: Task[Unit])
+
+  def losing(factory: Backend.Factory[Task]): Task[Losing] =
+    Ref
+      .make[Task[Unit]](ZIO.unit)
+      .map: lose =>
+        val capturing = factory.map: backend =>
+          new Forwarding(backend):
+            override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] =
+              backend.node(version).evalTap(node => lose.set(node.endBuild))
+        Losing(capturing, lose.get.flatten)
 
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
     def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
@@ -310,6 +333,117 @@ object Handovers:
                 count <- next.get(Next.Popularity, "emma")
               yield (waiting, count)
         yield assertTrue(waiting, count == 1),
+      on("a node isn't prepared while one of yet another version builds, and builds beside that one once it took over"):
+        factory =>
+          for
+            (record, recorded) <- Conformance.recording
+            running <- opened(Store[Task](model, factory))
+            _ <- running.store.seed("ada")(borrowed)
+            next <- opened(Store.prepare[Task](Next.model, factory))
+            preparing <- opened(Store.prepare[Task](Third.model, factory, signals = record)).fork
+            waiting <- pending(preparing)
+            before <- recorded
+            _ <- running.close
+            store <- next.store.open
+            third <- preparing.join
+            built <- versions(factory)
+            _ <- store.seed("ada")(borrowed) *> next.close
+            count <- third.store.open.flatMap(_.get(Third.Popularity, "emma"))
+            tenure <- tenure(factory)
+            _ <- third.close
+            reported <- recorded
+          yield assertTrue(
+            waiting,
+            before == List(Signal.Startup.Blocked),
+            built == replacing(current = true) + (Third.Popularity.id -> false),
+            count == 2,
+            tenure.map(_.number) == Some(3L),
+            progress(reported) == List(Third.Popularity.id),
+            reported.count(_ == Signal.Startup.Blocked) == 1
+          )
+      ,
+      on("a node that waits for one of another version to build builds once that one is given up, or is cancelled"):
+        factory =>
+          Store[Task](model, factory).use: store =>
+            for
+              _ <- store.seed("ada")(borrowed)
+              next <- opened(Store.prepare[Task](Next.model, factory))
+              cancelled <- opened(Store.prepare[Task](Third.model, factory)).fork
+              preparing <- opened(Store.prepare[Task](Third.model, factory)).fork
+              waiting <- pending(preparing)
+              _ <- cancelled.interrupt
+              _ <- next.close
+              third <- preparing.join
+              built <- versions(factory)
+              _ <- third.close
+            yield assertTrue(
+              waiting,
+              built == Set(
+                Popularity.id -> true,
+                Guestbook.id -> true,
+                Third.Popularity.id -> false,
+                Next.Guestbook.id -> false
+              )
+            )
+      ,
+      suite("A node that built and then lost the right to build")(
+        on("gets it again, and builds nothing twice"): factory =>
+          for
+            (record, recorded) <- Conformance.recording
+            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed))
+            losing <- losing(factory)
+            count <- Store
+              .prepare[Task](Next.model, losing.factory, signals = record)
+              .use(prepared => losing.lose *> prepared.open.flatMap(_.get(Next.Popularity, "emma")))
+            reported <- recorded
+          yield assertTrue(
+            count == 1,
+            progress(reported).sortBy(_.name) == List(Next.Popularity.id, Next.Guestbook.id)
+          ),
+        on("builds anew if another one dropped what it built"): factory =>
+          for
+            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed))
+            losing <- losing(factory)
+            count <- Store
+              .prepare[Task](Next.model, losing.factory)
+              .use: prepared =>
+                losing.lose *> Store.prepare[Task](Next.model, factory).use_ *>
+                  prepared.open.flatMap(_.get(Next.Popularity, "emma"))
+          yield assertTrue(count == 1),
+        on("finishes what another one left half built"): factory =>
+          for
+            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed, borrowed))
+            losing <- losing(factory)
+            // It built how often a book was lent already, and dies in the middle of the guestbook
+            dying <- Deploys.interleaved(Deploys.keeping(factory))(written = ZIO.fail(Deploys.broken))
+            (failed, count) <- Store
+              .prepare[Task](Next.model, losing.factory)
+              .use: prepared =>
+                losing.lose *>
+                  (Store.prepare[Task](Next.model, dying, Store.Settings(batch = 1)).use_.exit <*>
+                    prepared.open.flatMap(next => next.get(Next.Popularity, "emma") <*> next.get(Next.Guestbook, "ada")))
+          yield assertTrue(failed == Exit.fail(Deploys.broken), count == (2, note("ada"))),
+        on("waits for another one that has it by then, and joins that one"): factory =>
+          for
+            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed))
+            losing <- losing(factory)
+            (waiting, count) <- Store
+              .prepare[Task](Next.model, losing.factory)
+              .use: first =>
+                for
+                  _ <- losing.lose
+                  second <- opened(Store.prepare[Task](Next.model, factory))
+                  opening <- first.open.fork
+                  waiting <- pending(opening)
+                  next <- second.store.open
+                  joined <- opening.join
+                  _ <- next.seed("ada")(borrowed)
+                  count <- joined.get(Next.Popularity, "emma")
+                  _ <- second.close
+                yield (waiting, count)
+            tenure <- tenure(factory)
+          yield assertTrue(waiting, count == 2, tenure.map(_.number) == Some(2L))
+      ),
       on("a node that still builds while another one of its version takes the store over joins that one"): factory =>
         for
           _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed))
@@ -439,7 +573,7 @@ object Handovers:
                 override def occupy(tenure: Long): Task[Unit] =
                   taken.succeed(()) *> finish.await *> node.occupy(tenure)
             _ <- Store[Task](model, factory).use_
-            (occupied, free) <- Store
+            (occupied, builder) <- Store
               .prepare[Task](Next.model, slow)
               .use: prepared =>
                 for
@@ -449,9 +583,9 @@ object Handovers:
                   _ <- meanwhile *> finish.succeed(()) *> cancelling.join
                   _ <- prepared.open
                   occupied <- factory.backend.use(_.occupied(2))
-                  free <- factory.backend.flatMap(_.node).use(_.takeBuild)
-                yield (occupied, free)
-          yield assertTrue(occupied, free)
+                  builder <- factory.backend.flatMap(_.node(Fingerprint.stored("next"))).use(_.takeBuild)
+                yield (occupied, builder)
+          yield assertTrue(occupied, builder == Backend.Builder.Self)
       ,
       on("a prepared store doesn't take over from a version that took the store over since it was prepared"): factory =>
         val overtaking = Store[Task](later, Deploys.unguarded(factory)).use_

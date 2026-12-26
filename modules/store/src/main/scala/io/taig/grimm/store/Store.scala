@@ -1219,8 +1219,9 @@ object Store:
       // The reveal pass over the store's keys, which every read of events goes through before it decodes them
       reveal = Encryption.reveal(keys)
       unchecked <- backend.open(declared)
-      node <- unchecked.node
-      takeover <- Takeover.prepare(unchecked, node, model, declared, reveal, settings, signal)
+      version = Fingerprint.application(model, unchecked.format)
+      node <- unchecked.node(version)
+      takeover <- Takeover.prepare(unchecked, node, model, declared, reveal, settings, signal, version)
     yield Prepared:
       for
         tenure <- takeover.open

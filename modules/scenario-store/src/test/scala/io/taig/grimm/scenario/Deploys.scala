@@ -130,15 +130,25 @@ object Deploys:
   /** `factory`, whose backends fail in the last step of a takeover, and give up nothing of what they built. */
   def dying(factory: Backend.Factory[Task]): Backend.Factory[Task] = keeping(takingOver(factory)(failing))
 
-  /** `factory`, whose backends give up nothing of what they built, as a node does that is gone. */
+  /** `factory`, whose backends give up nothing of what they built, as a node does that is gone. A build that begins
+    * still discards what an earlier one left, and registers its own in the same transaction.
+    */
   def keeping(factory: Backend.Factory[Task]): Backend.Factory[Task] =
     factory.map: backend =>
       new Forwarding(backend):
         override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
           backend.transaction: transaction =>
-            body:
-              new Forwarding.Transaction(transaction):
-                override def discard(id: ReadModel.Id) = ZIO.fail(broken)
+            for
+              discarding <- Ref.make(false)
+              registering <- Ref.make(false)
+              result <- body:
+                new Forwarding.Transaction(transaction):
+                  override def discard(id: ReadModel.Id) = discarding.set(true) *> transaction.discard(id)
+                  override def register(readModel: Backend.ReadModel) =
+                    registering.set(true) *> transaction.register(readModel)
+              givingUp <- discarding.get && registering.get.negate
+              _ <- ZIO.fail(broken).when(givingUp)
+            yield result
 
   /** `factory`, whose nodes are changed by `change`. */
   def noding(factory: Backend.Factory[Task])(
@@ -146,15 +156,15 @@ object Deploys:
   ): Backend.Factory[Task] =
     factory.map: backend =>
       new Forwarding(backend):
-        override def node: Resource[Task, Backend.Node[Task]] = backend.node.map(change)
+        override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] = backend.node(version).map(change)
 
   /** `factory`, whose backends let any number of nodes build at once, as nodes do that lost their lock. */
   def unguarded(factory: Backend.Factory[Task]): Backend.Factory[Task] =
     noding(factory): node =>
       new Forwarding.Node(node):
-        override def takeBuild: Task[Boolean] = ZIO.succeed(true)
-        override def awaitBuild: Task[Unit] = ZIO.unit
-        override def endBuild: Task[Unit] = ZIO.unit
+        override val takeBuild: Task[Backend.Builder] = ZIO.succeed(Backend.Builder.Self)
+        override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] = takeBuild
+        override val endBuild: Task[Unit] = ZIO.unit
 
   /** The read model versions stored in the database `factory` opens, and whether each is current. */
   def versions(factory: Backend.Factory[Task]): Task[Set[(ReadModel.Id, Boolean)]] =
@@ -279,10 +289,11 @@ object Deploys:
         val forbidden = ZIO.fail(IllegalStateException("A node that shares a store built or registered something"))
         val reading = factory.map: backend =>
           new Forwarding(backend):
-            override def node: Resource[Task, Backend.Node[Task]] = backend.node.map: node =>
-              new Forwarding.Node(node):
-                override def takeBuild: Task[Boolean] = forbidden
-                override def awaitBuild: Task[Unit] = forbidden
+            override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] =
+              backend.node(version).map: node =>
+                new Forwarding.Node(node):
+                  override val takeBuild: Task[Backend.Builder] = forbidden
+                  override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] = forbidden
             override def appending[A](body: Backend.Appending[Task] => Task[A]) = forbidden
             override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = forbidden
             override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
@@ -318,7 +329,8 @@ object Deploys:
                 next.seed("ada")(borrowed("ada")) *> next.get(Next.Popularity, "emma")
             asking = noding(factory): node =>
               new Forwarding.Node(node):
-                override def awaitBuild: Task[Unit] = waiting.succeed(()) *> node.awaitBuild
+                override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] =
+                  waiting.succeed(()) *> node.awaitBuild(accepted)
             joining = ZIO.foreach(List(asking, asking))(counted(_).forkDaemon).flatMap(others.set) *> waiting.await
             building <- interleaved(factory)(written = joining)
             _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed("ada")))
@@ -335,21 +347,33 @@ object Deploys:
             (first :: counts).max == 4
           )
       ,
-      on("one node at a time builds, and another one that waits for it can give up"): factory =>
-        val node = factory.backend.flatMap(_.node)
-        (node, node).tupled.use: (first, second) =>
-          for
-            taken <- first.takeBuild <*> second.takeBuild <*> first.takeBuild
-            givenUp <- second.awaitBuild.timeout(zio.Duration.fromMillis(300))
-            waiting <- second.awaitBuild.fork
-            _ <- ZIO.sleep(zio.Duration.fromMillis(300))
-            running <- waiting.poll.map(_.isEmpty)
-            _ <- first.endBuild *> waiting.join
-            ended <- first.takeBuild
-            _ <- second.endBuild *> second.endBuild
-            released <- node.use(_.takeBuild)
-            again <- first.takeBuild
-          yield assertTrue(taken == (true, false, true), givenUp.isEmpty, running, !ended, released, again)
+      on("one node at a time builds, another one that waits for it can give up, and each knows whose node it is"):
+        factory =>
+          import Backend.Builder.*
+          def node(version: String) = factory.backend.flatMap(_.node(Fingerprint.stored(version)))
+          (node("next"), node("next"), node("later")).tupled.use: (first, second, other) =>
+            for
+              taken <- ZIO.foreach(List(first, second, other, first))(_.takeBuild)
+              waiting = second.awaitBuild(_ == Self)
+              givenUp <- waiting.timeout(zio.Duration.fromMillis(300))
+              waiting <- waiting.fork
+              _ <- ZIO.sleep(zio.Duration.fromMillis(300))
+              running <- waiting.poll.map(_.isEmpty)
+              accepted <- second.awaitBuild(_ != Other)
+              _ <- first.endBuild *> waiting.join
+              ended <- ZIO.foreach(List(first, second, other))(_.takeBuild)
+              _ <- second.endBuild *> second.endBuild
+              released <- node("later").use(_.takeBuild)
+              again <- ZIO.foreach(List(first, other))(_.takeBuild)
+            yield assertTrue(
+              taken == List(Self, Sibling, Other, Self),
+              givenUp.isEmpty,
+              running,
+              accepted == Sibling,
+              ended == List(Sibling, Self, Other),
+              released == Self,
+              again == List(Self, Other)
+            )
       ,
       on("someone erased before, during or after the build is unreadable once the erasure runner is at the head"):
         factory =>

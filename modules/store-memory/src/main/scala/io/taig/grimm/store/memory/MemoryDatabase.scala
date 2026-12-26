@@ -71,11 +71,16 @@ object MemoryDatabase:
       .mapN(new MemoryDatabase(_, _, _, _))
 
   /** What the nodes that have the database open tell each other, each known by a token: which one has the right to
-    * build, and the number of the tenure that each one with an open store occupies.
+    * build, with the application version that it builds, and the number of the tenure that each one with an open store
+    * occupies.
     */
-  final private[memory] case class Nodes(builder: Option[Unique.Token], tenures: Map[Unique.Token, Long]):
+  final private[memory] case class Nodes(
+      builder: Option[(Unique.Token, Fingerprint)],
+      tenures: Map[Unique.Token, Long]
+  ):
     /** These nodes without the one known by `token`. */
-    def without(token: Unique.Token): Nodes = Nodes(builder.filterNot(_ == token), tenures.removed(token))
+    def without(token: Unique.Token): Nodes =
+      Nodes(builder.filterNot((holder, _) => holder == token), tenures.removed(token))
 
     /** Whether any of them occupies the tenure numbered `tenure`. */
     def occupied(tenure: Long): Boolean = tenures.valuesIterator.contains(tenure)

@@ -6,6 +6,7 @@ import cats.effect.Async
 import cats.effect.Ref
 import cats.effect.Resource
 import cats.effect.std.Console
+import cats.effect.std.NonEmptyHotswap
 import cats.syntax.all.*
 import fs2.Chunk
 import fs2.Stream
@@ -62,7 +63,7 @@ import scala.concurrent.duration.FiniteDuration
   */
 final private class PostgresBackend[F[_]](
     sessions: Resource[F, Session[F]],
-    separate: Resource[F, Session[F]],
+    connection: Resource[F, Session[F]],
     config: PostgresConfig,
     readModels: List[Backend.ReadModel],
     migrations: List[Migrations.Migration]
@@ -140,33 +141,70 @@ final private class PostgresBackend[F[_]](
     * One of the pool goes back between two transactions, and if the pool has only one, nothing else could run while it
     * is held.
     */
-  override val node: Resource[F, Backend.Node[F]] =
-    separate.evalMap(session => session.unique(enduring) *> Ref.of[F, Boolean](false).map(Node(session, _)))
+  override def node(version: Fingerprint): Resource[F, Backend.Node[F]] =
+    for
+      connections <- NonEmptyHotswap(connection)
+      building <- Resource.eval(Ref.of[F, Boolean](false))
+    yield Node(version, connections, building)
 
-  /** The node whose locks are those of `session`, and which has the right to build if it is `building`. */
-  private class Node(session: Session[F], building: Ref[F, Boolean]) extends Backend.Node[F]:
+  /** The node of the application version `version` whose locks are those of the session in `connections`, and which has the
+    * right to build if it is `building`.
+    *
+    * It holds two locks for that: one that any other node asks for, and one that is named after its version, which tells
+    * the others whose node it is.
+    */
+  private class Node(version: Fingerprint, connections: NonEmptyHotswap[F, Session[F]], building: Ref[F, Boolean])
+      extends Backend.Node[F]:
+    private val builds: (Int, String) = (Lock.Build, config.schema)
+
+    private val named: (Int, String) = (Lock.Builder, builder(config.schema, version))
+
+    /** Runs `asking` on the session, or on a new one, which holds nothing yet, if its connection is gone. */
+    private def connected[A](asking: Session[F] => F[A]): F[A] =
+      val reconnecting = building.set(false) *> connections.swap(connection)
+      connections.get.use(_.unique(alive)).void.handleErrorWith(_ => reconnecting) *> connections.get.use(asking)
+
+    /** Asks once more if another node has the right, but its version's lock is free, or isn't its own: between the two,
+      * that node may have given it up, and yet another one taken it.
+      */
+    override val takeBuild: F[Backend.Builder] = connected: session =>
+      asking(session).flatMap:
+        case Backend.Builder.Other => asking(session)
+        case builder               => F.pure(builder)
+
     /** A session that takes a lock twice has to give it up twice, so it asks for this one only if it doesn't have it.
-      * If it does, it makes sure that it still has the connection.
+      * Whoever asks whose node builds shares the version's lock, so two that ask at once never take each other for it.
       */
-    override val takeBuild: F[Boolean] = F.uncancelable: _ =>
-      building.get.flatMap:
-        case true  => session.unique(alive)
-        case false => session.unique(tryLock)((Lock.Build, config.schema)).flatTap(building.set)
+    private def asking(session: Session[F]): F[Backend.Builder] = F.uncancelable: _ =>
+      building.get
+        .ifM(F.pure(true), session.unique(tryLock)(builds).flatTap(taking(session).whenA(_)))
+        .ifM(
+          F.pure(Backend.Builder.Self),
+          session.unique(tryShared)(named).map(if _ then Backend.Builder.Other else Backend.Builder.Sibling)
+        )
 
-    /** Asks for the lock again and again instead of waiting for it in Postgres, as a statement that waits can't be
-      * cancelled. The pause between is Postgres's own, so it takes no clock.
+    /** Whoever asks shares the version's lock, but only for one statement, so this never waits for longer. */
+    private def taking(session: Session[F]): F[Unit] = building.set(true) *> session.unique(taken)(named).void
+
+    /** Asks again and again instead of waiting for the lock in Postgres, as a statement that waits can't be cancelled.
+      * The pause between is Postgres's own, so it takes no clock. If the connection is lost meanwhile, the next one
+      * asks.
       */
-    override val awaitBuild: F[Unit] =
-      takeBuild.flatMap(taken => (session.unique(pause) *> awaitBuild).unlessA(taken))
+    override def awaitBuild(accepted: Backend.Builder => Boolean): F[Backend.Builder] =
+      takeBuild.flatMap: builder =>
+        if accepted(builder) then F.pure(builder)
+        else connections.get.use(_.unique(pause)).void.voidError *> awaitBuild(accepted)
 
+    /** Gives up the version's lock first, so that no other node of it takes this one for a node that builds. */
     override val endBuild: F[Unit] = F.uncancelable: _ =>
-      building.getAndSet(false).flatMap(session.unique(unlock)((Lock.Build, config.schema)).void.whenA(_))
+      val ending = connections.get.use(session => session.unique(unlock)(named) *> session.unique(unlock)(builds))
+      building.getAndSet(false).flatMap(ending.void.whenA(_))
 
     /** Whoever asks whether the tenure is occupied takes this lock alone, but only for that one statement, so this
       * never waits for longer.
       */
     override def occupy(tenure: Long): F[Unit] =
-      session.unique(occupying)((Lock.Occupancy, occupancy(config.schema, tenure))).void
+      connected(_.unique(sharing)((Lock.Occupancy, occupancy(config.schema, tenure)))).void
 
   override def occupied(tenure: Long): F[Boolean] = sessions.use(occupied(_, tenure))
 
@@ -782,7 +820,8 @@ final private class PostgresBackend[F[_]](
 object PostgresBackend:
   /** The first keys of the two-int advisory locks a store takes, each with `hashtext` of its schema as the second. All
     * of them are a transaction's, but for those of a node, which its session holds: that it builds, and, with
-    * `hashtext` of its [[occupancy]] as the second key, which tenure it has a store open in.
+    * `hashtext` of what [[builder]] and [[occupancy]] say as the second key, for which application version it does, and
+    * which tenure it has a store open in.
     *
     * No later release may change what names a lock: nodes of two of them run beside each other during a deploy, and
     * only wait for each other if they ask for the same one.
@@ -793,6 +832,7 @@ object PostgresBackend:
     val Tenure: Int = 0x6772696f
     val Build: Int = 0x67726970
     val Occupancy: Int = 0x67726971
+    val Builder: Int = 0x67726972
 
   /** What an entry of an index has room for: the bytes of its columns, besides its own header of up to 16, and how many
     * columns there are. A B-tree takes entries of up to 2704 bytes, and a GiST page of 8152 has to hold two, each with
@@ -820,18 +860,31 @@ object PostgresBackend:
   private val tryLock: skunk.Query[(Int, String), Boolean] =
     sql"SELECT pg_try_advisory_lock($int4, hashtext($text))".query(bool)
 
+  /** Takes the session's lock, and waits until it is free. */
+  private val taken: skunk.Query[(Int, String), Boolean] =
+    sql"SELECT true FROM pg_advisory_lock($int4, hashtext($text))".query(bool)
+
   /** Takes the session's lock beside every other session that shares it. */
-  private val occupying: skunk.Query[(Int, String), Boolean] =
+  private val sharing: skunk.Query[(Int, String), Boolean] =
     sql"SELECT true FROM pg_advisory_lock_shared($int4, hashtext($text))".query(bool)
 
   /** Takes the lock if no session has it, until the transaction ends, and says whether it did. */
   private val tryAlone: skunk.Query[(Int, String), Boolean] =
     sql"SELECT pg_try_advisory_xact_lock($int4, hashtext($text))".query(bool)
 
+  /** Shares the lock if no session has it alone, until the transaction ends, and says whether it did. */
+  private val tryShared: skunk.Query[(Int, String), Boolean] =
+    sql"SELECT pg_try_advisory_xact_lock_shared($int4, hashtext($text))".query(bool)
+
   /** What names the lock that the nodes share which have a store of `schema` open in the tenure numbered `tenure`. No
     * later release may change it, as for every [[Lock]].
     */
   private[postgres] def occupancy(schema: String, tenure: Long): String = s"$schema $tenure"
+
+  /** What names the lock that the node has which builds the application version `version` in `schema`. No later release
+    * may change it, as for every [[Lock]].
+    */
+  private[postgres] def builder(schema: String, version: Fingerprint): String = s"$schema ${version.value}"
 
   /** Whether the schema that the first argument names has the table that the second one names. It reads the catalog as
     * any table is read, so a transaction that waited for a lock finds what was committed meanwhile. `to_regclass`
@@ -1257,16 +1310,17 @@ object PostgresBackend:
     pool(config, config.poolSize)
       .evalTap(_.use(missing(_, readModels)))
       .evalTap(_.use(create(_, config.schema, migrations)))
-      .map(new PostgresBackend(_, separate(config), config, readModels, migrations))
+      .map(new PostgresBackend(_, connection(config), config, readModels, migrations))
 
-  /** A connection of its own, outside of any pool that is used for anything else. Closing it fails nothing: if it is
+  /** A node's own connection, outside of any pool that is used for anything else. Closing it fails nothing: if it is
     * lost already, there is nothing left to close.
     */
-  private def separate[F[_]](config: PostgresConfig)(using F: Async[F]): Resource[F, Session[F]] =
+  private def connection[F[_]](config: PostgresConfig)(using F: Async[F]): Resource[F, Session[F]] =
     Resource
       .makeFull[F, (Session[F], F[Unit])](poll => poll(pool(config, size = 1).flatten.allocated)): (_, close) =>
         close.voidError
       .map((session, _) => session)
+      .evalTap(_.unique(enduring))
 
   /** Raises [[Defect.MissingExtensions]] with a statement per extension `readModels` need that the database lacks. */
   private def missing[F[_]](session: Session[F], readModels: List[Backend.ReadModel])(using F: Async[F]): F[Unit] =

@@ -60,10 +60,10 @@ final class MemoryBackend[F[_]] private (
     transact(working => body(MemoryBackend.TakingOver(working)))
 
   /** A node is known by a token of its own, which is gone from the database's nodes once it is released. */
-  override val node: Resource[F, Backend.Node[F]] =
+  override def node(version: Fingerprint): Resource[F, Backend.Node[F]] =
     Resource
       .make(F.unique)(token => database.nodes.update(_.without(token)))
-      .map(MemoryBackend.Node(_, database.nodes))
+      .map(MemoryBackend.Node(_, version, database.nodes))
 
   override def occupied(tenure: Long): F[Boolean] = database.nodes.get.map(_.occupied(tenure))
 
@@ -159,19 +159,30 @@ final class MemoryBackend[F[_]] private (
     state.get.map(_.runnerLock.collect { case (holder, expires) if !expires.isBefore(at) => holder })
 
 object MemoryBackend:
-  /** The node known by `token` among all `nodes` that have the database open. */
-  final private class Node[F[_]](token: Unique.Token, nodes: SignallingRef[F, MemoryDatabase.Nodes])(using
-      F: Concurrent[F]
-  ) extends Backend.Node[F]:
-    override val takeBuild: F[Boolean] = nodes.modify: nodes =>
-      val free = nodes.builder.forall(_ == token)
-      (if free then nodes.copy(builder = Some(token)) else nodes, free)
+  /** The node of the application version `version` that is known by `token` among all `nodes` that have the database open.
+    */
+  final private class Node[F[_]](
+      token: Unique.Token,
+      version: Fingerprint,
+      nodes: SignallingRef[F, MemoryDatabase.Nodes]
+  )(using F: Concurrent[F])
+      extends Backend.Node[F]:
+    override val takeBuild: F[Backend.Builder] = nodes.modify(asking)
 
-    override val awaitBuild: F[Unit] =
-      takeBuild.flatMap(taken => (nodes.waitUntil(_.builder.isEmpty) *> awaitBuild).unlessA(taken))
+    override def awaitBuild(accepted: Backend.Builder => Boolean): F[Backend.Builder] =
+      takeBuild.flatMap: builder =>
+        if accepted(builder) then F.pure(builder)
+        else nodes.waitUntil(nodes => accepted(asking(nodes)._2)) *> awaitBuild(accepted)
 
     override val endBuild: F[Unit] =
-      nodes.update(nodes => nodes.copy(builder = nodes.builder.filterNot(_ == token)))
+      nodes.update(nodes => nodes.copy(builder = nodes.builder.filterNot((holder, _) => holder == token)))
+
+    /** What becomes of `nodes` once this one asked for the right to build, and who has it then. */
+    private def asking(nodes: MemoryDatabase.Nodes): (MemoryDatabase.Nodes, Backend.Builder) = nodes.builder match
+      case None                                       => (nodes.copy(builder = Some(token -> version)), Backend.Builder.Self)
+      case Some((holder, _)) if holder == token       => (nodes, Backend.Builder.Self)
+      case Some((_, building)) if building == version => (nodes, Backend.Builder.Sibling)
+      case Some(_)                                    => (nodes, Backend.Builder.Other)
 
     override def occupy(tenure: Long): F[Unit] =
       nodes.update(nodes => nodes.copy(tenures = nodes.tenures.updated(token, tenure)))

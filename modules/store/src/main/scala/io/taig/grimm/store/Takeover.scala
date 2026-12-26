@@ -1,5 +1,6 @@
 package io.taig.grimm.store
 
+import cats.Monad
 import cats.data.NonEmptyList
 import cats.data.NonEmptySet
 import cats.effect.Async
@@ -8,13 +9,13 @@ import cats.effect.Resource
 import cats.effect.std.Mutex
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import fs2.Chunk
 import fs2.Stream
 import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
+import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 
 import scala.concurrent.duration.Duration
@@ -66,6 +67,10 @@ final private[store] class Takeover[F[_]] private (
 
   private val commits: Commits[F] = Commits(writing, declared, reveal)
 
+  /** What is stored, beside whatever runs. */
+  private val contents: Contents[F] =
+    Contents(writing.head, writing.eventTypes, writing.versions, writing.registry, writing.read)
+
   /** The tenure in which this application version holds the store, or none while `since` still does, or the one that
     * another node of this version began since when it migrated the tables. Refused as a [[Defect.Overtaken]] if yet
     * another version took the store over.
@@ -96,19 +101,32 @@ final private[store] class Takeover[F[_]] private (
       case Stage.Opened(tenure) => F.pure(tenure)
       case _                    =>
         F.uncancelable: poll =>
-          poll(joined.flatMap(_.fold(succeed)(F.pure))).flatTap: tenure =>
+          poll(joined.flatMap(_.fold(acquire)(F.pure))).flatTap: tenure =>
             // A node that lost what it holds here is right to serve all the same: it is only not waited for
             stage.set(Stage.Opened(tenure)) *> node.occupy(tenure.number).voidError *> node.endBuild.voidError
 
   /** The tenure in which this application version holds the store, which `since` held when it was asked for: a new one
-    * if this node has built, or gets to. Otherwise the one that another node begins, which is waited for.
+    * once this node has built, or the one that another node begins, which has the right to build and is waited for.
+    *
+    * A node that built asks for that right again all the same, as it loses it along with its connection.
     */
-  private def succeed: F[Backend.Tenure] =
+  private def acquire: F[Backend.Tenure] =
+    val turn = claim(node, signal)(_ == Backend.Builder.Self) *> joined
     stage.get.flatMap:
-      case Stage.Built(build) => handOver(build).recoverWith(rejoined)
+      case Stage.Built(build) => turn.flatMap(_.fold(resume(build))(F.pure))
       case _                  =>
-        givingUp(node.awaitBuild *> joined.flatMap(joined => build.whenA(joined.isEmpty))) *>
-          joined.flatMap(_.fold(succeed)(F.pure))
+        givingUp(turn.flatMap(joined => build.whenA(joined.isEmpty))) *> joined.flatMap(_.fold(acquire)(F.pure))
+
+  /** Goes on with what this node built, by what is stored of it. Another node may have had the right to build since, and
+    * dropped it: then this one builds anew. What that one left half built, this one finishes.
+    */
+  private def resume(build: Build): F[Backend.Tenure] =
+    (writing.versions, writing.registry)
+      .mapN((versions, registry) => build.due.all.forall(checkpoint(versions, registry, _).isRight))
+      .ifM(
+        (fill(build.due) *> handOver(build)).recoverWith(rejoined),
+        stage.set(Stage.Unbuilt) *> acquire
+      )
 
   /** Takes the store over once the version before let go of it, which it waits for no longer than
     * [[Store.Settings.handover]], so that nobody of it is refused a write. What it appends until then is folded before
@@ -118,7 +136,7 @@ final private[store] class Takeover[F[_]] private (
     for
       vacated <- vacating(build.due.all)
       _ <- approach(build.due.all)
-      judged <- judge(build.judged)
+      judged <- judge(contents, build.judged)
       tenure <- takeOver(build.copy(judged = judged), vacated)
     yield tenure
 
@@ -151,24 +169,13 @@ final private[store] class Takeover[F[_]] private (
     * An older release can't open the store anymore once this commits. So a start that would be refused before it builds
     * anything, as [[begin]] says, is refused before that, and leaves the tables as they were.
     */
-  private val migrate: F[Build] =
-    for
-      vacated <- vacating(readModels = Nil)
-      (tenure, build) <- writing.takingOver: transaction =>
-        for
-          _ <- transaction.migrate
-          judged <- transaction.head
-          eventTypes <- transaction.eventTypes
-          _ <- refuseRetagged(eventTypes)(events(transaction, after = Position.start, upTo = judged))
-          versions <- transaction.versions
-          _ <- refuseUnversioned(versions)
-          registry <- transaction.registry
-          due <- register(transaction, versions)
-          tenure <- transaction.begin(version.unbuilt)
-        yield (tenure, Build(due, judged, erased(registry)))
-      _ <- since.set(Some(tenure))
-      _ <- signal(Signal.Startup.Migrated(tenure.number, vacated))
-    yield build
+  private val migrate: F[Build] = vacating(readModels = Nil).flatMap: vacated =>
+    val migrating = writing.takingOver: transaction =>
+      transaction.migrate *>
+        begin(Contents.within(transaction, settings.batch))(_(transaction)).product(transaction.begin(version.unbuilt))
+    F.uncancelable: poll =>
+      poll(migrating).flatMap: (build, tenure) =>
+        since.set(Some(tenure)) *> signal(Signal.Startup.Migrated(tenure.number, vacated)).as(build)
 
   /** `building`, which gives up what was built and the right to build unless it succeeds. */
   private def givingUp(building: F[Unit]): F[Unit] =
@@ -179,12 +186,12 @@ final private[store] class Takeover[F[_]] private (
     * tables are still those of an older release, nothing was built.
     */
   private val giveUp: F[Unit] =
-    stage.set(Stage.Waiting) *>
+    stage.set(Stage.Unbuilt) *>
       (node.takeBuild, backend.outdated)
-        .flatMapN: (building, outdated) =>
+        .flatMapN: (builder, outdated) =>
           writing.versions
             .flatMap(versions => writing.transaction(discard(_, versions)))
-            .whenA(building && !outdated)
+            .whenA(builder == Backend.Builder.Self && !outdated)
         .voidError *> node.endBuild.voidError
 
   /** Gives up unless it was opened: then its application version holds the store, and there is nothing left of the
@@ -192,7 +199,7 @@ final private[store] class Takeover[F[_]] private (
     */
   private val release: F[Unit] = stage.get.flatMap:
     case Stage.Opened(_)                => F.unit
-    case Stage.Waiting | Stage.Built(_) => giveUp
+    case Stage.Unbuilt | Stage.Built(_) => giveUp
 
   /** Drops those of the stored `versions` in `transaction` that aren't current: what a start left half built. */
   private def discard(transaction: Backend.Transaction[F], versions: List[Backend.Version]): F[Unit] =
@@ -201,27 +208,26 @@ final private[store] class Takeover[F[_]] private (
   /** Refuses a start for what the store holds, before it changes anything: as a [[Defect.Retagged]] or a
     * [[Defect.Unversioned]]. Answers up to where it judged the events.
     */
-  private val check: F[Position] = judge(Position.start) <* writing.versions.flatMap(refuseUnversioned)
+  private val check: F[Unit] = judge(contents, Position.start) *> contents.versions.flatMap(refuseUnversioned)
 
-  /** Judges the events that follow `judged`, and answers up to where it did. */
-  private def judge(judged: Position): F[Position] =
+  /** Judges those of the events in `contents` that follow `judged`, and answers up to where it did. */
+  private def judge(contents: Contents[F], judged: Position): F[Position] =
     for
-      head <- writing.head
-      eventTypes <- writing.eventTypes
-      _ <- refuseRetagged(eventTypes)(writing.read(_, after = judged, upTo = head))
+      head <- contents.head
+      eventTypes <- contents.eventTypes
+      _ <- refuseRetagged(eventTypes)(contents.read(_, judged, head))
     yield head
 
-  /** Begins a build beside whatever runs. Refuses a start before it builds anything, as [[check]] does, or as a
-    * [[Defect.InUse]].
+  /** Begins a build from the `contents` of the store, and registers what is due in the transaction that `registering`
+    * runs. Refuses a start before it changes anything, as [[check]] does, or as a [[Defect.InUse]].
     */
-  private val begin: F[Build] =
+  private def begin(contents: Contents[F])(registering: (Backend.Transaction[F] => F[Due]) => F[Due]): F[Build] =
     for
-      // An import holds a store that no version holds yet, and what it brings has to be judged and built
-      _ <- since.get.flatMap(since => backend.idle.whenA(since.isEmpty))
-      judged <- check
-      registry <- writing.registry
-      versions <- writing.versions
-      due <- writing.transaction(register(_, versions))
+      judged <- judge(contents, Position.start)
+      versions <- contents.versions
+      _ <- refuseUnversioned(versions)
+      registry <- contents.registry
+      due <- registering(register(_, versions))
     yield Build(due, judged, erased(registry))
 
   /** Registers every declared version in `transaction` that isn't current among the stored `versions`, so that it can
@@ -242,19 +248,28 @@ final private[store] class Takeover[F[_]] private (
     * build.
     */
   private val build: F[Unit] =
+    // An import holds a store that no version holds yet, and what it brings has to be judged and built
+    val imported = since.get.flatMap(since => backend.idle.whenA(since.isEmpty))
     val building = for
-      build <- backend.outdated.ifM(migrate, begin)
-      _ <- build.due.kept.traverse_(catchUp(_))
-      _ <- build.due.lacking.traverse_ : readModel =>
-        catchUp(readModel, (reached, head) => signal(Signal.Startup.BuildProgress(readModel.id, reached, head))) *>
-          // Only now that it has its rows, as an index is filled faster than it is kept up
-          writing.transaction(_.index(readModel))
+      build <- backend.outdated.ifM(migrate, imported *> begin(contents)(writing.transaction(_)))
+      _ <- fill(build.due, (readModel, reached, head) => signal(Signal.Startup.BuildProgress(readModel, reached, head)))
       _ <- approach(build.due.all)
       // Once more, as a build may take long, and what is left to judge holds up every append
-      judged <- judge(build.judged)
+      judged <- judge(contents, build.judged)
       _ <- stage.set(Stage.Built(build.copy(judged = judged)))
     yield ()
     building.recoverWith(rejoined.andThen(_.void))
+
+  /** Folds everything into what is `due`, and then gives what lacks a current version its indexes, as one is filled
+    * faster than it is kept up. Hands `progress` each batch of what it folds into those, as [[catchUp]] does.
+    */
+  private def fill(
+      due: Due,
+      progress: (ReadModel.Id, Position, Position) => F[Unit] = (_, _, _) => F.unit
+  ): F[Unit] =
+    due.kept.traverse_(catchUp(_)) *>
+      due.lacking.traverse_ : readModel =>
+        catchUp(readModel, progress(readModel.id, _, _)) *> writing.transaction(_.index(readModel))
 
   /** Catches `readModel` up to the head, handing `progress` where each batch moved its checkpoint to, and that head. */
   private def catchUp(
@@ -285,40 +300,38 @@ final private[store] class Takeover[F[_]] private (
     * `vacated` the store is only reported.
     */
   private def takeOver(build: Build, vacated: Boolean): F[Backend.Tenure] =
-    writing
-      .takingOver: transaction =>
-        for
-          head <- transaction.head
-          eventTypes <- transaction.eventTypes
-          // The events up to `judged` were judged already, by taggings that only change with the tenure
-          _ <- refuseRetagged(eventTypes)(events(transaction, after = build.judged, upTo = head))
-          versions <- transaction.versions
-          registry <- transaction.registry
-          due = Due.among(declared, versions)
-          _ <- due.all.traverse_ : readModel =>
-            checkpoint(versions, registry, readModel)
-              .liftTo[F]
-              .flatMap(commits.catchUpTo(transaction)(readModel, _, head, settings.batch))
-          _ <- due.lacking.traverse_ : readModel =>
-            // It has its indexes, unless another node started over with it since this one built it
-            transaction.index(readModel) *> transaction.replace(readModel)
-          _ <- transaction.maintain(declared)
-          automations = model.automations.map(_.name)
-          swaps = Registry.erasure(registry, erasure, erasingAgain(due, build)).toList ++
-            Registry.undeclared(registry, erasure, automations) ++
-            Registry.missing(registry, automations, head)
-          _ <- swaps.traverse_(_.in(transaction))
-          _ <- transaction.record(Tagging.of(model))
-          _ <- transaction.freeRunnerLock
-          tenure <- transaction.begin(version)
-          undeclared = versions.map(_.id).filterNot(id => declared.exists(_.id.name == id.name))
-        yield (
-          tenure,
-          Signal.Startup.TakenOver(tenure.number, vacated) :: undeclared.map(
-            Signal.Startup.Undeclared(_)
-          ) ++ due.lacking.map(_.id).map(Signal.Startup.Built(_))
-        )
-      .flatMap((tenure, reported) => reported.traverse_(signal).as(tenure))
+    val takingOver = writing.takingOver: transaction =>
+      for
+        // The events up to `judged` were judged already, by taggings that only change with the tenure
+        head <- judge(Contents.within(transaction, settings.batch), build.judged)
+        versions <- transaction.versions
+        registry <- transaction.registry
+        due = Due.among(declared, versions)
+        _ <- due.all.traverse_ : readModel =>
+          checkpoint(versions, registry, readModel)
+            .liftTo[F]
+            .flatMap(commits.catchUpTo(transaction)(readModel, _, head, settings.batch))
+        _ <- due.lacking.traverse_ : readModel =>
+          // It has its indexes, unless this node lost the right to build just now, and another one started over with it
+          transaction.index(readModel) *> transaction.replace(readModel)
+        _ <- transaction.maintain(declared)
+        automations = model.automations.map(_.name)
+        swaps = Registry.erasure(registry, erasure, erasingAgain(due, build)).toList ++
+          Registry.undeclared(registry, erasure, automations) ++
+          Registry.missing(registry, automations, head)
+        _ <- swaps.traverse_(_.in(transaction))
+        _ <- transaction.record(Tagging.of(model))
+        _ <- transaction.freeRunnerLock
+        tenure <- transaction.begin(version)
+        undeclared = versions.map(_.id).filterNot(id => declared.exists(_.id.name == id.name))
+      yield (
+        tenure,
+        Signal.Startup.TakenOver(tenure.number, vacated) ::
+          undeclared.map(Signal.Startup.Undeclared(_)) ++ due.lacking.map(_.id).map(Signal.Startup.Built(_))
+      )
+    // Once it took over, nothing keeps it from saying so
+    F.uncancelable: poll =>
+      poll(takingOver).flatMap((tenure, reported) => reported.traverse_(signal).as(tenure))
 
   /** From where on the erasure runner has to erase again what it erased already, if it has to, now that the read models
     * that were `due` are taken over: whatever it erased since the build began, which those that were built may have
@@ -377,20 +390,6 @@ final private[store] class Takeover[F[_]] private (
           .map(NonEmptyList.fromList(_).map(Defect.Retagged.Changed(eventType.name, _)))
       .flatMap(NonEmptyList.fromList(_).traverse_(changed => F.raiseError(Defect.Retagged(changed))))
 
-  /** The events that `query` selects in `transaction` after `after` and up to `upTo`, a batch at a time. */
-  private def events(transaction: Backend.Transaction[F], after: Position, upTo: Position)(
-      query: Query
-  ): Stream[F, StoredEvent] =
-    Stream.unfoldChunkEval(Option(after)):
-      case None        => F.pure(None)
-      case Some(after) =>
-        transaction
-          .events(query, after, upTo, limit = Some(settings.batch))
-          .map: events =>
-            // A short batch is the last one
-            val next = if events.size < settings.batch then None else events.lastOption.map(_.position)
-            Some(Chunk.from(events) -> next)
-
   /** Whether `read` finds an event of `eventType` that carries other tags of the tag type `tagType` than its data gives
     * it now. Reads them up to the first one that does, and all of them if none does.
     */
@@ -420,10 +419,11 @@ final private[store] class Takeover[F[_]] private (
       .lastOrError
 
 private[store] object Takeover:
-  /** Prepares the application version that `model` declares to hold the store behind `backend`, as far as it can be
-    * without the version that holds it noticing: if this node gets the right to build, it builds, and otherwise it only
-    * checks what it can. If the tables are outdated, it does neither, and says so. Unless it is opened, what it built
-    * is dropped once the resource is released.
+  /** Prepares the application version `version`, which `model` declares, to hold the store behind `backend`, as far as
+    * it can be without the version that holds it noticing: if this node gets the right to build, it builds, and if
+    * another node of its version has it, it only checks what it can. While a node of yet another version has it, it waits.
+    * If the tables are outdated, it does none of that, and says so. Unless it is opened, what it built is dropped once
+    * the resource is released.
     */
   def prepare[F[_]](
       backend: Backend[F],
@@ -432,20 +432,23 @@ private[store] object Takeover:
       declared: List[Backend.ReadModel],
       reveal: Encryption.Reveal[F],
       settings: Store.Settings,
-      signal: Signal => F[Unit]
+      signal: Signal => F[Unit],
+      version: Fingerprint
   )(using F: Async[F]): Resource[F, Takeover[F]] =
-    val version = Fingerprint.application(model, backend.format)
     def holds(held: Option[Backend.Tenure]): Boolean = held.exists(_.version == version)
     val takeover =
       for
         outdated <- backend.outdated
         found <- backend.tenure
-        building <- if outdated || holds(found) then F.pure(false) else node.takeBuild
+        builder <-
+          if outdated || holds(found) then F.pure(None)
+          else claim(node, signal)(_ != Backend.Builder.Other).map(Some(_))
+        building = builder.contains(Backend.Builder.Self)
         // Once more, as another node may have taken the store over before it gave up the right to build
-        held <- if building then backend.tenure else F.pure(found)
+        held <- if builder.isDefined then backend.tenure else F.pure(found)
         since <- Ref.of(held)
         writing <- Tenured.building(backend, since.get)
-        stage <- Ref.of[F, Stage](Stage.Waiting)
+        stage <- Ref.of[F, Stage](Stage.Unbuilt)
         opening <- Mutex[F]
       yield (
         outdated,
@@ -472,7 +475,7 @@ private[store] object Takeover:
         val prepare =
           if outdated then signal(Signal.Startup.Postponed)
           else if building then takeover.build
-          else takeover.check.void
+          else takeover.check
         if holding then Resource.eval(node.endBuild.whenA(building)).as(takeover)
         else
           Resource
@@ -482,14 +485,49 @@ private[store] object Takeover:
 
   /** How far a node got that is to open a store which another application version holds, or none. */
   private enum Stage:
-    /** It built nothing. */
-    case Waiting
+    /** It built nothing, or gave that up. */
+    case Unbuilt
 
-    /** It has the right to build, and `build` is done. */
+    /** It had the right to build, and `build` is done. */
     case Built(build: Build)
 
     /** Its application version holds the store in `tenure`. */
     case Opened(tenure: Backend.Tenure)
+
+  /** Asks for the right to build for `node` until who has it is `accepted`, and reports if it has to wait for a node of
+    * yet another application version.
+    */
+  private def claim[F[_]](node: Backend.Node[F], signal: Signal => F[Unit])(accepted: Backend.Builder => Boolean)(using
+      F: Monad[F]
+  ): F[Backend.Builder] =
+    node.takeBuild.flatMap: builder =>
+      if accepted(builder) then F.pure(builder)
+      else
+        signal(Signal.Startup.Blocked).whenA(builder == Backend.Builder.Other) *> node.awaitBuild(accepted)
+
+  /** What is stored, as a start is judged by it and a build begins from it. `read` answers the events that a query
+    * selects, after one position and up to another.
+    */
+  final private case class Contents[F[_]](
+      head: F[Position],
+      eventTypes: F[List[Backend.EventType]],
+      versions: F[List[Backend.Version]],
+      registry: F[Map[RunnerId, Backend.Registration]],
+      read: (Query, Position, Position) => Stream[F, StoredEvent]
+  )
+
+  private object Contents:
+    /** What `transaction` finds, which nothing runs beside. It reads `batch` events at a time. */
+    def within[F[_]](transaction: Backend.TakingOver[F], batch: Int): Contents[F] =
+      def read(query: Query, after: Position, upTo: Position): Stream[F, StoredEvent] =
+        val events = transaction.events(query, after, upTo, limit = Some(batch))
+        Stream
+          .eval(events)
+          .flatMap: events =>
+            Stream.emits(events) ++
+              // A short batch is the last one
+              events.lastOption.filter(_ => events.sizeIs == batch).fold(Stream.empty)(last => read(query, last.position, upTo))
+      Contents(transaction.head, transaction.eventTypes, transaction.versions, transaction.registry, read)
 
   /** A build, and what a takeover has to know of it: the read models that were `due`, which nobody else keeps up, the
     * position up to which every event was `judged` by its tags, and the one up to which the erasure runner had `erased`

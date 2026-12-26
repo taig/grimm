@@ -23,7 +23,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def transaction[A](body: Backend.Transaction[Task] => Task[A]) = backend.transaction(body)
   override def appending[A](body: Backend.Appending[Task] => Task[A]) = backend.appending(body)
   override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = backend.takingOver(body)
-  override def node: Resource[Task, Backend.Node[Task]] = backend.node
+  override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] = backend.node(version)
   override def idle: Task[Unit] = backend.idle
   override def occupied(tenure: Long): Task[Boolean] = backend.occupied(tenure)
   override def vacated(tenure: Long): Task[Unit] = backend.vacated(tenure)
@@ -52,8 +52,8 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
 object Forwarding:
   /** `node` with every operation forwarded to it, for a test to change the one it interferes with. */
   open class Node(node: Backend.Node[Task]) extends Backend.Node[Task]:
-    override def takeBuild: Task[Boolean] = node.takeBuild
-    override def awaitBuild: Task[Unit] = node.awaitBuild
+    override def takeBuild: Task[Backend.Builder] = node.takeBuild
+    override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] = node.awaitBuild(accepted)
     override def endBuild: Task[Unit] = node.endBuild
     override def occupy(tenure: Long): Task[Unit] = node.occupy(tenure)
 

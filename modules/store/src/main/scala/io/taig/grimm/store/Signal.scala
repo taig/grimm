@@ -67,6 +67,11 @@ object Signal:
     * first to open it.
     */
   enum Startup extends Signal:
+    /** A node of yet another application version has the right to build, so this one waits until that node took the
+      * store over, was released or is gone, and builds nothing before. If that node is stuck, stop it.
+      */
+    case Blocked
+
     /** Grimm's own tables in the store are those of an older release, which the application version that holds it may
       * still use, so preparing the store built nothing. Opening it migrates them once that version let go, and builds
       * everything only then, while nobody serves (ADR 0059).

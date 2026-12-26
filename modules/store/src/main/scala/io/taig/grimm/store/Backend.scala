@@ -60,10 +60,10 @@ trait Backend[F[_]]:
     */
   def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A]
 
-  /** This node as it shows itself to the other nodes of the store, for as long as the resource is in use, or until it
-    * dies, however it does. Whatever it holds is given up then.
+  /** This node, of the application version `version`, as it shows itself to the other nodes of the store, for as long as
+    * the resource is in use, or until it dies, however it does. Whatever it holds is given up then.
     */
-  def node: Resource[F, Backend.Node[F]]
+  def node(version: Fingerprint): Resource[F, Backend.Node[F]]
 
   /** Whether any node [[Backend.Node.occupy]]s the tenure numbered `tenure`. It holds no node up, not even for a
     * moment.
@@ -188,19 +188,33 @@ object Backend:
 
   type Conflict = Conflict.type
 
+  /** Which node has the right to build, as another one, or the same, finds it. */
+  enum Builder:
+    /** The node that asks. */
+    case Self
+
+    /** Another node of its application version. */
+    case Sibling
+
+    /** A node of another application version. */
+    case Other
+
   /** What a node of the store holds beside its transactions, over as many of them as it takes, for the other nodes to
     * see (ADR 0058). It is there to save work and to tell when to go on. A node that is cut off from the store may lose
-    * all of it unawares, so nothing that keeps the store's data right depends on it.
+    * all of it unawares, so nothing that keeps the store's data right depends on it. Once it asks for something again,
+    * it is connected again, without what it held before.
     */
   trait Node[F[_]]:
-    /** Takes the right to build read model versions beside the application version that holds the store, which one node
-      * has at a time, unless another one has it (ADR 0057). True if this node has it now, whether it took it just now
-      * or had it before.
+    /** Asks for the right to build read model versions beside the application version that holds the store, which one
+      * node has at a time (ADR 0057), and answers who has it now. That is this node if no other one had it, whether it
+      * took it just now or had it before.
       */
-    def takeBuild: F[Boolean]
+    def takeBuild: F[Builder]
 
-    /** Takes the right to build, as [[takeBuild]] does, once no other node has it. Waiting for it can be cancelled. */
-    def awaitBuild: F[Unit]
+    /** Asks for the right to build, as [[takeBuild]] does, again and again until who has it is `accepted`. It can be
+      * cancelled, and holds up no other node that asks.
+      */
+    def awaitBuild(accepted: Builder => Boolean): F[Builder]
 
     /** Gives the right to build up, if this node has it. */
     def endBuild: F[Unit]
