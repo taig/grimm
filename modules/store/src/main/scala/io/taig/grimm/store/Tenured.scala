@@ -30,6 +30,7 @@ final private[grimm] class Tenured[F[_]] private (
     eventTypes,
     format,
     head,
+    idle,
     lookup,
     node,
     occupied,

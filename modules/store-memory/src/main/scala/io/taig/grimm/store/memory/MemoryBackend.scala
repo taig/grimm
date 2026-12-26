@@ -54,6 +54,8 @@ final class MemoryBackend[F[_]] private (
   override def appending[A](body: Backend.Appending[F] => F[A]): F[A] =
     transact(working => body(MemoryBackend.Appending(working)))
 
+  override val idle: F[Unit] = database.lock.lock.surround(F.unit)
+
   override def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A] =
     transact(working => body(MemoryBackend.TakingOver(working)))
 

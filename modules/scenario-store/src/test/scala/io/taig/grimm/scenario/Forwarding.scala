@@ -24,6 +24,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def appending[A](body: Backend.Appending[Task] => Task[A]) = backend.appending(body)
   override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = backend.takingOver(body)
   override def node: Resource[Task, Backend.Node[Task]] = backend.node
+  override def idle: Task[Unit] = backend.idle
   override def occupied(tenure: Long): Task[Boolean] = backend.occupied(tenure)
   override def vacated(tenure: Long): Task[Unit] = backend.vacated(tenure)
   override def format: Int = backend.format

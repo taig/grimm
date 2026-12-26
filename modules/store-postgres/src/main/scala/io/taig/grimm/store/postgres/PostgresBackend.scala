@@ -103,29 +103,37 @@ final private class PostgresBackend[F[_]](
     sessions
       .use: session =>
         session.transaction.use: _ =>
-          session.unique(configure)(s"${config.lockTimeout.toMillis}ms") *>
+          session.unique(configure)(milliseconds(config.lockTimeout)) *>
             session.unique(lock)((Lock.Append, config.schema)) *>
             body(Appending(session))
       .adaptError(timedOut(config.lockTimeout))
 
-  /** One database transaction that takes the store-wide advisory lock and then the tenure lock, waiting for each as
-    * long as it takes. An appending transaction holds the first one, any other one that read the tenure shares the
-    * second, and neither takes both, so they never wait for each other in a circle.
+  /** Asks whether the store-wide lock is free, again and again, as [[vacated]] does. */
+  override def idle: F[Unit] =
+    sessions
+      .use: session =>
+        session.unique(tryAlone)((Lock.Append, config.schema)).flatTap(session.unique(pause).unlessA(_))
+      .flatMap(idle.unlessA(_))
+
+  /** One database transaction that takes the tenure lock and then the store-wide advisory lock, waiting for each no
+    * longer than an append waits for the second. An appending transaction holds that one, any other one that read the
+    * tenure shares the first, and neither takes both, so they never wait for each other in a circle.
     *
-    * Every append waits from then on, so it waits for any other lock only half as long as an append waits for it, and
-    * fails with a [[Defect.LockTimeout]] before the first append does: the application's own SQL may read a view or a
-    * table that it replaces or drops for as long as it wants.
+    * The first one may be held for long, by a runner in the middle of a batch or by a process that froze in it, and only
+    * other runners wait along. Every append waits once it asks for the second. So once it has both, it waits for any
+    * other lock only half as long, and fails with a [[Defect.LockTimeout]] before the first append does: the
+    * application's own SQL may read a view or a table that it replaces or drops for as long as it wants.
     */
   override def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A] =
     val patience = config.lockTimeout / 2
     sessions
       .use: session =>
         session.transaction.use: _ =>
-          session.unique(configure)("0") *>
-            session.unique(lock)((Lock.Append, config.schema)) *>
+          val locking = session.unique(configure)(milliseconds(config.lockTimeout)) *>
             session.unique(lock)((Lock.Tenure, config.schema)) *>
-            session.unique(configure)(s"${patience.toMillis.max(1)}ms") *>
-            body(TakingOver(session))
+            session.unique(lock)((Lock.Append, config.schema)) *>
+            session.unique(configure)(milliseconds(patience))
+          locking.adaptError(timedOut(config.lockTimeout)) *> body(TakingOver(session))
       .adaptError(timedOut(patience))
 
   /** A connection of its own, whose session holds the node's advisory locks, so Postgres frees them once it is gone.
@@ -853,6 +861,9 @@ object PostgresBackend:
             set_config('tcp_keepalives_interval', '5', false),
             set_config('tcp_keepalives_count', '3', false)
           )""".query(text)
+
+  /** `timeout` as the setting `lock_timeout` takes it, where none at all would mean to wait for good. */
+  private def milliseconds(timeout: FiniteDuration): String = s"${timeout.toMillis.max(1)}ms"
 
   /** A lock that wasn't free within `timeout`, as Postgres's `lock_timeout` says, as a [[Defect.LockTimeout]]. */
   private def timedOut(timeout: FiniteDuration): PartialFunction[Throwable, Throwable] =

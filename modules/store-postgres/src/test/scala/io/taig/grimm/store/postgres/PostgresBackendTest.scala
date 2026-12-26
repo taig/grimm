@@ -718,6 +718,60 @@ object PostgresBackendTest extends ZIOSpecDefault:
         count == 2
       )
     ,
+    suite("a takeover gives up on a process of the running version that froze in a transaction, and can be tried again")(
+      List[(String, Backend[Task] => Task[Unit] => Task[Unit])](
+        "as one of its runners, while every append goes on" -> (backend =>
+          freeze => backend.transaction(_.tenure *> freeze)
+        ),
+        "as one of its appends" -> (backend => freeze => backend.appending(_ => freeze))
+      ).map: (name, freezing) =>
+        test(name):
+          for
+            config <- TestPostgres.fresh.map(_.copy(lockTimeout = FiniteDuration(2, SECONDS)))
+            factory = PostgresBackend.factory[Task](config)
+            (appended, refused, count) <- Store[Task](Takeovers.model, factory).use: store =>
+              val lending = store.seed("ada")(Takeovers.lent(Takeovers.loan))
+              for
+                _ <- lending
+                waiting <- Promise.make[Nothing, Unit]
+                taking <- Deploys.interleaved(factory)(built = waiting.succeed(()))
+                frozen <- Promise.make[Nothing, Unit]
+                freezing <- factory.backend
+                  .use(freezing(_)(frozen.succeed(()) *> ZIO.sleep(Duration.fromSeconds(8))))
+                  .fork
+                _ <- frozen.await
+                results <- Store
+                  .prepare[Task](Deploys.Next.model, taking, Takeovers.impatient)
+                  .use: prepared =>
+                    for
+                      opening <- prepared.open.fork
+                      // Long enough after the takeover began that this append waits for whatever that one holds
+                      _ <- waiting.await *> ZIO.sleep(Duration.fromMillis(300))
+                      appended <- lending.timeout(Duration.fromSeconds(1)).either
+                      refused <- opening.join.either
+                      _ <- freezing.interrupt
+                      count <- prepared.open.flatMap(_.get(Deploys.Next.Popularity, "emma"))
+                    yield (appended, refused, count)
+              yield results
+          yield assertTrue(
+            refused == Left(Defect.LockTimeout(FiniteDuration(2, SECONDS))),
+            name.startsWith("as one of its appends") || (appended == Right(Some(())) && count == 2)
+          )
+    ),
+    test("a store that is opened during an import waits for it longer than for any other lock"):
+      for
+        config <- TestPostgres.fresh.map(_.copy(lockTimeout = timeout))
+        factory = PostgresBackend.factory[Task](config)
+        importing <- Promise.make[Nothing, Unit]
+        history = fs2.Stream
+          .eval(importing.succeed(()) *> ZIO.sleep(Duration.fromSeconds(1)))
+          .as(List(Imported(Takeovers.lent(Takeovers.loan), recorded = java.time.Instant.EPOCH, metadata = "ada")))
+        imported <- Import[Task](Takeovers.model, factory, since = java.time.Instant.EPOCH)(history).fork
+        _ <- importing.await
+        count <- Store[Task](Takeovers.model, factory).use(_.get(Takeovers.Popularity, "emma"))
+        _ <- imported.join
+      yield assertTrue(count == 1)
+    ,
     test("a node of the running version opens while the next one creates an index"):
       for
         config <- TestPostgres.fresh

@@ -47,11 +47,16 @@ trait Backend[F[_]]:
     */
   def appending[A](body: Backend.Appending[F] => F[A]): F[A]
 
+  /** Waits until no [[appending]] transaction runs, however long that takes, as an import may take long. It holds none
+    * up, and can be cancelled.
+    */
+  def idle: F[Unit]
+
   /** Runs `body` against a transaction, as [[transaction]] does, that can begin a tenure (ADR 0056) and migrate the
     * tables that this backend keeps of its own (ADR 0059). It waits until no [[appending]] transaction runs, and no
-    * other one that read its [[Backend.Transaction.tenure]], however long that takes, as an import may take long. Those
-    * that start meanwhile wait for it, so it waits only briefly for anything else, and fails as a
-    * [[Defect.LockTimeout]] if that isn't free by then.
+    * other one that read its [[Backend.Transaction.tenure]], and those that start meanwhile wait for it. So it waits
+    * for nothing for long: a transaction may never end, such as that of a process that froze. If one doesn't in time,
+    * or if anything else isn't free that `body` needs, it fails as a [[Defect.LockTimeout]].
     */
   def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A]
 

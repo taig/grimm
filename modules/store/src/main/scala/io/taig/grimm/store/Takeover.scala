@@ -123,11 +123,12 @@ final private[store] class Takeover[F[_]] private (
     yield tenure
 
   /** Waits until no store that was opened in the tenure `since` is open anymore, and keeps `readModels` at the head
-    * meanwhile. True if none is, and false if the limit passed.
+    * meanwhile. True if none is, and false if the limit passed. If no version ever held the store, only an import may
+    * write to it, which is waited for without a limit.
     */
   private def vacating(readModels: List[Backend.ReadModel]): F[Boolean] =
     val following: F[Nothing] = (readModels.traverse_(catchUp(_)) *> F.sleep(settings.poll)).foreverM
-    since.get.flatMap(_.fold(F.pure(true)): before =>
+    since.get.flatMap(_.fold(backend.idle.as(true)): before =>
       backend
         .occupied(before.number)
         .flatMap:
@@ -216,7 +217,7 @@ final private[store] class Takeover[F[_]] private (
   private val begin: F[Build] =
     for
       // An import holds a store that no version holds yet, and what it brings has to be judged and built
-      _ <- since.get.flatMap(since => backend.takingOver(_ => F.unit).whenA(since.isEmpty))
+      _ <- since.get.flatMap(since => backend.idle.whenA(since.isEmpty))
       judged <- check
       registry <- writing.registry
       versions <- writing.versions
