@@ -79,7 +79,8 @@ final private[store] class Takeover[F[_]] private (
     case (Some(held), _) if held.version == version         => F.pure(Some(held))
     case (held, since) if held == since                     => F.pure(None)
     case (Some(held), _) if held.version == version.unbuilt => since.set(Some(held)).as(None)
-    case (held, _)                                          => F.raiseError(Defect.Overtaken(held.fold(0L)(_.number)))
+    case (Some(held), _)                                    => F.raiseError(Defect.Overtaken(held.number))
+    case (None, _) => F.raiseError(IllegalStateException("The store lost its tenure"))
 
   /** What a node goes on with that was overtaken by another node of its own version: that one's tenure. It only happens
     * if one of them lost the right to build alone.

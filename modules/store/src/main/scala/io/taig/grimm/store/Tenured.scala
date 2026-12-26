@@ -18,8 +18,8 @@ import cats.syntax.all.*
   */
 final private[grimm] class Tenured[F[_]] private (
     backend: Backend[F],
-    expected: F[Option[Long]],
-    refusal: Long => Defect,
+    expected: F[Option[TenureNumber]],
+    refusal: TenureNumber => Defect,
     reported: Ref[F, Boolean],
     signal: Signal => F[Unit]
 )(using F: Concurrent[F])

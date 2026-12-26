@@ -27,6 +27,7 @@ import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.TenureNumber
 import io.taig.otter.component.JsonComponent.*
 import zio.Exit
 import zio.Fiber
@@ -52,7 +53,7 @@ import scala.concurrent.duration.*
 object Deploys:
   import Takeovers.{*, given}
 
-  /** The next release of the library, which has a new version of each of its read models. */
+  /** The next version of the application, which has a new version of each of its read models. */
   object Next:
     val Popularity = readModel(Lendings, int, version = 2, Inline)
 
@@ -64,10 +65,10 @@ object Deploys:
     val Raised =
       readModel(projection("Lendings", by = Book)(10).on(lent)((count, _) => count + 1), int, version = 2, Inline)
 
-    /** The next release, once it changed its mind about its read models. */
+    /** The next version, once it changed its mind about its read models. */
     val revised = EventModel("Library")(events, EmptyTuple, (lend, thank), Raised, thankBorrowers)
 
-    /** The next release, whose popularity no loan can be folded into. */
+    /** The next version, whose popularity no loan can be folded into. */
     val unbuildable = EventModel("Library")(
       events,
       EmptyTuple,
@@ -79,7 +80,7 @@ object Deploys:
       thankBorrowers
     )
 
-  /** The first release with its guestbook in the commit of each append. */
+  /** The first version with its guestbook in the commit of each append. */
   object Prompt:
     val Guestbook = readModel(Notes, personal(Member, string).nullable, version = 1, Inline)
 
@@ -151,7 +152,7 @@ object Deploys:
             yield result
 
   /** `factory`, whose nodes are changed by `change`. */
-  def noding(factory: Backend.Factory[Task])(
+  def withNodes(factory: Backend.Factory[Task])(
       change: Backend.Node[Task] => Backend.Node[Task]
   ): Backend.Factory[Task] =
     factory.map: backend =>
@@ -160,7 +161,7 @@ object Deploys:
 
   /** `factory`, whose backends let any number of nodes build at once, as nodes do that lost their lock. */
   def unguarded(factory: Backend.Factory[Task]): Backend.Factory[Task] =
-    noding(factory): node =>
+    withNodes(factory): node =>
       new Forwarding.Node(node):
         override val takeBuild: Task[Backend.Builder] = ZIO.succeed(Backend.Builder.Self)
         override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] = takeBuild
@@ -170,24 +171,28 @@ object Deploys:
   def versions(factory: Backend.Factory[Task]): Task[Set[(ReadModel.Id, Boolean)]] =
     factory.backend.use(_.versions).map(_.map(version => version.id -> version.current).toSet)
 
+  /** What a member says about the book who `borrowed` it, as the guestbook holds it. */
+  def note(member: String): Option[Personal[String, String]] = Some(Revealed(member, "for Grace"))
+
+  /** Imports a history of three loans over `factory`. */
+  def importing(factory: Backend.Factory[Task]): Task[Unit] =
+    val history = Stream(List.fill(3)(Imported(borrowed, recorded = Instant.EPOCH, metadata = "ada")))
+    Import[Task](model, factory, since = Instant.EPOCH)(history)
+
+  /** What a start is refused for if something else depends on a view that it replaces. */
+  val inUse: Defect.InUse = Defect.InUse("view_notes", NonEmptyList.one("report"))
+
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
     def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
-    /** A loan of the book to `member`, who said the same about it as everyone. */
-    def borrowed(member: String) = lent(Lent(book = "emma", member = member, note = Revealed(member, "for Grace")))
-
-    def note(member: String): Option[Personal[String, String]] = Some(Revealed(member, "for Grace"))
+    /** What a store appends when `member` borrows the book. */
+    def borrowedBy(member: String) = lent(Lent(book = "emma", member = member, note = Revealed(member, "for Grace")))
 
     def shredded(member: String): Option[Personal[String, String]] = Some(Shredded(member))
 
-    /** Imports a history of three loans. */
-    def importing(factory: Backend.Factory[Task]): Task[Unit] =
-      val history = Stream(List.fill(3)(Imported(borrowed("ada"), recorded = Instant.EPOCH, metadata = "ada")))
-      Import[Task](model, factory, since = Instant.EPOCH)(history)
-
     val replacing = Set(Next.Popularity.id -> true, Next.Guestbook.id -> true)
 
-    /** The next release doesn't get to take the store over from the first one, whose node goes on as if nothing had
+    /** The next version doesn't get to take the store over from the first one, whose node goes on as if nothing had
       * happened. Once whatever made it fail is gone, it does. It `starts` on the database it is given, runs what it is
       * given beside that once it builds, and ends as `failure` says.
       */
@@ -197,7 +202,7 @@ object Deploys:
       on(name): factory =>
         Store[Task](model, factory).use: store =>
           for
-            _ <- store.seed("ada")(borrowed("ada"))
+            _ <- store.seed("ada")(borrowed)
             _ <- store.settle
             _ <- factory.backend.use(_.takeRunnerLock(UUID(1, 1), Instant.EPOCH, 1.minute))
             before <- contents(factory)
@@ -205,7 +210,7 @@ object Deploys:
             started <- starts(factory, building.succeed(()).unit).either
             built <- building.isDone
             after <- contents(factory)
-            _ <- store.seed("ada")(borrowed("ada"))
+            _ <- store.seed("ada")(borrowed)
             _ <- store.settle
             count <- store.get(Popularity, "emma")
             read <- Store[Task](Next.model, factory, impatient).use: next =>
@@ -220,14 +225,12 @@ object Deploys:
             versions == replacing
           )
 
-    /** The next release fails as `failure` says when it asks a takeover for what `change` changes. */
+    /** The next version fails as `failure` says when it asks a takeover for what `change` changes. */
     def refusing(name: String, failure: Throwable)(
         change: Backend.TakingOver[Task] => Backend.TakingOver[Task]
     ) =
       undone(name, { case raised if raised == failure => () }): (factory, building) =>
         interleaved(takingOver(factory)(change))(written = building).flatMap(Store[Task](Next.model, _, impatient).use_)
-
-    val inUse = Defect.InUse("view_notes", NonEmptyList.one("report"))
 
     suite("Deploys")(
       on("the running version reads and writes while the next one builds, which has every change in its read models"):
@@ -247,7 +250,7 @@ object Deploys:
             yield assertTrue(
               counts == List(2, 3),
               read == (3, note("ada")),
-              refused == Exit.fail(Defect.Replaced(tenure = 1, by = 2))
+              refused == Exit.fail(Defect.Replaced(tenure = TenureNumber(1), by = TenureNumber(2)))
             )
       ,
       suite("A start that fails leaves everything as it was, and the next one succeeds")(
@@ -269,7 +272,7 @@ object Deploys:
       on("a node that died while it built leaves versions behind, which the next start drops, whatever they are"):
         factory =>
           for
-            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed("ada")))
+            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed))
             _ <- Store[Task](Next.model, dying(factory)).use_.exit
             left <- versions(factory)
             count <- Store[Task](Next.revised, factory).use(_.get(Next.Raised, "emma"))
@@ -312,7 +315,7 @@ object Deploys:
             .use(_.get(Popularity, "emma"))
             .flatMap(count => counts.update(_ :+ count))
           building <- interleaved(factory)(written = sharing)
-          _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed("ada")) *> sharing)
+          _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed) *> sharing)
           _ <- Store[Task](Next.model, building).use_
           counts <- counts.get
           reported <- recorded
@@ -326,14 +329,14 @@ object Deploys:
             waiting <- Promise.make[Nothing, Unit]
             counted = (backend: Backend.Factory[Task]) =>
               Store[Task](Next.model, backend, signals = record).use: next =>
-                next.seed("ada")(borrowed("ada")) *> next.get(Next.Popularity, "emma")
-            asking = noding(factory): node =>
+                next.seed("ada")(borrowed) *> next.get(Next.Popularity, "emma")
+            asking = withNodes(factory): node =>
               new Forwarding.Node(node):
                 override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] =
                   waiting.succeed(()) *> node.awaitBuild(accepted)
             joining = ZIO.foreach(List(asking, asking))(counted(_).forkDaemon).flatMap(others.set) *> waiting.await
             building <- interleaved(factory)(written = joining)
-            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed("ada")))
+            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed))
             first <- counted(building)
             counts <- others.get.flatMap(ZIO.foreach(_)(_.join))
             tenure <- tenure(factory)
@@ -343,7 +346,7 @@ object Deploys:
           yield assertTrue(
             built.sortBy(_.name) == List(Next.Popularity.id, Next.Guestbook.id),
             progress.sortBy(_.name) == List(Next.Popularity.id, Next.Guestbook.id),
-            tenure.map(_.number) == Some(2L),
+            tenure.map(_.number) == Some(TenureNumber(2)),
             (first :: counts).max == 4
           )
       ,
@@ -381,7 +384,7 @@ object Deploys:
           Store[Task](model, factory).use: store =>
             def erase(member: String) = store.seed("ada")(forgotten(Forgotten(member))) *> store.settle
             for
-              _ <- store.seed("ada")(members.map(borrowed)*)
+              _ <- store.seed("ada")(members.map(borrowedBy)*)
               _ <- store.settle
               // Appended before the build, and handled during it
               _ <- store.seed("ada")(forgotten(Forgotten("ada")))
@@ -400,7 +403,7 @@ object Deploys:
             })
           for
             before <- Store[Task](model, factory).use: store =>
-              store.seed("ada")(borrowed("ada"), forgotten(Forgotten("ada"))) *> store.settle *> erased(store)
+              store.seed("ada")(borrowed, forgotten(Forgotten("ada"))) *> store.settle *> erased(store)
             kept <- Store[Task](Prompt.model, factory).use(erased)
             built <- Store[Task](Next.model, factory).use(erased)
           yield assertTrue(before.exists(_ >= Position(2)), kept == before, built == before)
@@ -408,21 +411,21 @@ object Deploys:
       on("a read model that the version in between didn't declare holds what it missed, and nobody it had erased"):
         factory =>
           for
-            _ <- Store[Task](model, factory).use(store => store.seed("ada")(borrowed("ada")) *> store.settle)
+            _ <- Store[Task](model, factory).use(store => store.seed("ada")(borrowed) *> store.settle)
             _ <- Store[Task](Changed.readModels, factory).use: store =>
-              store.seed("ada")(forgotten(Forgotten("ada")), borrowed("grace")) *> store.settle
+              store.seed("ada")(forgotten(Forgotten("ada")), borrowedBy("grace")) *> store.settle
             (missed, erased) <- Store[Task](model, factory).use: store =>
               store.get(Guestbook, "grace") <* store.settle <*> store.get(Guestbook, "ada")
           yield assertTrue(missed == note("grace"), erased == shredded("ada"))
       ,
       on("an automation that both versions declare handles every event once"): factory =>
         Store[Task](model, factory).use: store =>
-          val lending = store.seed("ada")(borrowed("ada"))
+          val lending = store.seed("ada")(borrowed)
           for
             _ <- lending *> lending *> store.settle *> lending
             building <- interleaved(factory)(written = lending *> store.settle *> lending, built = lending)
             _ <- Store[Task](Next.model, building, impatient).use(next =>
-              next.settle *> next.seed("ada")(borrowed("ada")) *> next.settle
+              next.settle *> next.seed("ada")(borrowed) *> next.settle
             )
             thanks <- factory.backend.use: backend =>
               backend.head.flatMap(backend.read(query(item("Thanked")()), Position.start, _).compile.count)
@@ -434,7 +437,7 @@ object Deploys:
           counts <- Store[Task](model, factory).use: store =>
             for
               first <- store.get(Popularity, "emma")
-              building <- interleaved(factory)(written = store.seed("ada")(borrowed("ada")))
+              building <- interleaved(factory)(written = store.seed("ada")(borrowed))
               second <- Store[Task](Next.model, building, impatient).use(_.get(Next.Popularity, "emma"))
             yield (first, second)
         yield assertTrue(counts == (3, 4)),
@@ -448,33 +451,33 @@ object Deploys:
       on("a start is refused if yet another version took the store over while it built, and leaves nothing behind"):
         factory =>
           for
-            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed("ada")))
+            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed))
             building <- interleaved(unguarded(factory))(built = Store[Task](later, unguarded(factory)).use_)
             refused <- Store[Task](Next.model, building).use_.exit
             versions <- versions(factory)
             tenure <- tenure(factory)
             again <- Store[Task](Next.model, factory).use(_.get(Next.Popularity, "emma"))
           yield assertTrue(
-            refused == Exit.fail(Defect.Overtaken(by = 2)),
+            refused == Exit.fail(Defect.Overtaken(by = TenureNumber(2))),
             versions == Set(Popularity.id -> true, Guestbook.id -> true),
-            tenure.map(_.number) == Some(2L),
+            tenure.map(_.number) == Some(TenureNumber(2)),
             again == 1
           )
       ,
       on("a start whose own version took the store over while it built joins it"): factory =>
         for
-          _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed("ada")))
+          _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed))
           building <- interleaved(unguarded(factory))(built = Store[Task](Next.model, unguarded(factory)).use_)
           count <- Store[Task](Next.model, building).use: next =>
-            next.seed("ada")(borrowed("ada")) *> next.get(Next.Popularity, "emma")
+            next.seed("ada")(borrowed) *> next.get(Next.Popularity, "emma")
           tenure <- tenure(factory)
-        yield assertTrue(count == 2, tenure.map(_.number) == Some(2L)),
+        yield assertTrue(count == 2, tenure.map(_.number) == Some(TenureNumber(2))),
       on("an asynchronous read model that lags holds every event at once if the next version keeps it inline"):
         factory =>
           for
-            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed("ada")))
+            _ <- Store[Task](model, factory).use(_.seed("ada")(borrowed))
             notes <- Store[Task](Prompt.model, factory).use: next =>
-              next.get(Prompt.Guestbook, "ada") <* next.seed("ada")(borrowed("grace")) <*>
+              next.get(Prompt.Guestbook, "ada") <* next.seed("ada")(borrowedBy("grace")) <*>
                 next.get(Prompt.Guestbook, "grace")
           yield assertTrue(notes == (note("ada"), note("grace")))
       ,

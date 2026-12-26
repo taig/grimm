@@ -4,8 +4,6 @@ import cats.effect.Resource
 import cats.syntax.all.*
 import io.taig.grimm.EventModel
 import io.taig.grimm.Inline
-import io.taig.grimm.Personal
-import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
 import io.taig.grimm.readModel
@@ -16,6 +14,7 @@ import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.TenureNumber
 import io.taig.otter.component.JsonComponent.*
 import zio.Clock
 import zio.Exit
@@ -43,6 +42,7 @@ import scala.concurrent.duration.*
   */
 object Handovers:
   import Deploys.Next
+  import Deploys.note
   import Deploys.versions
   import Takeovers.*
 
@@ -91,8 +91,6 @@ object Handovers:
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
     def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
-    def note(member: String): Option[Personal[String, String]] = Some(Revealed(member, "for Grace"))
-
     /** Whether `signal` is about waiting for the running version, or about taking the store over from it. */
     def isHandover(signal: Signal): Boolean = signal match
       case _: (Signal.Startup.Waiting | Signal.Startup.TakenOver) => true
@@ -102,14 +100,11 @@ object Handovers:
       case _: Signal.Startup.Waiting => true
       case _                         => false
 
-    /** What a node of the running version does when a member borrows the book again. */
-    val borrowed = lent(loan)
-
-    /** The versions of the next release's read models, each current or not. */
+    /** The next version's read models, each current or not. */
     def replacing(current: Boolean): Set[(ReadModel.Id, Boolean)] =
       Set(Next.Popularity.id -> current, Next.Guestbook.id -> current)
 
-    /** Whether both read models of the next release are at the head of the database `factory` opens. */
+    /** Whether both read models of the next version are at the head of the database `factory` opens. */
     def caughtUp(factory: Backend.Factory[Task]): Task[Boolean] =
       factory.backend
         .use(backend => backend.head <*> backend.registry)
@@ -148,7 +143,7 @@ object Handovers:
             yield assertTrue(
               List(first, second) == List(1, 2),
               read == (2, note("ada")),
-              refused == Exit.fail(Defect.Replaced(tenure = 1, by = 2))
+              refused == Exit.fail(Defect.Replaced(tenure = TenureNumber(1), by = TenureNumber(2)))
             )
       ,
       on("a store opens as soon as every store of the running version is closed"): factory =>
@@ -164,7 +159,7 @@ object Handovers:
                 _ <- eventually(recorded.map(_.exists(isWaiting)))
                 _ <- first.close
                 waiting <- pending(opening)
-                _ <- second.store.seed("ada")(lent(loan)) *> second.close
+                _ <- second.store.seed("ada")(borrowed) *> second.close
                 next <- opening.join
                 count <- next.get(Next.Popularity, "emma")
               yield (waiting, count)
@@ -172,8 +167,8 @@ object Handovers:
         yield assertTrue(
           count == (true, 1),
           reported.filter(isHandover) == List(
-            Signal.Startup.Waiting(tenure = 1, limit = 1.minute),
-            Signal.Startup.TakenOver(tenure = 2, vacated = true)
+            Signal.Startup.Waiting(tenure = TenureNumber(1), limit = 1.minute),
+            Signal.Startup.TakenOver(tenure = TenureNumber(2), vacated = true)
           )
         ),
       on("a store takes over once the limit has passed if the running version never closes, which is refused then"):
@@ -192,20 +187,20 @@ object Handovers:
                     _ <- eventually(TestClock.sleeps.map(_.contains(start.plusSeconds(60))))
                     _ <- TestClock.adjust(zio.Duration.fromSeconds(59))
                     waiting <- pending(opening)
-                    _ <- store.seed("ada")(lent(loan))
+                    _ <- store.seed("ada")(borrowed)
                     _ <- TestClock.adjust(zio.Duration.fromSeconds(1))
                     next <- opening.join
-                    refused <- store.seed("ada")(lent(loan)).exit
+                    refused <- store.seed("ada")(borrowed).exit
                     count <- next.get(Next.Popularity, "emma")
                   yield (waiting, count, refused)
               reported <- recorded
             yield assertTrue(
               waiting,
               count == 1,
-              refused == Exit.fail(Defect.Replaced(tenure = 1, by = 2)),
+              refused == Exit.fail(Defect.Replaced(tenure = TenureNumber(1), by = TenureNumber(2))),
               reported.filter(isHandover) == List(
-                Signal.Startup.Waiting(tenure = 1, limit = 1.minute),
-                Signal.Startup.TakenOver(tenure = 2, vacated = false)
+                Signal.Startup.Waiting(tenure = TenureNumber(1), limit = 1.minute),
+                Signal.Startup.TakenOver(tenure = TenureNumber(2), vacated = false)
               )
             )
       ,
@@ -284,7 +279,7 @@ object Handovers:
             waitsForBuild,
             waitsForTakeover,
             count == 2,
-            tenure.map(_.number) == Some(2L),
+            tenure.map(_.number) == Some(TenureNumber(2)),
             reported.isEmpty
           )
       ,
@@ -357,7 +352,7 @@ object Handovers:
             before == List(Signal.Startup.Blocked),
             built == replacing(current = true) + (Third.Popularity.id -> false),
             count == 2,
-            tenure.map(_.number) == Some(3L),
+            tenure.map(_.number) == Some(TenureNumber(3)),
             progress(reported) == List(Third.Popularity.id),
             reported.count(_ == Signal.Startup.Blocked) == 1
           )
@@ -442,7 +437,7 @@ object Handovers:
                   _ <- second.close
                 yield (waiting, count)
             tenure <- tenure(factory)
-          yield assertTrue(waiting, count == 2, tenure.map(_.number) == Some(2L))
+          yield assertTrue(waiting, count == 2, tenure.map(_.number) == Some(TenureNumber(2)))
       ),
       on("a node that still builds while another one of its version takes the store over joins that one"): factory =>
         for
@@ -462,7 +457,7 @@ object Handovers:
           count <- joined.get(Next.Popularity, "emma")
           _ <- second.close *> first.close
           tenure <- tenure(factory)
-        yield assertTrue(count == 2, tenure.map(_.number) == Some(2L)),
+        yield assertTrue(count == 2, tenure.map(_.number) == Some(TenureNumber(2))),
       on("a prepared store that is released without having been opened leaves everything as it was"): factory =>
         Store[Task](model, factory).use: store =>
           for
@@ -517,7 +512,7 @@ object Handovers:
             _ <- Store[Task](later, factory, signals = record).use_
             reported <- recorded
           yield assertTrue(
-            reported.filter(isHandover) == List(Signal.Startup.TakenOver(tenure = 3, vacated = true))
+            reported.filter(isHandover) == List(Signal.Startup.TakenOver(tenure = TenureNumber(3), vacated = true))
           )
       ,
       on("a takeover that failed can be tried again, which builds nothing twice"): factory =>
@@ -568,9 +563,9 @@ object Handovers:
           for
             taken <- Promise.make[Nothing, Unit]
             finish <- Promise.make[Nothing, Unit]
-            slow = Deploys.noding(factory): node =>
+            slow = Deploys.withNodes(factory): node =>
               new Forwarding.Node(node):
-                override def occupy(tenure: Long): Task[Unit] =
+                override def occupy(tenure: TenureNumber): Task[Unit] =
                   taken.succeed(()) *> finish.await *> node.occupy(tenure)
             _ <- Store[Task](model, factory).use_
             (occupied, builder) <- Store
@@ -582,7 +577,7 @@ object Handovers:
                   cancelling <- opening.interrupt.fork
                   _ <- meanwhile *> finish.succeed(()) *> cancelling.join
                   _ <- prepared.open
-                  occupied <- factory.backend.use(_.occupied(2))
+                  occupied <- factory.backend.use(_.occupied(TenureNumber(2)))
                   builder <- factory.backend.flatMap(_.node(Fingerprint.stored("next"))).use(_.takeBuild)
                 yield (occupied, builder)
           yield assertTrue(occupied, builder == Backend.Builder.Self)
@@ -596,9 +591,9 @@ object Handovers:
           versions <- versions(factory)
           tenure <- tenure(factory)
         yield assertTrue(
-          refused == (Exit.fail(Defect.Overtaken(by = 2)), Exit.fail(Defect.Overtaken(by = 2))),
+          refused == (Exit.fail(Defect.Overtaken(by = TenureNumber(2))), Exit.fail(Defect.Overtaken(by = TenureNumber(2)))),
           versions == Set(Popularity.id -> true, Guestbook.id -> true),
-          tenure.map(_.number) == Some(2L)
+          tenure.map(_.number) == Some(TenureNumber(2))
         )
       ,
       on("a store that closes occupies its tenure until its runners have stopped"): factory =>
@@ -611,7 +606,7 @@ object Handovers:
               override def releaseRunnerLock(node: java.util.UUID) =
                 entered.succeed(()) *> finish.await *> backend.releaseRunnerLock(node)
           running <- opened(Store[Task](model, slow).flatTap(_.runners))
-          occupied = factory.backend.use(_.occupied(1))
+          occupied = factory.backend.use(_.occupied(TenureNumber(1)))
           before <- occupied
           closing <- running.close.fork
           _ <- entered.await *> meanwhile

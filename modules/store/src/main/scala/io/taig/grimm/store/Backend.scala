@@ -68,12 +68,12 @@ trait Backend[F[_]]:
   /** Whether any node [[Backend.Node.occupy]]s the tenure numbered `tenure`. It holds no node up, not even for a
     * moment.
     */
-  def occupied(tenure: Long): F[Boolean]
+  def occupied(tenure: TenureNumber): F[Boolean]
 
   /** Waits until no node occupies the tenure numbered `tenure`, which can be cancelled. A node that does so meanwhile
     * doesn't wait for this.
     */
-  def vacated(tenure: Long): F[Unit]
+  def vacated(tenure: TenureNumber): F[Unit]
 
   /** The version of the tables this backend keeps of its own, which two nodes that share a store have to agree on. */
   def format: Int
@@ -222,7 +222,7 @@ object Backend:
     /** Occupies the tenure numbered `tenure`, beside every other node that does, for as long as this node lasts: it has
       * a store open that was opened in it, and may still be writing.
       */
-    def occupy(tenure: Long): F[Unit]
+    def occupy(tenure: TenureNumber): F[Unit]
 
   /** What a transaction offers: storage, and nothing that decides (ADR 0032). Everything it reads includes what it
     * wrote before, and nothing it does is seen by others until it commits.
@@ -411,7 +411,7 @@ object Backend:
     * comes back, as after a rollback, gets a tenure of its own (ADR 0056). So does one that migrated the tables, under
     * another fingerprint, until it has built its read models (ADR 0059).
     */
-  final case class Tenure(number: Long, version: Fingerprint)
+  final case class Tenure(number: TenureNumber, version: Fingerprint)
 
   /** A runner as the registry stores it, or a read model version, inline ones included: the `checkpoint` up to which it
     * processed the event store, and why its runner failed, if it hasn't advanced since.

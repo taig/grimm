@@ -24,6 +24,7 @@ import io.taig.grimm.store.Import
 import io.taig.grimm.store.Imported
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.TenureNumber
 import skunk.circe.codec.all.jsonb
 import skunk.codec.all.bool
 import skunk.codec.all.int4
@@ -101,7 +102,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
   /** How the next release of Grimm opens the schema `config` names, whose own tables `migration` changes, a statement
     * after another, each given the quoted schema.
     */
-  def upgraded(config: PostgresConfig)(migration: (String => String)*): Backend.Factory[Task] =
+  def ahead(config: PostgresConfig)(migration: (String => String)*): Backend.Factory[Task] =
     PostgresBackend.factory[Task](config, Migrations.all :+ migration.toList)
 
   /** Every column and index in `config`'s schema, each described on a line of its own, and the version of its tables.
@@ -568,7 +569,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
       for
         config <- TestPostgres.fresh
         factory = PostgresBackend.factory[Task](config)
-        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.lent(Takeovers.loan)))
+        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
         report = execute(config)(
           s"CREATE VIEW ${config.schema}.report AS SELECT state FROM ${config.schema}.view_notes"
         )
@@ -591,7 +592,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         config <- TestPostgres.fresh.map(_.copy(poolSize = 1))
         factory = PostgresBackend.factory[Task](config)
         count <- Store[Task](Takeovers.model, factory).use: store =>
-          store.seed("ada")(Takeovers.lent(Takeovers.loan)) *>
+          store.seed("ada")(Takeovers.borrowed) *>
             Store[Task](Deploys.Next.model, factory, Takeovers.impatient).use(_.get(Deploys.Next.Popularity, "emma"))
       yield assertTrue(count == 1)
     ,
@@ -601,7 +602,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         factory = PostgresBackend.factory[Task](config)
         (record, recorded) <- Conformance.recording
         running <- Handovers.opened(Store[Task](Takeovers.model, factory))
-        lending = running.store.seed("ada")(Takeovers.lent(Takeovers.loan))
+        lending = running.store.seed("ada")(Takeovers.borrowed)
         count <- Store
           .prepare[Task](Deploys.Next.model, factory, signals = record)
           .use: prepared =>
@@ -609,7 +610,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
               _ <- lending
               opening <- prepared.open.fork
               _ <- Handovers
-                .eventually(recorded.map(_.contains(Signal.Startup.Waiting(1, Store.Settings.default.handover))))
+                .eventually(recorded.map(_.contains(Signal.Startup.Waiting(TenureNumber(1), Store.Settings.default.handover))))
               _ <- lending *> running.close
               next <- opening.join
               count <- next.get(Deploys.Next.Popularity, "emma")
@@ -628,20 +629,20 @@ object PostgresBackendTest extends ZIOSpecDefault:
               for
                 opening <- prepared.open.fork
                 waiting <- Handovers.pending(opening)
-                _ <- terminate(config)(PostgresBackend.Lock.Occupancy, PostgresBackend.occupancy(config.schema, 1))
+                _ <- terminate(config)(PostgresBackend.Lock.Occupancy, PostgresBackend.occupancy(config.schema, TenureNumber(1)))
                 _ <- opening.join
               yield waiting
         reported <- recorded
       yield assertTrue(
         waiting,
-        reported.contains(Signal.Startup.TakenOver(tenure = 2, vacated = true))
+        reported.contains(Signal.Startup.TakenOver(tenure = TenureNumber(2), vacated = true))
       )
     ,
     test("if the process of the node that built is gone, another one builds everything anew and takes over"):
       for
         config <- TestPostgres.fresh
         factory = PostgresBackend.factory[Task](config)
-        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.lent(Takeovers.loan)))
+        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
         (record, recorded) <- Conformance.recording
         (waiting, count) <- Store
           .prepare[Task](Deploys.Next.model, factory)
@@ -656,7 +657,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
                   next <- opening.join
                   // It only lost its connection, and finds that its version holds the store
                   joined <- first.open
-                  _ <- joined.seed("ada")(Takeovers.lent(Takeovers.loan))
+                  _ <- joined.seed("ada")(Takeovers.borrowed)
                   count <- next.get(Deploys.Next.Popularity, "emma")
                 yield (waiting, count)
         reported <- recorded
@@ -665,7 +666,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         count == 2,
         reported.collect { case Signal.Startup.BuildProgress(readModel, _, _) => readModel }.toSet ==
           Set(Deploys.Next.Popularity.id, Deploys.Next.Guestbook.id),
-        reported.contains(Signal.Startup.TakenOver(tenure = 2, vacated = true))
+        reported.contains(Signal.Startup.TakenOver(tenure = TenureNumber(2), vacated = true))
       )
     ,
     test("a takeover creates the indexes that are missing, as another node may have built anew what this one built"):
@@ -698,7 +699,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
       for
         config <- TestPostgres.fresh
         factory = PostgresBackend.factory[Task](config)
-        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.lent(Takeovers.loan)))
+        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
         free <- Ref.make(false)
         lose = terminate(config)(PostgresBackend.Lock.Build, config.schema)
         taking = factory.backend
@@ -715,7 +716,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
       for
         config <- TestPostgres.bare
         factory = PostgresBackend.factory[Task](config)
-        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.lent(Takeovers.loan)))
+        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
         first <- Handovers.opened(Store.prepare[Task](Deploys.Next.model, factory))
         count <- Store
           .prepare[Task](Deploys.Next.model, factory)
@@ -733,9 +734,9 @@ object PostgresBackendTest extends ZIOSpecDefault:
         (waiting, taken) <- node.use: first =>
           node.use: second =>
             for
-              _ <- first.takeBuild *> second.occupy(7)
+              _ <- first.takeBuild *> second.occupy(TenureNumber(7))
               asking <- second.awaitBuild(_ == Backend.Builder.Self).fork
-              _ <- terminate(config)(PostgresBackend.Lock.Occupancy, PostgresBackend.occupancy(config.schema, 7))
+              _ <- terminate(config)(PostgresBackend.Lock.Occupancy, PostgresBackend.occupancy(config.schema, TenureNumber(7)))
               waiting <- Handovers.pending(asking)
               _ <- first.endBuild *> asking.join
               taken <- first.takeBuild
@@ -759,7 +760,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         config <- TestPostgres.bare
         factory = PostgresBackend.factory[Task](config)
         (record, recorded) <- Conformance.recording
-        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.lent(Takeovers.loan)))
+        _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
         (occupied, count) <- Store
           .prepare[Task](Deploys.Next.model, factory, signals = record)
           .use: prepared =>
@@ -767,7 +768,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
               _ <- restarted(config)
               next <- prepared.open.retry(patiently)
               count <- next.get(Deploys.Next.Popularity, "emma")
-              occupied <- factory.backend.use(_.occupied(2))
+              occupied <- factory.backend.use(_.occupied(TenureNumber(2)))
             yield (occupied, count)
         reported <- recorded
       yield assertTrue(
@@ -783,7 +784,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         config <- TestPostgres.fresh.map(_.copy(lockTimeout = FiniteDuration(2, SECONDS)))
         factory = PostgresBackend.factory[Task](config)
         (refused, appended) <- Store[Task](Takeovers.model, factory).use: store =>
-          val lending = store.seed("ada")(Takeovers.lent(Takeovers.loan))
+          val lending = store.seed("ada")(Takeovers.borrowed)
           PostgresBackend
             .pool[Task](config, size = 1)
             .use(_.use: session =>
@@ -817,7 +818,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
             config <- TestPostgres.fresh.map(_.copy(lockTimeout = FiniteDuration(2, SECONDS)))
             factory = PostgresBackend.factory[Task](config)
             (appended, refused, count) <- Store[Task](Takeovers.model, factory).use: store =>
-              val lending = store.seed("ada")(Takeovers.lent(Takeovers.loan))
+              val lending = store.seed("ada")(Takeovers.borrowed)
               for
                 _ <- lending
                 waiting <- Promise.make[Nothing, Unit]
@@ -852,7 +853,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
         importing <- Promise.make[Nothing, Unit]
         history = fs2.Stream
           .eval(importing.succeed(()) *> ZIO.sleep(Duration.fromSeconds(1)))
-          .as(List(Imported(Takeovers.lent(Takeovers.loan), recorded = java.time.Instant.EPOCH, metadata = "ada")))
+          .as(List(Imported(Takeovers.borrowed, recorded = java.time.Instant.EPOCH, metadata = "ada")))
         imported <- Import[Task](Takeovers.model, factory, since = java.time.Instant.EPOCH)(history).fork
         _ <- importing.await
         count <- Store[Task](Takeovers.model, factory).use(_.get(Takeovers.Popularity, "emma"))
@@ -970,14 +971,14 @@ object PostgresBackendTest extends ZIOSpecDefault:
         config <- TestPostgres.fresh
         factory = PostgresBackend.factory[Task](config)
         running <- Handovers.opened(Store[Task](Takeovers.model, factory))
-        lending = running.store.seed("ada")(Takeovers.lent(Takeovers.loan)) *>
+        lending = running.store.seed("ada")(Takeovers.borrowed) *>
           running.store.get(Takeovers.Popularity, "emma")
         first <- lending
         before <- structure(config)
         (prepared, second, count) <- Store
           .prepare[Task](
             Deploys.Next.model,
-            upgraded(config)(
+            ahead(config)(
               schema => s"ALTER TABLE $schema.event ADD COLUMN origin text",
               schema => s"CREATE TABLE $schema.origin (name text PRIMARY KEY)"
             )
@@ -1001,12 +1002,12 @@ object PostgresBackendTest extends ZIOSpecDefault:
     test("a new schema has the tables of its release and of its read models once a store on it is prepared"):
       for
         config <- TestPostgres.fresh
-        upgraded = this.upgraded(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
+        newer = ahead(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
         (prepared, count) <- Store
-          .prepare[Task](Takeovers.model, upgraded)
+          .prepare[Task](Takeovers.model, newer)
           .use: prepared =>
             structure(config) <*> prepared.open.flatMap: store =>
-              store.seed("ada")(Takeovers.lent(Takeovers.loan)) *> store.get(Takeovers.Popularity, "emma")
+              store.seed("ada")(Takeovers.borrowed) *> store.get(Takeovers.Popularity, "emma")
       yield assertTrue(
         List("event origin text YES", "lendings_v1 state jsonb NO", s"version ${Migrations.version + 1}")
           .forall(prepared.contains),
@@ -1017,16 +1018,16 @@ object PostgresBackendTest extends ZIOSpecDefault:
       for
         config <- TestPostgres.fresh
         factory = PostgresBackend.factory[Task](config)
-        upgraded = this.upgraded(config)(
+        newer = ahead(config)(
           schema => s"ALTER TABLE $schema.event ADD COLUMN origin text",
           schema => s"ALTER TABLE $schema.event DROP COLUMN missing"
         )
         (failed, before, after, count) <- Store[Task](Takeovers.model, factory).use: store =>
           for
             before <- structure(config)
-            failed <- Store[Task](Deploys.Next.model, upgraded, Takeovers.impatient).use_.either
+            failed <- Store[Task](Deploys.Next.model, newer, Takeovers.impatient).use_.either
             after <- structure(config)
-            _ <- store.seed("ada")(Takeovers.lent(Takeovers.loan))
+            _ <- store.seed("ada")(Takeovers.borrowed)
             count <- Store[Task](Takeovers.model, factory).use(_.get(Takeovers.Popularity, "emma"))
           yield (failed, before, after, count)
       yield assertTrue(
@@ -1035,23 +1036,23 @@ object PostgresBackendTest extends ZIOSpecDefault:
         count == 1
       )
     ,
-    test("once a release migrated, the running version is refused and can't start again, even if the build failed"):
+    test("once a new version migrated, the running one is refused and can't start again, even if the build failed"):
       for
         config <- TestPostgres.fresh
         factory = PostgresBackend.factory[Task](config)
-        upgraded = this.upgraded(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
+        newer = ahead(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
         (failed, refused, restarted, count) <- Store[Task](Takeovers.model, factory).use: store =>
-          val lending = store.seed("ada")(Takeovers.lent(Takeovers.loan))
+          val lending = store.seed("ada")(Takeovers.borrowed)
           for
             _ <- lending
-            failed <- Store[Task](Deploys.Next.unbuildable, upgraded, Takeovers.impatient).use_.either
+            failed <- Store[Task](Deploys.Next.unbuildable, newer, Takeovers.impatient).use_.either
             refused <- lending.exit
             restarted <- Store[Task](Takeovers.model, factory).use_.exit
-            count <- Store[Task](Deploys.Next.model, upgraded).use(_.get(Deploys.Next.Popularity, "emma"))
+            count <- Store[Task](Deploys.Next.model, newer).use(_.get(Deploys.Next.Popularity, "emma"))
           yield (failed, refused, restarted, count)
       yield assertTrue(
         failed.left.exists { case _: Defect.Unfoldable => true; case _ => false },
-        refused == Exit.fail(Defect.Replaced(tenure = 1, by = 2)),
+        refused == Exit.fail(Defect.Replaced(tenure = TenureNumber(1), by = TenureNumber(2))),
         restarted == Exit.fail(Defect.UnknownSchemaVersion(Migrations.version + 1, Migrations.version)),
         count == 1
       )
@@ -1059,7 +1060,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
     test("a migration gives up on a table that is still read before any append does, and the running version goes on"):
       for
         config <- TestPostgres.fresh.map(_.copy(lockTimeout = FiniteDuration(2, SECONDS)))
-        upgraded = this.upgraded(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
+        newer = ahead(config)(schema => s"ALTER TABLE $schema.event ADD COLUMN origin text")
         (refused, appended) <- Store[Task](Takeovers.model, PostgresBackend.factory[Task](config)).use: store =>
           PostgresBackend
             .pool[Task](config, size = 1)
@@ -1068,14 +1069,14 @@ object PostgresBackendTest extends ZIOSpecDefault:
                 for
                   _ <- session.execute(sql"SELECT position FROM #${config.schema}.event".query(int8))
                   waiting <- Promise.make[Nothing, Unit]
-                  migrating <- Deploys.interleaved(upgraded)(built = waiting.succeed(()))
+                  migrating <- Deploys.interleaved(newer)(built = waiting.succeed(()))
                   starting <- Store[Task](Deploys.Next.model, migrating, Takeovers.impatient).use_.fork
                   // Long enough after the migration began that this append waits for it
                   _ <- waiting.await *> ZIO.sleep(Duration.fromMillis(300))
-                  appended <- store.seed("ada")(Takeovers.lent(Takeovers.loan)).exit
+                  appended <- store.seed("ada")(Takeovers.borrowed).exit
                   refused <- starting.join.exit
                 yield (refused, appended))
-        count <- Store[Task](Deploys.Next.model, upgraded).use(_.get(Deploys.Next.Popularity, "emma"))
+        count <- Store[Task](Deploys.Next.model, newer).use(_.get(Deploys.Next.Popularity, "emma"))
       yield assertTrue(
         refused == Exit.fail(Defect.LockTimeout(FiniteDuration(1, SECONDS))),
         appended.isSuccess,
@@ -1091,7 +1092,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
             before <- PostgresBackend.factory[Task](config).backend.use(_.outdated)
             factory = PostgresBackend.factory[Task](config)
             count <- Store[Task](Takeovers.model, factory).use: store =>
-              store.seed("ada")(Takeovers.lent(Takeovers.loan)) *> store.get(Takeovers.Popularity, "emma")
+              store.seed("ada")(Takeovers.borrowed) *> store.get(Takeovers.Popularity, "emma")
             eventTypes <- factory.backend.use(_.eventTypes)
             after <- factory.backend.use(_.outdated)
           yield assertTrue(
@@ -1104,7 +1105,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
     ,
     test("a history is imported into the tables of every release before that opened no store on them"):
       val history = fs2.Stream(
-        List(Imported(Takeovers.lent(Takeovers.loan), recorded = java.time.Instant.EPOCH, metadata = "ada"))
+        List(Imported(Takeovers.borrowed, recorded = java.time.Instant.EPOCH, metadata = "ada"))
       )
       ZIO
         .foreach(List.range(1, Migrations.version)): version =>

@@ -135,19 +135,19 @@ object Defect:
     * which this store was opened in, ended, and it can't write anymore (ADR 0056). Nothing was written. This never
     * passes: the process has to go out of service, and must not be started again, as it would take the store back.
     */
-  final case class Replaced(tenure: Long, by: Long)
+  final case class Replaced(tenure: TenureNumber, by: TenureNumber)
       extends Defect(
-        s"Another version of the application took the store over: this one held it in tenure $tenure, and it is in " +
-          s"tenure $by now. Take this process out of service, and don't start it again, or it takes the store back"
+        s"Another version of the application took the store over: this one held it in tenure ${tenure.value}, and it is in " +
+          s"tenure ${by.value} now. Take this process out of service, and don't start it again, or it takes the store back"
       )
 
   /** Another application version took the store over in the tenure numbered `by`, since this one was prepared to take
     * it over from the one that held it before (ADR 0058). Preparing or opening the store was refused, and what the
     * other version holds is as that one left it. Starting this one again takes the store over from it.
     */
-  final case class Overtaken(by: Long)
+  final case class Overtaken(by: TenureNumber)
       extends Defect(
-        s"Yet another version of the application took the store over in tenure $by, since this one was prepared to. " +
+        s"Yet another version of the application took the store over in tenure ${by.value}, since this one was prepared to. " +
           "Nothing was changed. Start this one again if it is the one to hold the store"
       )
 

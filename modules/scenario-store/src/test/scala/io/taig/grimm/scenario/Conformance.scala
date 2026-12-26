@@ -47,6 +47,7 @@ import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.TenureNumber
 import zio.Clock
 import zio.Exit
 import zio.Promise
@@ -97,7 +98,7 @@ object Conformance:
       Takeovers(database),
       Deploys(database),
       Handovers(database),
-      Upgrades(database),
+      Migrations(database),
       catchUps(database),
       Fetches(database),
       Refusals(database),
@@ -1310,11 +1311,11 @@ object Conformance:
           _ <- Store[Task](bumped, factory, signals = record).use_
           second <- signals.get
         yield assertTrue(
-          first.headOption == Some(Signal.Startup.TakenOver(tenure = 1, vacated = true)),
+          first.headOption == Some(Signal.Startup.TakenOver(tenure = TenureNumber(1), vacated = true)),
           first.drop(1).toSet == Set(ReadModel.Id("Mentions", 1), ReadModel.Id("Moves", 1), ReadModel.Id("Density", 2))
             .map(Signal.Startup.Built(_)),
           second == List(
-            Signal.Startup.TakenOver(tenure = 2, vacated = true),
+            Signal.Startup.TakenOver(tenure = TenureNumber(2), vacated = true),
             Signal.Startup.Built(ReadModel.Id("Mentions", 2))
           )
         ),
@@ -1663,7 +1664,7 @@ object Conformance:
           reported == List(
             Signal.Startup.BuildProgress(bumped, positions(1), positions(2)),
             Signal.Startup.BuildProgress(bumped, positions(2), positions(2)),
-            Signal.Startup.TakenOver(tenure = 2, vacated = true),
+            Signal.Startup.TakenOver(tenure = TenureNumber(2), vacated = true),
             Signal.Startup.Built(bumped)
           )
         )

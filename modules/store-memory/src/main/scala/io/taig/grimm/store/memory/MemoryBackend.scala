@@ -25,6 +25,7 @@ import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Sphere
 import io.taig.grimm.store.StoredEvent
 import io.taig.grimm.store.Tagging
+import io.taig.grimm.store.TenureNumber
 
 import java.time.Instant
 import java.util.UUID
@@ -65,9 +66,9 @@ final class MemoryBackend[F[_]] private (
       .make(F.unique)(token => database.nodes.update(_.without(token)))
       .map(MemoryBackend.Node(_, version, database.nodes))
 
-  override def occupied(tenure: Long): F[Boolean] = database.nodes.get.map(_.occupied(tenure))
+  override def occupied(tenure: TenureNumber): F[Boolean] = database.nodes.get.map(_.occupied(tenure))
 
-  override def vacated(tenure: Long): F[Unit] = database.nodes.waitUntil(!_.occupied(tenure))
+  override def vacated(tenure: TenureNumber): F[Unit] = database.nodes.waitUntil(!_.occupied(tenure))
 
   /** It never changes: a database in memory is gone before another release of Grimm could open it. */
   override val format: Int = 1
@@ -184,7 +185,7 @@ object MemoryBackend:
       case Some((_, building)) if building == version => (nodes, Backend.Builder.Sibling)
       case Some(_)                                    => (nodes, Backend.Builder.Other)
 
-    override def occupy(tenure: Long): F[Unit] =
+    override def occupy(tenure: TenureNumber): F[Unit] =
       nodes.update(nodes => nodes.copy(tenures = nodes.tenures.updated(token, tenure)))
 
   /** What a transaction sees, its own copy of the state with its changes applied, and the `changes` themselves, in the
@@ -394,7 +395,7 @@ object MemoryBackend:
 
     override def begin(version: Fingerprint): F[Backend.Tenure] =
       decide: state =>
-        val tenure = Backend.Tenure(state.tenure.fold(1L)(_.number + 1), version)
+        val tenure = Backend.Tenure(state.tenure.fold(TenureNumber.first)(_.number.next), version)
         Right(Decision(tenure, _.copy(tenure = Some(tenure))))
 
   /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument

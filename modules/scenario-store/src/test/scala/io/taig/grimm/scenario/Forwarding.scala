@@ -11,6 +11,7 @@ import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Tagging
+import io.taig.grimm.store.TenureNumber
 import zio.Task
 
 import java.time.Instant
@@ -25,8 +26,8 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = backend.takingOver(body)
   override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] = backend.node(version)
   override def idle: Task[Unit] = backend.idle
-  override def occupied(tenure: Long): Task[Boolean] = backend.occupied(tenure)
-  override def vacated(tenure: Long): Task[Unit] = backend.vacated(tenure)
+  override def occupied(tenure: TenureNumber): Task[Boolean] = backend.occupied(tenure)
+  override def vacated(tenure: TenureNumber): Task[Unit] = backend.vacated(tenure)
   override def format: Int = backend.format
   override def outdated: Task[Boolean] = backend.outdated
   override def tenure: Task[Option[Backend.Tenure]] = backend.tenure
@@ -55,7 +56,7 @@ object Forwarding:
     override def takeBuild: Task[Backend.Builder] = node.takeBuild
     override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] = node.awaitBuild(accepted)
     override def endBuild: Task[Unit] = node.endBuild
-    override def occupy(tenure: Long): Task[Unit] = node.occupy(tenure)
+    override def occupy(tenure: TenureNumber): Task[Unit] = node.occupy(tenure)
 
   /** `transaction` with every operation forwarded to it, for a test to change the one it interferes with. */
   open class Transaction(transaction: Backend.Transaction[Task]) extends Backend.Transaction[Task]:

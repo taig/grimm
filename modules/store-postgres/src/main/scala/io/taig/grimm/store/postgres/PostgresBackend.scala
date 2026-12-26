@@ -28,6 +28,7 @@ import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.StoredEvent
 import io.taig.grimm.store.Tagging
+import io.taig.grimm.store.TenureNumber
 import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
 import skunk.*
@@ -203,19 +204,19 @@ final private class PostgresBackend[F[_]](
     /** Whoever asks whether the tenure is occupied takes this lock alone, but only for that one statement, so this
       * never waits for longer.
       */
-    override def occupy(tenure: Long): F[Unit] =
+    override def occupy(tenure: TenureNumber): F[Unit] =
       connected(_.unique(sharing)((Lock.Occupancy, occupancy(config.schema, tenure)))).void
 
-  override def occupied(tenure: Long): F[Boolean] = sessions.use(occupied(_, tenure))
+  override def occupied(tenure: TenureNumber): F[Boolean] = sessions.use(occupied(_, tenure))
 
   /** Takes the lock that the nodes in the tenure share, for itself and only if it is free. That is a transaction of its
     * own, so it gives the lock up again as it ends.
     */
-  private def occupied(session: Session[F], tenure: Long): F[Boolean] =
+  private def occupied(session: Session[F], tenure: TenureNumber): F[Boolean] =
     session.unique(tryAlone)((Lock.Occupancy, occupancy(config.schema, tenure))).map(!_)
 
   /** Asks again and again, as [[Backend.Node.awaitBuild]] does, each time on a connection that it gives back. */
-  override def vacated(tenure: Long): F[Unit] =
+  override def vacated(tenure: TenureNumber): F[Unit] =
     sessions
       .use(session => occupied(session, tenure).flatTap(session.unique(pause).whenA(_)))
       .flatMap(vacated(tenure).whenA(_))
@@ -476,7 +477,7 @@ final private class PostgresBackend[F[_]](
                 ON CONFLICT (singleton) DO UPDATE SET number = ended.number + 1, version = excluded.version
                 RETURNING number""".query(int8)
         )(version.value)
-        .map(Backend.Tenure(_, version))
+        .map(number => Backend.Tenure(TenureNumber(number), version))
 
   /** The tenure that holds the store: one statement on `session`. */
   private def tenured(session: Session[F]): F[Option[Backend.Tenure]] =
@@ -879,7 +880,7 @@ object PostgresBackend:
   /** What names the lock that the nodes share which have a store of `schema` open in the tenure numbered `tenure`. No
     * later release may change it, as for every [[Lock]].
     */
-  private[postgres] def occupancy(schema: String, tenure: Long): String = s"$schema $tenure"
+  private[postgres] def occupancy(schema: String, tenure: TenureNumber): String = s"$schema ${tenure.value}"
 
   /** What names the lock that the node has which builds the application version `version` in `schema`. No later release
     * may change it, as for every [[Lock]].
@@ -941,7 +942,7 @@ object PostgresBackend:
 
   /** The row of `tenure`. */
   private val tenure: Decoder[Backend.Tenure] =
-    (int8 *: text).map((number, version) => Backend.Tenure(number, Fingerprint.stored(version)))
+    (int8 *: text).map((number, version) => Backend.Tenure(TenureNumber(number), Fingerprint.stored(version)))
 
   /** A runner's identity, as the `kind`, `name` and `version` columns of the registry: a read model version by its read
     * model's name and its version, the erasure runner by the fingerprint of what it erases, and an automation by its

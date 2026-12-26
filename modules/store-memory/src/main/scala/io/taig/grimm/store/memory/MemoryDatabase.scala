@@ -19,6 +19,7 @@ import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.StoredEvent
 import io.taig.grimm.store.Tagging
+import io.taig.grimm.store.TenureNumber
 
 import java.time.Instant
 import java.util.UUID
@@ -76,14 +77,14 @@ object MemoryDatabase:
     */
   final private[memory] case class Nodes(
       builder: Option[(Unique.Token, Fingerprint)],
-      tenures: Map[Unique.Token, Long]
+      tenures: Map[Unique.Token, TenureNumber]
   ):
     /** These nodes without the one known by `token`. */
     def without(token: Unique.Token): Nodes =
       Nodes(builder.filterNot((holder, _) => holder == token), tenures.removed(token))
 
     /** Whether any of them occupies the tenure numbered `tenure`. */
-    def occupied(tenure: Long): Boolean = tenures.valuesIterator.contains(tenure)
+    def occupied(tenure: TenureNumber): Boolean = tenures.valuesIterator.contains(tenure)
 
   /** A read model version: its fingerprint, whether it is current and maintained, and its rows by key. Its checkpoint
     * is its registration in the registry.
