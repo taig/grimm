@@ -121,9 +121,9 @@ final private class PostgresBackend[F[_]](
     * longer than an append waits for the second. An appending transaction holds that one, any other one that read the
     * tenure shares the first, and neither takes both, so they never wait for each other in a circle.
     *
-    * The first one may be held for long, by a runner in the middle of a batch or by a process that froze in it, and only
-    * other runners wait along. Every append waits once it asks for the second. So once it has both, it waits for any
-    * other lock only half as long, and fails with a [[Defect.LockTimeout]] before the first append does: the
+    * The first one may be held for long, by a runner in the middle of a batch or by a process that froze in it, and
+    * only other runners wait along. Every append waits once it asks for the second. So once it has both, it waits for
+    * any other lock only half as long, and fails with a [[Defect.LockTimeout]] before the first append does: the
     * application's own SQL may read a view or a table that it replaces or drops for as long as it wants.
     */
   override def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A] =
@@ -148,11 +148,11 @@ final private class PostgresBackend[F[_]](
       building <- Resource.eval(Ref.of[F, Boolean](false))
     yield Node(version, connections, building)
 
-  /** The node of the application version `version` whose locks are those of the session in `connections`, and which has the
-    * right to build if it is `building`.
+  /** The node of the application version `version` whose locks are those of the session in `connections`, and which has
+    * the right to build if it is `building`.
     *
-    * It holds two locks for that: one that any other node asks for, and one that is named after its version, which tells
-    * the others whose node it is.
+    * It holds two locks for that: one that any other node asks for, and one that is named after its version, which
+    * tells the others whose node it is.
     */
   private class Node(version: Fingerprint, connections: NonEmptyHotswap[F, Session[F]], building: Ref[F, Boolean])
       extends Backend.Node[F]:

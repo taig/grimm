@@ -1,12 +1,12 @@
 # A new version builds beside the running one, and takes the store over in one transaction
 
-Implements #146. Supersedes ADR 0010, under which a deploy stops the old nodes, and is down until the new ones have built. Amends ADR 0056, whose takeover came before everything else, so that a start could fail after it. Amends ADR 0018, under which a version that was built but never made current is held to its fingerprint. Amends ADR 0026: the erasure runner may be moved back, and it reaches a read model that wasn't declared for a while once it is declared again. Amends ADR 0031 and ADR 0032: a start registers in the takeover's transaction, and the port has what a build and a takeover need. Amends ADR 0044: a half built read model doesn't say that a store was opened. Amended by ADR 0058, under which a store is prepared and then opened: the build comes in the first step, and the takeover in the second, once the nodes of the version before let go of the store. The node that built keeps the right to build until then, the others don't wait for it before they are opened, and a takeover that failed can be tried again without another build. `building` became `node` on the port. Amended by ADR 0059, under which a release of Grimm that changes its own tables doesn't build beside the running version, but migrates and builds once that one let go.
+Implements #146. Supersedes ADR 0010, under which a deploy stops the old nodes, and is down until the new ones have built. Amends ADR 0056, whose takeover came before everything else, so that a start could fail after it, and waited for running writes without a limit. Amends ADR 0018, under which a version that was built but never made current is held to its fingerprint. Amends ADR 0026: the erasure runner may be moved back, and it reaches a read model that wasn't declared for a while once it is declared again. Amends ADR 0031 and ADR 0032: a start registers in the takeover's transaction, and the port has what a build and a takeover need. Amends ADR 0044: a half built read model doesn't say that a store was opened. Amended by ADR 0058, under which a store is prepared and then opened: the build comes in the first step, and the takeover in the second, once the nodes of the version before let go of the store. The node that built keeps the right to build until then, the others don't wait for it before they are opened, and a takeover that failed can be tried again without another build. `building` became `node` on the port. Amended by ADR 0059, under which a release of Grimm that changes its own tables doesn't build beside the running version, but migrates and builds once that one let go.
 
 A store is held by one application version at a time (ADR 0056), and that stays. But until now, a new version took the store over first and built its read models then, one after another, each made current in a transaction of its own. Nobody could write for as long as that took, and a start that failed halfway left some read models replaced and others not, with the version before already refused.
 
 Now a start that finds another version's fingerprint in the store, or none, does two things.
 
-**It builds beside the running version.** Every declared read model version that isn't current gets its table, is caught up to the head in batches, gets its indexes, and is caught up again until it is at most a batch behind. The running version appends, reads and runs its runners meanwhile, and folds nothing into what is built.
+**It builds beside the running version.** Every declared read model version that isn't current gets its table, is caught up to the head in batches, gets its indexes, and is caught up again until it is at most a batch behind. The running version appends, reads and runs its runners meanwhile, and folds nothing into what is built. A current read model that every append is to fold into from the takeover on is caught up with them. It may lag behind if it was asynchronous until now, and every append would wait while the takeover folds the rest. The running version's runner may move the same checkpoint meanwhile, which does no harm: each batch is folded once, by whoever comes first.
 
 **Then it takes the store over in one transaction,** which holds the store-wide lock and which no other write runs beside. It folds what was appended since, makes the declared versions current, drops those they replace, registers the automations and the erasure runner, forgets those that are no longer declared, records the taggings, frees the runner lock, and begins the tenure. If any of it fails, none of it happened, and the running version goes on.
 
@@ -33,13 +33,19 @@ The running version's erasure runner doesn't know the read models that are built
 
 ## What a takeover doesn't wait for
 
-Replacing a view and dropping a table waits for whoever reads them, and the application's own SQL may read for hours. Every append would wait along. So on Postgres, a takeover waits for such a lock half as long as an append waits for the store-wide lock (`PostgresConfig.lockTimeout`), and then fails as `Defect.LockTimeout`, before the first append does.
+Every append waits for a takeover, so a takeover waits for nothing without a limit. If something isn't free in time, it fails as `Defect.LockTimeout`, and nothing of it happened. On Postgres:
+
+- **It waits for the writes that run already as long as an append waits for the store-wide lock** (`PostgresConfig.lockTimeout`). A runner may take some seconds for a batch in good health. But a process that froze in its transaction, with its connection still alive, never ends it. The takeover first waits for the transactions that read the tenure, which holds up only runners, and asks for the store-wide lock after that. So the running version goes on appending while a takeover waits for one of its runners.
+- **Once it has both locks, it waits for any other one half as long.** Replacing a view and dropping a table waits for whoever reads them, and the application's own SQL may read for hours. Every append would wait along. So it gives up before the first append does.
+
+Only an import is waited for as long as it takes, which may be hours. It writes to a store that no version holds yet, so nobody else appends. A start waits for it before it builds, and holds nothing meanwhile.
 
 If the application's own objects depend on what is to be replaced, `Defect.InUse` is raised before anything is built, and again in the takeover for those that were created since.
 
 ## The port
 
 - `building` is held by the node that builds. On Postgres it is an advisory lock on a connection of its own, because a pool of one connection could never build otherwise. A node asks for it every tenth of a second instead of waiting in Postgres, as a statement that waits can't be cancelled.
+- `idle` waits until no append runs, however long that takes. It is there for an import.
 - A transaction can `index` a version and `discard` one that isn't current. `register` refuses what is in use.
 - `replace` is an operation of a takeover alone. So are reading the registry, saying which versions are `maintained`, and freeing the runner lock.
 

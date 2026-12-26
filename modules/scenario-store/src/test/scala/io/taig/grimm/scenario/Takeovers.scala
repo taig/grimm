@@ -361,14 +361,18 @@ object Takeovers:
         X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton,
         Y <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton
     ](first: X, second: Y, change: Backend.Factory[Task] => Backend.Factory[Task] = identity) =
-      test(changed)(tenures(first, second, change).map(numbers => assertTrue(numbers == List(1, 2).map(TenureNumber(_)))))
+      test(changed)(
+        tenures(first, second, change).map(numbers => assertTrue(numbers == List(1, 2).map(TenureNumber(_))))
+      )
 
     /** `second` shares the store with `first`. */
     def sharing(changed: String)[
         X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton,
         Y <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton
     ](first: X, second: Y) =
-      test(changed)(tenures(first, second, identity).map(numbers => assertTrue(numbers == List(1, 1).map(TenureNumber(_)))))
+      test(changed)(
+        tenures(first, second, identity).map(numbers => assertTrue(numbers == List(1, 1).map(TenureNumber(_))))
+      )
 
     /** Thanks as the first version stores them. */
     val stored = NewEvent(
@@ -545,7 +549,12 @@ object Takeovers:
             results <- List(first, second, first).traverse(_.execute(lend)(loan, "ada"))
             after <- tenure(factory)
             count <- second.get(Popularity, "emma")
-          yield assertTrue(began.map(_.number) == Some(TenureNumber(1)), after == began, results.forall(_.isRight), count == 3),
+          yield assertTrue(
+            began.map(_.number) == Some(TenureNumber(1)),
+            after == began,
+            results.forall(_.isRight),
+            count == 3
+          ),
       on("nodes of one version that start at once on a new store begin one tenure"): factory =>
         for
           _ <- ZIO.foreachParDiscard(List.range(0, 4))(_ => Store[Task](model, factory).use_)

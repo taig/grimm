@@ -40,7 +40,7 @@ An older release has to read two things on tables that a newer one migrated: the
 ## On Postgres
 
 - **All migrations that a store lacks run in that one transaction,** whatever release it comes from. Statements that can't run in a transaction, such as `CREATE INDEX CONCURRENTLY`, can't be used. Since nobody serves then, nothing would be won by them.
-- **A takeover waits for a lock on a table only half as long as an append waits** (ADR 0057), and the same goes for a migration. If a long query reads one of the tables, `open` fails as `Defect.LockTimeout`, and can be called again.
+- **A migration waits for nothing longer than a takeover does** (ADR 0057): for the writes that run already as long as an append waits, and for a lock on a table half as long. If a process froze in a transaction, or a long query reads one of the tables, `open` fails as `Defect.LockTimeout`, and can be called again.
 - **Whether a table exists is read from `pg_class`.** `to_regclass` answers from a cache of the session. A node that waited for another one to create the schema didn't see its tables.
 
 ## An import migrates as well

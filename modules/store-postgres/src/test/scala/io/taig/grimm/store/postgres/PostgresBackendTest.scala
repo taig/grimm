@@ -610,7 +610,9 @@ object PostgresBackendTest extends ZIOSpecDefault:
               _ <- lending
               opening <- prepared.open.fork
               _ <- Handovers
-                .eventually(recorded.map(_.contains(Signal.Startup.Waiting(TenureNumber(1), Store.Settings.default.handover))))
+                .eventually(
+                  recorded.map(_.contains(Signal.Startup.Waiting(TenureNumber(1), Store.Settings.default.handover)))
+                )
               _ <- lending *> running.close
               next <- opening.join
               count <- next.get(Deploys.Next.Popularity, "emma")
@@ -629,7 +631,10 @@ object PostgresBackendTest extends ZIOSpecDefault:
               for
                 opening <- prepared.open.fork
                 waiting <- Handovers.pending(opening)
-                _ <- terminate(config)(PostgresBackend.Lock.Occupancy, PostgresBackend.occupancy(config.schema, TenureNumber(1)))
+                _ <- terminate(config)(
+                  PostgresBackend.Lock.Occupancy,
+                  PostgresBackend.occupancy(config.schema, TenureNumber(1))
+                )
                 _ <- opening.join
               yield waiting
         reported <- recorded
@@ -736,7 +741,10 @@ object PostgresBackendTest extends ZIOSpecDefault:
             for
               _ <- first.takeBuild *> second.occupy(TenureNumber(7))
               asking <- second.awaitBuild(_ == Backend.Builder.Self).fork
-              _ <- terminate(config)(PostgresBackend.Lock.Occupancy, PostgresBackend.occupancy(config.schema, TenureNumber(7)))
+              _ <- terminate(config)(
+                PostgresBackend.Lock.Occupancy,
+                PostgresBackend.occupancy(config.schema, TenureNumber(7))
+              )
               waiting <- Handovers.pending(asking)
               _ <- first.endBuild *> asking.join
               taken <- first.takeBuild
@@ -806,7 +814,9 @@ object PostgresBackendTest extends ZIOSpecDefault:
         count == 2
       )
     ,
-    suite("a takeover gives up on a process of the running version that froze in a transaction, and can be tried again")(
+    suite(
+      "a takeover gives up on a process of the running version that froze in a transaction, and can be tried again"
+    )(
       List[(String, Backend[Task] => Task[Unit] => Task[Unit])](
         "as one of its runners, while every append goes on" -> (backend =>
           freeze => backend.transaction(_.tenure *> freeze)

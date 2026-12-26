@@ -65,9 +65,10 @@ object Defect:
       )
 
   /** An append, the last attempt of a command, a rebuild or an import waited longer than `timeout` for the store-wide
-    * lock, an import for whatever was registering something at that moment, or a takeover or a migration for whoever
-    * read a table or a view that it changes. Never retried: a store that can't take its lock in time is overloaded, or
-    * something holds the lock, and a retry would only add to the queue.
+    * lock, an import for whatever was registering something at that moment, or a takeover or a migration for a write
+    * that ran already, or for whoever read a table or a view that it changes. Never retried: a store that can't take
+    * its lock in time is overloaded, or something holds the lock, and a retry would only add to the queue. Whoever
+    * opens a store may try again, by [[Prepared.open]].
     */
   final case class LockTimeout(timeout: FiniteDuration)
       extends Defect(s"Waited longer than $timeout for a lock on the store")

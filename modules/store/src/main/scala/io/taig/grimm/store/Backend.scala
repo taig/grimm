@@ -60,8 +60,8 @@ trait Backend[F[_]]:
     */
   def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A]
 
-  /** This node, of the application version `version`, as it shows itself to the other nodes of the store, for as long as
-    * the resource is in use, or until it dies, however it does. Whatever it holds is given up then.
+  /** This node, of the application version `version`, as it shows itself to the other nodes of the store, for as long
+    * as the resource is in use, or until it dies, however it does. Whatever it holds is given up then.
     */
   def node(version: Fingerprint): Resource[F, Backend.Node[F]]
 

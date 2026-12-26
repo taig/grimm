@@ -201,11 +201,11 @@ A tenure that a node still has a store open in, from when it opened the store un
 _Avoid_: Active tenure, live tenure, session, lease
 
 **Build**:
-What a new application version does before its takeover, beside the version that holds the store, which goes on as if nothing happened: it folds the events up to the head into every read model version that isn't current, and creates its indexes. One node at a time has the right to build, and keeps it until its takeover. A build that no takeover follows is dropped, by the node that gave it up or by the next one that builds. After a migration, nobody else holds the store, and nobody serves until the build is done.
+What a new application version does before its takeover, beside the version that holds the store, which goes on as if nothing happened: it folds the events up to the head into every read model version that isn't current, and creates its indexes. One node at a time has the right to build, whatever its application version, and keeps it until its takeover. If it loses its connection, it asks for the right again, and goes on with what it built if that is still there. A build that no takeover follows is dropped, by the node that gave it up or by the next one that builds. After a migration, nobody else holds the store, and nobody serves until the build is done.
 _Avoid_: Backfill, migration, warm-up, deploy (that is the whole of it, with the takeover)
 
 **Prepared Store**:
-A store that a node can open but hasn't yet, and that serves nobody so far. The node has built, or leaves that to the one that has the right to, so the application can report healthy and have the nodes of the version before stopped. If Grimm's own tables are outdated, nothing is built before it is opened. It takes over only from the tenure it was prepared beside. One that is released without having been opened leaves the store as it was.
+A store that a node can open but hasn't yet, and that serves nobody so far. The node has built, or leaves that to the one of its application version that has the right to, so the application can report healthy and have the nodes of the version before stopped. If Grimm's own tables are outdated, nothing is built before it is opened. It takes over only from the tenure it was prepared beside. One that is released without having been opened leaves the store as it was.
 _Avoid_: Standby, warm store, pending store, ready store
 
 **Handover**:
@@ -221,7 +221,7 @@ The one transaction that brings outdated tables to the form that a newer release
 _Avoid_: Upgrade, schema change, upcast, build
 
 **Takeover**:
-The one transaction in which an application version other than the one that holds the store begins the tenure that it serves in, after its build and the handover. It waits for the writes that run already, folds what was appended since the build, makes the declared read model versions current, drops those they replace and registers the runners. If any of it fails, none of it happened. Once it commits, the version before is replaced: it writes nothing anymore, and its runners stop for good.
+The one transaction in which an application version other than the one that holds the store begins the tenure that it serves in, after its build and the handover. It waits for the writes that run already, folds what was appended since the build, makes the declared read model versions current, drops those they replace and registers the runners. If any of it fails, or waits for too long, none of it happened. Once it commits, the version before is replaced: it writes nothing anymore, and its runners stop for good.
 _Avoid_: Failover, promotion, migration, switch, cutover, handover (that comes before it)
 
 **Automation**:

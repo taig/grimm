@@ -1151,7 +1151,9 @@ object Store:
     *   - If this application version holds the store already, there is nothing to prepare.
     *   - If another version holds it, or none does yet, it builds the read models of this one beside whatever runs,
     *     which goes on (ADR 0057). One node at a time builds. If another node of this version does, this one only
-    *     refuses what it would refuse before it builds, and is prepared without waiting for it.
+    *     refuses what it would refuse before it builds, and is prepared without waiting for it. If a node of yet
+    *     another version does, this one reports a [[Signal.Startup.Blocked]], waits until that one took the store over,
+    *     was released or is gone, and then builds beside whichever version holds the store.
     *   - If Grimm's own tables are those of an older release, whatever runs may still use them. So it leaves the store
     *     as it is, reports a [[Signal.Startup.Postponed]], and is prepared at once. It is [[Prepared.open]] that
     *     migrates them and builds then (ADR 0059). A new store has no tables, so they are created here, and it is built

@@ -55,8 +55,8 @@ again, from the start and on the same schema, as long as no node was started. Wh
 tables, and the keys of the data subjects the import got to, which the next one uses.
 
 - `Defect.LockTimeout` means that something else holds the store: most likely another import is still running.
-- If Postgres has an `idle_in_transaction_session_timeout`, it ends an import whose stream takes longer than that
-  between two batches.
+- If Postgres has an `idle_in_transaction_session_timeout`, as a deploy
+  [is better off with](#when-a-start-fails), it ends an import whose stream takes longer than that between two batches.
 - Postgres can't vacuum rows that died after the import began, in the whole database, until it ends. If other
   applications write a lot to that database, import while they are quiet.
 
@@ -128,6 +128,9 @@ is deployed by the same steps, but nothing is built before the old nodes stopped
      Grimm never drops them for you.
    - It builds every read model version that is new, folding every event that version handles. Each batch is reported as
      `Signal.Startup.BuildProgress`.
+
+   If it reports `Signal.Startup.Blocked` instead, a node of yet another version was prepared before and has the right to
+   build, such as one of a deploy that was given up. It waits until that one opened its store or is gone, so stop that one.
 4. **Start the other new nodes once the first one is healthy.** One node at a time builds. The others don't wait for it to
    report healthy, but their stores open after its. So if all of them start at once, the old nodes may be stopped while
    the first one still builds, and requests wait for as long as that takes.
@@ -192,6 +195,10 @@ migrates Grimm's own tables, it waits before that, and `Signal.Startup.Migrated`
   machine is gone.
 - **An old node may not be waited for although it runs,** if it lost its connection to Postgres since it opened its store,
   as after a restart of the database. It goes on serving, and is refused its writes after the takeover.
+- **A new node that is prepared connects again** if it lost its connection, once it opens its store. What it built isn't
+  lost with it. But if the database is restarted between the two steps and another new node opens its store first, that one
+  builds everything again, while the requests wait. If the old nodes still run then, start the new ones again as above
+  before you stop the old ones.
 - **A node that opens its store in one step, by `Store(…)`, waits as well.** It can't report healthy before it holds the
   store. If the old nodes are only stopped once it does, it waits for the whole limit and takes the store over while they
   serve. Open the store in two steps, or set `handover` to zero, and expect the old nodes to be refused.
@@ -213,6 +220,13 @@ ones does.
   A takeover waits for it no longer than half of `PostgresConfig.lockTimeout`, because every append waits as well. A
   migration waits in the same way for whatever reads Grimm's own tables, such as a backup. Find such a query in
   `pg_stat_activity`, end it, and have the node call `open` again.
+
+  Otherwise, an old node froze in the middle of a transaction, while its connection stayed open. A takeover waits for the
+  transactions that run already no longer than `PostgresConfig.lockTimeout`. In `pg_stat_activity`, such a one has the
+  state `idle in transaction` for long. End that node's process, and call `open` again. Postgres ends such a transaction
+  by itself if you set `idle_in_transaction_session_timeout`, for example to a minute.
+- **An error of the connection** after the database was restarted goes away by itself. Each connection of the store's pool
+  that is gone fails one attempt, so call `open` again until it succeeds.
 - **`Defect.Overtaken`** means that yet another version took the store over since this node was prepared: two deploys ran
   at once, or the node was forgotten in between. It can't be opened anymore. Start the version you want again.
 

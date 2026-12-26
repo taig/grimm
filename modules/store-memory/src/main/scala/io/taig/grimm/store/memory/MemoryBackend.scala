@@ -160,7 +160,8 @@ final class MemoryBackend[F[_]] private (
     state.get.map(_.runnerLock.collect { case (holder, expires) if !expires.isBefore(at) => holder })
 
 object MemoryBackend:
-  /** The node of the application version `version` that is known by `token` among all `nodes` that have the database open.
+  /** The node of the application version `version` that is known by `token` among all `nodes` that have the database
+    * open.
     */
   final private class Node[F[_]](
       token: Unique.Token,
@@ -180,8 +181,8 @@ object MemoryBackend:
 
     /** What becomes of `nodes` once this one asked for the right to build, and who has it then. */
     private def asking(nodes: MemoryDatabase.Nodes): (MemoryDatabase.Nodes, Backend.Builder) = nodes.builder match
-      case None                                       => (nodes.copy(builder = Some(token -> version)), Backend.Builder.Self)
-      case Some((holder, _)) if holder == token       => (nodes, Backend.Builder.Self)
+      case None                                 => (nodes.copy(builder = Some(token -> version)), Backend.Builder.Self)
+      case Some((holder, _)) if holder == token => (nodes, Backend.Builder.Self)
       case Some((_, building)) if building == version => (nodes, Backend.Builder.Sibling)
       case Some(_)                                    => (nodes, Backend.Builder.Other)
 

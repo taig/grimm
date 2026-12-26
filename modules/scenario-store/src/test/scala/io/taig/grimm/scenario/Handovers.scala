@@ -416,7 +416,8 @@ object Handovers:
               .use: prepared =>
                 losing.lose *>
                   (Store.prepare[Task](Next.model, dying, Store.Settings(batch = 1)).use_.exit <*>
-                    prepared.open.flatMap(next => next.get(Next.Popularity, "emma") <*> next.get(Next.Guestbook, "ada")))
+                    prepared.open
+                      .flatMap(next => next.get(Next.Popularity, "emma") <*> next.get(Next.Guestbook, "ada")))
           yield assertTrue(failed == Exit.fail(Deploys.broken), count == (2, note("ada"))),
         on("waits for another one that has it by then, and joins that one"): factory =>
           for
@@ -558,30 +559,30 @@ object Handovers:
                 count <- prepared.open.flatMap(_.get(Next.Popularity, "emma"))
               yield (appended, count)
         yield assertTrue(appended.isSuccess, count == 1),
-      on("a store whose opening is cancelled once it took over still occupies its tenure and gives up the right to build"):
-        factory =>
-          for
-            taken <- Promise.make[Nothing, Unit]
-            finish <- Promise.make[Nothing, Unit]
-            slow = Deploys.withNodes(factory): node =>
-              new Forwarding.Node(node):
-                override def occupy(tenure: TenureNumber): Task[Unit] =
-                  taken.succeed(()) *> finish.await *> node.occupy(tenure)
-            _ <- Store[Task](model, factory).use_
-            (occupied, builder) <- Store
-              .prepare[Task](Next.model, slow)
-              .use: prepared =>
-                for
-                  opening <- prepared.open.fork
-                  _ <- taken.await
-                  cancelling <- opening.interrupt.fork
-                  _ <- meanwhile *> finish.succeed(()) *> cancelling.join
-                  _ <- prepared.open
-                  occupied <- factory.backend.use(_.occupied(TenureNumber(2)))
-                  builder <- factory.backend.flatMap(_.node(Fingerprint.stored("next"))).use(_.takeBuild)
-                yield (occupied, builder)
-          yield assertTrue(occupied, builder == Backend.Builder.Self)
-      ,
+      on(
+        "a store whose opening is cancelled once it took over still occupies its tenure and gives up the right to build"
+      ): factory =>
+        for
+          taken <- Promise.make[Nothing, Unit]
+          finish <- Promise.make[Nothing, Unit]
+          slow = Deploys.withNodes(factory): node =>
+            new Forwarding.Node(node):
+              override def occupy(tenure: TenureNumber): Task[Unit] =
+                taken.succeed(()) *> finish.await *> node.occupy(tenure)
+          _ <- Store[Task](model, factory).use_
+          (occupied, builder) <- Store
+            .prepare[Task](Next.model, slow)
+            .use: prepared =>
+              for
+                opening <- prepared.open.fork
+                _ <- taken.await
+                cancelling <- opening.interrupt.fork
+                _ <- meanwhile *> finish.succeed(()) *> cancelling.join
+                _ <- prepared.open
+                occupied <- factory.backend.use(_.occupied(TenureNumber(2)))
+                builder <- factory.backend.flatMap(_.node(Fingerprint.stored("next"))).use(_.takeBuild)
+              yield (occupied, builder)
+        yield assertTrue(occupied, builder == Backend.Builder.Self),
       on("a prepared store doesn't take over from a version that took the store over since it was prepared"): factory =>
         val overtaking = Store[Task](later, Deploys.unguarded(factory)).use_
         for
@@ -591,7 +592,10 @@ object Handovers:
           versions <- versions(factory)
           tenure <- tenure(factory)
         yield assertTrue(
-          refused == (Exit.fail(Defect.Overtaken(by = TenureNumber(2))), Exit.fail(Defect.Overtaken(by = TenureNumber(2)))),
+          refused == (
+            Exit.fail(Defect.Overtaken(by = TenureNumber(2))),
+            Exit.fail(Defect.Overtaken(by = TenureNumber(2)))
+          ),
           versions == Set(Popularity.id -> true, Guestbook.id -> true),
           tenure.map(_.number) == Some(TenureNumber(2))
         )

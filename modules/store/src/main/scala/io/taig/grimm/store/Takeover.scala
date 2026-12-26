@@ -26,8 +26,10 @@ import scala.concurrent.duration.Duration
   * isn't current, beside whatever runs. Once it is opened, it takes the store over in one transaction (ADR 0057). Until
   * that commits, the version before it reads and writes as ever, and if anything fails, it goes on.
   *
-  * One node at a time builds, the one that has the right to, and keeps it until it took the store over. The others have
-  * nothing to build, and wait for it once they are opened.
+  * One node at a time builds, the one that has the right to, and keeps it until it took the store over. The others of
+  * its version have nothing to build, and wait for it once they are opened. Those of yet another version wait for it
+  * before they build. A node that lost the right along with its connection asks for it again, and goes by what is
+  * stored.
   *
   * If Grimm's own tables are those of an older release, the version that holds the store may still use them. So
   * preparing leaves all of it alone, and it is opened that migrates and builds, once that version let go (ADR 0059).
@@ -118,8 +120,8 @@ final private[store] class Takeover[F[_]] private (
       case _                  =>
         givingUp(turn.flatMap(joined => build.whenA(joined.isEmpty))) *> joined.flatMap(_.fold(acquire)(F.pure))
 
-  /** Goes on with what this node built, by what is stored of it. Another node may have had the right to build since, and
-    * dropped it: then this one builds anew. What that one left half built, this one finishes.
+  /** Goes on with what this node built, by what is stored of it. Another node may have had the right to build since,
+    * and dropped it: then this one builds anew. What that one left half built, this one finishes.
     */
   private def resume(build: Build): F[Backend.Tenure] =
     (writing.versions, writing.registry)
@@ -422,9 +424,9 @@ final private[store] class Takeover[F[_]] private (
 private[store] object Takeover:
   /** Prepares the application version `version`, which `model` declares, to hold the store behind `backend`, as far as
     * it can be without the version that holds it noticing: if this node gets the right to build, it builds, and if
-    * another node of its version has it, it only checks what it can. While a node of yet another version has it, it waits.
-    * If the tables are outdated, it does none of that, and says so. Unless it is opened, what it built is dropped once
-    * the resource is released.
+    * another node of its version has it, it only checks what it can. While a node of yet another version has it, it
+    * waits. If the tables are outdated, it does none of that, and says so. Unless it is opened, what it built is
+    * dropped once the resource is released.
     */
   def prepare[F[_]](
       backend: Backend[F],
@@ -503,8 +505,7 @@ private[store] object Takeover:
   ): F[Backend.Builder] =
     node.takeBuild.flatMap: builder =>
       if accepted(builder) then F.pure(builder)
-      else
-        signal(Signal.Startup.Blocked).whenA(builder == Backend.Builder.Other) *> node.awaitBuild(accepted)
+      else signal(Signal.Startup.Blocked).whenA(builder == Backend.Builder.Other) *> node.awaitBuild(accepted)
 
   /** What is stored, as a start is judged by it and a build begins from it. `read` answers the events that a query
     * selects, after one position and up to another.
@@ -527,7 +528,9 @@ private[store] object Takeover:
           .flatMap: events =>
             Stream.emits(events) ++
               // A short batch is the last one
-              events.lastOption.filter(_ => events.sizeIs == batch).fold(Stream.empty)(last => read(query, last.position, upTo))
+              events.lastOption
+                .filter(_ => events.sizeIs == batch)
+                .fold(Stream.empty)(last => read(query, last.position, upTo))
       Contents(transaction.head, transaction.eventTypes, transaction.versions, transaction.registry, read)
 
   /** A build, and what a takeover has to know of it: the read models that were `due`, which nobody else keeps up, the

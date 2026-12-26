@@ -293,10 +293,12 @@ object Deploys:
         val reading = factory.map: backend =>
           new Forwarding(backend):
             override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] =
-              backend.node(version).map: node =>
-                new Forwarding.Node(node):
-                  override val takeBuild: Task[Backend.Builder] = forbidden
-                  override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] = forbidden
+              backend
+                .node(version)
+                .map: node =>
+                  new Forwarding.Node(node):
+                    override val takeBuild: Task[Backend.Builder] = forbidden
+                    override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] = forbidden
             override def appending[A](body: Backend.Appending[Task] => Task[A]) = forbidden
             override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = forbidden
             override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =

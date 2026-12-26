@@ -5,15 +5,17 @@ import io.taig.grimm.EventModel
 /** A store that [[Store.prepare]] made ready to open: every read model of its event model is built, or another node of
   * its application version builds them, or none does yet, because Grimm's own tables have to be migrated first. The
   * application version that holds the store by then, if another one does, still reads and writes, and knows nothing of
-  * it (ADR 0058). Either open it or release it: a node that built keeps the other nodes of its version waiting until it
-  * did one of them.
+  * it (ADR 0058). Either open it or release it: a node that built keeps the other nodes of its version waiting, and
+  * those that prepare yet another version, until it did one of them.
   */
 final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private[store] (opening: F[Store[F, X]]):
   /** The store, ready to serve until this prepared one is released, once its application version holds it:
     *
     *   - If it does already, at once.
-    *   - If another node of it has the right to build, once that one took the store over. If that one gives up or dies,
-    *     this one, or yet another node, builds the read models and goes on as follows.
+    *   - If another node of it has the right to build, once that one took the store over. If that one gives up, dies or
+    *     loses its connection, this one, or yet another node, builds the read models and goes on as follows. If one of
+    *     yet another version has it, which only happens if this one lost it or never asked for it, it is waited for in
+    *     the same way, and reported as a [[Signal.Startup.Blocked]].
     *   - Otherwise it waits until every store of the version that holds it is closed, or its process is gone, which it
     *     reports as a [[Signal.Startup.Waiting]]. It folds what that version appends meanwhile. After
     *     [[Store.Settings.handover]], it goes on anyway. Then it takes the store over, in one transaction (ADR 0057),
@@ -43,10 +45,13 @@ final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private[store] 
     * [[Signal.Tenure.Replaced]]: its process has to go out of service, and must not be started again, as it would take
     * the store back.
     *
-    * If anything of it fails, the store is as it was, and the version that holds it goes on, if it is still there. What
-    * was built is kept, so it can be opened again. Only if yet another version took the store over since it was
-    * prepared, that is a [[Defect.Overtaken]] each time. Opening it again once it is open gives another store of the
-    * same tenure.
+    * If anything of it fails, the store is as it was, and the version that holds it goes on, if it is still there. If
+    * something it waits for isn't free in time, such as a view that is still read, or a write of a process that froze,
+    * that is a [[Defect.LockTimeout]]. What was built is kept, so it can be opened again, even if this node lost its
+    * connection to the store meanwhile. Only if yet another version took the store over since it was prepared, that is
+    * a [[Defect.Overtaken]] each time. Opening it again once it is open gives another store of the same tenure.
+    *
+    * It can be cancelled as long as its version doesn't hold the store, and is tried again like one that failed.
     *
     * A migration is one transaction as well. Whatever [[Store.prepare]] refuses before it builds is refused in it, and
     * leaves the tables as they were. Once it is done, no older release of Grimm can open the store anymore. If building
