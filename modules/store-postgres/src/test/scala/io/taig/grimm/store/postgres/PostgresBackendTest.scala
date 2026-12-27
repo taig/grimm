@@ -9,6 +9,7 @@ import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 import io.taig.grimm.scenario.BeforeAppend
 import io.taig.grimm.scenario.Conformance
+import io.taig.grimm.scenario.Conformance.accepted
 import io.taig.grimm.scenario.Conformance.event
 import io.taig.grimm.scenario.Deploys
 import io.taig.grimm.scenario.Forwarding
@@ -196,6 +197,17 @@ object PostgresBackendTest extends ZIOSpecDefault:
         eight <- statements(Returns.eight)(_.seed(Returns.author)(returning))
       // The read of the tenure and the insert, and then the read of the rows and the write that moves the checkpoints
       yield assertTrue(none == 2, one == 4, eight == 4)
+    ,
+    test("a row that a command changed is read as the command left it without another statement"):
+      val returning = Returned(BookId("1"), front, member = None)
+      val executing =
+        (store: Store[Task, Returns.one.type]) => store.execute(giveBack)(returning, Returns.author).accepted
+      for
+        executed <- statements(Returns.one)(executing(_).unit)
+        left <- statements(Returns.one): store =>
+          executing(store).flatMap(accepted => store.get(Returns.ShelfReturns, front, after = accepted)).unit
+        fetched <- statements(Returns.one)(store => executing(store) *> store.get(Returns.ShelfReturns, front).unit)
+      yield assertTrue(left == executed, fetched == executed + 1)
     ,
     test(
       "a row that doesn't decode fails a fetch, and an append folding into it rolls back, naming version and position"

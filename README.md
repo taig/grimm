@@ -273,7 +273,7 @@ The [sample](modules/sample/src/main/scala/io/taig/grimm/sample) models a confer
 | --- | --- | --- |
 | Constraints | Keep at most one, or at least one, holder per value, across all commands | [conferences.scala](modules/sample/src/main/scala/io/taig/grimm/sample/conferences.scala), [users.scala](modules/sample/src/main/scala/io/taig/grimm/sample/users.scala) |
 | Decision models | Name what several commands read, and read in steps that depend on each other | [registration.scala](modules/sample/src/main/scala/io/taig/grimm/sample/registration.scala) |
-| Read models | Are updated inline or asynchronously, and rebuilt from the events for a new version | [agenda.scala](modules/sample/src/main/scala/io/taig/grimm/sample/agenda.scala) |
+| Read models | Are updated inline or asynchronously, read as a command left them, and rebuilt from the events for a new version | [agenda.scala](modules/sample/src/main/scala/io/taig/grimm/sample/agenda.scala) |
 | Lookups | Find rows by equality, range, text beginnings, nearness or overlap, with ordering, paging and counts | [conferences.scala](modules/sample/src/main/scala/io/taig/grimm/sample/conferences.scala) |
 | Automations | React to events at least once, by calling a port, issuing a command, or both | [abstracts.scala](modules/sample/src/main/scala/io/taig/grimm/sample/abstracts.scala) |
 | Event versions | Read events of an older shape through upcasters | [registration.scala](modules/sample/src/main/scala/io/taig/grimm/sample/registration.scala) |

@@ -161,7 +161,7 @@ Durable state kept up to date by a projection, one row per combination of values
 _Avoid_: View, query model, materialized view
 
 **Delivery**:
-How a read model is kept up to date: **inline**, in the same commit as the append that writes its events, or **asynchronously**, afterwards, by catching up from its checkpoint.
+How a read model is kept up to date: **inline**, in the same commit as the append that writes its events, or **asynchronously**, afterwards, by catching up from its checkpoint. As the append writes the rows of an inline read model, a caller can read one of them as its command left it, whatever happened to it since. For an asynchronous one, the caller waits until the read model has caught up past the command, and reads the row as it is then.
 _Avoid_: Lifecycle, mode, consistency level
 
 **Checkpoint**:
