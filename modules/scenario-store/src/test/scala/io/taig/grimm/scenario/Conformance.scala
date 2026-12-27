@@ -101,6 +101,7 @@ object Conformance:
       Migrations(database),
       catchUps(database),
       Fetches(database),
+      OwnWrites(database),
       Refusals(database),
       Lengths(database),
       Beginnings(database),
@@ -598,7 +599,7 @@ object Conformance:
           first <- commits.append(NonEmptyList.of(event(1, "A"), event(2, "B")), condition = None)
           second <- commits.append(NonEmptyList.of(event(3, "A")), condition = None)
           head <- backend.head
-          positions = first.toOption.toList.flatMap(_.toList) ++ second.toOption.toList.flatMap(_.toList)
+          positions = List(first, second).flatMap(_.toOption).flatMap(_.positions.toList)
         yield assertTrue(
           positions.size == 3,
           positions.map(_.value) == positions.map(_.value).sorted.distinct,
@@ -656,7 +657,7 @@ object Conformance:
           head <- backend.head
           selected <- backend.read(query(item("A")(red)), Position.start, head).compile.toList
           // After the event at version 1, the one at version 3 is what a condition selects
-          first = appended.toOption.fold(Position.start)(_.head)
+          first = appended.toOption.fold(Position.start)(_.positions.head)
           conflicting <- commits.append(
             NonEmptyList.of(event(3, "B")),
             Some(AppendCondition(query(item("A")(red)), first))

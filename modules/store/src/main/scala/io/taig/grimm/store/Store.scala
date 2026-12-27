@@ -121,6 +121,32 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       Store.Reads[X, ReadModel[N, S, Unit, D, M, L]]
   ): F[S] = get(readModel, ())
 
+  /** The state of `readModel`'s row for `key` as the command `after` left it, whatever happened to the row since: what
+    * [[get]] would have answered right after the command's append, before anything else. That goes for personal values
+    * as well, so one that the command found revealed is, even if its subject was erased since.
+    *
+    * A row that the command folded none of its events into is read as [[get]] reads it, as of now, and so is every row
+    * after a command that recorded nothing.
+    *
+    * Compiles only for an inline read model of this store's event model: no command folds into an async one, which
+    * [[await]] waits for. `after` is a command that this store accepted.
+    */
+  def get[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple](
+      readModel: ReadModel[N, S, K, D, M, L],
+      key: K,
+      after: Accepted[?, ?]
+  )(using Store.Reads[X, ReadModel[N, S, K, D, M, L]], Store.LeavesRows[D]): F[S] =
+    val printed = readModel.projection.printed(key)
+    after
+      .row(readModel.id, printed)
+      .fold(fetch(readModel, printed))(row => Store.state(readModel, row).liftTo[F])
+
+  /** The state of the one row of `readModel`, whose projection is global, as the command `after` left it. */
+  def get[N <: String, S, D <: Delivery, M, L <: AnyNamedTuple](
+      readModel: ReadModel[N, S, Unit, D, M, L],
+      after: Accepted[?, ?]
+  )(using Store.Reads[X, ReadModel[N, S, Unit, D, M, L]], Store.LeavesRows[D]): F[S] = get(readModel, (), after)
+
   /** The state of `readModel`'s row for each of `keys`, as [[get]] answers it for one: the projection's initial state
     * for a key no event was folded into, and one entry for a key given twice. All of them are as of one moment, however
     * many keys there are, so the rows of an inline read model that one command changed are read all changed or all
@@ -292,8 +318,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .rows(readModel.id, keys)
       .flatMap: rows =>
         rows
-          .traverse: row =>
-            Store.row(readModel, row.state).bimap(Defect.UndecodableRow(readModel.id, row.key, _), row.key -> _)
+          .traverse(row => Store.state(readModel, row).tupleLeft(row.key))
           .liftTo[F]
       .map(_.toMap.withDefaultValue(readModel.projection.initial))
 
@@ -710,7 +735,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       * or a conflict if `commit` finds that something it decided on changed.
       */
     def attempt(head: Position, read: Query => Stream[F, StoredEvent])(
-        commit: (NonEmptyList[NewEvent], Option[AppendCondition]) => F[Either[Backend.Conflict, NonEmptyList[Position]]]
+        commit: (NonEmptyList[NewEvent], Option[AppendCondition]) => F[Either[Backend.Conflict, Commits.Appended]]
     ): F[Either[Backend.Conflict, Ended]] =
       for
         // `flatMap` alone may turn what the command throws into something `F` can't handle, such as a defect of ZIO's
@@ -721,10 +746,11 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
           case Right(Interpreter.Decision(accept, condition)) =>
             NonEmptyList.fromList(accept.events) match
               // Nothing to append, so nothing to guard: the command is decided at the head it read
-              case None          => F.pure(Right(Right(Accepted(accept.reply, Nil, head))))
+              case None          => F.pure(Right(Right(Accepted(accept.reply, Nil, head)(rows = Map.empty))))
               case Some(emitted) =>
-                append(command.metadata, metadata, emitted)(commit(_, condition.map(AppendCondition(_, head))))
-                  .map(_.map(envelopes => Right(Accepted(accept.reply, envelopes.toList, envelopes.last.position))))
+                append(command.metadata, metadata, accept.reply, emitted)(
+                  commit(_, condition.map(AppendCondition(_, head)))
+                ).map(_.map(Right(_)))
       yield result
 
     /** An attempt that reads without the store-wide lock, so other commands don't wait for it while it reads, and
@@ -805,22 +831,27 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     yield NewEvent(event.id, event.eventType, event.version, tags, data, metadata, recorded)
 
   /** Encodes `events` through their event types, stamps each with an id, the time recorded and `metadata`, encrypts
-    * their personal values and appends them through `commit`, returning their envelopes, with the data and metadata as
-    * every read of them answers.
+    * their personal values and appends them through `commit`, returning the command that emitted them as accepted with
+    * `reply`: with their envelopes, whose data and metadata are as every read of them answers, and the rows that the
+    * append folded them into.
     */
-  private def append[M](
+  private def append[Rep, M](
       schema: Metadata[M],
       metadata: M,
+      reply: Rep,
       events: NonEmptyList[Emitted[String]]
   )(
-      commit: NonEmptyList[NewEvent] => F[Either[Backend.Conflict, NonEmptyList[Position]]]
-  ): F[Either[Backend.Conflict, NonEmptyList[Event[Any, M]]]] =
+      commit: NonEmptyList[NewEvent] => F[Either[Backend.Conflict, Commits.Appended]]
+  ): F[Either[Backend.Conflict, Accepted[Rep, M]]] =
     events
       .traverse(stamp(schema, metadata, _))
       .flatMap: stamped =>
         seal(stamped.map(_.event))
           .flatMap(commit)
-          .map(_.map(stamped.zip(_).map((stamped, position) => stamped.at(position))))
+          .map:
+            _.map: appended =>
+              val envelopes = stamped.zip(appended.positions).map((stamped, position) => stamped.at(position))
+              Accepted(reply, envelopes.toList, appended.positions.last)(appended.rows)
 
   /** `event` as it is appended with `metadata`: stamped with a new id and the time it is recorded, which is now. */
   private def stamp[M](schema: Metadata[M], metadata: M, event: Emitted[String]): F[Store.Stamped[M]] =
@@ -1044,12 +1075,20 @@ object Store:
       readModel: ReadModel[?, S, K, ?, ?, ?],
       row: Backend.Row
   ): Either[Defect.UndecodableRow, Lookup.Row[K, S]] =
-    val decoded = for
+    for
       // The projection reads a key of the tag type it is kept by, which is what the read model is fetched by
-      key <- readModel.projection.key(row.key).map(_.asInstanceOf[K])
-      state <- Store.row(readModel, row.state)
+      key <- readModel.projection
+        .key(row.key)
+        .bimap(Defect.UndecodableRow(readModel.id, row.key, _), _.asInstanceOf[K])
+      state <- Store.state(readModel, row)
     yield (key = key, state = state)
-    decoded.leftMap(Defect.UndecodableRow(readModel.id, row.key, _))
+
+  /** The state of `row` of `readModel`, or a [[Defect.UndecodableRow]]. */
+  private def state[S](
+      readModel: ReadModel[?, S, ?, ?, ?, ?],
+      row: Backend.Row
+  ): Either[Defect.UndecodableRow, S] =
+    Store.row(readModel, row.state).leftMap(Defect.UndecodableRow(readModel.id, row.key, _))
 
   /** The state a row of `readModel` holds as `state`, read through the read model's state schema. */
   private def row[S](readModel: ReadModel[?, S, ?, ?, ?, ?], state: io.circe.Json): Either[String, S] =
@@ -1238,6 +1277,15 @@ object Store:
 
   object Awaits:
     given Awaits[Delivery.Async.type] = new Awaits[Delivery.Async.type] {}
+
+  /** Proof that a read model delivered by `D` is folded inside the append, so a command leaves its rows behind. */
+  @implicitNotFound(
+    "${D} is folded after the append, so no command leaves a row of it behind: await its position, and then get the row"
+  )
+  sealed trait LeavesRows[D]
+
+  object LeavesRows:
+    given LeavesRows[Delivery.Inline.type] = new LeavesRows[Delivery.Inline.type] {}
 
   /** Proof that a lookup answered by `Q` answers with every row it matches at once, as `of` gathers them. */
   @implicitNotFound("A lookup answered by ${Q} is paged: it takes the page it answers with")

@@ -336,6 +336,7 @@ object Handovers:
             _ <- running.store.seed("ada")(borrowed)
             next <- opened(Store.prepare[Task](Next.model, factory))
             preparing <- opened(Store.prepare[Task](Third.model, factory, signals = record)).fork
+            _ <- eventually(recorded.map(_.contains(Signal.Startup.Blocked)))
             waiting <- pending(preparing)
             before <- recorded
             _ <- running.close

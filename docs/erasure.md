@@ -48,6 +48,9 @@ whoever is responsible for data protection in your organisation.
   `store.awaitErasure(position)` waits until it has passed an erasure.
 - **A deploy.** Someone erased while a new version builds its read models may read revealed in them until the erasure
   runner has erased them again, which it does right after the takeover (ADR 0057).
+- **What a command returned.** `Accepted` holds the command's events and the rows it changed, with their personal
+  values as they read then. `store.get(readModel, key, after = accepted)` still answers them revealed once the subject is
+  erased (ADR 0060). Answer the command with it, and don't keep it.
 - **Read models that the event model no longer declares.** Such a read model stays in the database as it was, and no
   later erasure reaches it until it is declared again. The start that takes the store over names each one as
   `Signal.Startup.Undeclared`.

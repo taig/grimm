@@ -8,6 +8,7 @@ import fs2.Chunk
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
+import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 
 import scala.collection.immutable.SortedSet
@@ -33,12 +34,13 @@ final private[grimm] class Commits[F[_]](
     * them, and moves its version's checkpoint to the last of them, unless it is past it already. Only then are they
     * revealed, so an append that folds nothing reads no key. It reads the rows of all these read models at once, and
     * writes them at once, as every other append waits for it. A fold that fails is a [[Defect.Unfoldable]] raised in
-    * `F`, and nothing is appended. Every inline read model was [[Backend.Transaction.register]]ed before.
+    * `F`, and nothing is appended. Every inline read model was [[Backend.Transaction.register]]ed before. It returns
+    * the rows as it wrote them, beside the positions of the events.
     */
   def append(
       events: NonEmptyList[NewEvent],
       condition: Option[AppendCondition]
-  ): F[Either[Backend.Conflict, NonEmptyList[Position]]] =
+  ): F[Either[Backend.Conflict, Commits.Appended]] =
     backend.appending(append(_)(events, condition))
 
   /** Appends `events` inside `transaction`, as [[append]] does in one of its own: for a command that read what it
@@ -47,11 +49,10 @@ final private[grimm] class Commits[F[_]](
   def append(transaction: Backend.Appending[F])(
       events: NonEmptyList[NewEvent],
       condition: Option[AppendCondition]
-  ): F[Either[Backend.Conflict, NonEmptyList[Position]]] =
+  ): F[Either[Backend.Conflict, Commits.Appended]] =
     transaction
       .insert(events, condition)
-      .flatTap(_.traverse_(deliver(transaction, _)))
-      .map(_.map(_.map(_.position)))
+      .flatMap(_.traverse(stored => deliver(transaction, stored).map(Commits.Appended(stored.map(_.position), _))))
 
   /** The head once every append in progress has committed or rolled back: it waits for the store-wide lock, as an
     * append does, and reads the head while it holds it. Every append that revealed a personal value before this was
@@ -172,15 +173,23 @@ final private[grimm] class Commits[F[_]](
       .checkpoint(backend, readModel.id)
       .flatMap(_.liftTo[F](IllegalStateException(s"The read model ${readModel.id.show} isn't registered")))
 
-  /** Folds `appended` into every inline read model that handles one of them, inside `transaction`. */
-  private def deliver(transaction: Backend.Transaction[F], appended: NonEmptyList[StoredEvent]): F[Unit] =
+  /** Folds `appended` into every inline read model that handles one of them, inside `transaction`, and returns the rows
+    * it wrote of each of these, by its id.
+    */
+  private def deliver(
+      transaction: Backend.Transaction[F],
+      appended: NonEmptyList[StoredEvent]
+  ): F[Map[ReadModel.Id, List[Backend.Row]]] =
     // Only what an inline read model folds is revealed, so an append that folds nothing reads no key
     NonEmptyList
       .fromList(inlineReadModels.filter(readModel => appended.exists(readModel.handled)))
-      .traverse_ : folding =>
-        reveal(Chunk.from(appended.toList))
-          .flatMap(revealed => fold(transaction, folding, revealed.toList))
-          .flatMap(transaction.advance(_, appended.last.position))
+      .traverse: folding =>
+        for
+          revealed <- reveal(Chunk.from(appended.toList))
+          folded <- fold(transaction, folding, revealed.toList)
+          _ <- transaction.advance(folded, appended.last.position)
+        yield folded.toList.map((readModel, rows) => readModel.id -> rows.map(_.row)).toMap
+      .map(_.getOrElse(Map.empty))
 
   /** Folds `events` into the rows of each of `readModels` they route to, as `transaction` holds them, and returns each
     * with its rows that changed.
@@ -198,6 +207,11 @@ final private[grimm] class Commits[F[_]](
           .liftTo[F]
 
 private[grimm] object Commits:
+  /** What an append committed: the `positions` of its events, in order, and the `rows` it folded them into, as it wrote
+    * them, by the id of the inline read model they are of. One whose events led to no row has none.
+    */
+  final case class Appended(positions: NonEmptyList[Position], rows: Map[ReadModel.Id, List[Backend.Row]])
+
   /** Why a catch-up up to `upTo` with batches of `maxBatch` can't run, with the store's head at `head`, if it can't: a
     * batch of fewer than one event, which would move the checkpoint past events it never folded, or an `upTo` past the
     * head, which would move it past events appended later.

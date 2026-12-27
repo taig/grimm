@@ -13,14 +13,15 @@ import scala.collection.immutable.SortedMap
 
 /** What registering for a session answers. */
 enum RegistrationResponse:
-  /** The new registration, and the user's agenda that already holds it. */
+  /** The new registration, and the user's agenda as the registration left it. */
   case Created(registration: RegistrationId, agenda: SortedMap[SessionId, TimeSlot])
 
   /** The domain refused the registration, for the reason a rejection names. */
   case Refused(reason: String)
 
-/** Registers `user` for `session` of `conference` and answers with their agenda. My agenda is an inline read model, so
-  * fetching it right after `execute` returns reads the registration the command just appended.
+/** Registers `user` for `session` of `conference` and answers with their agenda as the registration left it. My agenda
+  * is an inline read model, so its row is read after the command that changed it: it holds the session even if that is
+  * cancelled before the handler answers.
   */
 def handleRegistration[F[_]: Monad](store: Store[F, conferenceModel.type])(
     user: UserId,
@@ -31,7 +32,9 @@ def handleRegistration[F[_]: Monad](store: Store[F, conferenceModel.type])(
     .execute(registerForSession)(RegisterForSession(user, session, conference), Author(user = Some(user)))
     .flatMap:
       case Right(accepted) =>
-        store.get(MyAgenda, user).map(page => RegistrationResponse.Created(accepted.reply, page.sessions))
+        store
+          .get(MyAgenda, user, after = accepted)
+          .map(page => RegistrationResponse.Created(accepted.reply, page.sessions))
       case Left(rejected: Rejected[?]) => RegistrationResponse.Refused(rejected.rejection.name).pure[F].widen
 
 /** Every session `user` holds a seat in, as the public schedule shows it. The agenda names the sessions, and one call

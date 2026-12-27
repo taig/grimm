@@ -245,4 +245,28 @@ object StoreTest extends ZIOSpecDefault:
         foreign.exists(_.message.contains("isn't a read model of the event model")),
         allowed.isEmpty
       )
+    ,
+    test("a row is read as a command left it only from an inline read model of the store's event model"):
+      val async = typeCheckErrors(
+        """(store: Store[Task, Deliveries.model.type], accepted: Accepted[Unit, Author]) =>
+             store.get(Deliveries.Mentions, front, after = accepted)"""
+      )
+      val asyncGlobal = typeCheckErrors(
+        """(store: Store[Task, Deliveries.model.type], accepted: Accepted[Unit, Author]) =>
+             store.get(Deliveries.AllMoves, after = accepted)"""
+      )
+      val foreign = typeCheckErrors(
+        """(store: Store[Task, Deliveries.model.type], accepted: Accepted[Unit, Author]) =>
+             store.get(Inventory.ShelfMentions, front, after = accepted)"""
+      )
+      val allowed = typeCheckErrors(
+        """(store: Store[Task, Inventory.model.type], accepted: Accepted[Unit, Author]) =>
+             (store.get(Inventory.ShelfMentions, front, after = accepted), store.get(Inventory.AllMoves, after = accepted))"""
+      )
+      assertTrue(
+        async.exists(_.message.contains("no command leaves a row of it behind")),
+        asyncGlobal.exists(_.message.contains("no command leaves a row of it behind")),
+        foreign.exists(_.message.contains("isn't a read model of the event model")),
+        allowed.isEmpty
+      )
   )
