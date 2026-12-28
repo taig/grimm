@@ -1,6 +1,6 @@
 # Membership among plain values is tested once
 
-Amends ADR 0020, by which `Contains` is always two tests on Postgres.
+Amends ADR 0020, by which `Contains` is always two tests on Postgres. Extended by ADR 0061: `ContainsNone` makes the same tests.
 
 On Postgres, `Contains` tested every row twice: `@>`, which the GIN index serves, and then every element for equality, because `@>` also holds for an element that merely contains the argument. Only an object or an array can contain something it isn't equal to. Among plain values the second test never changed the answer, but took most of the time.
 

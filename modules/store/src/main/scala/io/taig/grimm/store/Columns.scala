@@ -84,8 +84,8 @@ private[store] object Columns:
     case part: Lookup.Part[?] =>
       part.kind match
         case Lookup.Kind.Range | Lookup.Kind.Ascending | Lookup.Kind.Descending => true
-        case Lookup.Kind.Equal | Lookup.Kind.Contains | Lookup.Kind.StartsWith | Lookup.Kind.Near |
-            Lookup.Kind.Overlaps =>
+        case Lookup.Kind.Equal | Lookup.Kind.Contains | Lookup.Kind.ContainsNone | Lookup.Kind.StartsWith |
+            Lookup.Kind.Near | Lookup.Kind.Overlaps =>
           false
     case _: Per.Highest[?, ?, ?] => true
     case _: Per[?, ?]            => false
@@ -231,11 +231,13 @@ private[store] object Columns:
         compared.traverse(comparable(filter, _)).map(_.filter(narrows(filter, _)))
 
   /** Whether `filter` narrows the rows down with `argument`, given as a backend receives it. Every filter does, but for
-    * one by the beginnings of texts whose argument has none that counts, which is as good as left out (ADR 0052).
+    * two that are as good as left out if their argument is empty: one by the beginnings of texts whose argument has
+    * none that counts (ADR 0052), and one by what a row doesn't hold whose argument has no element (ADR 0061).
     */
   private def narrows(filter: Lookup.Filter[?, ?], argument: Json): Boolean = filter.kind match
-    case Lookup.Kind.StartsWith => Backend.texts(argument).nonEmpty
-    case _                      => true
+    case Lookup.Kind.StartsWith   => Backend.texts(argument).nonEmpty
+    case Lookup.Kind.ContainsNone => argument.asArray.exists(_.nonEmpty)
+    case _                        => true
 
   /** The `argument` that `filter` compares with as a backend receives it: a date-time, or a bound of one, as its
     * canonical text, bounds that an overlap compares with and that hold no instant as two equal, exclusive bounds, a

@@ -33,7 +33,7 @@ private[grimm] object Names:
     */
   def indexes(readModel: Backend.ReadModel, lookup: Backend.Lookup): Indexes =
     val name = s"${snake(readModel.id.name)}_v${readModel.id.version}_lookup_${snake(lookup.name)}"
-    def uses(method: Method) = lookup.parts.exists(part => Method(part.kind) == method)
+    def uses(method: Method) = lookup.parts.exists(part => Method(part.kind).contains(method))
     Indexes(
       Option.when(uses(Method.Btree))(name),
       Option.when(uses(Method.Gin))(s"${name}_gin"),
@@ -57,13 +57,16 @@ private[grimm] object Names:
     case Gist
 
   object Method:
-    /** The index method that serves a part of the kind `kind`. */
-    def apply(kind: io.taig.grimm.Lookup.Kind): Method = kind match
-      case io.taig.grimm.Lookup.Kind.Contains | io.taig.grimm.Lookup.Kind.StartsWith => Gin
-      case io.taig.grimm.Lookup.Kind.Near | io.taig.grimm.Lookup.Kind.Overlaps       => Gist
+    /** The index method that serves a part of the kind `kind`, or none if it is only tested on the rows that other
+      * parts find, as what a row doesn't hold is (ADR 0061).
+      */
+    def apply(kind: io.taig.grimm.Lookup.Kind): Option[Method] = kind match
+      case io.taig.grimm.Lookup.Kind.Contains | io.taig.grimm.Lookup.Kind.StartsWith => Some(Gin)
+      case io.taig.grimm.Lookup.Kind.Near | io.taig.grimm.Lookup.Kind.Overlaps       => Some(Gist)
       case io.taig.grimm.Lookup.Kind.Equal | io.taig.grimm.Lookup.Kind.Range | io.taig.grimm.Lookup.Kind.Ascending |
           io.taig.grimm.Lookup.Kind.Descending =>
-        Btree
+        Some(Btree)
+      case io.taig.grimm.Lookup.Kind.ContainsNone => None
 
   /** The view of `readModel`'s current version: `view_shelf_stock`. */
   def view(readModel: Backend.ReadModel): String = s"view_${snake(readModel.id.name)}"

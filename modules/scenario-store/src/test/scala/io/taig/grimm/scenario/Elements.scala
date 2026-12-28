@@ -4,6 +4,7 @@ import cats.data.NonEmptyList
 import cats.syntax.all.*
 import io.taig.grimm.Bounds
 import io.taig.grimm.Contains
+import io.taig.grimm.ContainsNone
 import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
@@ -128,6 +129,7 @@ object Elements:
     Equal(session.published, boolean).optional,
     Range(session.size, int).optional,
     Contains(session.labels, label).optional,
+    ContainsNone(session.topics, string).optional,
     StartsWith(session.words, string).optional,
     Overlaps(session.slot)(_.from, _.until).optional
   )
@@ -231,15 +233,25 @@ object Elements:
       .map(_.zipWithIndex.map((session, index) => session.copy(id = s"session $index")))
 
   /** The filters of [[Narrowed]], any of them left out. */
-  private val filters
-      : Gen[Any, (Option[Boolean], Option[Bounds[Int]], Option[Label], Option[List[String]], Option[Bounds[Instant]])] =
+  private val filters: Gen[
+    Any,
+    (
+        Option[Boolean],
+        Option[Bounds[Int]],
+        Option[Label],
+        Option[List[String]],
+        Option[List[String]],
+        Option[Bounds[Instant]]
+    )
+  ] =
     for
       published <- Gen.option(Gen.boolean)
       size <- Gen.option(Gen.elements(Bounds.atLeast(2), Bounds.below(3), Bounds.at(1)))
       label <- Gen.option(Gen.elements(labels*))
+      without <- Gen.option(Gen.listOfBounded(0, 3)(Gen.elements(texts*)))
       words <- Gen.option(Gen.elements(List("sca"), List("scala", "s"), Nil))
       slot <- Gen.option(Gen.elements(Bounds.atLeast(Agreement.ends(1)), Bounds.below(Agreement.ends(4))))
-    yield (published, size, label, words, slot)
+    yield (published, size, label, without, words, slot)
 
   /** A date-time after the last one that a store holds. */
   private val late: Instant = Instant.parse("+10000-01-01T00:00:00Z")

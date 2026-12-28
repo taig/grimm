@@ -32,6 +32,7 @@ object Counts:
   import Agreement.Labelled
   import Agreement.Labels
   import Agreement.Placed
+  import Agreement.Remaining
   import Agreement.Sorted
 
   /** A lookup, by its name, with one argument: how many rows it finds with it, and how many it counts. */
@@ -73,6 +74,7 @@ object Counts:
       every(Placed.nearby)(Agreement.circles) ++
       every(Placed.during)(spans) ++
       every(Found.beginning)(Agreement.beginnings) ++
+      every(Remaining.untagged)(Agreement.withouts) ++
       paged(Labelled.everyone)(List(())) ++
       paged(Labelled.labelAscending)(List(())) ++
       paged(Labelled.labelDescending)(List(())) ++
@@ -81,7 +83,9 @@ object Counts:
       paged(Placed.nearbySized)(circles.tupleLeft(1)) ++
       paged(Placed.duringByStart)(spans.tupleLeft(1)) ++
       paged(Sorted.labelByStart)(List(())) ++
-      paged(Found.beginningSized)(Agreement.beginnings.tupleLeft(1))
+      paged(Found.beginningSized)(Agreement.beginnings.tupleLeft(1)) ++
+      paged(Remaining.untaggedSized)(Agreement.withouts.tupleLeft(1)) ++
+      paged(Remaining.untaggedNearby)(Agreement.withouts.tupleLeft(circles.last))
 
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
     import Visitors.*

@@ -93,6 +93,7 @@ object Conformance:
       Counts(database),
       Elements(database),
       Memberships(database),
+      Exclusions(database),
       versions(database),
       Taggings(database),
       Takeovers(database),

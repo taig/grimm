@@ -510,7 +510,8 @@ final private class PostgresBackend[F[_]](
   /** One statement: the rows that match every filter, each comparing the filter's column with its argument, the `n`th
     * element of one `jsonb` array, past the cursor `after`, in the lookup's order. A filter that is left out is no part
     * of the statement, so Postgres plans without it. Keys compare in the `C` collation, as text columns are declared,
-    * which compares code points as [[Backend.keys]] does. `NULL` matches nothing and sorts last in either direction.
+    * which compares code points as [[Backend.keys]] does. `NULL` sorts last in either direction and matches nothing,
+    * but for a filter by what a row doesn't hold.
     */
   override def lookup(
       id: ReadModel.Id,
@@ -753,16 +754,13 @@ final private class PostgresBackend[F[_]](
             s"(($argument -> '$side' ->> 'inclusive')::boolean OR stored.$name <> $value)))"
         // Unbounded on both sides, a row without a value still matches nothing
         s"stored.$name IS NOT NULL AND ${bound("lower", ">")} AND ${bound("upper", "<")}"
-      case io.taig.grimm.Lookup.Kind.Contains =>
-        // The GIN index serves this
-        val contains = s"stored.$name @> jsonb_build_array($argument)"
-        holds match
-          case Backend.Holds.PlainValues => contains
-          // It also holds for an element that merely contains the argument, as an object or an array may. An
-          // unqualified `element` would be the column of that name that a read model derives, if it does
-          case _ =>
-            s"($contains AND " +
-              s"EXISTS (SELECT FROM jsonb_array_elements(stored.$name) element WHERE element.value = $argument))"
+      // The GIN index serves this
+      case io.taig.grimm.Lookup.Kind.Contains => contains(holds, s"stored.$name", argument)
+      // No index serves this. It looks each element of the row up in the argument, which takes about as long however
+      // many the argument has. `NULL` has no elements, so a row without a value matches
+      case io.taig.grimm.Lookup.Kind.ContainsNone =>
+        s"NOT EXISTS (SELECT FROM jsonb_array_elements(stored.$name) held " +
+          s"WHERE ${contains(holds, argument, "held.value")})"
       // The GIN index serves this, and nothing beyond what it holds counts
       case io.taig.grimm.Lookup.Kind.StartsWith => s"stored.$name @@ ($argument #>> '{}')::tsquery"
       case io.taig.grimm.Lookup.Kind.Near       =>
@@ -1139,6 +1137,19 @@ object PostgresBackend:
     if indexed(holds, column) == column then whole
     else s"(${indexed(holds, column)} $operator ${indexed(holds, value)} AND $whole)"
 
+  /** The condition that the `jsonb` array `elements`, a value of a derived column that holds `holds` or an argument of
+    * the same schema, has an element equal to `element`. A GIN index over `elements` serves it.
+    */
+  private def contains(holds: Backend.Holds, elements: String, element: String): String =
+    val containment = s"$elements @> jsonb_build_array($element)"
+    holds match
+      case Backend.Holds.PlainValues => containment
+      // It also holds for an element that merely contains the one looked for, as an object or an array may. An
+      // unqualified `element` would be the column of that name that a read model derives, if it does
+      case _ =>
+        s"($containment AND " +
+          s"EXISTS (SELECT FROM jsonb_array_elements($elements) element WHERE element.value = $element))"
+
   /** The bytes a value of a column that holds `holds` takes at most in an entry of an index, aligned and with the
     * header of one whose length varies.
     */
@@ -1243,8 +1254,8 @@ object PostgresBackend:
               chord(coordinate => s"($sought ->> $coordinate)::float8", s"(request.arguments -> $index)")
           s"($by ${direction(ordering).operator} $value OR ($by = $value AND $next) OR stored.$name IS NULL)"
 
-  /** The index method that serves `part`. */
-  private def method(part: Backend.Part): Names.Method = Names.Method(part.kind)
+  /** The index method that serves `part`, if any does. */
+  private def method(part: Backend.Part): Option[Names.Method] = Names.Method(part.kind)
 
   /** The columns of `lookup`'s index of `method`, a GIN or a GiST: its scalar equality columns, as an index holds them,
     * then the columns of the parts the method serves. An equality column of `jsonb` has no operator class for `=` in
@@ -1260,7 +1271,7 @@ object PostgresBackend:
       // An entry of an inner page holds the least and the greatest value of each column
       case Names.Method.Gist => fitting(Room.Gist)(scalars.map((column, width) => (column, 2 * width)))
       case _                 => scalars.map(_._1)
-    val served = lookup.parts.filter(this.method(_) == method).map(part => derived(readModel, part.column)._1)
+    val served = lookup.parts.filter(this.method(_).contains(method)).map(part => derived(readModel, part.column)._1)
     (equal ++ served).distinct
 
   /** The `CREATE EXTENSION` statements of every extension `readModels` need: `btree_gin` or `btree_gist` if a GIN or a
@@ -1269,7 +1280,7 @@ object PostgresBackend:
   private[postgres] def extensions(readModels: List[Backend.ReadModel]): List[String] =
     def joins(method: Names.Method) = readModels.exists: readModel =>
       readModel.lookups.exists: lookup =>
-        val served = lookup.parts.filter(this.method(_) == method).map(_.column).distinct
+        val served = lookup.parts.filter(this.method(_).contains(method)).map(_.column).distinct
         served.nonEmpty && joined(readModel, lookup, method).sizeIs > served.size
     val points = readModels.exists(_.columns.exists(_.holds == Backend.Holds.Point))
     List(
@@ -1466,13 +1477,15 @@ object PostgresBackend:
     readModel.lookups.flatMap: lookup =>
       val names = Names.indexes(readModel, lookup)
       val (equal, others) =
-        lookup.filters.filter(method(_) == Names.Method.Btree).partition(_.kind == io.taig.grimm.Lookup.Kind.Equal)
+        lookup.filters
+          .filter(method(_).contains(Names.Method.Btree))
+          .partition(_.kind == io.taig.grimm.Lookup.Kind.Equal)
       def held(part: Backend.Part): (String, Int) =
         val (name, holds) = derived(readModel, part.column)
         (indexed(holds, name), width(holds))
       // Rows that agree in a column, by equality or an ordering before, tie in every other ordering over it
       val orderings = lookup.orderings
-        .filter(method(_) == Names.Method.Btree)
+        .filter(method(_).contains(Names.Method.Btree))
         .distinctBy(_.column)
         .filterNot(ordering => equal.exists(_.column == ordering.column))
         .map: ordering =>
