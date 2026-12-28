@@ -357,6 +357,22 @@ object PostgresBackendTest extends ZIOSpecDefault:
             yield (without = without, filtered = filtered)
       yield assertTrue(answers.without.map(_.key) == List("a"), answers.filtered.isLeft)
     ,
+    test("a filter by what a row doesn't hold is no part of the statement if its argument has no element"):
+      import io.taig.grimm.scenario.Exclusions
+      import io.taig.grimm.scenario.Exclusions.{Served, Stop, built}
+      for
+        config <- TestPostgres.fresh
+        answers <- Store
+          .postgres[Task](Exclusions.model, config)
+          .use: store =>
+            for
+              _ <- store.seed(())(built(Stop("a", zones = Some(List("inner")))))
+              _ <- execute(config)(s"ALTER TABLE ${config.schema}.serving_v1 RENAME COLUMN zones TO renamed")
+              without <- store.lookup(Served.outside)(Nil)
+              filtered <- store.lookup(Served.outside)(List("outer")).either
+            yield (without = without, filtered = filtered)
+      yield assertTrue(answers.without.map(_.key) == List("a"), answers.filtered.isLeft)
+    ,
     test("membership among texts, numbers or booleans is tested once, and among any other elements twice"):
       import io.taig.grimm.scenario.Memberships
       import io.taig.grimm.scenario.Memberships.Boxes
@@ -466,6 +482,22 @@ object PostgresBackendTest extends ZIOSpecDefault:
           "searching_v1_lookup_filtered_gin" -> "gin (size, words, notes, tags)",
           "searching_v1_lookup_noted_gin" -> "gin (notes)",
           "searching_v1_lookup_noted_if_asked_gin" -> "gin (notes)"
+        )
+      )
+    ,
+    test("a lookup by what a row doesn't hold has no index for it, only those of its other parts"):
+      import io.taig.grimm.scenario.Exclusions
+      for
+        config <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Exclusions.model, config).use_
+        indexes <- definitions(config, "serving_v1_lookup_%")
+      yield assertTrue(
+        indexes == List(
+          "serving_v1_lookup_by_name" -> "btree (\"left\"(name, 128), stop COLLATE \"C\")",
+          "serving_v1_lookup_filtered" -> "btree (platforms, \"left\"(name, 128) DESC NULLS LAST, stop COLLATE \"C\" DESC)",
+          "serving_v1_lookup_near_gist" -> "gist (place)",
+          "serving_v1_lookup_near_others_gist" -> "gist (place)",
+          "serving_v1_lookup_served_only_by_gin" -> "gin (lines)"
         )
       )
     ,

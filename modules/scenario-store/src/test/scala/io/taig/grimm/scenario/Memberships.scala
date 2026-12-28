@@ -2,6 +2,7 @@ package io.taig.grimm.scenario
 
 import io.taig.grimm.Accept
 import io.taig.grimm.Contains
+import io.taig.grimm.ContainsNone
 import io.taig.grimm.Equal
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
@@ -29,8 +30,8 @@ import zio.test.check
 import zio.test.suite
 import zio.test.test
 
-/** Rows found by an element of a collection, as every store finds them, whatever the elements are: plain values, which
-  * a store may compare in another way than objects (ADR 0054).
+/** Rows found by an element that a collection holds, or by several of which it holds none, as every store finds them,
+  * whatever the elements are: plain values, which a store may compare in another way than objects (ADR 0054).
   */
 object Memberships:
   /** An object that contains another one of the same name without a note. */
@@ -117,9 +118,35 @@ object Memberships:
     .lookup("byTexts")(state => Equal(state.texts, collection.list(string)))
     .list
 
+  val Sorting = projection("Sorting", by = Id)(Box("")).on(packed)((_, event) => event.data)
+
+  /** The boxes again, by what they don't hold. */
+  val Others = readModel(Sorting, box, version = 1, Inline)
+    .lookup("withoutTexts")(state => ContainsNone(state.texts, string))
+    .list
+    .lookup("withoutNumbers")(state => ContainsNone(state.numbers, bigDecimal))
+    .list
+    .lookup("withoutBooleans")(state => ContainsNone(state.booleans, boolean))
+    .list
+    .lookup("withoutLabels")(state => ContainsNone(state.labels, label))
+    .list
+    .lookup("withoutNotes")(state => ContainsNone(state.notes, note))
+    .list
+    .lookup("withoutThings")(state => ContainsNone(state.things, thing))
+    .list
+    .lookup("withoutMixed")(state => ContainsNone(state.mixed, mixed))
+    .list
+    .lookup("withoutTrees")(state => ContainsNone(state.trees, tree))
+    .list
+
   val pack = command[Box]("Pack").emits(packed).decide((input, _, _, _) => Right(Accept(List(packed(input)), ())))
 
-  val model = EventModel("Memberships")(Events(packed), constraints = EmptyTuple, commands = pack, readModels = Boxes)
+  val model = EventModel("Memberships")(
+    Events(packed),
+    constraints = EmptyTuple,
+    commands = pack,
+    readModels = (Boxes, Others)
+  )
 
   type Row = Lookup.Row[String, Box]
 
@@ -238,4 +265,53 @@ object Memberships:
               keys(mixed) == List("plain"),
               keys(text) == List("noted", "plain")
             )
+      ,
+      test("for random collections, a lookup finds the rows that hold no element equal to one of the argument"):
+        /** Lists of none, one, two or more of `elements`. */
+        def several[A](elements: List[A]): Gen[Any, List[List[A]]] =
+          Gen.listOfN(4)(Gen.listOfBounded(0, 4)(Gen.elements(elements*)))
+        val generated =
+          for
+            boxes <- boxes
+            texts <- several(texts)
+            numbers <- several(numbers)
+            booleans <- several(List(true, false))
+            notes <- several(notes)
+            things <- several(things)
+            mixed <- several(mixtures)
+            trees <- several(trees)
+          yield (boxes, texts, numbers, booleans, notes, things, mixed, trees)
+        check(generated): (boxes, texts, numbers, booleans, notes, things, mixed, trees) =>
+          Conformance
+            .store(database, model)
+            .use: store =>
+              /** The arguments, among `arguments`, that `lookup` finds other rows for than those whose `elements` hold
+                * none of theirs.
+                */
+              def differing[A](arguments: List[List[A]], elements: Box => List[A])(
+                  lookup: List[A] => Task[List[Row]]
+              ): Task[List[List[A]]] =
+                ZIO.filter(arguments): argument =>
+                  lookup(argument).map(keys(_) != boxes.filterNot(elements(_).exists(argument.contains)).map(_.id))
+              for
+                _ <- store.seed(())(boxes.map(packed(_))*)
+                texts <- differing(texts, _.texts)(store.lookup(Others.withoutTexts)(_))
+                numbers <- differing(numbers, _.numbers)(store.lookup(Others.withoutNumbers)(_))
+                booleans <- differing(booleans, _.booleans)(store.lookup(Others.withoutBooleans)(_))
+                labels <- differing(this.texts.map(List(_)), _.labels)(store.lookup(Others.withoutLabels)(_))
+                notes <- differing(notes, _.notes)(store.lookup(Others.withoutNotes)(_))
+                things <- differing(things, _.things)(store.lookup(Others.withoutThings)(_))
+                mixed <- differing(mixed, _.mixed)(store.lookup(Others.withoutMixed)(_))
+                trees <- differing(trees, _.trees)(store.lookup(Others.withoutTrees)(_))
+              yield assertTrue(
+                texts.isEmpty,
+                numbers.isEmpty,
+                booleans.isEmpty,
+                labels.isEmpty,
+                notes.isEmpty,
+                things.isEmpty,
+                mixed.isEmpty,
+                trees.isEmpty
+              )
+      @@ TestAspect.samples(20)
     )

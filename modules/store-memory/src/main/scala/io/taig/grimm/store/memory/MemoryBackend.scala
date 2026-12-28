@@ -400,31 +400,33 @@ object MemoryBackend:
         Right(Decision(tenure, _.copy(tenure = Some(tenure))))
 
   /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument
-    * with. A row without a value in a filter's column matches no argument, but every row matches a filter that is left
-    * out.
+    * with. A row without a value in a filter's column matches no argument, but for a filter by what a row doesn't hold,
+    * which it matches whatever the argument. Every row matches a filter that is left out.
     */
   private def matches(lookup: Backend.Lookup, arguments: List[Option[Json]])(row: Backend.Folded): Boolean =
     lookup.filters
       .zip(arguments)
       .collect { case (filter, Some(argument)) => (filter, argument) }
       .forall: (filter, argument) =>
-        row.columns
-          .get(filter.column)
-          .exists: value =>
-            filter.kind match
-              case Lookup.Kind.Equal      => value == argument
-              case Lookup.Kind.Range      => within(value, argument)
-              case Lookup.Kind.Contains   => value.asArray.exists(_.contains(argument))
-              case Lookup.Kind.StartsWith => startsWith(value, argument)
-              case Lookup.Kind.Near       => near(value, argument)
-              case Lookup.Kind.Overlaps   => overlaps(value, argument)
-              // An ordering is never among the filters
-              case Lookup.Kind.Ascending | Lookup.Kind.Descending => true
+        val value = row.columns.get(filter.column)
+        filter.kind match
+          case Lookup.Kind.Equal        => value.contains(argument)
+          case Lookup.Kind.Range        => value.exists(within(_, argument))
+          case Lookup.Kind.Contains     => value.exists(contains(_, argument))
+          case Lookup.Kind.ContainsNone => !value.flatMap(_.asArray).orEmpty.exists(contains(argument, _))
+          case Lookup.Kind.StartsWith   => value.exists(startsWith(_, argument))
+          case Lookup.Kind.Near         => value.exists(near(_, argument))
+          case Lookup.Kind.Overlaps     => value.exists(overlaps(_, argument))
+          // An ordering is never among the filters
+          case Lookup.Kind.Ascending | Lookup.Kind.Descending => true
 
   /** The one of `elements`, which are equal, that comes first as text, code point by code point. They differ in the
     * zeros at the end of their numbers' decimals alone.
     */
   private def first(elements: List[Json]): Json = elements.minBy(_.noSpaces)(using CodePoints)
+
+  /** Whether the array `elements` has one that is equal to `element`. */
+  private def contains(elements: Json, element: Json): Boolean = elements.asArray.exists(_.contains(element))
 
   /** Whether each text in the array `beginnings` begins one of those in the array `value`. */
   private def startsWith(value: Json, beginnings: Json): Boolean =

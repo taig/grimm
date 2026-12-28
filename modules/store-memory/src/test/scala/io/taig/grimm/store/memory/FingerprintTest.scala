@@ -25,6 +25,7 @@ object FingerprintTest extends ZIOSpecDefault:
       val fingerprints = List(Store.readModels(Visitors.model), Store.readModels(Agreement.model)).flatten
         .filter(_.lookups.forall(_.orderings.sizeIs <= 1))
         .map(readModel => readModel.id.show -> readModel.fingerprint.value)
+      // A read model that a scenario gains adds a line, and changes none of the others
       assertTrue(
         fingerprints == List(
           "Visiting v1" -> "7ec319ea331cb6fd",
@@ -32,7 +33,8 @@ object FingerprintTest extends ZIOSpecDefault:
           "Tally v1" -> "45f28e8f8f7a9376",
           "Labelling v1" -> "82efecc14552af7f",
           "Placing v1" -> "f4acc422c2287806",
-          "Finding v1" -> "0163df7b640a6e62"
+          "Finding v1" -> "0163df7b640a6e62",
+          "Leaving v1" -> "71b4d7c8e1bfcc82"
         )
       )
     ,

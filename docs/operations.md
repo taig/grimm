@@ -386,6 +386,28 @@ for a million rows.
   lookup needs a new version of the read model.
 - **Making a filter optional needs no new version,** nor does making it required again.
 
+## Leaving rows out of a lookup
+
+`ContainsNone` leaves out the rows whose collection holds one of the given elements (ADR 0061). No index serves it, as it
+asks for all the rows that an index wouldn't find. Postgres tests it on each row that something else finds:
+
+```scala
+.lookup("nearOthers")(stop => (Near(stop.place), ContainsNone(stop.lines, string)))
+.paged
+.lookup("byName")(stop => (ContainsNone(stop.lines, string), Ascending(stop.name, string)))
+.paged
+.lookup("notServedBy")(stop => ContainsNone(stop.lines, string))
+.list
+```
+
+- **Beside another filter, it costs a test for each row that one finds.** `nearOthers` narrows the rows down through the
+  GiST, and tests those within the circle.
+- **Beside an ordering, it costs a test for each row up to the end of the page.** `byName` walks the B-tree in order and
+  skips what is left out. That is fast while few rows are, and reads all of them if hardly any is left.
+- **On its own, it reads every row of the read model.** `notServedBy` has no index at all. As a `list`, it answers with
+  most of the rows anyway. As a `paged` lookup, it reads and sorts all of them for each page, and so does counting them,
+  so give a large read model a filter or an ordering beside it.
+
 ## Finding out why a statement failed
 
 A statement that fails on Postgres raises a `StatementFailure`. It names Postgres's error code, the constraint, column

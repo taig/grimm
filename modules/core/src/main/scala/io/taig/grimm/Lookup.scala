@@ -118,7 +118,8 @@ object Lookup:
     private[grimm] def column: Column[S, ?]
 
   /** A part of a lookup over the state `S`, made of one lookup kind. A row without a value in its column sorts last,
-    * and no argument matches it, but for a [[StartsWith]] argument without a text.
+    * and no argument matches it, but for a [[StartsWith]] argument without a text, and any argument of a
+    * [[ContainsNone]].
     */
   sealed trait Part[S] extends Derived[S]:
     def kind: Kind
@@ -194,6 +195,11 @@ object Lookup:
 
     /** A row matches if its collection at the path holds an element equal to the argument. */
     case Contains
+
+    /** A row matches if its collection at the path holds no element equal to one of the argument, or if it has no
+      * collection there.
+      */
+    case ContainsNone
 
     /** A row matches if each text of the argument begins one of the texts of its collection at the path. */
     case StartsWith
@@ -275,7 +281,8 @@ object Lookup:
 
 // The lookup kinds, a closed set Grimm ships with the same behaviour in every store (ADR 0011). Each part names the
 // schema of the value at its path (ADR 0019). A value inside an absent `Option` sorts last and matches no argument, but
-// for a `StartsWith` argument without a text, which narrows nothing.
+// for a `StartsWith` argument without a text, which narrows nothing, and any argument of a `ContainsNone`, as a
+// collection that isn't there holds nothing.
 
 /** The equality filter: a row matches if the value at `path` in its state equals the argument, written through
   * `argument`. A JSON Schema `date-time` equals one that names the same instant, truncated to the microsecond.
@@ -334,6 +341,34 @@ object Contains:
   @targetName("optional")
   def apply[S, C, A](path: Path[S, Option[C]], schema: Json[A])(using C <:< Iterable[A]): Contains[S, A] =
     new Contains(path.names, schema, Lookup.Column.eachThrough(path, schema))
+
+/** The filter that leaves rows out: a row matches if the collection at `path` in its state holds none of the argument's
+  * elements, all of them written through the element's schema. It finds the stops near this one that none of its own
+  * lines serve: `(Near(stop.place), ContainsNone(stop.lines, string))`.
+  *
+  * For any one element, a row matches either this or [[Contains]]. So a row whose collection is absent matches,
+  * whatever the argument, as it holds nothing. An argument without an element narrows nothing, as if the filter were
+  * left out.
+  *
+  * No index serves it: a store tests it on the rows that the lookup's other filters or its order find. Without any, it
+  * reads every row of the read model (ADR 0061).
+  */
+final class ContainsNone[S, A] private (
+    val path: List[String],
+    private[grimm] val column: Lookup.Column[S, List[A]]
+) extends Lookup.Narrowing[S, List[A]]:
+  override val kind: Lookup.Kind = Lookup.Kind.ContainsNone
+  override val argument: Json[List[A]] = column.schema
+
+object ContainsNone:
+  /** Rows whose collection at `path` holds none of the argument's elements, each written through `schema`. */
+  def apply[S, C, A](path: Path[S, C], schema: Json[A])(using C <:< Iterable[A]): ContainsNone[S, A] =
+    new ContainsNone(path.names, Lookup.Column.each(path, schema))
+
+  /** Rows whose collection at `path` holds none of the argument's elements, or is absent. */
+  @targetName("optional")
+  def apply[S, C, A](path: Path[S, Option[C]], schema: Json[A])(using C <:< Iterable[A]): ContainsNone[S, A] =
+    new ContainsNone(path.names, Lookup.Column.eachThrough(path, schema))
 
 /** The beginnings filter: a row matches if each text of the argument begins one of the texts of the collection at
   * `path` in its state, whichever one and in whatever order, both written through the element's schema. It is what a

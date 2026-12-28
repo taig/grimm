@@ -956,6 +956,37 @@ object DeclarationTest extends ZIOSpecDefault:
         messages(twice).contains("value optional is not a member of io.taig.grimm.Lookup.Optional")
       )
     ,
+    test("a lookup by what a row doesn't hold takes a list of elements, and reads nothing but a collection of them"):
+      val without = typeCheckErrors("""
+        import Fixture.*
+        import io.taig.otter.component.JsonComponent.*
+        case class Talk(topics: List[String], shelves: Option[Set[ShelfId]], place: Point)
+        def parts(state: Path[Talk, Talk]) =
+          (Near(state.place), ContainsNone(state.topics, string), ContainsNone(state.shelves, shelfId).optional)
+        val typed: Path[Talk, Talk] => (
+          Near[Talk],
+          ContainsNone[Talk, String],
+          Lookup.Optional[Talk, List[ShelfId]]
+        ) = parts
+        val arguments: Lookup.Arguments[(
+          Near[Talk],
+          ContainsNone[Talk, String],
+          Lookup.Optional[Talk, List[ShelfId]]
+        )] = (Circle(Point(52.5, 13.4), 1000), List("scala", "sql"), None)
+        val one: Lookup.Arguments[ContainsNone[Talk, String]] = List("scala")
+      """)
+      val scalar = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        case class Talk(size: Int)
+        def part(state: Path[Talk, Talk]) = ContainsNone(state.size, int)
+      """)
+      val other = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        case class Talk(topics: List[String])
+        def part(state: Path[Talk, Talk]) = ContainsNone(state.topics, int)
+      """)
+      assertTrue(without.isEmpty, scalar.nonEmpty, other.nonEmpty)
+    ,
     test("a lookup by the beginnings of texts takes a list of them, and reads nothing but a collection of texts"):
       val searched = typeCheckErrors("""
         import Fixture.*

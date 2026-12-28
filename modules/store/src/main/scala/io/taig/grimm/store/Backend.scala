@@ -108,12 +108,15 @@ trait Backend[F[_]]:
     * only those past `after` in that order.
     *
     * Every row matches a filter that is left out, one whose column holds no value included. Otherwise, a row matches a
-    * filter by its derived column for the filter's path, and a row whose column holds no value matches no argument:
+    * filter by its derived column for the filter's path, and a row whose column holds no value matches no argument, but
+    * for one of a [[io.taig.grimm.Lookup.Kind.ContainsNone]]:
     *
     *   - [[io.taig.grimm.Lookup.Kind.Equal]]: the column holds a value equal to the argument as JSON
     *   - [[io.taig.grimm.Lookup.Kind.Range]]: the column's scalar lies within the argument's bounds, `{"lower":
     *     {"value": …, "inclusive": …} | null, "upper": … | null}`, compared by [[Backend.values]]
     *   - [[io.taig.grimm.Lookup.Kind.Contains]]: the column holds an array with an element equal to the argument
+    *   - [[io.taig.grimm.Lookup.Kind.ContainsNone]]: the column holds an array without any element equal to one of the
+    *     argument, an array of at least one, or it holds no value
     *   - [[io.taig.grimm.Lookup.Kind.StartsWith]]: each text of the argument, an array of at least one, begins one of
     *     the texts in the column's array, code point by code point. Both arrays hold what [[Limits.beginnings]] leaves
     *     of texts: each once, none empty and none longer than an index holds

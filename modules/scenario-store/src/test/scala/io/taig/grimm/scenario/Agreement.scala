@@ -8,6 +8,7 @@ import io.taig.grimm.Bound
 import io.taig.grimm.Bounds
 import io.taig.grimm.Circle
 import io.taig.grimm.Contains
+import io.taig.grimm.ContainsNone
 import io.taig.grimm.Cursor
 import io.taig.grimm.Descending
 import io.taig.grimm.Equal
@@ -213,6 +214,23 @@ object Agreement:
     )
     .paged
 
+  /** The labels once more, for lookups by what a row doesn't hold. */
+  val Leaving = projection("Leaving", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
+    .on(labelled)((_, event) => labelsOf(event.data))
+
+  val Remaining = readModel(Leaving, labels, version = 1, Inline)
+    .lookup("untagged")(state => ContainsNone(state.tags, string))
+    .list
+    // An element that merely contains one of the argument isn't left out
+    .lookup("ungrouped")(state => ContainsNone(state.groups, collection.list(string)))
+    .list
+    .lookup("untaggedNearby")(state => (Near(state.place), ContainsNone(state.tags, string)))
+    .paged
+    .lookup("untaggedSized")(state =>
+      (Equal(state.size, int), ContainsNone(state.tags, string), Descending(state.label, string))
+    )
+    .paged
+
   val label = command[Label]("Label")
     .emits(labelled)
     .decide((input, _, _, _) => Right(Accept(List(labelled(input)), ())))
@@ -222,7 +240,7 @@ object Agreement:
       Events(labelled),
       constraints = EmptyTuple,
       commands = label,
-      readModels = (Labelled, Placed, Sorted, Found)
+      readModels = (Labelled, Placed, Sorted, Found, Remaining)
     )
 
   type Of = Store[Task, model.type]
@@ -240,6 +258,11 @@ object Agreement:
   val beginnings: List[List[String]] =
     Nil :: List("") :: List("absent") :: texts
       .map(List(_)) ++ List(List("a", "b"), List("a😀", "a"), List("", "B", "B"))
+
+  /** What tags may hold none of: nothing, one, or several, some of them held by no row. */
+  val withouts: List[List[String]] =
+    Nil :: List("absent") :: texts
+      .map(List(_)) ++ List(List("a", "b"), List("a😀", "absent"), List("", "B", "B"), texts)
 
   /** Date-times whose text, as `Instant` writes it, has none, three, six or nine fraction digits, so it sorts `.5Z`
     * before `Z` and isn't chronological, some only apart below the microsecond, and the first and last that every store
@@ -314,8 +337,8 @@ object Agreement:
   private def paged(lookup: Page => Task[Paged[Row]]): Task[List[List[Paged[Row]]]] =
     ZIO.foreach(sizesOfPages)(pages(lookup, _))
 
-  /** Every lookup of `Labelled`, `Placed` and `Found` with every argument the generated rows can hold, and one they
-    * never do.
+  /** Every lookup of `Labelled`, `Placed`, `Found` and `Remaining` with every argument the generated rows can hold, and
+    * one they never do.
     */
   private def answers(store: Of): Task[List[Either[Throwable, List[Row]]]] =
     val strings = "absent" :: texts
@@ -333,10 +356,14 @@ object Agreement:
         bounds(instants ++ incomparable).map(store.lookup(Labelled.startWithin)(_)) ++
         circles.map(store.lookup(Placed.nearby)(_)) ++
         bounds(ends ++ incomparable.take(1)).map(store.lookup(Placed.during)(_)) ++
-        beginnings.map(store.lookup(Found.beginning)(_))
+        beginnings.map(store.lookup(Found.beginning)(_)) ++
+        withouts.map(store.lookup(Remaining.untagged)(_)) ++
+        List(Nil, List(Nil), List(List("a")), List(List("a", "b"), List("b"))).map(store.lookup(Remaining.ungrouped)(_))
     ZIO.foreach(lookups)(_.either)
 
-  /** Every paged lookup of `Labelled`, `Placed`, `Sorted` and `Found`, each page size's pages one after another. */
+  /** Every paged lookup of `Labelled`, `Placed`, `Sorted`, `Found` and `Remaining`, each page size's pages one after
+    * another.
+    */
   private def pagedAnswers(store: Of): Task[List[Either[Throwable, List[List[Paged[Row]]]]]] =
     val lookups: List[Task[List[List[Paged[Row]]]]] =
       List(
@@ -365,7 +392,9 @@ object Agreement:
           paged(store.lookup(Sorted.labelByStart)((), _)),
           paged(store.lookup(Sorted.flaggedBySizeByLabel)((), _))
         ) ++
-        beginnings.map(texts => paged(store.lookup(Found.beginningSized)((1, texts), _)))
+        beginnings.map(texts => paged(store.lookup(Found.beginningSized)((1, texts), _))) ++
+        withouts.map(texts => paged(store.lookup(Remaining.untaggedSized)((1, texts), _))) ++
+        withouts.map(texts => paged(store.lookup(Remaining.untaggedNearby)((circles.last, texts), _)))
     ZIO.foreach(lookups)(_.either)
 
   /** Cursors no page ever ended at, as an application may be handed them, printed: with no ordering's value, one and
@@ -472,7 +501,7 @@ object Agreement:
 
     suite("Lookup kinds agree")(
       test(
-        "Equal, Range, Contains, StartsWith, Near and Overlaps, single and list, over keys and values that order differently by code unit and by code point"
+        "Equal, Range, Contains, ContainsNone, StartsWith, Near and Overlaps, single and list, over keys and values that order differently by code unit and by code point"
       ):
         check(Gen.listOfBounded(0, 12)(labelling))(agree(answers))
       ,

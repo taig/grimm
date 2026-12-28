@@ -1,6 +1,6 @@
 # A filter that is left out is no part of the lookup
 
-Amends ADR 0019, by which a lookup takes an argument for every filter, and every change to a lookup needs a version bump. Extended by ADR 0052: `StartsWith` can be left out as well, and an argument without a text leaves it out even if it isn't declared optional.
+Amends ADR 0019, by which a lookup takes an argument for every filter, and every change to a lookup needs a version bump. Extended by ADR 0052: `StartsWith` can be left out as well, and an argument without a text leaves it out even if it isn't declared optional. Extended by ADR 0061: so does an argument without an element for `ContainsNone`.
 
 A list often comes with choices that a user can make or not: a topic, a day, a room. A lookup needed the argument of every filter, so three such choices took eight lookups, each with an index of its own, or an element "any" in every collection.
 
