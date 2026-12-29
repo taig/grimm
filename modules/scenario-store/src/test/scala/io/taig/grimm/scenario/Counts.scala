@@ -122,7 +122,8 @@ object Counts:
     val runner = StoreRunner(Visitors.model, Conformance.store(database, Visitors.model))
 
     /** How many members were last at each of `shelves`, asked for again and again while one of them goes from the front
-      * to the back and returns, until the answers are of `moments` different moments.
+      * to the back and returns, until the answers are of `moments` different moments. Counts that never change would
+      * have it ask forever, so a test needs a limit.
       */
     def moving(store: Store[Task, Visitors.model.type], shelves: List[ShelfId], moments: Int) =
       def counting(answers: Set[Map[ShelfId, Long]]): Task[Set[Map[ShelfId, Long]]] =
@@ -184,7 +185,8 @@ object Counts:
         moving(store, List(front, attic, back), moments = 2).map: answers =>
           assertTrue(
             answers == Set(Map(front -> 1L, attic -> 0L, back -> 0L), Map(front -> 0L, attic -> 0L, back -> 1L))
-          ),
+          )
+      @@ TestAspect.timeout(Handovers.limit),
       on("tens of thousands of arguments are counted as of one moment, too"): store =>
         // More than a Postgres statement takes parameters, with the two counts that change at either end
         val others = List.tabulate(70_000)(index => ShelfId(s"shelf $index"))
@@ -197,7 +199,7 @@ object Counts:
             Set(Map(others.head -> 1L, others.last -> 1L)),
           answers.forall(_.size == others.size + 2)
         )
-      ,
+      @@ TestAspect.timeout(Handovers.limit),
       on("a lookup answers with the keys alone in its order, those without a value to order by last"): store =>
         for
           empty <- store.lookupKeys(Visited.mostLoans)(())
