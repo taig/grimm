@@ -16,7 +16,7 @@ store.lookupKeys(Conferences.byCity)(city) // List[ConferenceId]
 
 Google's Datastore calls this a keys-only query, and has it for the same reason.
 
-The `Backend` port has an operation of its own for it, `keys(id, lookup, arguments)`. On Postgres it is the lookup's own statement without the state, whose condition and order are written once for both.
+The `Backend` port has an operation of its own for it, `keys(id, lookup, arguments)`. On Postgres it is the lookup's own statement without the state, whose condition and order are written once for both. The keys come back as one array in one row, as the counts of ADR 0062 do: the driver would spend far more on a row for each than on the key in it.
 
 A scenario has no outcome for it. `thenFound` expects the rows in their order, and with them their keys.
 
@@ -28,6 +28,6 @@ We chose this over:
 
 ## Consequences
 
-- In a trial on Postgres 18, the keys of 2,200 rows took 1.6 ms, and those of 11,000 rows 11 ms.
+- In a trial on Postgres 18, the keys of 2,200 rows took 1.7 ms, and those of 11,000 rows 12 ms.
 - The answer holds every key at once, so it grows with the rows that match.
 - The keys and the rows read by them are two moments. What is folded between them can take a row out of what the lookup finds, or change it.
