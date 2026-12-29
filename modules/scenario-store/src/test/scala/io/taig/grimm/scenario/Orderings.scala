@@ -12,11 +12,11 @@ import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
 import io.taig.grimm.Page
 import io.taig.grimm.Paged
+import io.taig.grimm.ReadModel
 import io.taig.grimm.event
 import io.taig.grimm.global
 import io.taig.grimm.metadata
 import io.taig.grimm.projection
-import io.taig.grimm.readModel
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Store
 import io.taig.grimm.tagType
@@ -76,53 +76,41 @@ object Orderings:
   /** A lookup per mix of the directions of three orderings, by the rating, the title and the release: `up` ascends,
     * `down` descends.
     */
-  val Ranked = readModel(Ranking, song, version = 1, Inline)
-    .lookup("upUpUp")(song =>
+  object Ranked extends ReadModel(Ranking, song, version = 1, Inline):
+    val upUpUp = lookup(song =>
       (Ascending(song.rating, int), Ascending(song.title, string), Ascending(song.released, instant))
-    )
-    .paged
-    .lookup("upUpDown")(song =>
+    ).paged
+    val upUpDown = lookup(song =>
       (Ascending(song.rating, int), Ascending(song.title, string), Descending(song.released, instant))
-    )
-    .paged
-    .lookup("upDownUp")(song =>
+    ).paged
+    val upDownUp = lookup(song =>
       (Ascending(song.rating, int), Descending(song.title, string), Ascending(song.released, instant))
-    )
-    .paged
-    .lookup("upDownDown")(song =>
+    ).paged
+    val upDownDown = lookup(song =>
       (Ascending(song.rating, int), Descending(song.title, string), Descending(song.released, instant))
-    )
-    .paged
-    .lookup("downUpUp")(song =>
+    ).paged
+    val downUpUp = lookup(song =>
       (Descending(song.rating, int), Ascending(song.title, string), Ascending(song.released, instant))
-    )
-    .paged
-    .lookup("downUpDown")(song =>
+    ).paged
+    val downUpDown = lookup(song =>
       (Descending(song.rating, int), Ascending(song.title, string), Descending(song.released, instant))
-    )
-    .paged
-    .lookup("downDownUp")(song =>
+    ).paged
+    val downDownUp = lookup(song =>
       (Descending(song.rating, int), Descending(song.title, string), Ascending(song.released, instant))
-    )
-    .paged
-    .lookup("downDownDown")(song =>
+    ).paged
+    val downDownDown = lookup(song =>
       (Descending(song.rating, int), Descending(song.title, string), Descending(song.released, instant))
-    )
-    .paged
-    .lookup("byTopic")(song =>
-      (Contains(song.topics, string), Descending(song.rating, int), Ascending(song.title, string))
-    )
-    .paged
-    .lookup("titlesFirst")(song => (Ascending(song.title, string), Descending(song.rating, int)))
-    .list
+    ).paged
+    val byTopic =
+      lookup(song => (Contains(song.topics, string), Descending(song.rating, int), Ascending(song.title, string))).paged
+    val titlesFirst = lookup(song => (Ascending(song.title, string), Descending(song.rating, int))).list
 
   /** The song recorded last, the one row of a read model without keys. */
   val Closing =
     projection("Closing", global)(Song("", Nil, None, None, None)).on(recorded)((_, event) => event.data)
 
-  val Closed = readModel(Closing, song, version = 1, Inline)
-    .lookup("sorted")(song => (Descending(song.rating, int), Ascending(song.title, string)))
-    .paged
+  object Closed extends ReadModel(Closing, song, version = 1, Inline):
+    val sorted = lookup(song => (Descending(song.rating, int), Ascending(song.title, string))).paged
 
   val model = EventModel("Orderings")(
     Events(recorded),

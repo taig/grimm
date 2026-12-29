@@ -17,6 +17,7 @@ import io.taig.grimm.Personal
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Position
 import io.taig.grimm.Range
+import io.taig.grimm.ReadModel
 import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.metadata
@@ -100,25 +101,16 @@ object Refusals:
     .on(noted)((_, event) => Note(event.data.title, event.data.amount, event.data.labels, event.data.words))
     .on(scaled)((note, event) => note.copy(amount = note.amount * event.data.factor))
 
-  val Notes = readModel(Noting, note, version = 1, Inline)
-    .lookup("byTitle")(state => Equal(state.title, string))
-    .list
-    .lookup("titleWithin")(state => Range(state.title, string))
-    .list
-    .lookup("byAmount")(state => Equal(state.amount, bigDecimal))
-    .list
-    .lookup("amountWithin")(state => Range(state.amount, bigDecimal))
-    .list
-    .lookup("byBoth")(state => (Equal(state.title, string), Equal(state.amount, bigDecimal)))
-    .list
-    .lookup("byLabels")(state => Equal(state.labels, labels))
-    .list
-    .lookup("worded")(state => Contains(state.words, string))
-    .list
-    .lookup("titleAscending")(state => Ascending(state.title, string))
-    .paged
-    .lookup("amountAscending")(state => Ascending(state.amount, bigDecimal))
-    .paged
+  object Notes extends ReadModel(Noting, note, version = 1, Inline):
+    val byTitle = lookup(state => Equal(state.title, string)).list
+    val titleWithin = lookup(state => Range(state.title, string)).list
+    val byAmount = lookup(state => Equal(state.amount, bigDecimal)).list
+    val amountWithin = lookup(state => Range(state.amount, bigDecimal)).list
+    val byBoth = lookup(state => (Equal(state.title, string), Equal(state.amount, bigDecimal))).list
+    val byLabels = lookup(state => Equal(state.labels, labels)).list
+    val worded = lookup(state => Contains(state.words, string)).list
+    val titleAscending = lookup(state => Ascending(state.title, string)).paged
+    val amountAscending = lookup(state => Ascending(state.amount, bigDecimal)).paged
 
   val Rescaling = projection("Rescaling", by = NoteId)(BigDecimal(1))
     .on(rescaled)((amount, event) => amount * event.data.factor)
@@ -135,11 +127,9 @@ object Refusals:
   val Weighing = projection("Weighing", by = NoteId)(Weight(1e200))
     .on(weighed)((weight, _) => Weight(weight.value * weight.value))
 
-  val Weights = readModel(Weighing, field("value", weight).toRecord.to[Weight], version = 1, Inline)
-    .lookup("byWeight")(state => Equal(state.value, double))
-    .list
-    .lookup("weightWithin")(state => Range(state.value, double))
-    .list
+  object Weights extends ReadModel(Weighing, field("value", weight).toRecord.to[Weight], version = 1, Inline):
+    val byWeight = lookup(state => Equal(state.value, double)).list
+    val weightWithin = lookup(state => Range(state.value, double)).list
 
   /** Takes a note, reading the one there is by its key. */
   val take = command[Noted]("Take")

@@ -20,7 +20,6 @@ import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.metadata
 import io.taig.grimm.projection
-import io.taig.grimm.readModel
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Store
 import io.taig.grimm.tagType
@@ -67,16 +66,12 @@ object Beginnings:
 
   val Searching = projection("Searching", by = Item)(Document("", "", Nil)).on(filed)((_, event) => event.data)
 
-  val Searched = readModel(Searching, document, version = 1, Inline)
-    .lookup("byWords")(state => StartsWith(state.words, string))
-    .list
-    .lookup("noted")(state => StartsWith(state.notes, string))
-    .list
-    .lookup("notedIfAsked")(state => StartsWith(state.notes, string).optional)
-    .list
-    .lookup("bySearch")(state => (StartsWith(state.words, string), Ascending(state.title, string)))
-    .paged
-    .lookup("filtered")(state =>
+  object Searched extends ReadModel(Searching, document, version = 1, Inline):
+    val byWords = lookup(state => StartsWith(state.words, string)).list
+    val noted = lookup(state => StartsWith(state.notes, string)).list
+    val notedIfAsked = lookup(state => StartsWith(state.notes, string).optional).list
+    val bySearch = lookup(state => (StartsWith(state.words, string), Ascending(state.title, string))).paged
+    val filtered = lookup(state =>
       (
         Equal(state.size, int),
         StartsWith(state.words, string),
@@ -84,8 +79,7 @@ object Beginnings:
         Contains(state.tags, string),
         Descending(state.title, string)
       )
-    )
-    .list
+    ).list
 
   val file = command[Document]("File").emits(filed).decide((input, _, _, _) => Right(Accept(List(filed(input)), ())))
 
@@ -93,15 +87,15 @@ object Beginnings:
     EventModel("Beginnings")(Events(filed), constraints = EmptyTuple, commands = file, readModels = Searched)
 
   /** Reads one path by the beginnings of its texts and by its elements. */
+  object Conflicted extends ReadModel(Searching, document, version = 1, Inline):
+    val beginning = lookup(state => StartsWith(state.words, string)).list
+    val holding = lookup(state => Contains(state.words, string)).list
+
   val conflicting = EventModel("Beginnings")(
     Events(filed),
     constraints = EmptyTuple,
     commands = file,
-    readModels = readModel(Searching, document, version = 1, Inline)
-      .lookup("beginning")(state => StartsWith(state.words, string))
-      .list
-      .lookup("holding")(state => Contains(state.words, string))
-      .list
+    readModels = Conflicted
   )
 
   type Row = Lookup.Row[String, Document]
