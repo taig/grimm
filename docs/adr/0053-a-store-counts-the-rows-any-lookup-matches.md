@@ -1,6 +1,6 @@
 # A store counts the rows any lookup matches
 
-Extends ADR 0020: a page says whether another one follows, and a count says how many rows there are. Extends ADR 0032: a backend counts as well. Beside ADR 0055, under which a lookup is declared to count its rows by the elements they hold.
+Extends ADR 0020: a page says whether another one follows, and a count says how many rows there are. Extends ADR 0032: a backend counts as well. Amended by ADR 0062, under which the port counts for several arguments at once. Beside ADR 0055, under which a lookup is declared to count its rows by the elements they hold, and ADR 0063, under which a store answers with the keys of the rows.
 
 Whoever wanted to know how many rows a lookup matches had to read all of them, or keep a read model that counts. Now a store says so for every lookup, with the arguments it takes:
 

@@ -31,6 +31,7 @@ final private[grimm] class Tenured[F[_]] private (
     format,
     head,
     idle,
+    keys,
     lookup,
     node,
     occupied,

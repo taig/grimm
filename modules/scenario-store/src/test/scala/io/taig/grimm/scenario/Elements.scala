@@ -422,7 +422,10 @@ object Elements:
               perTopic <- store.lookup(Schedule.sizes)(())
               found <- ZIO.foreach(texts)(topic => store.lookup(Schedule.about)(topic).map(topic -> _.size.toLong))
               matched <- store.count(Schedule.sizes)(())
+              // Such a lookup has no order of its own, so they come in theirs
+              keys <- store.lookupKeys(Schedule.sizes)(())
             yield assertTrue(
+              keys == sessions.map(_.id).sorted,
               perTopic.view.mapValues(_.count).toMap == found.filter((_, count) => count > 0).toMap,
               matched == sessions.size.toLong
             )

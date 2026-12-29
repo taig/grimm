@@ -218,17 +218,26 @@ private[store] object Columns:
       (schema: io.taig.otter.Json[X], argument: X) => JsonCirce.encoder(schema)(argument)
     )
 
-  /** The `arguments` of `lookup` as JSON as a backend receives them, `None` for a filter that is left out, or that its
-    * argument leaves out. A value outside what every store holds fails.
+  /** Arguments of `lookup` as JSON as a backend receives them, `None` for a filter that is left out, or that its
+    * argument leaves out. A value outside what every store holds fails. What the lookup's declaration says about them
+    * is worked out once, and not for each of the arguments again.
     */
-  def comparable(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[Json]): Either[String, List[Option[Json]]] =
-    lookup.filters
-      .zip(arguments)
-      .traverse: (filter, argument) =>
-        val compared = filter match
-          case _: Lookup.Optional[?, ?] => argument.hcursor.downField("value").focus
-          case _                        => Some(argument)
-        compared.traverse(comparable(filter, _)).map(_.filter(narrows(filter, _)))
+  def comparable(lookup: Lookup[?, ?, ?, ?, ?]): List[Json] => Either[String, List[Option[Json]]] =
+    val filters = lookup.filters.fproduct(comparable)
+    arguments =>
+      // A `traverse` is safe for a list of any length, which a lookup's few filters don't need, and with thousands of
+      // arguments most of what a count takes would go into that
+      filters
+        .zip(arguments)
+        .foldRight[Either[String, List[Option[Json]]]](Right(Nil)):
+          case (((filter, comparable), argument), rest) =>
+            val compared = filter match
+              case _: Lookup.Optional[?, ?] => argument.asObject.flatMap(_("value"))
+              case _                        => Some(argument)
+            for
+              argument <- compared.traverse(comparable)
+              rest <- rest
+            yield argument.filter(narrows(filter, _)) :: rest
 
   /** Whether `filter` narrows the rows down with `argument`, given as a backend receives it. Every filter does, but for
     * two that are as good as left out if their argument is empty: one by the beginnings of texts whose argument has
@@ -239,18 +248,21 @@ private[store] object Columns:
     case Lookup.Kind.ContainsNone => argument.asArray.exists(_.nonEmpty)
     case _                        => true
 
-  /** The `argument` that `filter` compares with as a backend receives it: a date-time, or a bound of one, as its
+  /** The argument that `filter` compares with as a backend receives it: a date-time, or a bound of one, as its
     * canonical text, bounds that an overlap compares with and that hold no instant as two equal, exclusive bounds, a
     * circle as [[Sphere.json]] writes it, and texts that rows are found by the beginnings of as a row's own are
     * written.
     */
-  private def comparable(filter: Lookup.Filter[?, ?], argument: Json): Either[String, Json] = filter.kind match
-    case Lookup.Kind.Range    => bounds(holds(filter), argument)
-    case Lookup.Kind.Overlaps => bounds(Backend.Holds.Instant, argument).map(nonEmpty)
-    case Lookup.Kind.Near     =>
-      JsonCirce.decoder(Circle.schema).decodeJson(argument).bimap(_.getMessage, Sphere.json)
-    case Lookup.Kind.StartsWith => beginnings(argument)
-    case _                      => canonical(holds(filter), argument)
+  private def comparable(filter: Lookup.Filter[?, ?]): Json => Either[String, Json] = filter.kind match
+    case Lookup.Kind.Range =>
+      val holds = Columns.holds(filter)
+      bounds(holds, _)
+    case Lookup.Kind.Overlaps   => bounds(Backend.Holds.Instant, _).map(nonEmpty)
+    case Lookup.Kind.Near       => JsonCirce.decoder(Circle.schema).decodeJson(_).bimap(_.getMessage, Sphere.json)
+    case Lookup.Kind.StartsWith => beginnings
+    case _                      =>
+      val holds = Columns.holds(filter)
+      canonical(holds, _)
 
   /** The `bounds` of values of `holds`, each value as every backend compares it. */
   private def bounds(holds: Backend.Holds, bounds: Json): Either[String, Json] =

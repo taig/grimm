@@ -303,8 +303,7 @@ object Omissions:
             about <- store.lookup(Planned.about)(arguments.topic)
             during <- store.lookup(Planned.during)(arguments.slot)
             choice = List(true, false)
-            combinations = (choice, choice, choice, choice).tupled
-            compared <- ZIO.foreach(combinations): (room, start, topic, slot) =>
+            combinations = (choice, choice, choice, choice).tupled.map: (room, start, topic, slot) =>
               val others = List(room -> inRoom, start -> started, topic -> about, slot -> during)
                 .collect { case (true, found) => found }
               val chosen = (
@@ -313,10 +312,14 @@ object Omissions:
                 Option.when(topic)(arguments.topic),
                 Option.when(slot)(arguments.slot)
               )
-              val expected = everything.filter(row => others.forall(_.contains(row)))
+              (chosen, everything.filter(row => others.forall(_.contains(row))))
+            compared <- ZIO.foreach(combinations): (chosen, expected) =>
               (store.lookup(Planned.filtered)(chosen) <*> store.count(Planned.filtered)(chosen))
                 .map((found, counted) => (found = found, counted = counted, expected = expected))
+            // Each leaves out others, and all of them are counted together
+            together <- store.countAll(Planned.filtered)(combinations.map((chosen, _) => chosen))
           yield assertTrue(
+            together == combinations.map((chosen, expected) => chosen -> expected.size.toLong).toMap,
             compared.size == 16,
             compared.forall(answer => answer.found == answer.expected),
             compared.forall(answer => answer.counted == answer.expected.size.toLong)

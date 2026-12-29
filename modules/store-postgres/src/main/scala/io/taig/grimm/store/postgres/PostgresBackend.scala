@@ -523,13 +523,11 @@ final private class PostgresBackend[F[_]](
     F.fromEither(Backend.declared(readModels, id, lookup))
       .flatMap: (readModel, lookup) =>
         val seek = after.map(PostgresBackend.seek(readModel, lookup, _))
-        // A global read model's one row has no key to order by
-        val ordered = order(readModel, lookup)
         val statement =
           sql"""SELECT #${key(readModel)}, stored.state, stored.position
                 FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments, $jsonb AS seek) request
                 WHERE #${(matches(readModel, lookup, arguments) :: seek.toList).mkString(" AND ")}
-                #${if ordered.isEmpty then "" else ordered.mkString("ORDER BY ", ", ", "")}
+                #${ordered(readModel, lookup)}
                 #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(
             (
               PostgresBackend.encoded(lookup, arguments),
@@ -541,14 +539,71 @@ final private class PostgresBackend[F[_]](
           )
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
 
-  /** One statement, over the rows that [[lookup]] finds with the same arguments. */
-  override def count(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Long] =
+  /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. It answers one row,
+    * whose array holds the keys one after the other: a row of its own for each costs far more than what is in it. A
+    * global read model's one row has a key without a value, so whether it is there says it all.
+    */
+  override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]] =
+    F.fromEither(Backend.declared(readModels, id, lookup))
+      .flatMap: (readModel, declared) =>
+        if readModel.keys.isEmpty then
+          count(id, lookup, List(arguments)).map(_.flatMap(count => List.fill(count.toInt)(Nil)))
+        else
+          val statement =
+            sql"""SELECT array(
+                    SELECT #${key(readModel)}
+                    FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request
+                    WHERE #${matches(readModel, declared, arguments)}
+                    #${ordered(readModel, declared)}
+                  )""".query(_text)
+          sessions
+            .use(_.unique(statement)(PostgresBackend.encoded(declared, arguments)))
+            .map(_.flattenTo(List).grouped(readModel.keys.size).toList)
+
+  /** One statement, so every count is as of the one snapshot it reads, over the rows that [[lookup]] finds with the
+    * same arguments. Those that leave out the same filters are counted by one query. It answers one row, whose array
+    * holds the counts one query after the other, for the reason [[keys]] does.
+    */
+  override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[Json]]]): F[List[Long]] =
     F.fromEither(Backend.declared(readModels, id, lookup))
       .flatMap: (readModel, lookup) =>
-        val statement =
-          sql"""SELECT count(*) FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request
-                WHERE #${matches(readModel, lookup, arguments)}""".query(int8)
-        sessions.use(_.unique(statement)(PostgresBackend.encoded(lookup, arguments)))
+        arguments.zipWithIndex
+          .groupByNel((arguments, _) => arguments.map(_.isDefined))
+          .values
+          .toList
+          .toNel
+          .fold(F.pure(Nil)): alike =>
+            val counts = alike.zipWithIndex
+              .map((arguments, query) => counting(readModel, lookup, query, arguments.map(_._1)))
+              .intercalate(void" UNION ALL ")
+            val statement =
+              void"SELECT array_agg(counted.count ORDER BY counted.query, counted.index) FROM (" |+| counts |+|
+                void") counted (query, index, count)"
+            sessions
+              .use(_.unique(statement.fragment.query(_int8))(statement.argument))
+              .map(_.flattenTo(List).zip(alike.toList.flatMap(_.toList.map(_._2))).sortBy(_._2).map(_._1))
+
+  /** The query for how many rows of `readModel` `lookup` matches with each of `arguments`, which all leave out the same
+    * filters, each count after the number of the `query` and the index of its arguments. Those that are alone are given
+    * on their own and not in a list, which the planner takes for a hundred of any kind: it then knows how many rows
+    * they match.
+    */
+  private def counting(
+      readModel: Backend.ReadModel,
+      lookup: Backend.Lookup,
+      query: Int,
+      arguments: NonEmptyList[List[Option[Json]]]
+  ): AppliedFragment =
+    val requests = arguments match
+      case NonEmptyList(arguments, Nil) =>
+        sql"(SELECT 1::bigint AS index, $jsonb AS arguments) request".apply(PostgresBackend.encoded(lookup, arguments))
+      case several =>
+        sql"jsonb_array_elements($jsonb) WITH ORDINALITY request (arguments, index)"
+          .apply(Json.fromValues(several.toList.map(PostgresBackend.encoded(lookup, _))))
+    sql"""SELECT #${query.toString}, request.index, (
+            SELECT count(*) FROM #${table(readModel)} stored
+            WHERE #${matches(readModel, lookup, arguments.head)}
+          ) FROM """.apply(Void) |+| requests
 
   /** One statement, over the rows that [[lookup]] would find with the same arguments, which the filters narrow down
     * before anything is counted. Each row's elements are grouped on their own first, so that one counts once for an
@@ -1198,11 +1253,16 @@ object PostgresBackend:
     case Descending extends Direction("DESC", "<")
 
   /** The `arguments` of `lookup` as the one `jsonb` array its statement takes: each at its filter's index, as the
-    * filter's condition reads it, and `null` for a filter that is left out, whose element the statement never reads.
+    * filter's condition reads it, and `null` for a filter that is left out before another one, whose element the
+    * statement never reads. It ends with the last filter that isn't left out, so that a lookup with many filters
+    * doesn't send a `null` for each of them.
     */
   private def encoded(lookup: Backend.Lookup, arguments: List[Option[Json]]): Json =
     Json.fromValues:
-      lookup.filters.zip(arguments).map((filter, argument) => argument.fold(Json.Null)(parameter(filter, _)))
+      lookup.filters
+        .zip(arguments)
+        .take(arguments.lastIndexWhere(_.isDefined) + 1)
+        .map((filter, argument) => argument.fold(Json.Null)(parameter(filter, _)))
 
   /** What a row of `readModel`, aliased `stored`, is ordered by for `lookup`'s `ordering`: its column, or the chord
     * between its point and the circle a nearness ordering takes as its argument.
@@ -1223,6 +1283,13 @@ object PostgresBackend:
         .map(by => s"$by ${direction(ordering).sql} NULLS LAST")
     val ofKeys = directionOfKeys(lookup)
     orderings ++ readModel.keys.map(key => s"stored.${quote(snake(key))} COLLATE \"C\" ${ofKeys.sql}")
+
+  /** The `ORDER BY` of `readModel`'s rows, aliased `stored`, in `lookup`'s [[order]]. A global read model's one row has
+    * nothing to order by.
+    */
+  private def ordered(readModel: Backend.ReadModel, lookup: Backend.Lookup): String =
+    val by = order(readModel, lookup)
+    if by.isEmpty then "" else by.mkString("ORDER BY ", ", ", "")
 
   /** The condition under which a row of `readModel`, aliased `stored`, comes past `after` in `lookup`'s order, with the
     * cursor as the `jsonb` `request.seek`: it comes past the cursor's value in an ordering, where no value comes past
