@@ -539,21 +539,30 @@ final private class PostgresBackend[F[_]](
           )
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
 
-  /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. */
+  /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. It answers one row,
+    * whose array holds the keys one after the other: a row of its own for each costs far more than what is in it. A
+    * global read model's one row has a key without a value, so whether it is there says it all.
+    */
   override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]] =
     F.fromEither(Backend.declared(readModels, id, lookup))
-      .flatMap: (readModel, lookup) =>
-        val statement =
-          sql"""SELECT #${key(readModel)}
-                FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request
-                WHERE #${matches(readModel, lookup, arguments)}
-                #${ordered(readModel, lookup)}""".query(_text)
-        sessions
-          .use(_.execute(statement)(PostgresBackend.encoded(lookup, arguments)))
-          .map(_.map(_.flattenTo(List)))
+      .flatMap: (readModel, declared) =>
+        if readModel.keys.isEmpty then
+          count(id, lookup, List(arguments)).map(_.flatMap(count => List.fill(count.toInt)(Nil)))
+        else
+          val statement =
+            sql"""SELECT array(
+                    SELECT #${key(readModel)}
+                    FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request
+                    WHERE #${matches(readModel, declared, arguments)}
+                    #${ordered(readModel, declared)}
+                  )""".query(_text)
+          sessions
+            .use(_.unique(statement)(PostgresBackend.encoded(declared, arguments)))
+            .map(_.flattenTo(List).grouped(readModel.keys.size).toList)
 
   /** One statement, so every count is as of the one snapshot it reads, over the rows that [[lookup]] finds with the
-    * same arguments. Those that leave out the same filters are counted by one query.
+    * same arguments. Those that leave out the same filters are counted by one query. It answers one row, whose array
+    * holds the counts in order, for the reason [[keys]] does.
     */
   override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[Json]]]): F[List[Long]] =
     F.fromEither(Backend.declared(readModels, id, lookup))
@@ -564,11 +573,12 @@ final private class PostgresBackend[F[_]](
           .toList
           .toNel
           .fold(F.pure(Nil)): alike =>
-            val statement =
-              alike.map(counting(readModel, lookup, _)).intercalate(void" UNION ALL ") |+| void" ORDER BY index"
+            val statement = void"SELECT array_agg(counted.count ORDER BY counted.index) FROM (" |+|
+              alike.map(counting(readModel, lookup, _)).intercalate(void" UNION ALL ") |+|
+              void") counted (index, count)"
             sessions
-              .use(_.execute(statement.fragment.query(int4 *: int8))(statement.argument))
-              .map(_.map((_, count) => count))
+              .use(_.unique(statement.fragment.query(_int8))(statement.argument))
+              .map(_.flattenTo(List))
 
   /** The query for how many rows of `readModel` `lookup` matches with each of `arguments`, which all leave out the same
     * filters, each count after the index beside its arguments. Those that are alone are given on their own and not in a
