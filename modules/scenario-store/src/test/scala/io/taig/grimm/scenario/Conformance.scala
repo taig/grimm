@@ -1724,28 +1724,28 @@ final class Weights:
 object Kinds:
   import Agreement.{*, given}
 
+  object LocatedLabels extends ReadModel(Labelling, labels, version = 1, Inline):
+    val at = lookup(state => Equal(state.place, Point.schema)).list
+    val nearby = lookup(state => Near(state.place)).list
+
   /** A point read for equality and for nearness. */
   val pointAndValue = EventModel("Agreement")(
     Events(labelled),
     constraints = EmptyTuple,
     commands = label,
-    readModels = readModel(Labelling, labels, version = 1, Inline)
-      .lookup("at")(state => Equal(state.place, Point.schema))
-      .list
-      .lookup("nearby")(state => Near(state.place))
-      .list
+    readModels = LocatedLabels
   )
+
+  object SpannedLabels extends ReadModel(Labelling, labels, version = 1, Inline):
+    val during = lookup(state => Overlaps(state.slot)(_.from, _.until)).list
+    val backwards = lookup(state => Overlaps(state.slot)(_.until, _.from)).list
 
   /** A span read once forwards and once backwards. */
   val swapped = EventModel("Agreement")(
     Events(labelled),
     constraints = EmptyTuple,
     commands = label,
-    readModels = readModel(Labelling, labels, version = 1, Inline)
-      .lookup("during")(state => Overlaps(state.slot)(_.from, _.until))
-      .list
-      .lookup("backwards")(state => Overlaps(state.slot)(_.until, _.from))
-      .list
+    readModels = SpannedLabels
   )
 
 /** An inline read model of the fixture library's members, with lookups over where they last brought a book back. */
@@ -1763,21 +1763,14 @@ object Visitors:
   val dora: MemberId = MemberId("dora")
   val eve: MemberId = MemberId("eve")
 
-  val Visited = readModel(Visiting, visits, version = 1, Inline)
-    .lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId))
-    .list
-    .lookup("byLoans")(state => Equal(state.loans, int))
-    .list
-    .lookup("onlyAt")(state => (Equal(state.last.present.shelf, shelfId), Equal(state.loans, int)))
-    .single
-    .lookup("loansWithin")(state => Range(state.loans, int))
-    .list
-    .lookup("mostLoans")(state => Descending(state.loans, int))
-    .paged
-    .lookup("byShelf")(state => Ascending(state.last.present.shelf, shelfId))
-    .list
-    .lookup("byShelfDescending")(state => Descending(state.last.present.shelf, shelfId))
-    .list
+  object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+    val lastAt = lookup(state => Equal(state.last.present.shelf, shelfId)).list
+    val byLoans = lookup(state => Equal(state.loans, int)).list
+    val onlyAt = lookup(state => (Equal(state.last.present.shelf, shelfId), Equal(state.loans, int))).single
+    val loansWithin = lookup(state => Range(state.loans, int)).list
+    val mostLoans = lookup(state => Descending(state.loans, int)).paged
+    val byShelf = lookup(state => Ascending(state.last.present.shelf, shelfId)).list
+    val byShelfDescending = lookup(state => Descending(state.last.present.shelf, shelfId)).list
 
   /** Every member who ever donated a book to a shelf. */
   final case class Donors(members: Set[MemberId])
@@ -1787,17 +1780,15 @@ object Visitors:
   val Donating = projection("Donors", by = Shelf)(Donors(Set.empty))
     .on(donated)((donors, event) => Donors(donors.members ++ event.data.donors))
 
-  val Donations = readModel(Donating, donors, version = 1, Inline)
-    .lookup("donatedBy")(state => Contains(state.members, memberId))
-    .list
+  object Donations extends ReadModel(Donating, donors, version = 1, Inline):
+    val donatedBy = lookup(state => Contains(state.members, memberId)).list
 
   /** How many books were ever borrowed, from any shelf. */
   val Tallying =
     projection("Tally", global)(Visits(0, None)).on(borrowed)((tally, _) => tally.copy(loans = tally.loans + 1))
 
-  val Tally = readModel(Tallying, visits, version = 1, Inline)
-    .lookup("lent")(state => Range(state.loans, int))
-    .paged
+  object Tally extends ReadModel(Tallying, visits, version = 1, Inline):
+    val lent = lookup(state => Range(state.loans, int)).paged
 
   /** `members` donate a book to `shelf` together. */
   def give(shelf: ShelfId, members: MemberId*) =
@@ -1826,30 +1817,35 @@ object Visitors:
     val Places = projection("Places", by = Shelf)(Location(ShelfId("")))
       .on(shelfBuilt)((_, event) => Location(event.data.shelf))
 
+    object PlacesByShelf extends ReadModel(Places, location, version = 1, Inline):
+      val byShelf = lookup(state => Equal(state.shelf, shelfId)).list
+
     val shared = EventModel("Places")(
       events,
       constraints = EmptyTuple,
       commands = giveBack,
-      readModels = readModel(Places, location, version = 1, Inline)
-        .lookup("byShelf")(state => Equal(state.shelf, shelfId))
-        .list
+      readModels = PlacesByShelf
     )
+
+    object LongLookup extends ReadModel(Visiting, visits, version = 1, Inline):
+      val byLoansbyLoansbyLoansbyLoansbyLoansbyLoans = lookup(state => Equal(state.loans, int)).list
 
     val long = EventModel("Visitors")(
       events,
       constraints = EmptyTuple,
       commands = giveBack,
-      readModels = readModel(Visiting, visits, version = 1, Inline)
-        .lookup("byLoansbyLoansbyLoansbyLoansbyLoansbyLoans")(state => Equal(state.loans, int))
-        .list
+      readModels = LongLookup
     )
+
+    object WholeLoans extends ReadModel(Loans, int, version = 1, Inline):
+      val having = lookup(state => Equal(state, int)).list
 
     /** A lookup of the whole state, whose column has no name. */
     val root = EventModel("Loans")(
       events,
       constraints = EmptyTuple,
       commands = giveBack,
-      readModels = readModel(Loans, int, version = 1, Inline).lookup("having")(state => Equal(state, int)).list
+      readModels = WholeLoans
     )
 
     /** Loans, under a name whose first version's table is `view_visiting_v1`. */
@@ -1866,6 +1862,10 @@ object Visitors:
       readModels = (readModel(ViewVisiting, int, version = 1, Inline), readModel(VisitingV1, int, version = 1, Inline))
     )
 
+    object SnakedVisits extends ReadModel(Visiting, visits, version = 1, Inline):
+      val byShelf = lookup(state => Equal(state.last.present.shelf, shelfId)).list
+      val by_shelf = lookup(state => Equal(state.loans, int)).list
+
     /** The visitors with two lookups whose names differ, but not once they are snake case, so their indexes would share
       * a name.
       */
@@ -1873,11 +1873,7 @@ object Visitors:
       events,
       constraints = EmptyTuple,
       commands = giveBack,
-      readModels = readModel(Visiting, visits, version = 1, Inline)
-        .lookup("byShelf")(state => Equal(state.last.present.shelf, shelfId))
-        .list
-        .lookup("by_shelf")(state => Equal(state.loans, int))
-        .list
+      readModels = SnakedVisits
     )
 
     /** Loans, under the name of Grimm's own table of events. */
@@ -1913,34 +1909,37 @@ object Visitors:
     /** A location written under another key than `location` writes it. */
     val place: io.taig.otter.Json.Record[Location] = field("place", shelfId).toRecord.to[Location]
 
+    object ConflictingVisits extends ReadModel(Visiting, visits, version = 1, Inline):
+      val lastAt = lookup(state => Equal(state.last, location)).list
+      val lastPlace = lookup(state => Equal(state.last, place)).list
+
     val conflicting = EventModel("Visitors")(
       events,
       constraints = EmptyTuple,
       commands = giveBack,
-      readModels = readModel(Visiting, visits, version = 1, Inline)
-        .lookup("lastAt")(state => Equal(state.last, location))
-        .list
-        .lookup("lastPlace")(state => Equal(state.last, place))
-        .list
+      readModels = ConflictingVisits
     )
+
+  object UnorderableVisits extends ReadModel(Visiting, visits, version = 1, Inline):
+    val byPlace = lookup(state => Ascending(state.last, location)).list
 
   /** The visitors ordered by where they last brought a book back, which is a record. */
   val unorderable = EventModel("Visitors")(
     events,
     constraints = EmptyTuple,
     commands = giveBack,
-    readModels =
-      readModel(Visiting, visits, version = 1, Inline).lookup("byPlace")(state => Ascending(state.last, location)).list
+    readModels = UnorderableVisits
   )
+
+  object RelookedVisits extends ReadModel(Visiting, visits, version = 1, Inline):
+    val byLoans = lookup(state => Equal(state.loans, int)).list
 
   /** The model with the visitors' lookups changed, at the same version. */
   val relooked = EventModel("Visitors")(
     events,
     constraints = EmptyTuple,
     commands = giveBack,
-    readModels = readModel(Visiting, visits, version = 1, Inline)
-      .lookup("byLoans")(state => Equal(state.loans, int))
-      .list
+    readModels = RelookedVisits
   )
 
 /** Inline read models over the fixture library: one kept by shelf, one global, and one whose fold fails on a shelf
