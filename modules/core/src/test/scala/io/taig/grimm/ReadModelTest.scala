@@ -68,12 +68,12 @@ object ReadModelTest extends ZIOSpecDefault:
       )
     ,
     test("an event model takes read models that are objects and values alike"):
-      val ShelfShelves = readModel(Stock, int, version = 1, Inline)
+      val ShelfStock = readModel(Stock, int, version = 1, Inline)
       val model = EventModel("Library")(
         events,
         constraints = EmptyTuple,
         commands = borrow,
-        readModels = (Visited, ShelfShelves, AllBorrowed)
+        readModels = (Visited, ShelfStock, AllBorrowed)
       )
       val alone = EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = Visited)
       val twice = typeCheckErrors("""
@@ -94,6 +94,21 @@ object ReadModelTest extends ZIOSpecDefault:
       val computed = typeCheckErrors("""
         val version = 2
         object Named extends ReadModel(Visiting, visits, version, Inline)
+      """)
+      assertTrue(
+        messages(second) == "",
+        messages(zero).contains("A version is a positive literal, but (0 : Int) isn't"),
+        messages(negative).contains("A version is a positive literal, but (-1 : Int) isn't"),
+        messages(computed).contains("A version is a positive literal, but (version : Int) isn't")
+      )
+    ,
+    test("the version of a read model that is a value is a positive literal"):
+      val second = typeCheckErrors("readModel(Visiting, visits, version = 2, Inline)")
+      val zero = typeCheckErrors("readModel(Visiting, visits, version = 0, Inline)")
+      val negative = typeCheckErrors("readModel(Borrowing, int, version = -1, Inline)")
+      val computed = typeCheckErrors("""
+        val version = 2
+        readModel(Visiting, visits, version, Inline)
       """)
       assertTrue(
         messages(second) == "",
@@ -137,9 +152,19 @@ object ReadModelTest extends ZIOSpecDefault:
         messages(nested) == misplaced
       )
     ,
-    test("a lookup is declared in the object of its own read model, not in a class, another object or on a value"):
+    test(
+      "a lookup is declared in the object of its own read model, not in a class, a trait, another object or on a value"
+    ):
       val inClass = typeCheckErrors("""
         class Named extends ReadModel(Visiting, visits, version = 1, Inline):
+          val byLoans = lookup(state => Equal(state.loans, int)).list
+      """)
+      val inAbstractClass = typeCheckErrors("""
+        abstract class Named extends ReadModel(Visiting, visits, version = 1, Inline):
+          val byLoans = lookup(state => Equal(state.loans, int)).list
+      """)
+      val inTrait = typeCheckErrors("""
+        trait Named extends ReadModel["Visiting", Visits, MemberId, Delivery.Inline.type, Author]:
           val byLoans = lookup(state => Equal(state.loans, int)).list
       """)
       val elsewhere = typeCheckErrors("""
@@ -155,6 +180,8 @@ object ReadModelTest extends ZIOSpecDefault:
       """)
       assertTrue(
         messages(inClass) == misplaced,
+        messages(inAbstractClass) == misplaced,
+        messages(inTrait) == misplaced,
         messages(elsewhere) == misplaced,
         messages(another) == misplaced,
         messages(onValue) == misplaced
@@ -166,6 +193,7 @@ object ReadModelTest extends ZIOSpecDefault:
           """val byLoans = lookup(state => Equal(state.loans, int)).list
       val byLoans = lookup(state => Descending(state.loans, int)).list"""
       )
+      // Scala expects the type of the member that each of these two would override
       val version = typeCheckErrors(named + "val version = lookup(state => Equal(state.loans, int)).list")
       val name = typeCheckErrors(named + "val name = lookup(state => Equal(state.loans, int)).list")
       // Scala alone would take this one, as another overload
@@ -173,8 +201,10 @@ object ReadModelTest extends ZIOSpecDefault:
       val shown = typeCheckErrors(named + "val toString = lookup(state => Equal(state.loans, int)).list")
       assertTrue(
         messages(twice).contains("Conflicting definitions"),
-        version.nonEmpty,
-        name.nonEmpty,
+        messages(version).startsWith("Found:    io.taig.grimm.Lookup["),
+        messages(version).endsWith("Required: Int"),
+        messages(name).startsWith("Found:    io.taig.grimm.Lookup["),
+        messages(name).endsWith("Required: (\"Visiting\" : String)"),
         messages(inherited) == "A lookup can't be named eq, which is a member of every read model",
         messages(shown) == "A lookup can't be named toString, which is a member of every read model"
       )

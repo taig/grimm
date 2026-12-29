@@ -22,6 +22,10 @@ import scala.compiletime.error
   *   val bySlug = lookup(state => Equal(state.slug, Slug.schema)).single
   *   val byRating = lookup(state => (Equal(state.published, boolean), Descending(state.rating, int))).paged
   * }}}
+  * Inside the object, the members of every read model (`name`, `schema`, `version`, `id`, `projection`, `delivery`)
+  * hide an outer value of the same name or clash with it, so such a value is written with its owner, as `Slug.schema`
+  * is.
+  *
   * One without lookups is a value: `readModel(Listing, listing, version = 1, Inline)`.
   */
 abstract class ReadModel[N <: String, S, K, D <: Delivery, M](

@@ -147,12 +147,18 @@ val enroll = command[StudentEnrolled]("Enroll")
 // A read model stores a projection's state. Inline, it is updated in the same commit as the events
 val MyCourses = readModel(StudentCourses, collection.list(CourseId.schema), version = 1, Inline)
 
+val seats = (field("capacity", int) :* field("taken", int)).to[Seats]
+
+// One with lookups is an object, and each lookup a val in it: here, the courses with the most seats taken first
+object Popularity extends ReadModel(CourseSeats, seats.nullable, version = 1, Inline):
+  val byTaken = lookup(seats => Descending(seats.present.taken, int)).list
+
 // The event model is all of it, as one value
 val courses = EventModel("Courses")(
   Events(courseOpened, studentEnrolled),
   constraints = CourseTitle,
   commands = (openCourse, enroll),
-  readModels = MyCourses
+  readModels = (MyCourses, Popularity)
 )
 ```
 
@@ -188,6 +194,8 @@ object Main extends IOApp.Simple:
           case Left(rejected) => IO.println(s"Refused: ${rejected.rejection.name}")
         mine <- store.get(MyCourses, ada)
         _ <- IO.println(s"Courses: ${mine.size}")
+        popular <- store.lookup(Popularity.byTaken)(())
+        _ <- IO.println(s"Seats taken: ${popular.flatMap(_.state).map(_.taken)}")
       yield ()
 ```
 
@@ -274,7 +282,7 @@ The [sample](modules/sample/src/main/scala/io/taig/grimm/sample) models a confer
 | Constraints | Keep at most one, or at least one, holder per value, across all commands | [conferences.scala](modules/sample/src/main/scala/io/taig/grimm/sample/conferences.scala), [users.scala](modules/sample/src/main/scala/io/taig/grimm/sample/users.scala) |
 | Decision models | Name what several commands read, and read in steps that depend on each other | [registration.scala](modules/sample/src/main/scala/io/taig/grimm/sample/registration.scala) |
 | Read models | Are updated inline or asynchronously, read as a command left them, and rebuilt from the events for a new version | [agenda.scala](modules/sample/src/main/scala/io/taig/grimm/sample/agenda.scala) |
-| Lookups | Find rows by equality, range, text beginnings, nearness or overlap, or by what they don't hold, with ordering, paging and counts | [conferences.scala](modules/sample/src/main/scala/io/taig/grimm/sample/conferences.scala) |
+| Lookups | Find rows by equality, range, text beginnings, nearness or overlap, or by what they don't hold, with ordering, paging and counts. Each is a `val` of its read model's object | [conferences.scala](modules/sample/src/main/scala/io/taig/grimm/sample/conferences.scala) |
 | Automations | React to events at least once, by calling a port, issuing a command, or both | [abstracts.scala](modules/sample/src/main/scala/io/taig/grimm/sample/abstracts.scala) |
 | Event versions | Read events of an older shape through upcasters | [registration.scala](modules/sample/src/main/scala/io/taig/grimm/sample/registration.scala) |
 | Erasure | Makes a person's data unreadable, in events and read models | [users.scala](modules/sample/src/main/scala/io/taig/grimm/sample/users.scala) |

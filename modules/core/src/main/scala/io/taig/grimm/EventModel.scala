@@ -28,11 +28,11 @@ final class EventModel[
     val events: Events[T, M],
     val constraints: List[Constraint[?, ?, ?, ?, ?, ?]],
     val commands: List[Command[?, ?, ?, ?, ?, ?, ?, M]],
-    declared: => List[ReadModel[?, ?, ?, ?, M]],
+    declaredReadModels: => List[ReadModel[?, ?, ?, ?, M]],
     val automations: List[Automation[?, ?, ?, ?, ?, ?, ?, ?, M]]
 ):
   /** The read models, in the order they are declared. Whatever reads them is lazy or a method as well. */
-  lazy val readModels: List[ReadModel[?, ?, ?, ?, M]] = declared
+  lazy val readModels: List[ReadModel[?, ?, ?, ?, M]] = declaredReadModels
 
   /** The command named `name`, if the model has one. */
   def command(name: String): Option[Command[?, ?, ?, ?, ?, ?, ?, M]] = commands.find(_.name == name)
@@ -311,7 +311,14 @@ object EventModel:
     ): EventModel[N, T, EmptyTuple, Several.Tupled[X], EmptyTuple, EmptyTuple, M] =
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
       emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
-      new EventModel(name, events, constraints = Nil, several.toList(commands), declared = Nil, automations = Nil)
+      new EventModel(
+        name,
+        events,
+        constraints = Nil,
+        several.toList(commands),
+        declaredReadModels = Nil,
+        automations = Nil
+      )
 
     /** The event model of `events`, `constraints` and `commands`, each a single declaration or a tuple of them. No two
       * of its constraints or of its commands share a name, and its commands only emit event types of `events`, which is

@@ -44,11 +44,11 @@ object FingerprintTest extends ZIOSpecDefault:
         val sorted = lookup(state => Ascending(state.size, int)).list
       object ByBoth extends ReadModel(Labelling, labels, version = 1, Inline):
         val sorted = lookup(state => (Ascending(state.size, int), Ascending(state.label, string))).list
-      object ByLastLabel extends ReadModel(Labelling, labels, version = 1, Inline):
+      object ByDescendingLabel extends ReadModel(Labelling, labels, version = 1, Inline):
         val sorted = lookup(state => (Ascending(state.size, int), Descending(state.label, string))).list
       object ByLabelFirst extends ReadModel(Labelling, labels, version = 1, Inline):
         val sorted = lookup(state => (Ascending(state.label, string), Ascending(state.size, int))).list
-      val fingerprints = List(BySize, ByBoth, ByLastLabel, ByLabelFirst).map(Fingerprint(_))
+      val fingerprints = List(BySize, ByBoth, ByDescendingLabel, ByLabelFirst).map(Fingerprint(_))
       assertTrue(fingerprints.distinct == fingerprints)
     ,
     test("the lookups of a read model's object are part of its fingerprint, each by the name of its val"):
