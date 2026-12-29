@@ -76,8 +76,8 @@ def readModel[N <: String, S, K, M, D <: Delivery](
     schema: Json[S],
     version: Int,
     delivery: D
-)(using EventType.Positive[version.type]): BuiltReadModel[N, S, K, D, M, NamedTuple.Empty] =
-  BuiltReadModel(projection, schema, version, delivery, declared = Nil)
+)(using EventType.Positive[version.type]): ReadModel[N, S, K, D, M] =
+  new ReadModel(projection, schema, version, delivery) {}
 
 /** Inline delivery: a read model kept up to date in the same commit as the append that writes its events. */
 val Inline: Delivery.Inline.type = Delivery.Inline

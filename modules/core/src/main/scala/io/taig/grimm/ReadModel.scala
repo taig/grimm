@@ -53,7 +53,7 @@ abstract class ReadModel[N <: String, S, K, D <: Delivery, M](
     */
   final inline def lookup[P](parts: Path[S, S] => P)(using
       several: Several[P, Lookup.Part[S]]
-  ): ReadModel.Answerable[this.type, N, S, K, Lookup.Arguments[P], Several.Tupled[P]] =
+  ): ReadModel.Answerable[this.type, N, S, K, P] =
     inline if constValue[Lookup.Nearness[Several.Tupled[P]]] && constValue[Lookup.Orderings[Several.Tupled[P]]] > 1
     then error("A lookup with a Near orders its rows by distance alone, so it takes no other ordering")
     else ReadModel.Answerable(this, several.toList(parts(Path.root[S])))
@@ -72,19 +72,19 @@ object ReadModel:
   type Base[X] = X match
     case ReadModel[n, s, k, d, m] => ReadModel[n, s, k, d, m]
 
-  /** A lookup of the read model `R` with its parts, of the types `P`, taking the arguments `A`, before its answer. */
-  final class Answerable[R, N <: String, S, K, A, P <: Tuple] @publicInBinary private[grimm] (
+  /** A lookup of the read model `R` with its parts, one or a tuple of them, of the type `P`, before its answer. */
+  final class Answerable[R, N <: String, S, K, P] @publicInBinary private[grimm] (
       readModel: ReadModel[N, S, K, ?, ?],
       parts: List[Lookup.Part[S]]
   ):
     /** Answered by the one row that matches, if any. */
-    inline def single: Lookup[N, K, S, A, Option] = answer(LookupName.of[R], Lookup.Answer.Single)
+    inline def single: Lookup[N, K, S, Lookup.Arguments[P], Option] = answer(LookupName.of[R], Lookup.Answer.Single)
 
     /** Answered by every row that matches, in order. */
-    inline def list: Lookup[N, K, S, A, List] = answer(LookupName.of[R], Lookup.Answer.Every)
+    inline def list: Lookup[N, K, S, Lookup.Arguments[P], List] = answer(LookupName.of[R], Lookup.Answer.Every)
 
     /** Answered by the rows that match, in order, one page at a time. */
-    inline def paged: Lookup[N, K, S, A, Paged] = answer(LookupName.of[R], Lookup.Answer.Pages)
+    inline def paged: Lookup[N, K, S, Lookup.Arguments[P], Paged] = answer(LookupName.of[R], Lookup.Answer.Pages)
 
     /** Answered by how many of the rows that match hold each element of a set, and, if asked, by the highest value
       * among them: `.counted(state => Per(state.topics, string).highest(state.changed, instant))`. It takes filters
@@ -93,13 +93,18 @@ object ReadModel:
       */
     inline def counted[E, C](
         counting: Path[S, S] => Lookup.Counting[S, E, C]
-    ): Lookup[N, K, S, A, Lookup.Counted[E, C]] =
-      inline if constValue[Lookup.Ordered[P]] then
+    ): Lookup[N, K, S, Lookup.Arguments[P], Lookup.Counted[E, C]] =
+      inline if constValue[Lookup.Ordered[Several.Tupled[P]]] then
         error("A lookup that counts its rows takes filters only, and no ordering")
       else answer(LookupName.of[R], Lookup.Answer.Counts(counting(Path.root[S])))
 
-    @publicInBinary private[grimm] def answer[Q[_]](name: String, answer: Lookup.Answer[S, Q]): Lookup[N, K, S, A, Q] =
-      val lookup = Lookup.of[N, K, S, A, Q](name, readModel, parts, answer)
+    @publicInBinary private[grimm] def answer[Q[_]](
+        name: String,
+        answer: Lookup.Answer[S, Q]
+    ): Lookup[N, K, S, Lookup.Arguments[P], Q] =
+      val filters = parts.collect { case filter: Lookup.Filter[S, ?] => filter }
+      val orderings = parts.collect { case ordering: Lookup.Ordering[S] => ordering }
+      val lookup = Lookup[N, K, S, Lookup.Arguments[P], Q](name, readModel, filters, orderings, answer)
       readModel.declare(lookup)
       lookup
 
