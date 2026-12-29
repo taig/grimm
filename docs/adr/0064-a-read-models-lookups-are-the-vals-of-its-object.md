@@ -33,12 +33,12 @@ twice can disagree with itself.
   refuses a lookup named like any of them.
 - One `val` can still hold two lookups, such as a tuple of them. They have one name, which `EventModel#validate` refuses.
 - A read model knows its lookups once its object is initialized, in the order they are declared.
-- An object needs what it is made of, so an object that holds a projection, the read model's object over it and the event
-  model of both would need the read model's, while that one needs the projection. Whichever is touched first, the other
-  would find it unfinished, and two threads that touch one each would wait for each other for good. So an event model
-  takes its read models by name and reads them when they are first asked for. No other declaration
-  refers to a read model. An application's own `val`s can still bring the cycle back, such as a tuple of read models or
-  a scenario of one, in the object that holds the projection.
+- A read model's object needs its projection, so if one object holds the projection, the read model's object and the
+  event model of both, neither may need the other while it is initialized. Otherwise, touching the read model first
+  leaves a `null` in the event model, and two threads that touch one object each wait for each other for good. So an
+  event model takes its read models by name and reads them when they are first asked for. No other declaration refers to
+  a read model. An application's own `val`s can still bring the cycle back, such as a tuple of read models or a scenario
+  of one in the object that holds the projection.
 - A read model with lookups can't be made by a function. One without lookups can, as the test of a hundred of each
   declaration does.
 - The proof that a lookup belongs to a store's event model stays a match type: over a read model's type alone it is
