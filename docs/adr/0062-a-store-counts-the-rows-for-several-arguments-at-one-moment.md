@@ -29,5 +29,5 @@ We chose this over:
 
 ## Consequences
 
-- In a trial with 14,000 rows on Postgres 18, 60 counts took 0.16 ms in one statement and 4.1 ms one after the other. With ten callers at once, it was 0.5 ms and 7.6 ms. 2,200 counts took 4 ms, and 11,000 took 19 ms.
+- In a trial with 15,000 rows on Postgres 18, 60 counts took 0.16 ms in one statement and 4.1 ms one after the other. With ten callers at once, it was 0.5 ms and 7.6 ms. 2,200 counts took 4 ms, and 11,000 took 19 ms.
 - It takes longer the more arguments there are, and the more rows each of them matches. Every argument is counted on its own, so an argument that no index serves reads the whole table, once for each.

@@ -109,6 +109,8 @@ object Refusals:
     .list
     .lookup("amountWithin")(state => Range(state.amount, bigDecimal))
     .list
+    .lookup("byBoth")(state => (Equal(state.title, string), Equal(state.amount, bigDecimal)))
+    .list
     .lookup("byLabels")(state => Equal(state.labels, labels))
     .list
     .lookup("worded")(state => Contains(state.words, string))
@@ -315,6 +317,19 @@ object Refusals:
             store.countAll(Notes.byTitle)(List("a", text)),
             Defect.Incomparable(Notes.id, "byTitle", s"it holds $held, which no store holds")
           )).map(unrefused => assertTrue(unrefused.isEmpty)),
+      on("the first of two arguments that no store holds is the one that is refused"): store =>
+        val both =
+          for
+            (text, held) <- texts
+            (number, _) <- numbers
+          yield alike(
+            "byBoth",
+            store.lookup(Notes.byBoth)((text, number)),
+            store.count(Notes.byBoth)((text, number)),
+            Defect.Incomparable(Notes.id, "byBoth", s"it holds $held, which no store holds")
+          )
+        unrefused(both.flatten).map(unrefused => assertTrue(unrefused.isEmpty))
+      ,
       on("a number that isn't finite is refused as a lookup's argument, and in a count of its rows alike"): store =>
         def refused(lookup: String): Defect =
           Defect.Incomparable(Weights.id, lookup, "it is a number that isn't finite, which no store holds")
