@@ -367,12 +367,13 @@ is over the columns of the `Equal` filters, in the order they are declared, then
 orderings and the key. A lookup that is `counted` has no order, so its B-tree ends with the filters.
 
 ```scala
-.lookup("byRoom")(session => (
-  Equal(session.conference, ConferenceId.schema),
-  Equal(session.room, RoomId.schema).optional,
-  Ascending(session.start, instant)
-))
-.paged
+val byRoom = lookup(session =>
+  (
+    Equal(session.conference, ConferenceId.schema),
+    Equal(session.room, RoomId.schema).optional,
+    Ascending(session.start, instant)
+  )
+).paged
 ```
 
 With both arguments, the B-tree `(conference, room, start, …)` holds the sessions that match in order, so Postgres can stop
@@ -392,12 +393,9 @@ for a million rows.
 asks for all the rows that an index wouldn't find. Postgres tests it on each row that something else finds:
 
 ```scala
-.lookup("nearOthers")(stop => (Near(stop.place), ContainsNone(stop.lines, string)))
-.paged
-.lookup("byName")(stop => (ContainsNone(stop.lines, string), Ascending(stop.name, string)))
-.paged
-.lookup("notServedBy")(stop => ContainsNone(stop.lines, string))
-.list
+val nearOthers = lookup(stop => (Near(stop.place), ContainsNone(stop.lines, string))).paged
+val byName = lookup(stop => (ContainsNone(stop.lines, string), Ascending(stop.name, string))).paged
+val notServedBy = lookup(stop => ContainsNone(stop.lines, string)).list
 ```
 
 - **Beside another filter, it costs a test for each row that one finds.** `nearOthers` narrows the rows down through the

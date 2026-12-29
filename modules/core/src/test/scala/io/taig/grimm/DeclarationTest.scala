@@ -773,27 +773,32 @@ object DeclarationTest extends ZIOSpecDefault:
       val matching = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
-        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(state => Equal(state.loans, int)).list
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val byLoans = lookup(state => Equal(state.loans, int)).list
       """)
       val mismatching = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(state => Equal(state.loans, shelfId)).list
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val byLoans = lookup(state => Equal(state.loans, shelfId)).list
       """)
       val computed = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
-        readModel(Visiting, visits, version = 1, Inline).lookup("byLoans")(state => Equal(state.loans + 1, int)).list
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val byLoans = lookup(state => Equal(state.loans + 1, int)).list
       """)
       assertTrue(matching.isEmpty, mismatching.nonEmpty, computed.nonEmpty)
     ,
     test("a lookup path through an Option compares with an argument of the type inside it"):
       val leaf = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(state => Equal(state.last, location)).list
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val lastAt = lookup(state => Equal(state.last, location)).list
       """)
       val through = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId)).list
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val lastAt = lookup(state => Equal(state.last.present.shelf, shelfId)).list
       """)
       val optional = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
@@ -805,15 +810,17 @@ object DeclarationTest extends ZIOSpecDefault:
       val single = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
-        val Visited = readModel(Visiting, visits, version = 1, Inline)
-          .lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId)).single
-          .lookup("byBoth")(state => (Equal(state.last.present.shelf, shelfId), Equal(state.loans, int))).list
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val lastAt = lookup(state => Equal(state.last.present.shelf, shelfId)).single
+          val byBoth = lookup(state => (Equal(state.last.present.shelf, shelfId), Equal(state.loans, int))).list
         val one: Lookup["Visiting", MemberId, Visits, ShelfId, Option] = Visited.lastAt
         val both: Lookup["Visiting", MemberId, Visits, (ShelfId, Int), List] = Visited.byBoth
       """)
       val unknown = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
-        readModel(Visiting, visits, version = 1, Inline).lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId)).single.byLoans
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val lastAt = lookup(state => Equal(state.last.present.shelf, shelfId)).single
+        val byLoans = Visited.byLoans
       """)
       assertTrue(single.isEmpty, unknown.nonEmpty)
     ,
@@ -822,11 +829,11 @@ object DeclarationTest extends ZIOSpecDefault:
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
         val Shelved = projection("Shelved", by = Shelf)(Set.empty[MemberId]).on(borrowed)((members, event) => members + event.data.member)
-        val Visited = readModel(Visiting, visits, version = 1, Inline)
-          .lookup("loansWithin")(state => Range(state.loans, int)).list
-          .lookup("shelvedWithin")(state => Range(state.last.present.shelf, shelfId)).list
-        val Members = readModel(Shelved, memberIds, version = 1, Inline)
-          .lookup("holding")(state => Contains(state, memberId)).list
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val loansWithin = lookup(state => Range(state.loans, int)).list
+          val shelvedWithin = lookup(state => Range(state.last.present.shelf, shelfId)).list
+        object Members extends ReadModel(Shelved, memberIds, version = 1, Inline):
+          val holding = lookup(state => Contains(state, memberId)).list
         val within: Lookup["Visiting", MemberId, Visits, Bounds[Int], List] = Visited.loansWithin
         val shelved: Lookup["Visiting", MemberId, Visits, Bounds[ShelfId], List] = Visited.shelvedWithin
         val holding: Lookup["Shelved", ShelfId, Set[MemberId], MemberId, List] = Members.holding
@@ -834,7 +841,8 @@ object DeclarationTest extends ZIOSpecDefault:
       val element = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         val Shelved = projection("Shelved", by = Shelf)(Set.empty[MemberId]).on(borrowed)((members, event) => members + event.data.member)
-        readModel(Shelved, memberIds, version = 1, Inline).lookup("holding")(state => Contains(state, shelfId)).list
+        object Members extends ReadModel(Shelved, memberIds, version = 1, Inline):
+          val holding = lookup(state => Contains(state, shelfId)).list
       """)
       assertTrue(typed.isEmpty, element.nonEmpty)
     ,
@@ -842,10 +850,10 @@ object DeclarationTest extends ZIOSpecDefault:
       val ordered = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
-        val Visited = readModel(Visiting, visits, version = 1, Inline)
-          .lookup("mostLoans")(state => Descending(state.loans, int)).paged
-          .lookup("atByLoans")(state => (Equal(state.last.present.shelf, shelfId), Ascending(state.loans, int))).list
-          .lookup("byShelf")(state => (Ascending(state.last.present.shelf, shelfId), Range(state.loans, int))).paged
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val mostLoans = lookup(state => Descending(state.loans, int)).paged
+          val atByLoans = lookup(state => (Equal(state.last.present.shelf, shelfId), Ascending(state.loans, int))).list
+          val byShelf = lookup(state => (Ascending(state.last.present.shelf, shelfId), Range(state.loans, int))).paged
         val most: Lookup["Visiting", MemberId, Visits, Unit, Paged] = Visited.mostLoans
         val at: Lookup["Visiting", MemberId, Visits, ShelfId, List] = Visited.atByLoans
         val shelf: Lookup["Visiting", MemberId, Visits, Bounds[Int], Paged] = Visited.byShelf
@@ -853,9 +861,9 @@ object DeclarationTest extends ZIOSpecDefault:
       val several = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
-        val Visited = readModel(Visiting, visits, version = 1, Inline)
-          .lookup("sorted")(state => (Ascending(state.loans, int), Descending(state.last.present.shelf, shelfId))).list
-          .lookup("sortedWithin")(state =>
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val sorted = lookup(state => (Ascending(state.loans, int), Descending(state.last.present.shelf, shelfId))).list
+          val sortedWithin = lookup(state =>
             (
               Descending(state.loans, int),
               Range(state.loans, int),
@@ -876,8 +884,8 @@ object DeclarationTest extends ZIOSpecDefault:
         final case class Spot(loans: Int, place: Option[Point])
         val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
         val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
-        val Spotted = readModel(Spots, spot, version = 1, Inline)
-          .lookup("near")(state => (Equal(state.loans, int), Near(state.place))).paged
+        object Spotted extends ReadModel(Spots, spot, version = 1, Inline):
+          val near = lookup(state => (Equal(state.loans, int), Near(state.place))).paged
         val arguments: Lookup.Arguments[(Equal[Spot, Int], Near[Spot])] = (1, Circle(Point(52.5, 13.4), 1000))
       """)
       val before = typeCheckErrors("""
@@ -886,8 +894,8 @@ object DeclarationTest extends ZIOSpecDefault:
         final case class Spot(loans: Int, place: Option[Point])
         val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
         val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
-        readModel(Spots, spot, version = 1, Inline)
-          .lookup("mixed")(state => (Near(state.place), Ascending(state.loans, int))).list
+        object Spotted extends ReadModel(Spots, spot, version = 1, Inline):
+          val mixed = lookup(state => (Near(state.place), Ascending(state.loans, int))).list
       """)
       val after = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
@@ -895,8 +903,8 @@ object DeclarationTest extends ZIOSpecDefault:
         final case class Spot(loans: Int, place: Option[Point])
         val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
         val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
-        readModel(Spots, spot, version = 1, Inline)
-          .lookup("mixed")(state => (Descending(state.loans, int), Equal(state.loans, int), Near(state.place))).paged
+        object Spotted extends ReadModel(Spots, spot, version = 1, Inline):
+          val mixed = lookup(state => (Descending(state.loans, int), Equal(state.loans, int), Near(state.place))).paged
       """)
       val twice = typeCheckErrors("""
         import io.taig.grimm.Fixture.{*, given}
@@ -904,11 +912,10 @@ object DeclarationTest extends ZIOSpecDefault:
         final case class Spot(loans: Int, place: Option[Point])
         val spot = (field("loans", int) :* field("place", Point.schema).nullable).to[Spot]
         val Spots = projection("Spots", by = Member)(Spot(0, None)).on(borrowed)((spot, _) => spot)
-        readModel(Spots, spot, version = 1, Inline)
-          .lookup("mixed")(state => (Near(state.place), Near(state.place))).list
+        object Spotted extends ReadModel(Spots, spot, version = 1, Inline):
+          val mixed = lookup(state => (Near(state.place), Near(state.place))).list
       """)
-      val refused =
-        "The lookup mixed has a Near, which orders its rows by distance alone, so it takes no other ordering"
+      val refused = "A lookup with a Near orders its rows by distance alone, so it takes no other ordering"
       assertTrue(near.isEmpty, messages(before) == refused, messages(after) == refused, messages(twice) == refused)
     ,
     test("a filter that can be left out takes an option of its argument, and nearness can't be left out"):
@@ -934,9 +941,9 @@ object DeclarationTest extends ZIOSpecDefault:
           Equal[Talk, Int],
           Ascending[Talk]
         )] = (Some(ShelfId("front")), None, Some("scala"), None, 1)
-        val Visited = readModel(Visiting, visits, version = 1, Inline)
-          .lookup("loansWithin")(state => Range(state.loans, int).optional).list
-          .lookup("lastAt")(state => (Equal(state.last.present.shelf, shelfId).optional, Equal(state.loans, int))).single
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val loansWithin = lookup(state => Range(state.loans, int).optional).list
+          val lastAt = lookup(state => (Equal(state.last.present.shelf, shelfId).optional, Equal(state.loans, int))).single
         val within: Lookup["Visiting", MemberId, Visits, Option[Bounds[Int]], List] = Visited.loansWithin
         val last: Lookup["Visiting", MemberId, Visits, (Option[ShelfId], Int), Option] = Visited.lastAt
       """)
@@ -1023,11 +1030,11 @@ object DeclarationTest extends ZIOSpecDefault:
         val read = (field("topics", topics) :* field("shelves", shelves).nullable :* field("loans", int) :*
           field("last", shelfId).nullable).to[Read]
         val Reading = projection("Reading", by = Member)(Read(Set.empty, None, 0, None)).on(borrowed)((read, _) => read)
-        val Readings = readModel(Reading, read, version = 1, Inline)
-          .lookup("perTopic")(state => Equal(state.loans, int)).counted(state => Per(state.topics, string))
-          .lookup("perShelf")(_ => EmptyTuple).counted(state => Per(state.shelves, shelfId).highest(state.loans, int))
-          .lookup("latest")(state => (Equal(state.loans, int), Contains(state.topics, string).optional))
-          .counted(state => Per(state.topics, string).highest(state.last, shelfId))
+        object Readings extends ReadModel(Reading, read, version = 1, Inline):
+          val perTopic = lookup(state => Equal(state.loans, int)).counted(state => Per(state.topics, string))
+          val perShelf = lookup(_ => EmptyTuple).counted(state => Per(state.shelves, shelfId).highest(state.loans, int))
+          val latest = lookup(state => (Equal(state.loans, int), Contains(state.topics, string).optional))
+            .counted(state => Per(state.topics, string).highest(state.last, shelfId))
         type Counted[A, E, C] = Lookup["Reading", MemberId, Read, A, Lookup.Counted[E, C]]
         val perTopic: Counted[Int, String, Long] = Readings.perTopic
         val perShelf: Counted[Unit, ShelfId, (count: Long, highest: Option[Int])] = Readings.perShelf
@@ -1071,58 +1078,27 @@ object DeclarationTest extends ZIOSpecDefault:
         val topics = collection.list(string).to[Set[String]]
         val spot = (field("topics", topics) :* field("place", Point.schema).nullable).to[Spot]
         val Spots = projection("Spots", by = Member)(Spot(Set.empty, None)).on(borrowed)((spot, _) => spot)
-        val Spotted = readModel(Spots, spot, version = 1, Inline)
-          .lookup("perTopicNear")(state => Near(state.place)).counted(state => Per(state.topics, string))
+        object Spotted extends ReadModel(Spots, spot, version = 1, Inline):
+          val perTopicNear = lookup(state => Near(state.place)).counted(state => Per(state.topics, string))
         val counted: Lookup["Spots", MemberId, Spot, Circle, Lookup.Counted[String, Long]] = Spotted.perTopicNear
       """)
       val ordered = typeCheckErrors("""
         import Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
         val Shelved = projection("Shelved", by = Shelf)(Set.empty[MemberId]).on(borrowed)((members, _) => members)
-        readModel(Shelved, memberIds, version = 1, Inline)
-          .lookup("perMember")(state => Ascending(state, memberIds)).counted(state => Per(state, memberId))
+        object Members extends ReadModel(Shelved, memberIds, version = 1, Inline):
+          val perMember = lookup(state => Ascending(state, memberIds)).counted(state => Per(state, memberId))
       """)
       val between = typeCheckErrors("""
         import Fixture.{*, given}
         import io.taig.otter.component.JsonComponent.*
         val Shelved = projection("Shelved", by = Shelf)(Set.empty[MemberId]).on(borrowed)((members, _) => members)
-        readModel(Shelved, memberIds, version = 1, Inline)
-          .lookup("perMember")(state => (Contains(state, memberId), Descending(state, memberIds), Equal(state, memberIds)))
-          .counted(state => Per(state, memberId))
+        object Members extends ReadModel(Shelved, memberIds, version = 1, Inline):
+          val perMember = lookup(state => (Contains(state, memberId), Descending(state, memberIds), Equal(state, memberIds)))
+            .counted(state => Per(state, memberId))
       """)
-      val refused = "The lookup perMember counts its rows, so it takes filters only, and no ordering"
+      val refused = "A lookup that counts its rows takes filters only, and no ordering"
       assertTrue(messages(near) == "", messages(ordered) == refused, messages(between) == refused)
-    ,
-    test("no two lookups of a read model share a name, nor take one of its members"):
-      val distinct = typeCheckErrors("""
-        import io.taig.grimm.Fixture.{*, given}
-        import io.taig.otter.component.JsonComponent.*
-        readModel(Visiting, visits, version = 1, Inline)
-          .lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId)).list
-          .lookup("byLoans")(state => Equal(state.loans, int)).list
-      """)
-      val duplicate = typeCheckErrors("""
-        import io.taig.grimm.Fixture.{*, given}
-        import io.taig.otter.component.JsonComponent.*
-        readModel(Visiting, visits, version = 1, Inline)
-          .lookup("lastAt")(state => Equal(state.last.present.shelf, shelfId)).list
-          .lookup("lastAt")(state => Equal(state.loans, int)).list
-      """)
-      val member = typeCheckErrors("""
-        import io.taig.grimm.Fixture.{*, given}
-        readModel(Visiting, visits, version = 1, Inline).lookup("version")(state => Equal(state.last.present.shelf, shelfId)).list
-      """)
-      val inherited = typeCheckErrors("""
-        import io.taig.grimm.Fixture.{*, given}
-        import io.taig.otter.component.JsonComponent.*
-        readModel(Visiting, visits, version = 1, Inline).lookup("toString")(state => Equal(state.loans, int)).list
-      """)
-      assertTrue(
-        distinct.isEmpty,
-        messages(duplicate) == "The read model Visiting has two lookups named lastAt",
-        messages(member) == "A lookup can't be named version, which is a member of every read model",
-        messages(inherited) == "A lookup can't be named toString, which is a member of every read model"
-      )
     ,
     test("an automation is narrowed only by bare tag types that every event type triggering it declares"):
       val declared = typeCheckErrors("""

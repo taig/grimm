@@ -14,6 +14,7 @@ import io.taig.grimm.Personal
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Position
 import io.taig.grimm.Query
+import io.taig.grimm.ReadModel
 import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.metadata
@@ -88,9 +89,8 @@ object KeyOrders:
   val Appended = projection("Appended", by = Item)(Listing(Nil, Nil, Nil))
     .on(listed)((state, event) => fold(state, event.data))
 
-  val AppendedListings = readModel(Appended, state, version = 1, Inline)
-    .lookup("byKeys")(state => Equal(state.entries, keys))
-    .list
+  object AppendedListings extends ReadModel(Appended, state, version = 1, Inline):
+    val byKeys = lookup(state => Equal(state.entries, keys)).list
 
   val CaughtUp = projection("CaughtUp", by = Item)(Listing(Nil, Nil, Nil))
     .on(listed)((state, event) => fold(state, event.data))

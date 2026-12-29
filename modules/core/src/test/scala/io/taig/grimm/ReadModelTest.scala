@@ -170,27 +170,13 @@ object ReadModelTest extends ZIOSpecDefault:
       val name = typeCheckErrors(named + "val name = lookup(state => Equal(state.loans, int)).list")
       // Scala alone would take this one, as another overload
       val inherited = typeCheckErrors(named + "val eq = lookup(state => Equal(state.loans, int)).list")
+      val shown = typeCheckErrors(named + "val toString = lookup(state => Equal(state.loans, int)).list")
       assertTrue(
         messages(twice).contains("Conflicting definitions"),
         version.nonEmpty,
         name.nonEmpty,
-        messages(inherited) == "A lookup can't be named eq, which is a member of every read model"
-      )
-    ,
-    test("an object's lookup takes no other ordering beside nearness, and none if it counts its rows"):
-      val near = typeCheckErrors("""
-        import io.taig.otter.component.JsonComponent.*
-        val Spots = projection("Spots", by = Member)(Point(0, 0)).on(borrowed)((point, _) => point)
-        object Spotted extends ReadModel(Spots, Point.schema, version = 1, Inline):
-          val nearby = lookup(state => (Near(state), Ascending(state.latitude, double))).list
-      """)
-      val counting = typeCheckErrors("""
-        object Named extends ReadModel(Borrowers, memberIds, version = 1, Inline):
-          val perMember = lookup(state => Ascending(state, memberIds)).counted(state => Per(state, memberId))
-      """)
-      assertTrue(
-        messages(near) == "A lookup with a Near orders its rows by distance alone, so it takes no other ordering",
-        messages(counting) == "A lookup that counts its rows takes filters only, and no ordering"
+        messages(inherited) == "A lookup can't be named eq, which is a member of every read model",
+        messages(shown) == "A lookup can't be named toString, which is a member of every read model"
       )
     ,
     test("two lookups of a read model with one name are refused where Scala can't see them"):

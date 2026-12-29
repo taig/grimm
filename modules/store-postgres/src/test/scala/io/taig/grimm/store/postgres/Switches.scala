@@ -8,10 +8,10 @@ import io.taig.grimm.Events
 import io.taig.grimm.Inline
 import io.taig.grimm.Metadata
 import io.taig.grimm.Path
+import io.taig.grimm.ReadModel
 import io.taig.grimm.event
 import io.taig.grimm.metadata
 import io.taig.grimm.projection
-import io.taig.grimm.readModel
 import io.taig.grimm.tagType
 import io.taig.otter.Json
 import io.taig.otter.component.JsonComponent.*
@@ -74,22 +74,22 @@ object Switches:
 
   val Switching = projection("Switching", by = BoardId)(at("", last = false)).on(switched)((_, event) => event.data)
 
-  val Switched = readModel(Switching, board, version = 1, Inline)
-    .lookup("sorted"): board =>
-      // The compiler only appends to a tuple that has a name
-      val (first, second) = (ascending(board.first), ascending(board.second))
-      val (third, fourth) = (ascending(board.third), ascending(board.fourth))
-      first ++ second ++ third ++ fourth ++ Tuple1(Descending(board.last, boolean))
-    .list
-    .lookup("repeated")(board =>
+  object Switched extends ReadModel(Switching, board, version = 1, Inline):
+    val sorted =
+      lookup: board =>
+        // The compiler only appends to a tuple that has a name
+        val (first, second) = (ascending(board.first), ascending(board.second))
+        val (third, fourth) = (ascending(board.third), ascending(board.fourth))
+        first ++ second ++ third ++ fourth ++ Tuple1(Descending(board.last, boolean))
+      .list
+    val repeated = lookup(board =>
       (
         Equal(board.first.one, boolean),
         Ascending(board.first.one, boolean),
         Descending(board.first.two, boolean),
         Ascending(board.first.two, boolean)
       )
-    )
-    .list
+    ).list
 
   val model = EventModel("Switches")(
     Events(switched),

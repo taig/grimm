@@ -12,6 +12,7 @@ import io.taig.grimm.Inline
 import io.taig.grimm.Personal
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Personal.Shredded
+import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 import io.taig.grimm.command
 import io.taig.grimm.event
@@ -218,11 +219,9 @@ object Erasing:
     .on(introduced)((_, event) => Some(event.data.profile))
 
   /** The members, found by their name, or listed by it, as long as it is revealed. */
-  val Directory = readModel(Profiles, Fixture.profile.nullable, version = 1, Inline)
-    .lookup("byName")(profile => Equal(profile.present.name.revealed, string))
-    .list
-    .lookup("alphabetical")(profile => Ascending(profile.present.name.revealed, string))
-    .list
+  object Directory extends ReadModel(Profiles, Fixture.profile.nullable, version = 1, Inline):
+    val byName = lookup(profile => Equal(profile.present.name.revealed, string)).list
+    val alphabetical = lookup(profile => Ascending(profile.present.name.revealed, string)).list
 
   /** Each member's phone number, if they gave one. */
   val Phones = projection("Phones", by = Member)(Option.empty[Personal[MemberId, String]])
