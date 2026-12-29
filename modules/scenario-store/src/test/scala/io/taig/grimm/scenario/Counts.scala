@@ -3,6 +3,7 @@ package io.taig.grimm.scenario
 import cats.syntax.all.*
 import io.circe.Json
 import io.taig.grimm.Bounds
+import io.taig.grimm.Fixture.ShelfId
 import io.taig.grimm.Lookup
 import io.taig.grimm.Page
 import io.taig.grimm.Paged
@@ -35,8 +36,10 @@ object Counts:
   import Agreement.Remaining
   import Agreement.Sorted
 
-  /** A lookup, by its name, with one argument: how many rows it finds with it, and how many it counts. */
-  private type Compared = (lookup: String, found: Task[Int], counted: Task[Long])
+  /** A lookup, by its name, with one argument: how many rows it finds with it, how many it counts, and how many it
+    * counts when asked for several arguments together.
+    */
+  private type Compared = (lookup: String, found: Task[Int], counted: Task[Long], together: Task[Option[Long]])
 
   /** Lookups of every kind and of every answer, with arguments that the generated rows hold and ones they don't. */
   private def compared(store: Agreement.Of): List[Compared] =
@@ -44,14 +47,24 @@ object Counts:
         Store.Looks[Agreement.model.type, N, Labels, String]
     ): List[Compared] =
       arguments.map: argument =>
-        (lookup.name, store.lookup(lookup)(argument).map(_.size), store.count(lookup)(argument))
+        (
+          lookup.name,
+          store.lookup(lookup)(argument).map(_.size),
+          store.count(lookup)(argument),
+          store.countAll(lookup)(arguments).map(_.get(argument))
+        )
 
     def paged[N <: String, A](lookup: Lookup[N, String, Labels, A, Paged])(arguments: List[A])(using
         Store.Looks[Agreement.model.type, N, Labels, String]
     ): List[Compared] =
       arguments.map: argument =>
         val page = store.lookup(lookup)(argument, Page(size = Int.MaxValue))
-        (lookup.name, page.map(_.rows.size), store.count(lookup)(argument))
+        (
+          lookup.name,
+          page.map(_.rows.size),
+          store.count(lookup)(argument),
+          store.countAll(lookup)(arguments).map(_.get(argument))
+        )
 
     val texts = "absent" :: Agreement.texts
     val sizes = Agreement.sizes
@@ -61,7 +74,12 @@ object Counts:
 
     // A single lookup of the same filters as `byBoth`, which finds every row that this one matches
     val single: List[Compared] = both.map: argument =>
-      ("theOne", store.lookup(Labelled.byBoth)(argument).map(_.size), store.count(Labelled.theOne)(argument))
+      (
+        "theOne",
+        store.lookup(Labelled.byBoth)(argument).map(_.size),
+        store.count(Labelled.theOne)(argument),
+        store.countAll(Labelled.theOne)(both).map(_.get(argument))
+      )
 
     single ++
       every(Labelled.byLabel)(texts) ++
@@ -94,6 +112,19 @@ object Counts:
 
     val runner = StoreRunner(Visitors.model, Conformance.store(database, Visitors.model))
 
+    /** How many members were last at each of `shelves`, asked for again and again while one of them goes from the front
+      * to the back and returns, until the answers are of `moments` different moments.
+      */
+    def moving(store: Store[Task, Visitors.model.type], shelves: List[ShelfId], moments: Int) =
+      def counting(answers: Set[Map[ShelfId, Long]]): Task[Set[Map[ShelfId, Long]]] =
+        store
+          .countAll(Visited.lastAt)(shelves)
+          .map(answers + _)
+          .flatMap(answers => if answers.sizeIs < moments then counting(answers) else ZIO.succeed(answers))
+      store.seed(author)(visit(ada, front)) *>
+        counting(Set.empty)
+          .raceFirst((store.seed(author)(visit(ada, back)) *> store.seed(author)(visit(ada, front))).forever)
+
     /** Two members were last at the front, and one at the back. */
     val visits = scenario(Visited, "The members who were last at a shelf are counted")
       .givenEvents(author)(visit(ada, front), visit(bob, front), visit(cleo, back))
@@ -125,6 +156,39 @@ object Counts:
           byShelf <- store.count(Visited.byShelf)(())
           mostLoans <- store.count(Visited.mostLoans)(())
         yield assertTrue(byShelf == 5L, mostLoans == 5L),
+      on("each of several arguments has the count it has on its own, and one that matches nothing has zero"): store =>
+        for
+          _ <- store.seed(author)(visit(bob, front), visit(ada, back), visit(cleo, front), lend(dora))
+          shelves <- store.countAll(Visited.lastAt)(List(attic, front, back))
+          single <- store.countAll(Visited.onlyAt)(List((front, 0), (front, 1)))
+        yield assertTrue(
+          shelves == Map(front -> 2L, back -> 1L, attic -> 0L),
+          single == Map((front, 0) -> 2L, (front, 1) -> 0L)
+        ),
+      on("no arguments have no counts, and an argument given twice has one"): store =>
+        for
+          _ <- store.seed(author)(visit(bob, front))
+          none <- store.countAll(Visited.lastAt)(Nil)
+          repeated <- store.countAll(Visited.lastAt)(List(front, attic, front, attic))
+        yield assertTrue(none.isEmpty, repeated == Map(front -> 1L, attic -> 0L)),
+      on("the counts of several arguments are as of one moment"): store =>
+        moving(store, List(front, attic, back), moments = 2).map: answers =>
+          assertTrue(
+            answers == Set(Map(front -> 1L, attic -> 0L, back -> 0L), Map(front -> 0L, attic -> 0L, back -> 1L))
+          ),
+      on("tens of thousands of arguments are counted as of one moment, too"): store =>
+        // More than a Postgres statement takes parameters, with the two counts that change at either end
+        val others = List.tabulate(70_000)(index => ShelfId(s"shelf $index"))
+        for
+          _ <- store.seed(author)(visit(bob, others.head), visit(cleo, others.last))
+          answers <- moving(store, front :: others ::: back :: Nil, moments = 2)
+        yield assertTrue(
+          answers.map(shelves => (shelves(front), shelves(back))) == Set((1L, 0L), (0L, 1L)),
+          answers.map(_.removedAll(List(front, back)).filter((_, count) => count != 0)) ==
+            Set(Map(others.head -> 1L, others.last -> 1L)),
+          answers.forall(_.size == others.size + 2)
+        )
+      ,
       on("a lookup of a global read model counts its one row, or none"): store =>
         for
           unwritten <- store.count(Tally.lent)(Bounds())
@@ -196,16 +260,18 @@ object Counts:
           missing == Result.Invalid("The lookup byLoans takes 1 arguments, not 0")
         )
       ,
-      test("a lookup of every kind and answer counts as many rows as it finds with the same argument"):
+      test("a lookup of every kind and answer counts as many rows as it finds with the same argument, alone or not"):
         check(Gen.listOfBounded(0, 12)(Agreement.labelling)): rows =>
           Conformance
             .store(database, Agreement.model)
             .use: store =>
               store.seed(())(rows.map(Agreement.labelled(_))*) *>
                 ZIO.foreach(compared(store)): compared =>
-                  (compared.found <*> compared.counted)
-                    .map((found, counted) => (compared.lookup, found.toLong, counted))
+                  (compared.found <*> compared.counted <*> compared.together)
+                    .map((found, counted, together) => (compared.lookup, found.toLong, counted, together))
             .map: answers =>
-              assertTrue(answers.filterNot((_, found, counted) => found == counted) == Nil)
+              assertTrue(
+                answers.filterNot((_, found, counted, together) => found == counted && together.contains(found)) == Nil
+              )
       @@ TestAspect.samples(10)
     )

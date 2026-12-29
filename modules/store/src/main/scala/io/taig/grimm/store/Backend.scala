@@ -148,10 +148,11 @@ trait Backend[F[_]]:
       limit: Option[Int]
   ): F[List[Backend.Row]]
 
-  /** How many rows of the read model `id` its lookup named `lookup` matches with `arguments`: as many as [[lookup]]
-    * answers with, given the same arguments, past no cursor and without a limit.
+  /** How many rows of the read model `id` its lookup named `lookup` matches with each of `arguments`, in their order:
+    * as many as [[lookup]] answers with, given the same arguments, past no cursor and without a limit. All of them are
+    * as of one moment, however many there are.
     */
-  def count(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Long]
+  def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[Json]]]): F[List[Long]]
 
   /** How many of the rows that the lookup named `lookup` of the read model `id` matches with `arguments`, which are
     * those [[count]] counts, hold each element of the arrays in the column that the lookup counts by, in no particular

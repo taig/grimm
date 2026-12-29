@@ -541,14 +541,45 @@ final private class PostgresBackend[F[_]](
           )
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
 
-  /** One statement, over the rows that [[lookup]] finds with the same arguments. */
-  override def count(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Long] =
+  /** One statement, so every count is as of the one snapshot it reads, over the rows that [[lookup]] finds with the
+    * same arguments. Those that leave out the same filters are counted by one query.
+    */
+  override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[Json]]]): F[List[Long]] =
     F.fromEither(Backend.declared(readModels, id, lookup))
       .flatMap: (readModel, lookup) =>
-        val statement =
-          sql"""SELECT count(*) FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request
-                WHERE #${matches(readModel, lookup, arguments)}""".query(int8)
-        sessions.use(_.unique(statement)(PostgresBackend.encoded(lookup, arguments)))
+        arguments.zipWithIndex
+          .groupByNel((arguments, _) => arguments.map(_.isDefined))
+          .values
+          .toList
+          .toNel
+          .fold(F.pure(Nil)): alike =>
+            val statement =
+              alike.map(counting(readModel, lookup, _)).intercalate(void" UNION ALL ") |+| void" ORDER BY index"
+            sessions
+              .use(_.execute(statement.fragment.query(int4 *: int8))(statement.argument))
+              .map(_.map((_, count) => count))
+
+  /** The query for how many rows of `readModel` `lookup` matches with each of `arguments`, which all leave out the same
+    * filters, each count after the index beside its arguments. Those that are alone are given on their own and not in a
+    * list, which the planner takes for a hundred of any kind: it then knows how many rows they match.
+    */
+  private def counting(
+      readModel: Backend.ReadModel,
+      lookup: Backend.Lookup,
+      arguments: NonEmptyList[(List[Option[Json]], Int)]
+  ): AppliedFragment =
+    val requests = arguments match
+      case NonEmptyList((arguments, index), Nil) =>
+        sql"(SELECT $int4 AS index, $jsonb AS arguments) request"
+          .apply((index, PostgresBackend.encoded(lookup, arguments)))
+      case several =>
+        val requests = several.toList.map: (arguments, index) =>
+          Json.obj("index" -> Json.fromInt(index), "arguments" -> PostgresBackend.encoded(lookup, arguments))
+        sql"jsonb_to_recordset($jsonb) AS request(index int, arguments jsonb)".apply(Json.arr(requests*))
+    void"SELECT request.index, (" |+|
+      sql"""SELECT count(*) FROM #${table(readModel)} stored
+            WHERE #${matches(readModel, lookup, arguments.head._1)}""".apply(Void) |+|
+      void") FROM " |+| requests
 
   /** One statement, over the rows that [[lookup]] would find with the same arguments, which the filters narrow down
     * before anything is counted. Each row's elements are grouped on their own first, so that one counts once for an

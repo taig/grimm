@@ -301,6 +301,13 @@ object Refusals:
             )
         unrefused(byText ++ byNumber).map(unrefused => assertTrue(unrefused.isEmpty))
       ,
+      on("an argument is refused among several to count, and none of them is counted"): store =>
+        unrefused(texts.map: (text, held) =>
+          (
+            "several",
+            store.countAll(Notes.byTitle)(List("a", text)),
+            Defect.Incomparable(Notes.id, "byTitle", s"it holds $held, which no store holds")
+          )).map(unrefused => assertTrue(unrefused.isEmpty)),
       on("a number that isn't finite is refused as a lookup's argument, and in a count of its rows alike"): store =>
         def refused(lookup: String): Defect =
           Defect.Incomparable(Weights.id, lookup, "it is a number that isn't finite, which no store holds")

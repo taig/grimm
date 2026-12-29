@@ -202,6 +202,19 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       Store.Looks[X, N, S, K]
   )(arguments: A): F[Long] = counted(lookup, Columns.arguments(lookup, arguments))
 
+  /** How many rows of `lookup`'s read model it matches with each of `arguments`, as [[count]] answers it for one: zero
+    * for one that matches none, and one entry for one given twice. All of them are as of one moment, however many
+    * arguments there are.
+    *
+    * Compiles only for a lookup of a read model of this store's event model. An argument that no two stores compare
+    * alike is a [[Defect.Incomparable]], which fails the whole read.
+    */
+  def countAll[N <: String, K, S, A, Q[_]](lookup: Lookup[N, K, S, A, Q])(using
+      Store.Looks[X, N, S, K]
+  )(arguments: Iterable[A]): F[Map[A, Long]] =
+    val entries = arguments.toList.fproduct(Columns.arguments(lookup, _))
+    counts(lookup, entries.map(_._2)).map(countOf => entries.map((argument, json) => argument -> countOf(json)).toMap)
+
   /** How many of the rows of `lookup`'s read model that it matches with `arguments` hold each element that it counts
     * them by, and, if it asks for it, the highest value among those. An element that none of them holds is missing. An
     * inline read model reflects every command that returned before. Like [[count]], it reads no row's state.
@@ -259,7 +272,18 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   /** How many rows `lookup` matches with `arguments` as JSON, as a scenario holds them. */
   private[grimm] def counted(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[io.circe.Json]): F[Long] =
-    comparable(lookup, arguments).flatMap(backend.count(lookup.readModel.id, lookup.name, _))
+    counts(lookup, List(arguments)).map(countOf => countOf(arguments))
+
+  /** How many rows `lookup` matches with each of `arguments`, all as of one moment. */
+  private def counts(
+      lookup: Lookup[?, ?, ?, ?, ?],
+      arguments: List[List[io.circe.Json]]
+  ): F[List[io.circe.Json] => Long] =
+    val distinct = arguments.distinct
+    distinct
+      .traverse(comparable(lookup, _))
+      .flatMap(backend.count(lookup.readModel.id, lookup.name, _))
+      .map(distinct.zip(_).toMap)
 
   /** What `lookup`, which counts its rows by `counting`, says of each element that the rows it matches with `arguments`
     * hold, given as JSON, as a scenario holds them.
