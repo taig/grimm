@@ -225,14 +225,19 @@ private[store] object Columns:
   def comparable(lookup: Lookup[?, ?, ?, ?, ?]): List[Json] => Either[String, List[Option[Json]]] =
     val filters = lookup.filters.fproduct(comparable)
     arguments =>
+      // A `traverse` is safe for a list of any length, which a lookup's few filters don't need, and with thousands of
+      // arguments most of what a count takes would go into that
       filters
         .zip(arguments)
-        .traverse:
-          case ((filter, comparable), argument) =>
+        .foldRight[Either[String, List[Option[Json]]]](Right(Nil)):
+          case (((filter, comparable), argument), rest) =>
             val compared = filter match
               case _: Lookup.Optional[?, ?] => argument.asObject.flatMap(_("value"))
               case _                        => Some(argument)
-            compared.traverse(comparable).map(_.filter(narrows(filter, _)))
+            for
+              argument <- compared.traverse(comparable)
+              rest <- rest
+            yield argument.filter(narrows(filter, _)) :: rest
 
   /** Whether `filter` narrows the rows down with `argument`, given as a backend receives it. Every filter does, but for
     * two that are as good as left out if their argument is empty: one by the beginnings of texts whose argument has
