@@ -16,6 +16,7 @@ import io.taig.grimm.Personal
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Position
 import io.taig.grimm.Query
+import io.taig.grimm.ReadModel
 import io.taig.grimm.StorableTest
 import io.taig.grimm.command
 import io.taig.grimm.event
@@ -97,15 +98,11 @@ object NumberForms:
   val Appended = projection("Appended", by = Item)(initial)
     .on(measured)((state, event) => fold(state, event.data, event.metadata))
 
-  val AppendedMeasurements = readModel(Appended, state, version = 1, Inline)
-    .lookup("byDouble")(state => Equal(state.double, double))
-    .list
-    .lookup("byDecimal")(state => Equal(state.decimal, bigDecimal))
-    .list
-    .lookup("byDoubles")(state => Equal(state.doubles, collection.list(double)))
-    .list
-    .lookup("holding")(state => Contains(state.doubles, double))
-    .list
+  object AppendedMeasurements extends ReadModel(Appended, state, version = 1, Inline):
+    val byDouble = lookup(state => Equal(state.double, double)).list
+    val byDecimal = lookup(state => Equal(state.decimal, bigDecimal)).list
+    val byDoubles = lookup(state => Equal(state.doubles, collection.list(double))).list
+    val holding = lookup(state => Contains(state.doubles, double)).list
 
   val CaughtUp = projection("CaughtUp", by = Item)(initial)
     .on(measured)((state, event) => fold(state, event.data, event.metadata))
