@@ -20,11 +20,11 @@ import io.taig.grimm.Page
 import io.taig.grimm.Paged
 import io.taig.grimm.Point
 import io.taig.grimm.Range
+import io.taig.grimm.ReadModel
 import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.metadata
 import io.taig.grimm.projection
-import io.taig.grimm.readModel
 import io.taig.grimm.scenario.Agreement.Slot
 import io.taig.grimm.scenario.Agreement.instant
 import io.taig.grimm.scenario.Agreement.slot
@@ -87,74 +87,52 @@ object Omissions:
   /** Each filter that can be left out in a lookup of its own, and all of them in one that a caller may leave any out
     * of.
     */
-  val Planned = readModel(Planning, talk, version = 1, Inline)
-    .lookup("everything")(_ => EmptyTuple)
-    .list
-    .lookup("inRoom")(state => Equal(state.room, string))
-    .list
-    .lookup("startWithin")(state => Range(state.start, instant))
-    .list
-    .lookup("about")(state => Contains(state.topics, topic))
-    .list
-    .lookup("during")(state => Overlaps(state.slot)(_.from, _.until))
-    .list
-    .lookup("filtered")(state =>
+  object Planned extends ReadModel(Planning, talk, version = 1, Inline):
+    val everything = lookup(_ => EmptyTuple).list
+    val inRoom = lookup(state => Equal(state.room, string)).list
+    val startWithin = lookup(state => Range(state.start, instant)).list
+    val about = lookup(state => Contains(state.topics, topic)).list
+    val during = lookup(state => Overlaps(state.slot)(_.from, _.until)).list
+    val filtered = lookup(state =>
       (
         Equal(state.room, string).optional,
         Range(state.start, instant).optional,
         Contains(state.topics, topic).optional,
         Overlaps(state.slot)(_.from, _.until).optional
       )
-    )
-    .list
+    ).list
 
   val Paging = projection("Paging", by = Id)(unplanned).on(planned)((_, event) => event.data)
 
   /** Lookups by some filters, each declared once per combination of them, and once with all of them for a caller to
     * leave out.
     */
-  val Pages = readModel(Paging, talk, version = 1, Inline)
-    .lookup("every")(state => Ascending(state.start, instant))
-    .paged
-    .lookup("sized")(state => (Equal(state.size, int), Ascending(state.start, instant)))
-    .paged
-    .lookup("about")(state => (Contains(state.topics, topic), Ascending(state.start, instant)))
-    .paged
-    .lookup("sizedAbout")(state =>
-      (Equal(state.size, int), Contains(state.topics, topic), Ascending(state.start, instant))
-    )
-    .paged
-    .lookup("filtered")(state =>
+  object Pages extends ReadModel(Paging, talk, version = 1, Inline):
+    val every = lookup(state => Ascending(state.start, instant)).paged
+    val sized = lookup(state => (Equal(state.size, int), Ascending(state.start, instant))).paged
+    val about = lookup(state => (Contains(state.topics, topic), Ascending(state.start, instant))).paged
+    val sizedAbout =
+      lookup(state => (Equal(state.size, int), Contains(state.topics, topic), Ascending(state.start, instant))).paged
+    val filtered = lookup(state =>
       (Equal(state.size, int).optional, Contains(state.topics, topic).optional, Ascending(state.start, instant))
-    )
-    .paged
-    .lookup("near")(state => Near(state.place))
-    .paged
-    .lookup("sizedNear")(state => (Equal(state.size, int), Near(state.place)))
-    .paged
-    .lookup("filteredNear")(state => (Equal(state.size, int).optional, Near(state.place)))
-    .paged
-    .lookup("largest")(state => (Descending(state.size, int), Ascending(state.start, instant)))
-    .paged
-    .lookup("filteredLargest")(state =>
+    ).paged
+    val near = lookup(state => Near(state.place)).paged
+    val sizedNear = lookup(state => (Equal(state.size, int), Near(state.place))).paged
+    val filteredNear = lookup(state => (Equal(state.size, int).optional, Near(state.place))).paged
+    val largest = lookup(state => (Descending(state.size, int), Ascending(state.start, instant))).paged
+    val filteredLargest = lookup(state =>
       (Equal(state.size, int).optional, Descending(state.size, int), Ascending(state.start, instant))
-    )
-    .paged
+    ).paged
 
   val Choosing = projection("Choosing", by = Id)(unplanned).on(planned)((_, event) => event.data)
 
   /** As [[Pages]], answered by one row. */
-  val Choices = readModel(Choosing, talk, version = 1, Inline)
-    .lookup("only")(_ => EmptyTuple)
-    .single
-    .lookup("onlyInRoom")(state => Equal(state.room, string))
-    .single
-    .lookup("onlySized")(state => Equal(state.size, int))
-    .single
-    .lookup("onlySizedInRoom")(state => (Equal(state.room, string), Equal(state.size, int)))
-    .single
-    .lookup("filtered")(state => (Equal(state.room, string).optional, Equal(state.size, int).optional))
-    .single
+  object Choices extends ReadModel(Choosing, talk, version = 1, Inline):
+    val only = lookup(_ => EmptyTuple).single
+    val onlyInRoom = lookup(state => Equal(state.room, string)).single
+    val onlySized = lookup(state => Equal(state.size, int)).single
+    val onlySizedInRoom = lookup(state => (Equal(state.room, string), Equal(state.size, int))).single
+    val filtered = lookup(state => (Equal(state.room, string).optional, Equal(state.size, int).optional)).single
 
   val plan = command[Talk]("Plan")
     .emits(planned)
@@ -168,25 +146,27 @@ object Omissions:
   )
 
   /** A read model whose filters all need their arguments. */
+  private object Required extends ReadModel(Planning, talk, version = 1, Inline):
+    val filtered = lookup(state =>
+      (
+        Equal(state.room, string),
+        Range(state.size, int),
+        Contains(state.topics, topic),
+        Overlaps(state.slot)(_.from, _.until),
+        Ascending(state.start, instant)
+      )
+    ).list
+
   private val required = EventModel("Omissions")(
     Events(planned),
     constraints = EmptyTuple,
     commands = plan,
-    readModels = readModel(Planning, talk, version = 1, Inline)
-      .lookup("filtered")(state =>
-        (
-          Equal(state.room, string),
-          Range(state.size, int),
-          Contains(state.topics, topic),
-          Overlaps(state.slot)(_.from, _.until),
-          Ascending(state.start, instant)
-        )
-      )
-      .list
+    readModels = Required
   )
 
-  private val Relaxed = readModel(Planning, talk, version = 1, Inline)
-    .lookup("filtered")(state =>
+  /** [[Required]] with filters that can be left out, at the same version. */
+  private object Relaxed extends ReadModel(Planning, talk, version = 1, Inline):
+    val filtered = lookup(state =>
       (
         Equal(state.room, string).optional,
         Range(state.size, int).optional,
@@ -194,10 +174,8 @@ object Omissions:
         Overlaps(state.slot)(_.from, _.until).optional,
         Ascending(state.start, instant)
       )
-    )
-    .list
+    ).list
 
-  /** [[required]] with filters that can be left out, at the same version. */
   private val relaxed =
     EventModel("Omissions")(Events(planned), constraints = EmptyTuple, commands = plan, readModels = Relaxed)
 

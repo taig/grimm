@@ -23,7 +23,6 @@ import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.metadata
 import io.taig.grimm.projection
-import io.taig.grimm.readModel
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Store
 import io.taig.grimm.tagType
@@ -73,33 +72,24 @@ object Exclusions:
 
   val Serving = projection("Serving", by = Id)(Stop("")).on(built)((_, event) => event.data)
 
-  val Served = readModel(Serving, stop, version = 1, Inline)
-    .lookup("notServedBy")(state => ContainsNone(state.lines, string))
-    .list
-    .lookup("outside")(state => ContainsNone(state.zones, string))
-    .list
-    .lookup("outsideIfAsked")(state => ContainsNone(state.zones, string).optional)
-    .list
-    .lookup("theOther")(state => ContainsNone(state.lines, string))
-    .single
-    .lookup("near")(state => Near(state.place))
-    .list
-    .lookup("nearOthers")(state => (Near(state.place), ContainsNone(state.lines, string)))
-    .paged
-    .lookup("byName")(state => (ContainsNone(state.lines, string), Ascending(state.name, string)))
-    .paged
+  object Served extends ReadModel(Serving, stop, version = 1, Inline):
+    val notServedBy = lookup(state => ContainsNone(state.lines, string)).list
+    val outside = lookup(state => ContainsNone(state.zones, string)).list
+    val outsideIfAsked = lookup(state => ContainsNone(state.zones, string).optional).list
+    val theOther = lookup(state => ContainsNone(state.lines, string)).single
+    val near = lookup(state => Near(state.place)).list
+    val nearOthers = lookup(state => (Near(state.place), ContainsNone(state.lines, string))).paged
+    val byName = lookup(state => (ContainsNone(state.lines, string), Ascending(state.name, string))).paged
     // Reads one path twice, by an element it holds and by those it doesn't
-    .lookup("servedOnlyBy")(state => (Contains(state.lines, string), ContainsNone(state.lines, string)))
-    .list
-    .lookup("filtered")(state =>
+    val servedOnlyBy = lookup(state => (Contains(state.lines, string), ContainsNone(state.lines, string))).list
+    val filtered = lookup(state =>
       (
         Equal(state.platforms, int),
         ContainsNone(state.lines, string),
         ContainsNone(state.zones, string).optional,
         Descending(state.name, string)
       )
-    )
-    .paged
+    ).paged
 
   val build = command[Stop]("Build").emits(built).decide((input, _, _, _) => Right(Accept(List(built(input)), ())))
 
@@ -107,15 +97,15 @@ object Exclusions:
     EventModel("Exclusions")(Events(built), constraints = EmptyTuple, commands = build, readModels = Served)
 
   /** Reads one path by the beginnings of its texts and by the elements it doesn't hold. */
+  object Conflicting extends ReadModel(Serving, stop, version = 1, Inline):
+    val beginning = lookup(state => StartsWith(state.lines, string)).list
+    val holdingNone = lookup(state => ContainsNone(state.lines, string)).list
+
   val conflicting = EventModel("Exclusions")(
     Events(built),
     constraints = EmptyTuple,
     commands = build,
-    readModels = readModel(Serving, stop, version = 1, Inline)
-      .lookup("beginning")(state => StartsWith(state.lines, string))
-      .list
-      .lookup("holdingNone")(state => ContainsNone(state.lines, string))
-      .list
+    readModels = Conflicting
   )
 
   type Row = Lookup.Row[String, Stop]

@@ -9,11 +9,11 @@ import io.taig.grimm.Events
 import io.taig.grimm.Inline
 import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
+import io.taig.grimm.ReadModel
 import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.metadata
 import io.taig.grimm.projection
-import io.taig.grimm.readModel
 import io.taig.grimm.tagType
 import io.taig.otter.Field
 import io.taig.otter.Json
@@ -97,47 +97,30 @@ object Memberships:
 
   val Packing = projection("Packing", by = Id)(Box("")).on(packed)((_, event) => event.data)
 
-  val Boxes = readModel(Packing, box, version = 1, Inline)
-    .lookup("byText")(state => Contains(state.texts, string))
-    .list
-    .lookup("byNumber")(state => Contains(state.numbers, bigDecimal))
-    .list
-    .lookup("byBoolean")(state => Contains(state.booleans, boolean))
-    .list
-    .lookup("byLabel")(state => Contains(state.labels, label))
-    .list
-    .lookup("byNote")(state => Contains(state.notes, note))
-    .list
-    .lookup("byThing")(state => Contains(state.things, thing))
-    .list
-    .lookup("byMixed")(state => Contains(state.mixed, mixed))
-    .list
-    .lookup("byTree")(state => Contains(state.trees, tree))
-    .list
+  object Boxes extends ReadModel(Packing, box, version = 1, Inline):
+    val byText = lookup(state => Contains(state.texts, string)).list
+    val byNumber = lookup(state => Contains(state.numbers, bigDecimal)).list
+    val byBoolean = lookup(state => Contains(state.booleans, boolean)).list
+    val byLabel = lookup(state => Contains(state.labels, label)).list
+    val byNote = lookup(state => Contains(state.notes, note)).list
+    val byThing = lookup(state => Contains(state.things, thing)).list
+    val byMixed = lookup(state => Contains(state.mixed, mixed)).list
+    val byTree = lookup(state => Contains(state.trees, tree)).list
     // A path that is read by its elements can be compared as a whole as well
-    .lookup("byTexts")(state => Equal(state.texts, collection.list(string)))
-    .list
+    val byTexts = lookup(state => Equal(state.texts, collection.list(string))).list
 
   val Sorting = projection("Sorting", by = Id)(Box("")).on(packed)((_, event) => event.data)
 
   /** The boxes again, by what they don't hold. */
-  val Others = readModel(Sorting, box, version = 1, Inline)
-    .lookup("withoutTexts")(state => ContainsNone(state.texts, string))
-    .list
-    .lookup("withoutNumbers")(state => ContainsNone(state.numbers, bigDecimal))
-    .list
-    .lookup("withoutBooleans")(state => ContainsNone(state.booleans, boolean))
-    .list
-    .lookup("withoutLabels")(state => ContainsNone(state.labels, label))
-    .list
-    .lookup("withoutNotes")(state => ContainsNone(state.notes, note))
-    .list
-    .lookup("withoutThings")(state => ContainsNone(state.things, thing))
-    .list
-    .lookup("withoutMixed")(state => ContainsNone(state.mixed, mixed))
-    .list
-    .lookup("withoutTrees")(state => ContainsNone(state.trees, tree))
-    .list
+  object Others extends ReadModel(Sorting, box, version = 1, Inline):
+    val withoutTexts = lookup(state => ContainsNone(state.texts, string)).list
+    val withoutNumbers = lookup(state => ContainsNone(state.numbers, bigDecimal)).list
+    val withoutBooleans = lookup(state => ContainsNone(state.booleans, boolean)).list
+    val withoutLabels = lookup(state => ContainsNone(state.labels, label)).list
+    val withoutNotes = lookup(state => ContainsNone(state.notes, note)).list
+    val withoutThings = lookup(state => ContainsNone(state.things, thing)).list
+    val withoutMixed = lookup(state => ContainsNone(state.mixed, mixed)).list
+    val withoutTrees = lookup(state => ContainsNone(state.trees, tree)).list
 
   val pack = command[Box]("Pack").emits(packed).decide((input, _, _, _) => Right(Accept(List(packed(input)), ())))
 

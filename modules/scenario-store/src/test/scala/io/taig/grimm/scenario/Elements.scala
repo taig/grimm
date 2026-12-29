@@ -23,7 +23,6 @@ import io.taig.grimm.event
 import io.taig.grimm.global
 import io.taig.grimm.metadata
 import io.taig.grimm.projection
-import io.taig.grimm.readModel
 import io.taig.grimm.scenario.Agreement.Slot
 import io.taig.grimm.scenario.Agreement.slot
 import io.taig.grimm.store.Defect
@@ -106,21 +105,17 @@ object Elements:
 
   val Scheduling = projection("Scheduling", by = SessionId)(blank).on(recorded)((_, event) => event.data)
 
-  val Schedule = readModel(Scheduling, session, version = 1, Inline)
-    .lookup("perTopic")(session => Equal(session.published, boolean))
-    .counted(session => Per(session.topics, string).highest(session.changed, instant))
-    .lookup("sizes")(_ => EmptyTuple)
-    .counted(session => Per(session.topics, string).highest(session.size, int))
-    .lookup("titles")(_ => EmptyTuple)
-    .counted(session => Per(session.topics, string).highest(session.title, string))
-    .lookup("ratings")(_ => EmptyTuple)
-    .counted(session => Per(session.topics, string).highest(session.rating, bigDecimal))
-    .lookup("fullness")(_ => EmptyTuple)
-    .counted(session => Per(session.topics, string).highest(session.full, boolean))
-    .lookup("perLabel")(_ => EmptyTuple)
-    .counted(session => Per(session.labels, label))
-    .lookup("about")(session => Contains(session.topics, string))
-    .list
+  object Schedule extends ReadModel(Scheduling, session, version = 1, Inline):
+    val perTopic = lookup(session => Equal(session.published, boolean))
+      .counted(session => Per(session.topics, string).highest(session.changed, instant))
+    val sizes = lookup(_ => EmptyTuple).counted(session => Per(session.topics, string).highest(session.size, int))
+    val titles = lookup(_ => EmptyTuple).counted(session => Per(session.topics, string).highest(session.title, string))
+    val ratings =
+      lookup(_ => EmptyTuple).counted(session => Per(session.topics, string).highest(session.rating, bigDecimal))
+    val fullness =
+      lookup(_ => EmptyTuple).counted(session => Per(session.topics, string).highest(session.full, boolean))
+    val perLabel = lookup(_ => EmptyTuple).counted(session => Per(session.labels, label))
+    val about = lookup(session => Contains(session.topics, string)).list
 
   val Narrowing = projection("Narrowing", by = SessionId)(blank).on(recorded)((_, event) => event.data)
 
@@ -135,22 +130,17 @@ object Elements:
   )
 
   /** Two lookups of the same filters, one that answers with rows and one that counts them. */
-  val Narrowed = readModel(Narrowing, session, version = 1, Inline)
-    .lookup("rows")(narrowing)
-    .list
-    .lookup("counts")(narrowing)
-    .counted(session => Per(session.topics, string))
-    .lookup("rowsNear")(session => Near(session.place))
-    .list
-    .lookup("countsNear")(session => Near(session.place))
-    .counted(session => Per(session.topics, string))
+  object Narrowed extends ReadModel(Narrowing, session, version = 1, Inline):
+    val rows = lookup(narrowing).list
+    val counts = lookup(narrowing).counted(session => Per(session.topics, string))
+    val rowsNear = lookup(session => Near(session.place)).list
+    val countsNear = lookup(session => Near(session.place)).counted(session => Per(session.topics, string))
 
   val Latest = projection("Latest", by = global)(blank).on(recorded)((_, event) => event.data)
 
   /** A read model of one row, which every event is folded into. */
-  val Last = readModel(Latest, session, version = 1, Inline)
-    .lookup("perTopic")(_ => EmptyTuple)
-    .counted(session => Per(session.topics, string))
+  object Last extends ReadModel(Latest, session, version = 1, Inline):
+    val perTopic = lookup(_ => EmptyTuple).counted(session => Per(session.topics, string))
 
   val model = EventModel("Elements")(
     Events(recorded),
@@ -309,19 +299,17 @@ object Elements:
     val Shipping = projection("Shipping", by = ShipmentId)(Shipment("", Set.empty, Set.empty, "", 0))
       .on(shipped)((_, event) => event.data)
 
-    val Shipments = readModel(Shipping, shipment, version = 1, Inline)
-      .lookup("perWeight")(_ => EmptyTuple)
-      .counted(shipment => Per(shipment.weights, weight).highest(shipment.best, bigDecimal))
-      .lookup("perName")(_ => EmptyTuple)
-      .counted(shipment => Per(shipment.recipients, name).highest(shipment.best, bigDecimal))
-      .lookup("bestElement")(_ => EmptyTuple)
-      .counted(shipment => Per(shipment.weights, weight).highest(shipment.element, Roundtrips.unit))
-      .lookup("perRoute")(_ => EmptyTuple)
-      .counted(shipment => Per(shipment.routes, route))
-      .lookup("weighing")(shipment => Contains(shipment.weights, weight))
-      .list
-      .lookup("taking")(shipment => Contains(shipment.routes, route))
-      .list
+    object Shipments extends ReadModel(Shipping, shipment, version = 1, Inline):
+      val perWeight =
+        lookup(_ => EmptyTuple).counted(shipment => Per(shipment.weights, weight).highest(shipment.best, bigDecimal))
+      // A read model has a `name` of its own
+      val perName = lookup(_ => EmptyTuple)
+        .counted(shipment => Per(shipment.recipients, Written.name).highest(shipment.best, bigDecimal))
+      val bestElement = lookup(_ => EmptyTuple)
+        .counted(shipment => Per(shipment.weights, weight).highest(shipment.element, Roundtrips.unit))
+      val perRoute = lookup(_ => EmptyTuple).counted(shipment => Per(shipment.routes, route))
+      val weighing = lookup(shipment => Contains(shipment.weights, weight)).list
+      val taking = lookup(shipment => Contains(shipment.routes, route)).list
 
     val model = EventModel("Written")(
       Events(shipped),
@@ -332,43 +320,51 @@ object Elements:
 
   /** Models of the event of [[Elements.model]] whose lookups no store serves, or serves only at another version. */
   object Refused:
-    val declared = readModel(Scheduling, session, version = 1, Inline)
+    object Unorderable extends ReadModel(Scheduling, session, version = 1, Inline):
+      val perTopic =
+        lookup(_ => EmptyTuple).counted(session => Per(session.topics, string).highest(session.place, Point.schema))
 
     val unorderable = EventModel("Elements")(
       Events(recorded),
       constraints = EmptyTuple,
       commands = EmptyTuple,
-      readModels = declared
-        .lookup("perTopic")(_ => EmptyTuple)
-        .counted(session => Per(session.topics, string).highest(session.place, Point.schema))
+      readModels = Unorderable
     )
+
+    object Conflicting extends ReadModel(Scheduling, session, version = 1, Inline):
+      val perTopic =
+        lookup(session => StartsWith(session.topics, string)).counted(session => Per(session.topics, string))
 
     val conflicting = EventModel("Elements")(
       Events(recorded),
       constraints = EmptyTuple,
       commands = EmptyTuple,
-      readModels = declared
-        .lookup("perTopic")(session => StartsWith(session.topics, string))
-        .counted(session => Per(session.topics, string))
+      readModels = Conflicting
     )
+
+    object ByTopic extends ReadModel(Scheduling, session, version = 1, Inline):
+      val counted = lookup(_ => EmptyTuple).counted(session => Per(session.topics, string))
 
     val byTopic = EventModel("Elements")(
       Events(recorded),
       constraints = EmptyTuple,
       commands = EmptyTuple,
-      readModels = declared.lookup("counted")(_ => EmptyTuple).counted(session => Per(session.topics, string))
+      readModels = ByTopic
     )
+
+    object ByLabel extends ReadModel(Scheduling, session, version = 1, Inline):
+      val counted = lookup(_ => EmptyTuple).counted(session => Per(session.labels, label))
 
     val byLabel = EventModel("Elements")(
       Events(recorded),
       constraints = EmptyTuple,
       commands = EmptyTuple,
-      readModels = declared.lookup("counted")(_ => EmptyTuple).counted(session => Per(session.labels, label))
+      readModels = ByLabel
     )
 
-    val Changed = declared
-      .lookup("changedAt")(session => Equal(session.changed, instant))
-      .counted(session => Per(session.topics, string))
+    object Changed extends ReadModel(Scheduling, session, version = 1, Inline):
+      val changedAt =
+        lookup(session => Equal(session.changed, instant)).counted(session => Per(session.topics, string))
 
     val changedAt =
       EventModel("Elements")(Events(recorded), constraints = EmptyTuple, commands = EmptyTuple, readModels = Changed)
