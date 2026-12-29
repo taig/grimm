@@ -197,3 +197,32 @@ lazy val sample = module(identifier = Some("sample"), jvmOnly = true)
 // one alias that can run them.
 addCommandAlias("testJVM", (modules.map(_.jvm.id) ++ jvmModules.map(_.jvm.id)).map(_ + "/testFull").mkString("; "))
 addCommandAlias("testJS", modules.map(_.js.id + "/testFull").mkString("; "))
+
+// PROTOTYPE, throwaway: how long the compiler takes for one model in each design. See
+// modules/prototype-compile-time/README.md. Nothing aggregates these projects, so no other task compiles them.
+
+/** A project of the prototype, whose compilation writes a profiler trace to `target/prototype-compile-time` */
+def prototype(variant: String): Project =
+  Project("prototype-" + variant, file("modules/prototype-compile-time/" + variant))
+    .settings(noPublishSettings)
+    .settings(
+      Compile / scalacOptions ++=
+        "-source:future" :: "-Wunused:all" :: "-Yprofile-enabled" ::
+          s"-Yprofile-trace:${(ThisBuild / baseDirectory).value.getAbsolutePath}/target/prototype-compile-time/$variant.json" ::
+          Nil,
+      libraryDependencies ++=
+        "dev.zio" %% "zio" % Version.Zio ::
+          "dev.zio" %% "zio-interop-cats" % Version.ZioInteropCats ::
+          Nil
+    )
+
+/** What the variants share and isn't measured: the replica store, its proofs, and the nominal read model */
+lazy val prototypeReplica = Project("prototype-replica", file("modules/prototype-compile-time/replica"))
+  .settings(noPublishSettings)
+  .settings(Compile / scalacOptions += "-source:future")
+  .dependsOn(store.jvm)
+
+lazy val prototypeReal = prototype("real").dependsOn(prototypeReplica)
+lazy val prototypeBuilder = prototype("builder").dependsOn(prototypeReplica)
+lazy val prototypeCheapLooks = prototype("cheap-looks").dependsOn(prototypeReplica)
+lazy val prototypeNominal = prototype("nominal").dependsOn(prototypeReplica)
