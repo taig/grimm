@@ -274,15 +274,12 @@ val scheduleEntry: Json.Record[ScheduleEntry] =
   * marked cancelled. Version 2 added the speaker's id, the lookup by speaker and cancellations. Async: scheduling a
   * session doesn't wait for the schedule, and a caller that wants to read the session it scheduled awaits it.
   */
-val PublicSchedule = readModel(Schedule, scheduleEntry, version = 2, Async)
-  .lookup("byConference")(entry =>
-    (Equal(entry.conference, ConferenceId.schema), Ascending(entry.slot.present.start, instant))
-  )
-  .list
-  .lookup("bySpeaker")(entry => Equal(entry.speaker.present.speaker, SpeakerId.schema))
-  .list
-  .lookup("happeningAt")(entry => (Equal(entry.conference, ConferenceId.schema), Overlaps(entry.slot)(_.start, _.end)))
-  .list
+object PublicSchedule extends ReadModel(Schedule, scheduleEntry, version = 2, Async):
+  val byConference =
+    lookup(entry => (Equal(entry.conference, ConferenceId.schema), Ascending(entry.slot.present.start, instant))).list
+  val bySpeaker = lookup(entry => Equal(entry.speaker.present.speaker, SpeakerId.schema)).list
+  val happeningAt =
+    lookup(entry => (Equal(entry.conference, ConferenceId.schema), Overlaps(entry.slot)(_.start, _.end))).list
 
 /** What deciding a registration needs: the session's seats, the user's agenda, whether the conference is open, and the
   * terms of the voucher the user redeems, only if they redeem one.
