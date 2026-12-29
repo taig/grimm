@@ -23,12 +23,12 @@ import io.taig.grimm.Page
 import io.taig.grimm.Paged
 import io.taig.grimm.Point
 import io.taig.grimm.Range
+import io.taig.grimm.ReadModel
 import io.taig.grimm.StartsWith
 import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.metadata
 import io.taig.grimm.projection
-import io.taig.grimm.readModel
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Store
 import io.taig.grimm.tagType
@@ -129,107 +129,71 @@ object Agreement:
   val Labelling = projection("Labelling", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
     .on(labelled)((_, event) => labelsOf(event.data))
 
-  val Labelled = readModel(Labelling, labels, version = 1, Inline)
-    .lookup("byLabel")(state => Equal(state.label, string))
-    .list
-    .lookup("bySize")(state => Equal(state.size, int))
-    .list
-    .lookup("byBoth")(state => (Equal(state.label, string), Equal(state.size, int)))
-    .list
-    .lookup("theOne")(state => (Equal(state.label, string), Equal(state.size, int)))
-    .single
-    .lookup("sized")(state => Range(state.size, int))
-    .list
-    .lookup("labelWithin")(state => Range(state.label, string))
-    .list
-    .lookup("tagged")(state => Contains(state.tags, string))
-    .list
-    .lookup("taggedSized")(state => (Equal(state.size, int), Contains(state.tags, string)))
-    .list
+  object Labelled extends ReadModel(Labelling, labels, version = 1, Inline):
+    val byLabel = lookup(state => Equal(state.label, string)).list
+    val bySize = lookup(state => Equal(state.size, int)).list
+    val byBoth = lookup(state => (Equal(state.label, string), Equal(state.size, int))).list
+    val theOne = lookup(state => (Equal(state.label, string), Equal(state.size, int))).single
+    val sized = lookup(state => Range(state.size, int)).list
+    val labelWithin = lookup(state => Range(state.label, string)).list
+    val tagged = lookup(state => Contains(state.tags, string)).list
+    val taggedSized = lookup(state => (Equal(state.size, int), Contains(state.tags, string))).list
     // An element that merely contains the argument doesn't hold it
-    .lookup("grouped")(state => Contains(state.groups, collection.list(string)))
-    .list
-    .lookup("everyone")(_ => EmptyTuple)
-    .paged
-    .lookup("labelAscending")(state => Ascending(state.label, string))
-    .paged
-    .lookup("labelDescending")(state => Descending(state.label, string))
-    .paged
-    .lookup("sizedAscending")(state => (Range(state.size, int), Ascending(state.size, int)))
-    .paged
-    .lookup("flaggedDescending")(state => (Descending(state.flagged, boolean), Contains(state.tags, string)))
-    .paged
-    .lookup("startsAt")(state => Equal(state.start, instant))
-    .list
-    .lookup("startWithin")(state => Range(state.start, instant))
-    .list
-    .lookup("startAscending")(state => Ascending(state.start, instant))
-    .paged
-    .lookup("startDescending")(state => Descending(state.start, instant))
-    .paged
-    .lookup("sizedByStart")(state => (Range(state.size, int), Descending(state.start, instant)))
-    .paged
+    val grouped = lookup(state => Contains(state.groups, collection.list(string))).list
+    val everyone = lookup(_ => EmptyTuple).paged
+    val labelAscending = lookup(state => Ascending(state.label, string)).paged
+    val labelDescending = lookup(state => Descending(state.label, string)).paged
+    val sizedAscending = lookup(state => (Range(state.size, int), Ascending(state.size, int))).paged
+    val flaggedDescending = lookup(state => (Descending(state.flagged, boolean), Contains(state.tags, string))).paged
+    val startsAt = lookup(state => Equal(state.start, instant)).list
+    val startWithin = lookup(state => Range(state.start, instant)).list
+    val startAscending = lookup(state => Ascending(state.start, instant)).paged
+    val startDescending = lookup(state => Descending(state.start, instant)).paged
+    val sizedByStart = lookup(state => (Range(state.size, int), Descending(state.start, instant))).paged
 
-  /** The labels again, under another name, for the nearness and overlap lookups: each lookup lengthens the type of the
-    * read model that declares it, and the compiler takes far longer for one long read model than for two short ones.
-    */
+  /** The labels again, under another name, for the nearness and overlap lookups. */
   val Placing = projection("Placing", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
     .on(labelled)((_, event) => labelsOf(event.data))
 
-  val Placed = readModel(Placing, labels, version = 1, Inline)
-    .lookup("nearby")(state => Near(state.place))
-    .list
-    .lookup("nearbySized")(state => (Equal(state.size, int), Near(state.place)))
-    .paged
-    .lookup("nearbyWithin")(state => (Near(state.place), Range(state.size, int)))
-    .paged
-    .lookup("during")(state => Overlaps(state.slot)(_.from, _.until))
-    .list
-    .lookup("duringByStart")(state =>
+  object Placed extends ReadModel(Placing, labels, version = 1, Inline):
+    val nearby = lookup(state => Near(state.place)).list
+    val nearbySized = lookup(state => (Equal(state.size, int), Near(state.place))).paged
+    val nearbyWithin = lookup(state => (Near(state.place), Range(state.size, int))).paged
+    val during = lookup(state => Overlaps(state.slot)(_.from, _.until)).list
+    val duringByStart = lookup(state =>
       (Equal(state.size, int), Overlaps(state.slot)(_.from, _.until), Ascending(state.start, instant))
-    )
-    .paged
+    ).paged
 
   /** The labels once more, for lookups with several orderings. */
   val Sorting = projection("Sorting", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
     .on(labelled)((_, event) => labelsOf(event.data))
 
-  val Sorted = readModel(Sorting, labels, version = 1, Inline)
-    .lookup("labelByStart")(state => (Ascending(state.label, string), Descending(state.start, instant)))
-    .paged
-    .lookup("flaggedBySizeByLabel")(state =>
+  object Sorted extends ReadModel(Sorting, labels, version = 1, Inline):
+    val labelByStart = lookup(state => (Ascending(state.label, string), Descending(state.start, instant))).paged
+    val flaggedBySizeByLabel = lookup(state =>
       (Descending(state.flagged, boolean), Ascending(state.size, int), Descending(state.label, string))
-    )
-    .paged
+    ).paged
 
   /** The labels once more, for lookups by the beginnings of texts. */
   val Finding = projection("Finding", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
     .on(labelled)((_, event) => labelsOf(event.data))
 
-  val Found = readModel(Finding, labels, version = 1, Inline)
-    .lookup("beginning")(state => StartsWith(state.tags, string))
-    .list
-    .lookup("beginningSized")(state =>
-      (Equal(state.size, int), StartsWith(state.tags, string), Descending(state.label, string))
-    )
-    .paged
+  object Found extends ReadModel(Finding, labels, version = 1, Inline):
+    val beginning = lookup(state => StartsWith(state.tags, string)).list
+    val beginningSized =
+      lookup(state => (Equal(state.size, int), StartsWith(state.tags, string), Descending(state.label, string))).paged
 
   /** The labels once more, for lookups by what a row doesn't hold. */
   val Leaving = projection("Leaving", by = Item)(Labels(None, 0, Nil, flagged = false, Nil, None))
     .on(labelled)((_, event) => labelsOf(event.data))
 
-  val Remaining = readModel(Leaving, labels, version = 1, Inline)
-    .lookup("untagged")(state => ContainsNone(state.tags, string))
-    .list
+  object Remaining extends ReadModel(Leaving, labels, version = 1, Inline):
+    val untagged = lookup(state => ContainsNone(state.tags, string)).list
     // An element that merely contains one of the argument isn't left out
-    .lookup("ungrouped")(state => ContainsNone(state.groups, collection.list(string)))
-    .list
-    .lookup("untaggedNearby")(state => (Near(state.place), ContainsNone(state.tags, string)))
-    .paged
-    .lookup("untaggedSized")(state =>
-      (Equal(state.size, int), ContainsNone(state.tags, string), Descending(state.label, string))
-    )
-    .paged
+    val ungrouped = lookup(state => ContainsNone(state.groups, collection.list(string))).list
+    val untaggedNearby = lookup(state => (Near(state.place), ContainsNone(state.tags, string))).paged
+    val untaggedSized =
+      lookup(state => (Equal(state.size, int), ContainsNone(state.tags, string), Descending(state.label, string))).paged
 
   val label = command[Label]("Label")
     .emits(labelled)
