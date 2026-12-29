@@ -230,7 +230,7 @@ private[store] object Columns:
         .traverse:
           case ((filter, comparable), argument) =>
             val compared = filter match
-              case _: Lookup.Optional[?, ?] => argument.hcursor.downField("value").focus
+              case _: Lookup.Optional[?, ?] => argument.asObject.flatMap(_("value"))
               case _                        => Some(argument)
             compared.traverse(comparable).map(_.filter(narrows(filter, _)))
 

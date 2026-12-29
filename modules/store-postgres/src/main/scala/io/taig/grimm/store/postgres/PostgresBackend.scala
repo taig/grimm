@@ -562,7 +562,7 @@ final private class PostgresBackend[F[_]](
 
   /** One statement, so every count is as of the one snapshot it reads, over the rows that [[lookup]] finds with the
     * same arguments. Those that leave out the same filters are counted by one query. It answers one row, whose array
-    * holds the counts in order, for the reason [[keys]] does.
+    * holds the counts one query after the other, for the reason [[keys]] does.
     */
   override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[Json]]]): F[List[Long]] =
     F.fromEither(Backend.declared(readModels, id, lookup))
@@ -573,34 +573,37 @@ final private class PostgresBackend[F[_]](
           .toList
           .toNel
           .fold(F.pure(Nil)): alike =>
-            val statement = void"SELECT array_agg(counted.count ORDER BY counted.index) FROM (" |+|
-              alike.map(counting(readModel, lookup, _)).intercalate(void" UNION ALL ") |+|
-              void") counted (index, count)"
+            val counts = alike.zipWithIndex
+              .map((arguments, query) => counting(readModel, lookup, query, arguments.map(_._1)))
+              .intercalate(void" UNION ALL ")
+            val statement =
+              void"SELECT array_agg(counted.count ORDER BY counted.query, counted.index) FROM (" |+| counts |+|
+                void") counted (query, index, count)"
             sessions
               .use(_.unique(statement.fragment.query(_int8))(statement.argument))
-              .map(_.flattenTo(List))
+              .map(_.flattenTo(List).zip(alike.toList.flatMap(_.toList.map(_._2))).sortBy(_._2).map(_._1))
 
   /** The query for how many rows of `readModel` `lookup` matches with each of `arguments`, which all leave out the same
-    * filters, each count after the index beside its arguments. Those that are alone are given on their own and not in a
-    * list, which the planner takes for a hundred of any kind: it then knows how many rows they match.
+    * filters, each count after the number of the `query` and the index of its arguments. Those that are alone are given
+    * on their own and not in a list, which the planner takes for a hundred of any kind: it then knows how many rows
+    * they match.
     */
   private def counting(
       readModel: Backend.ReadModel,
       lookup: Backend.Lookup,
-      arguments: NonEmptyList[(List[Option[Json]], Int)]
+      query: Int,
+      arguments: NonEmptyList[List[Option[Json]]]
   ): AppliedFragment =
     val requests = arguments match
-      case NonEmptyList((arguments, index), Nil) =>
-        sql"(SELECT $int4 AS index, $jsonb AS arguments) request"
-          .apply((index, PostgresBackend.encoded(lookup, arguments)))
+      case NonEmptyList(arguments, Nil) =>
+        sql"(SELECT 1::bigint AS index, $jsonb AS arguments) request".apply(PostgresBackend.encoded(lookup, arguments))
       case several =>
-        val requests = several.toList.map: (arguments, index) =>
-          Json.obj("index" -> Json.fromInt(index), "arguments" -> PostgresBackend.encoded(lookup, arguments))
-        sql"jsonb_to_recordset($jsonb) AS request(index int, arguments jsonb)".apply(Json.arr(requests*))
-    void"SELECT request.index, (" |+|
-      sql"""SELECT count(*) FROM #${table(readModel)} stored
-            WHERE #${matches(readModel, lookup, arguments.head._1)}""".apply(Void) |+|
-      void") FROM " |+| requests
+        sql"jsonb_array_elements($jsonb) WITH ORDINALITY request (arguments, index)"
+          .apply(Json.fromValues(several.toList.map(PostgresBackend.encoded(lookup, _))))
+    sql"""SELECT #${query.toString}, request.index, (
+            SELECT count(*) FROM #${table(readModel)} stored
+            WHERE #${matches(readModel, lookup, arguments.head)}
+          ) FROM """.apply(Void) |+| requests
 
   /** One statement, over the rows that [[lookup]] would find with the same arguments, which the filters narrow down
     * before anything is counted. Each row's elements are grouped on their own first, so that one counts once for an
@@ -1250,11 +1253,16 @@ object PostgresBackend:
     case Descending extends Direction("DESC", "<")
 
   /** The `arguments` of `lookup` as the one `jsonb` array its statement takes: each at its filter's index, as the
-    * filter's condition reads it, and `null` for a filter that is left out, whose element the statement never reads.
+    * filter's condition reads it, and `null` for a filter that is left out before another one, whose element the
+    * statement never reads. It ends with the last filter that isn't left out, so that a lookup with many filters
+    * doesn't send a `null` for each of them.
     */
   private def encoded(lookup: Backend.Lookup, arguments: List[Option[Json]]): Json =
     Json.fromValues:
-      lookup.filters.zip(arguments).map((filter, argument) => argument.fold(Json.Null)(parameter(filter, _)))
+      lookup.filters
+        .zip(arguments)
+        .take(arguments.lastIndexWhere(_.isDefined) + 1)
+        .map((filter, argument) => argument.fold(Json.Null)(parameter(filter, _)))
 
   /** What a row of `readModel`, aliased `stored`, is ordered by for `lookup`'s `ordering`: its column, or the chord
     * between its point and the circle a nearness ordering takes as its argument.
