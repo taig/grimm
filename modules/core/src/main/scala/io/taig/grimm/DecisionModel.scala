@@ -72,7 +72,7 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
   private val all: List[Read[Nothing, ?, M]] = reads.map(_._2) ++ furtherSteps.flatMap(_.map(_._2))
 
   /** Every projection this model reads, in any step and through every model it nests, in declaration order. */
-  private[grimm] val projections: List[Projection[?, ?, ?, M]] = all.flatMap(_.projections)
+  private[grimm] val projections: List[Projection[?, ?, ?, ?, M]] = all.flatMap(_.projections)
 
   /** Every constraint whose holders this model reads, in any step and through every model it nests, in declaration
     * order.

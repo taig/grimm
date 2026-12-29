@@ -27,6 +27,11 @@ twice can disagree with itself.
 - A lookup can be declared only as a `val` of a read model's object, never as a `def`, a `lazy val`, a local `val` or a
   member of a read model that isn't an object, because its name and its read model come from there. Anything else
   doesn't compile.
+- A lookup is declared by its answer, `.single`, `.list`, `.paged` or `.counted(…)`, and that is where its name is taken
+  and its place checked, by Grimm's one macro. A lookup without an answer isn't one yet, so a read model doesn't know it.
+- Scala lets a `val` overload a few members that every read model has, such as `eq` or `equals`, so the same macro
+  refuses a lookup named like any of them.
+- One `val` can still hold two lookups, such as a tuple of them. They have one name, which `EventModel#validate` refuses.
 - A read model knows its lookups once its object is initialized, in the order they are declared.
 - A read model with lookups can't be made by a function. One without lookups can, as the test of a hundred of each
   declaration does.

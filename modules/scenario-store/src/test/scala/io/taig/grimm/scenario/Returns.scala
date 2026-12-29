@@ -3,6 +3,7 @@ package io.taig.grimm.scenario
 import io.taig.grimm.Contains
 import io.taig.grimm.EventModel
 import io.taig.grimm.Inline
+import io.taig.grimm.ReadModel
 import io.taig.grimm.global
 import io.taig.grimm.projection
 import io.taig.grimm.readModel
@@ -47,9 +48,8 @@ object Returns:
   val ShelfReturns = readModel(Shelved, int, version = 1, Inline)
   val MemberReturns = readModel(Brought, int, version = 1, Inline)
   val AllReturns = readModel(Returning, int, version = 1, Inline)
-  val ShelfReturners = readModel(Bringing, donors, version = 1, Inline)
-    .lookup("broughtBy")(state => Contains(state.members, memberId))
-    .list
+  object ShelfReturners extends ReadModel(Bringing, donors, version = 1, Inline):
+    val broughtBy = lookup(state => Contains(state.members, memberId)).list
   val AllReturners = readModel(Known, donors, version = 1, Inline)
   val LastShelf = readModel(Latest, location, version = 1, Inline)
   val LastShelves = readModel(Seen, location, version = 1, Inline)

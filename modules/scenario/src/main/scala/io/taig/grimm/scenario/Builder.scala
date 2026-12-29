@@ -45,7 +45,7 @@ def scenario[A](eventType: EventType[?, A, ?], title: String): DecodeScenario.Se
 
 /** Starts a scenario of `readModel`, titled uniquely among the scenarios of that read model. */
 def scenario[N <: String, S, K, D <: Delivery, M](
-    readModel: ReadModel[N, S, K, D, M, ?],
+    readModel: ReadModel[N, S, K, D, M],
     title: String
 ): ReadScenario.Setup[N, S, K, D, M] = ReadScenario.Setup(readModel, title, history = Nil)
 
@@ -203,7 +203,7 @@ object DecodeScenario:
   */
 object ReadScenario:
   final class Setup[N <: String, S, K, D <: Delivery, M] private[scenario] (
-      readModel: ReadModel[N, S, K, D, M, ?],
+      readModel: ReadModel[N, S, K, D, M],
       title: String,
       history: List[Given]
   ):

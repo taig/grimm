@@ -5,6 +5,7 @@ import io.taig.grimm.Descending
 import io.taig.grimm.Equal
 import io.taig.grimm.Inline
 import io.taig.grimm.Per
+import io.taig.grimm.ReadModel
 import io.taig.grimm.readModel
 import io.taig.grimm.scenario.Agreement
 import io.taig.grimm.scenario.Agreement.*
@@ -53,6 +54,20 @@ object FingerprintTest extends ZIOSpecDefault:
         )
       )
       assertTrue(fingerprints.distinct == fingerprints)
+    ,
+    test("the lookups of a read model's object are part of its fingerprint, each by the name of its val"):
+      object BySize extends ReadModel(Labelling, labels, version = 1, Inline):
+        val bySize = lookup(state => Equal(state.size, int)).list
+      object Sized extends ReadModel(Labelling, labels, version = 1, Inline):
+        val sized = lookup(state => Equal(state.size, int)).list
+      object Without extends ReadModel(Labelling, labels, version = 1, Inline)
+      val built = readModel(Labelling, labels, version = 1, Inline)
+      val fingerprints = List(BySize, Sized, Without).map(Fingerprint(_))
+      assertTrue(
+        Fingerprint(BySize) == Fingerprint(built.lookup("bySize")(state => Equal(state.size, int)).list),
+        Fingerprint(Without) == Fingerprint(built),
+        fingerprints.distinct == fingerprints
+      )
     ,
     test("a lookup that counts its rows has the same fingerprint every time it is declared"):
       def declared = readModel(Scheduling, session, version = 1, Inline)

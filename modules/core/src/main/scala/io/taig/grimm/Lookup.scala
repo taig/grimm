@@ -29,7 +29,7 @@ import scala.compiletime.ops.int.S as Succ
   */
 final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     val name: String,
-    val readModel: ReadModel[N, S, K, ?, ?, ?],
+    val readModel: ReadModel[N, S, K, ?, ?],
     val filters: List[Lookup.Filter[S, ?]],
     val orderings: List[Lookup.Ordering[S]],
     val answer: Lookup.Answer[S, Q]
@@ -57,6 +57,17 @@ final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     filters.zip(spread).map((filter, argument) => Lookup.written(filter, argument, write))
 
 object Lookup:
+  /** The lookup named `name` of `readModel` with its `parts`, each filter and ordering in the order it is declared. */
+  private[grimm] def of[N <: String, K, S, A, Q[_]](
+      name: String,
+      readModel: ReadModel[N, S, K, ?, ?],
+      parts: List[Part[S]],
+      answer: Answer[S, Q]
+  ): Lookup[N, K, S, A, Q] =
+    val filters = parts.collect { case filter: Filter[S, ?] => filter }
+    val orderings = parts.collect { case ordering: Ordering[S] => ordering }
+    Lookup(name, readModel, filters, orderings, answer)
+
   // Each argument has the type of the filter it is spread to
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def written[X, J](filter: Filter[?, X], argument: Any, write: [Y] => (Json[Y], Y) => J): J =

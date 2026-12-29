@@ -173,9 +173,7 @@ object EventModelTest extends ZIOSpecDefault:
       val Names = projection("Names", by = Member)(Naming(Set.empty, Set.empty, None))
         .on(introduced)((naming, event) => naming.copy(latest = Some(event.data.profile.name)))
       val declared = readModel(Names, naming, version = 1, Inline).lookup("counted")(_ => EmptyTuple)
-      def violations[L <: NamedTuple.AnyNamedTuple](
-          readModel: ReadModel["Names", Naming, MemberId, Delivery.Inline.type, Author, L]
-      ) =
+      def violations(readModel: ReadModel["Names", Naming, MemberId, Delivery.Inline.type, Author]) =
         EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = readModel).validate
       def refused(field: String) = List(Violation.PersonalLookup("readModel:Names/lookup:counted", List(field)))
       assertTrue(

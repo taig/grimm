@@ -183,6 +183,11 @@ object EventType:
     given [V <: Int] => (@unused positive: scala.compiletime.ops.int.>[V, 0] =:= true) => Positive[V] =
       new Positive[V] {}
 
+    /** The proof for a version that was proven when the declaration it is copied from was made. Only the
+      * [[BuiltReadModel]] copies one, so it goes with it (#167).
+      */
+    private[grimm] def proven[V <: Int]: Positive[V] = new Positive[V] {}
+
   /** The older version `version`, its reader, its upcaster to the next version, and the metadata the upcaster reads, if
     * it reads the envelope.
     */

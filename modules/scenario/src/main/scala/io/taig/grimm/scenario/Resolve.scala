@@ -76,7 +76,7 @@ private object Resolve:
   def read[M](
       model: EventModel[?, ?, ?, ?, ?, ?, M],
       scenario: Scenario.Read
-  ): Either[String, ReadModel[?, ?, ?, ?, M, ?]] =
+  ): Either[String, ReadModel[?, ?, ?, ?, M]] =
     for
       readModel <- model
         .readModel(scenario.readModel)
@@ -91,7 +91,7 @@ private object Resolve:
 
   /** The lookup of `readModel` named `name`, if each of its filters reads one of `arguments`. */
   def lookup[N <: String, S, K](
-      readModel: ReadModel[N, S, K, ?, ?, ?],
+      readModel: ReadModel[N, S, K, ?, ?],
       name: String,
       arguments: List[io.circe.Json]
   ): Either[String, Lookup[N, K, S, ?, ?]] =
@@ -109,7 +109,7 @@ private object Resolve:
 
   /** [[lookup]], if it answers with rows. */
   def finding[N <: String, S, K](
-      readModel: ReadModel[N, S, K, ?, ?, ?],
+      readModel: ReadModel[N, S, K, ?, ?],
       name: String,
       arguments: List[io.circe.Json]
   ): Either[String, Lookup[N, K, S, ?, ?]] =
@@ -120,7 +120,7 @@ private object Resolve:
 
   /** [[lookup]], if it answers with counts, and what it counts its rows by. */
   def counting[N <: String, S, K](
-      readModel: ReadModel[N, S, K, ?, ?, ?],
+      readModel: ReadModel[N, S, K, ?, ?],
       name: String,
       arguments: List[io.circe.Json]
   ): Either[String, (Lookup[N, K, S, ?, ?], Lookup.Counting[?, ?, ?])] =

@@ -29,7 +29,7 @@ opaque type Fingerprint = String
 
 object Fingerprint:
   /** The fingerprint of `readModel`'s declaration. */
-  private[grimm] def apply[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): Fingerprint =
+  private[grimm] def apply[S](readModel: ReadModel[?, S, ?, ?, ?]): Fingerprint =
     val projection = readModel.projection
     val description = Json.obj(
       "name" := (readModel.name: String),

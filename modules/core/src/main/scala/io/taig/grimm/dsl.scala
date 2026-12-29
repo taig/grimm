@@ -67,25 +67,17 @@ def projection[N <: String & Singleton, S, M](name: N, by: global.type)(initial:
     @unused metadata: Metadata[M]
 ): GlobalProjection[N, S, Nothing, M] = GlobalProjection(name, initial, Map.empty)
 
-/** A read model kept up to date by the keyed `projection`, its rows stored through `schema`, at the version `version`,
-  * a positive literal, and by `delivery`. Fetched by a value of the tag type the projection is kept by.
+/** A read model without lookups, kept up to date by `projection`, its rows stored through `schema`, at the version
+  * `version`, a positive literal, and by `delivery`. It is fetched by a value of the tag type the projection is kept
+  * by, or without a key if the projection is global. One with lookups is an object that extends [[ReadModel]].
   */
-def readModel[N <: String, S, K <: String, V, E <: String, M, Ver <: Int & Singleton, D <: Delivery](
-    projection: KeyedProjection[N, S, K, V, E, M],
+def readModel[N <: String, S, K, M, D <: Delivery](
+    projection: Projection[N, S, K, ?, M],
     schema: Json[S],
-    version: Ver,
+    version: Int,
     delivery: D
-)(using EventType.Positive[Ver]): ReadModel[N, S, V, D, M, NamedTuple.Empty] =
-  ReadModel(projection, schema, version, delivery, lookups = Nil)
-
-/** A read model kept up to date by the global `projection`: one row, fetched without a key. */
-def readModel[N <: String, S, E <: String, M, Ver <: Int & Singleton, D <: Delivery](
-    projection: GlobalProjection[N, S, E, M],
-    schema: Json[S],
-    version: Ver,
-    delivery: D
-)(using EventType.Positive[Ver]): ReadModel[N, S, Unit, D, M, NamedTuple.Empty] =
-  ReadModel(projection, schema, version, delivery, lookups = Nil)
+)(using EventType.Positive[version.type]): BuiltReadModel[N, S, K, D, M, NamedTuple.Empty] =
+  BuiltReadModel(projection, schema, version, delivery, declared = Nil)
 
 /** Inline delivery: a read model kept up to date in the same commit as the append that writes its events. */
 val Inline: Delivery.Inline.type = Delivery.Inline

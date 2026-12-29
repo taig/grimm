@@ -52,7 +52,7 @@ object Hundred:
   )
 
   val readModels = of[
-    [N <: String] =>> ReadModel[N, Int, Unit, Delivery.Inline.type, Author, NamedTuple.Empty]
+    [N <: String] =>> ReadModel[N, Int, Unit, Delivery.Inline.type, Author]
   ]([N <: String & Singleton] => (name: N) => readModel(projection(name, by = global)(0), int, version = 1, Inline))
 
   val Bell = port("Bell", request = memberId)

@@ -19,6 +19,7 @@ An illegal model fails to compile wherever the types carry the information neede
   - `emits`, `rejects`, the state of a decision model and its bindings type the functions the application writes
 - `validate` checks:
   - unique names of decision models reached only through nesting
+  - unique names of the lookups of a read model that one `val` of its object holds (ADR 0064)
   - that each constraint path is a tag selector its event type declares
   - that every personal value names a subject its event type carries as a tag
 - A read model's fingerprint is a hash of the part of the model it depends on, so it can't drift from the declaration.

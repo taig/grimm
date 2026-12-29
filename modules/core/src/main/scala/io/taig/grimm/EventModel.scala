@@ -24,14 +24,14 @@ final class EventModel[
     val events: Events[T, M],
     val constraints: List[Constraint[?, ?, ?, ?, ?, ?]],
     val commands: List[Command[?, ?, ?, ?, ?, ?, ?, M]],
-    val readModels: List[ReadModel[?, ?, ?, ?, M, ?]],
+    val readModels: List[ReadModel[?, ?, ?, ?, M]],
     val automations: List[Automation[?, ?, ?, ?, ?, ?, ?, ?, M]]
 ):
   /** The command named `name`, if the model has one. */
   def command(name: String): Option[Command[?, ?, ?, ?, ?, ?, ?, M]] = commands.find(_.name == name)
 
   /** The read model named `name`, if the model has one. */
-  def readModel(name: String): Option[ReadModel[?, ?, ?, ?, M, ?]] = readModels.find(_.name == name)
+  def readModel(name: String): Option[ReadModel[?, ?, ?, ?, M]] = readModels.find(_.name == name)
 
   /** The automation named `name`, if the model has one. */
   def automation(name: String): Option[Automation[?, ?, ?, ?, ?, ?, ?, ?, M]] = automations.find(_.name == name)
@@ -51,7 +51,7 @@ final class EventModel[
   /** Every projection a decision model or a read model reads, once: the decision models' in the order they are reached,
     * then the read models'.
     */
-  val projections: List[Projection[?, ?, ?, M]] = once(
+  val projections: List[Projection[?, ?, ?, ?, M]] = once(
     bound.flatMap(_.model.projections) ++ readModels.map(_.projection)
   )
 
@@ -80,13 +80,18 @@ final class EventModel[
       duplicates(once(readModels).map(_.name), "readModel") ++
       duplicates(once(automations).map(_.name), "automation") ++
       duplicates(ports.map(_.name), "port")
+    // Scala keeps the `val`s of a read model's object apart, but one of them may hold several lookups, named alike
+    val lookups = readModels.flatMap: readModel =>
+      duplicates(readModel.lookups.map(_.name), s"readModel:${readModel.name}/lookup")
     // What a command emits is checked at compile time, through its type
     val consumed = projections.flatMap(projection => unknown(s"projection:${projection.name}", projection.handles))
     // The metadata an upcaster reads is typed by whichever `Metadata` was given where it was declared
     val foreign = events.types
       .filter(_.upcasts.exists(_.metadata.exists(_ ne events.metadata)))
       .map(eventType => EventModel.Violation.ForeignMetadata(s"eventType:${eventType.name}"))
-    names ++ clashingTagTypes ++ clashingEventTypes ++ consumed ++ foreign ++ events.types.flatMap(personal) ++
+    names ++ lookups ++ clashingTagTypes ++ clashingEventTypes ++ consumed ++ foreign ++ events.types.flatMap(
+      personal
+    ) ++
       metadata ++ readModels.flatMap(revealing) ++ constraints.flatMap(claiming) ++ unregistered ++
       commands.flatMap(ambiguous) ++ automations.flatMap(reacting)
 
@@ -181,7 +186,7 @@ final class EventModel[
   /** What `readModel`'s lookups read a personal value by as it is written, rather than through [[Path.revealed]], so a
     * shredded one would still be compared, ordered and counted as something.
     */
-  private def revealing(readModel: ReadModel[?, ?, ?, ?, ?, ?]): List[EventModel.Violation] =
+  private def revealing(readModel: ReadModel[?, ?, ?, ?, ?]): List[EventModel.Violation] =
     readModel.lookups.flatMap: lookup =>
       lookup.derived
         .filter(derived => Personal.Survey(derived.column.schema).subjects.nonEmpty)
@@ -320,7 +325,7 @@ object EventModel:
     inline def apply[T <: Tuple, M, Y, X, Z](events: Events[T, M], constraints: Y, commands: X, readModels: Z)(using
         constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]],
-        read: Several[Z, ReadModel[?, ?, ?, ?, M, ?]]
+        read: Several[Z, ReadModel[?, ?, ?, ?, M]]
     ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], Several.Tupled[Z], EmptyTuple, M] =
       distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
@@ -348,7 +353,7 @@ object EventModel:
     )(using
         constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]],
-        read: Several[Z, ReadModel[?, ?, ?, ?, M, ?]],
+        read: Several[Z, ReadModel[?, ?, ?, ?, M]],
         reacting: Several[W, Automation[?, ?, ?, ?, ?, ?, ?, ?, M]]
     ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], Several.Tupled[Z], Several.Tupled[W], M] =
       distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
