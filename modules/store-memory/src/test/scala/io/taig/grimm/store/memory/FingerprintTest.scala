@@ -40,19 +40,15 @@ object FingerprintTest extends ZIOSpecDefault:
       )
     ,
     test("every ordering of a lookup, its direction and its place among them are part of the fingerprint"):
-      val declared = readModel(Labelling, labels, version = 1, Inline)
-      val fingerprints = List(
-        Fingerprint(declared.lookup("sorted")(state => Ascending(state.size, int)).list),
-        Fingerprint(
-          declared.lookup("sorted")(state => (Ascending(state.size, int), Ascending(state.label, string))).list
-        ),
-        Fingerprint(
-          declared.lookup("sorted")(state => (Ascending(state.size, int), Descending(state.label, string))).list
-        ),
-        Fingerprint(
-          declared.lookup("sorted")(state => (Ascending(state.label, string), Ascending(state.size, int))).list
-        )
-      )
+      object BySize extends ReadModel(Labelling, labels, version = 1, Inline):
+        val sorted = lookup(state => Ascending(state.size, int)).list
+      object ByBoth extends ReadModel(Labelling, labels, version = 1, Inline):
+        val sorted = lookup(state => (Ascending(state.size, int), Ascending(state.label, string))).list
+      object ByLastLabel extends ReadModel(Labelling, labels, version = 1, Inline):
+        val sorted = lookup(state => (Ascending(state.size, int), Descending(state.label, string))).list
+      object ByLabelFirst extends ReadModel(Labelling, labels, version = 1, Inline):
+        val sorted = lookup(state => (Ascending(state.label, string), Ascending(state.size, int))).list
+      val fingerprints = List(BySize, ByBoth, ByLastLabel, ByLabelFirst).map(Fingerprint(_))
       assertTrue(fingerprints.distinct == fingerprints)
     ,
     test("the lookups of a read model's object are part of its fingerprint, each by the name of its val"):
@@ -61,32 +57,41 @@ object FingerprintTest extends ZIOSpecDefault:
       object Sized extends ReadModel(Labelling, labels, version = 1, Inline):
         val sized = lookup(state => Equal(state.size, int)).list
       object Without extends ReadModel(Labelling, labels, version = 1, Inline)
-      val built = readModel(Labelling, labels, version = 1, Inline)
       val fingerprints = List(BySize, Sized, Without).map(Fingerprint(_))
       assertTrue(
-        Fingerprint(BySize) == Fingerprint(built.lookup("bySize")(state => Equal(state.size, int)).list),
-        Fingerprint(Without) == Fingerprint(built),
+        Fingerprint(Without) == Fingerprint(readModel(Labelling, labels, version = 1, Inline)),
         fingerprints.distinct == fingerprints
       )
     ,
     test("a lookup that counts its rows has the same fingerprint every time it is declared"):
-      def declared = readModel(Scheduling, session, version = 1, Inline)
-        .lookup("perTopic")(state => Equal(state.published, boolean))
-        .counted(state => Per(state.topics, string).highest(state.changed, instant))
-      assertTrue(Fingerprint(declared) == Fingerprint(declared))
+      def fingerprint =
+        object Declared extends ReadModel(Scheduling, session, version = 1, Inline):
+          val perTopic = lookup(state => Equal(state.published, boolean))
+            .counted(state => Per(state.topics, string).highest(state.changed, instant))
+        Fingerprint(Declared)
+      assertTrue(fingerprint == fingerprint)
     ,
     test("what a lookup counts its rows by, and finds the highest value of, is part of the fingerprint"):
-      val declared = readModel(Scheduling, session, version = 1, Inline)
-      val lookup = declared.lookup("counted")(state => Equal(state.published, boolean))
-      val fingerprints = List(
-        Fingerprint(declared),
-        Fingerprint(lookup.list),
-        Fingerprint(lookup.counted(state => Per(state.topics, string))),
-        Fingerprint(lookup.counted(state => Per(state.labels, label))),
-        Fingerprint(lookup.counted(state => Per(state.topics, string).highest(state.published, boolean))),
-        Fingerprint(lookup.counted(state => Per(state.topics, string).highest(state.changed, instant))),
-        Fingerprint(lookup.counted(state => Per(state.topics, string).highest(state.size, int))),
-        Fingerprint(declared.lookup("counted")(_ => EmptyTuple).counted(state => Per(state.topics, string)))
-      )
+      val Without = readModel(Scheduling, session, version = 1, Inline)
+      object Listed extends ReadModel(Scheduling, session, version = 1, Inline):
+        val counted = lookup(state => Equal(state.published, boolean)).list
+      object PerTopic extends ReadModel(Scheduling, session, version = 1, Inline):
+        val counted = lookup(state => Equal(state.published, boolean)).counted(state => Per(state.topics, string))
+      object PerLabel extends ReadModel(Scheduling, session, version = 1, Inline):
+        val counted = lookup(state => Equal(state.published, boolean)).counted(state => Per(state.labels, label))
+      object HighestPublished extends ReadModel(Scheduling, session, version = 1, Inline):
+        val counted = lookup(state => Equal(state.published, boolean))
+          .counted(state => Per(state.topics, string).highest(state.published, boolean))
+      object HighestChanged extends ReadModel(Scheduling, session, version = 1, Inline):
+        val counted = lookup(state => Equal(state.published, boolean))
+          .counted(state => Per(state.topics, string).highest(state.changed, instant))
+      object HighestSize extends ReadModel(Scheduling, session, version = 1, Inline):
+        val counted = lookup(state => Equal(state.published, boolean))
+          .counted(state => Per(state.topics, string).highest(state.size, int))
+      object Unfiltered extends ReadModel(Scheduling, session, version = 1, Inline):
+        val counted = lookup(_ => EmptyTuple).counted(state => Per(state.topics, string))
+      val readModels =
+        List(Without, Listed, PerTopic, PerLabel, HighestPublished, HighestChanged, HighestSize, Unfiltered)
+      val fingerprints = readModels.map(Fingerprint(_))
       assertTrue(fingerprints.distinct == fingerprints)
   )
