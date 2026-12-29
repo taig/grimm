@@ -16,6 +16,7 @@ import io.taig.grimm.Paged
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Position
 import io.taig.grimm.Range
+import io.taig.grimm.ReadModel
 import io.taig.grimm.event
 import io.taig.grimm.projection
 import io.taig.grimm.readModel
@@ -104,8 +105,8 @@ object Lengths:
   ).on(turned)((_, event) => event.data)
 
   /** Every index joins more texts than fit one of its entries whole. */
-  val Leaves = readModel(Turning, leaf, version = 1, Inline)
-    .lookup("ordered")(state =>
+  object Leaves extends ReadModel(Turning, leaf, version = 1, Inline):
+    val ordered = lookup(state =>
       (
         Equal(state.title, string),
         Equal(state.genre, string),
@@ -115,9 +116,8 @@ object Lengths:
         Range(state.editor, string),
         Descending(state.printer, string)
       )
-    )
-    .list
-    .lookup("worded")(state =>
+    ).list
+    val worded = lookup(state =>
       (
         Equal(state.title, string),
         Equal(state.genre, string),
@@ -126,9 +126,8 @@ object Lengths:
         Equal(state.printer, string),
         Contains(state.words, string)
       )
-    )
-    .list
-    .lookup("during")(state =>
+    ).list
+    val during = lookup(state =>
       (
         Equal(state.title, string),
         Equal(state.genre, string),
@@ -137,9 +136,8 @@ object Lengths:
         Equal(state.price, bigDecimal),
         Overlaps(state.loan)(_.from, _.until)
       )
-    )
-    .list
-    .lookup("sorted")(state =>
+    ).list
+    val sorted = lookup(state =>
       (
         Ascending(state.title, string),
         Descending(state.genre, string),
@@ -148,8 +146,7 @@ object Lengths:
         Ascending(state.printer, string),
         Descending(state.price, bigDecimal)
       )
-    )
-    .paged
+    ).paged
 
   /** The same rows, delivered asynchronously, where a row that is refused would stop the runner for good. */
   val Shelving = projection("Shelving", by = LeafId)("").on(turned)((_, event) => event.data.title)
