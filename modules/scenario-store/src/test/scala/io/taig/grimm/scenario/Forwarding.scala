@@ -42,6 +42,8 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   ) = backend.lookup(id, lookup, arguments, after, limit)
   override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[io.circe.Json]]]) =
     backend.count(id, lookup, arguments)
+  override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
+    backend.keys(id, lookup, arguments)
   override def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
     backend.countPer(id, lookup, arguments)
   override def versions = backend.versions

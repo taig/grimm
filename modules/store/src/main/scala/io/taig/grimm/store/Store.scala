@@ -188,6 +188,25 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   )(arguments: A, page: Page): F[Paged[Lookup.Row[K, S]]] =
     this.page(lookup, Columns.arguments(lookup, arguments), page)
 
+  /** The keys of the rows of `lookup`'s read model that it matches with `arguments`, in the lookup's order: of every
+    * row, whether it answers with one row, every row or pages of them. Two rows that a `single` lookup matches are two
+    * keys here, and no defect. An inline read model reflects every command that returned before.
+    *
+    * It reads no row's state, so it takes far less than the rows do where many match, and a row that wouldn't decode
+    * has its key here as well. It is as of a moment of its own, so a row may be gone, or be another one, once it is
+    * read by its key.
+    *
+    * Compiles only for a lookup of a read model of this store's event model. An argument that no two stores compare
+    * alike is a [[Defect.Incomparable]], and a key that doesn't read a [[Defect.UndecodableRow]].
+    */
+  def lookupKeys[N <: String, K, S, A, Q[_]](lookup: Lookup[N, K, S, A, Q])(using
+      Store.Looks[X, N, S, K]
+  )(arguments: A): F[List[K]] =
+    val readModel = lookup.readModel
+    comparable(lookup, Columns.arguments(lookup, arguments))
+      .flatMap(backend.keys(readModel.id, lookup.name, _))
+      .flatMap(_.traverse(Store.key(readModel, _)).liftTo[F])
+
   /** How many rows of `lookup`'s read model it matches with `arguments`, which are the ones it is looked up with,
     * whether it answers with one row, every row or pages of them: zero if it matches none. Two rows that a `single`
     * lookup matches are two here, and no defect. An inline read model reflects every command that returned before.
@@ -1094,18 +1113,20 @@ object Store:
     )
 
   /** `row` of `readModel` with its key and state decoded, or a [[Defect.UndecodableRow]]. */
-  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def decoded[K, S](
       readModel: ReadModel[?, S, K, ?, ?, ?],
       row: Backend.Row
   ): Either[Defect.UndecodableRow, Lookup.Row[K, S]] =
-    for
-      // The projection reads a key of the tag type it is kept by, which is what the read model is fetched by
-      key <- readModel.projection
-        .key(row.key)
-        .bimap(Defect.UndecodableRow(readModel.id, row.key, _), _.asInstanceOf[K])
-      state <- Store.state(readModel, row)
-    yield (key = key, state = state)
+    (Store.key(readModel, row.key), Store.state(readModel, row)).mapN((key, state) => (key = key, state = state))
+
+  /** The key that a row of `readModel` has as `printed`, or a [[Defect.UndecodableRow]]. */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private def key[K](
+      readModel: ReadModel[?, ?, K, ?, ?, ?],
+      printed: List[String]
+  ): Either[Defect.UndecodableRow, K] =
+    // The projection reads a key of the tag type it is kept by, which is what the read model is fetched by
+    readModel.projection.key(printed).bimap(Defect.UndecodableRow(readModel.id, printed, _), _.asInstanceOf[K])
 
   /** The state of `row` of `readModel`, or a [[Defect.UndecodableRow]]. */
   private def state[S](

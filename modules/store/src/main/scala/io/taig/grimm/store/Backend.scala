@@ -148,6 +148,12 @@ trait Backend[F[_]]:
       limit: Option[Int]
   ): F[List[Backend.Row]]
 
+  /** The keys of the rows of the read model `id` that its lookup named `lookup` matches with `arguments`, each one
+    * printed value per kept-by tag type: those of the rows that [[lookup]] answers with, given the same arguments, past
+    * no cursor and without a limit, in the same order.
+    */
+  def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]]
+
   /** How many rows of the read model `id` its lookup named `lookup` matches with each of `arguments`, in their order:
     * as many as [[lookup]] answers with, given the same arguments, past no cursor and without a limit. All of them are
     * as of one moment, however many there are.

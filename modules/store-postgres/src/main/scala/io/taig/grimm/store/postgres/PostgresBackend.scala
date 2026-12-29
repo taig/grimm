@@ -523,13 +523,11 @@ final private class PostgresBackend[F[_]](
     F.fromEither(Backend.declared(readModels, id, lookup))
       .flatMap: (readModel, lookup) =>
         val seek = after.map(PostgresBackend.seek(readModel, lookup, _))
-        // A global read model's one row has no key to order by
-        val ordered = order(readModel, lookup)
         val statement =
           sql"""SELECT #${key(readModel)}, stored.state, stored.position
                 FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments, $jsonb AS seek) request
                 WHERE #${(matches(readModel, lookup, arguments) :: seek.toList).mkString(" AND ")}
-                #${if ordered.isEmpty then "" else ordered.mkString("ORDER BY ", ", ", "")}
+                #${ordered(readModel, lookup)}
                 #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(
             (
               PostgresBackend.encoded(lookup, arguments),
@@ -540,6 +538,19 @@ final private class PostgresBackend[F[_]](
             )
           )
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
+
+  /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. */
+  override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]] =
+    F.fromEither(Backend.declared(readModels, id, lookup))
+      .flatMap: (readModel, lookup) =>
+        val statement =
+          sql"""SELECT #${key(readModel)}
+                FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request
+                WHERE #${matches(readModel, lookup, arguments)}
+                #${ordered(readModel, lookup)}""".query(_text)
+        sessions
+          .use(_.execute(statement)(PostgresBackend.encoded(lookup, arguments)))
+          .map(_.map(_.flattenTo(List)))
 
   /** One statement, so every count is as of the one snapshot it reads, over the rows that [[lookup]] finds with the
     * same arguments. Those that leave out the same filters are counted by one query.
@@ -1254,6 +1265,13 @@ object PostgresBackend:
         .map(by => s"$by ${direction(ordering).sql} NULLS LAST")
     val ofKeys = directionOfKeys(lookup)
     orderings ++ readModel.keys.map(key => s"stored.${quote(snake(key))} COLLATE \"C\" ${ofKeys.sql}")
+
+  /** The `ORDER BY` of `readModel`'s rows, aliased `stored`, in `lookup`'s [[order]]. A global read model's one row has
+    * nothing to order by.
+    */
+  private def ordered(readModel: Backend.ReadModel, lookup: Backend.Lookup): String =
+    val by = order(readModel, lookup)
+    if by.isEmpty then "" else by.mkString("ORDER BY ", ", ", "")
 
   /** The condition under which a row of `readModel`, aliased `stored`, comes past `after` in `lookup`'s order, with the
     * cursor as the `jsonb` `request.seek`: it comes past the cursor's value in an ordering, where no value comes past

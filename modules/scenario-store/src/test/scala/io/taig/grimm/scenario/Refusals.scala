@@ -301,6 +301,13 @@ object Refusals:
             )
         unrefused(byText ++ byNumber).map(unrefused => assertTrue(unrefused.isEmpty))
       ,
+      on("an argument is refused by a lookup that is asked for keys alone"): store =>
+        unrefused(texts.map: (text, held) =>
+          (
+            "keys",
+            store.lookupKeys(Notes.byTitle)(text),
+            Defect.Incomparable(Notes.id, "byTitle", s"it holds $held, which no store holds")
+          )).map(unrefused => assertTrue(unrefused.isEmpty)),
       on("an argument is refused among several to count, and none of them is counted"): store =>
         unrefused(texts.map: (text, held) =>
           (

@@ -25,8 +25,8 @@ import zio.test.check
 import zio.test.suite
 import zio.test.test
 
-/** How many rows a lookup matches: as many as it finds with the same arguments, whatever it answers with and however it
-  * orders them.
+/** What a store says of the rows a lookup matches without reading them: how many there are and their keys, both as of
+  * the rows it finds with the same arguments, whatever it answers with.
   */
 object Counts:
   import Agreement.Found
@@ -36,10 +36,16 @@ object Counts:
   import Agreement.Remaining
   import Agreement.Sorted
 
-  /** A lookup, by its name, with one argument: how many rows it finds with it, how many it counts, and how many it
-    * counts when asked for several arguments together.
+  /** A lookup, by its name, with one argument: the keys of the rows it finds with it, how many it counts, how many it
+    * counts when asked for several arguments together, and the keys it answers with alone.
     */
-  private type Compared = (lookup: String, found: Task[Int], counted: Task[Long], together: Task[Option[Long]])
+  private type Compared = (
+      lookup: String,
+      found: Task[List[String]],
+      counted: Task[Long],
+      together: Task[Option[Long]],
+      keys: Task[List[String]]
+  )
 
   /** Lookups of every kind and of every answer, with arguments that the generated rows hold and ones they don't. */
   private def compared(store: Agreement.Of): List[Compared] =
@@ -49,9 +55,10 @@ object Counts:
       arguments.map: argument =>
         (
           lookup.name,
-          store.lookup(lookup)(argument).map(_.size),
+          store.lookup(lookup)(argument).map(_.map(_.key)),
           store.count(lookup)(argument),
-          store.countAll(lookup)(arguments).map(_.get(argument))
+          store.countAll(lookup)(arguments).map(_.get(argument)),
+          store.lookupKeys(lookup)(argument)
         )
 
     def paged[N <: String, A](lookup: Lookup[N, String, Labels, A, Paged])(arguments: List[A])(using
@@ -61,9 +68,10 @@ object Counts:
         val page = store.lookup(lookup)(argument, Page(size = Int.MaxValue))
         (
           lookup.name,
-          page.map(_.rows.size),
+          page.map(_.rows.map(_.key)),
           store.count(lookup)(argument),
-          store.countAll(lookup)(arguments).map(_.get(argument))
+          store.countAll(lookup)(arguments).map(_.get(argument)),
+          store.lookupKeys(lookup)(argument)
         )
 
     val texts = "absent" :: Agreement.texts
@@ -76,9 +84,10 @@ object Counts:
     val single: List[Compared] = both.map: argument =>
       (
         "theOne",
-        store.lookup(Labelled.byBoth)(argument).map(_.size),
+        store.lookup(Labelled.byBoth)(argument).map(_.map(_.key)),
         store.count(Labelled.theOne)(argument),
-        store.countAll(Labelled.theOne)(both).map(_.get(argument))
+        store.countAll(Labelled.theOne)(both).map(_.get(argument)),
+        store.lookupKeys(Labelled.theOne)(argument)
       )
 
     single ++
@@ -189,6 +198,39 @@ object Counts:
           answers.forall(_.size == others.size + 2)
         )
       ,
+      on("a lookup answers with the keys alone in its order, those without a value to order by last"): store =>
+        for
+          empty <- store.lookupKeys(Visited.mostLoans)(())
+          _ <- store.seed(author)(visit(bob, back), lend(ada), visit(cleo, front), lend(eve), lend(eve))
+          mostLoans <- store.lookupKeys(Visited.mostLoans)(())
+          byShelf <- store.lookupKeys(Visited.byShelf)(())
+          byShelfDescending <- store.lookupKeys(Visited.byShelfDescending)(())
+          atAttic <- store.lookupKeys(Visited.lastAt)(attic)
+        yield assertTrue(
+          empty.isEmpty,
+          mostLoans == List(eve, ada, cleo, bob),
+          byShelf == List(bob, cleo, ada, eve),
+          byShelfDescending == List(cleo, bob, eve, ada),
+          atAttic.isEmpty
+        ),
+      on("a single lookup answers with the key of every row it matches, where finding two is a defect"): store =>
+        for
+          _ <- store.seed(author)(visit(bob, front), visit(ada, front), visit(cleo, back))
+          found <- store.lookup(Visited.onlyAt)((front, 0)).exit
+          several <- store.lookupKeys(Visited.onlyAt)((front, 0))
+          one <- store.lookupKeys(Visited.onlyAt)((back, 0))
+        yield assertTrue(
+          found == Exit.fail(Defect.Ambiguous(ReadModel.Id("Visiting", 1), "onlyAt")),
+          several == List(ada, bob),
+          one == List(cleo)
+        ),
+      on("a lookup of a global read model answers with the one key there is, or none"): store =>
+        for
+          unwritten <- store.lookupKeys(Tally.lent)(Bounds())
+          _ <- store.seed(author)(lend(ada), lend(bob))
+          lent <- store.lookupKeys(Tally.lent)(Bounds.atLeast(2))
+          none <- store.lookupKeys(Tally.lent)(Bounds.atLeast(3))
+        yield assertTrue(unwritten.isEmpty, lent == List(()), none.isEmpty),
       on("a lookup of a global read model counts its one row, or none"): store =>
         for
           unwritten <- store.count(Tally.lent)(Bounds())
@@ -204,7 +246,7 @@ object Counts:
           atBack <- store.count(Visited.lastAt)(back)
         yield assertTrue(returned.isRight, atBack == 1L)
       ,
-      test("a row that doesn't decode is counted, as no state is read, where finding it is a defect"):
+      test("a row that doesn't decode is counted and has a key, as no state is read, where finding it is a defect"):
         Conformance.deployed(database, Visitors.model): (store, backend, _) =>
           val visited = Store.readModels(Visitors.model).find(_.id == Visited.id).get
           for
@@ -217,7 +259,9 @@ object Counts:
             _ <- backend.transaction(_.write(visited, List(broken), overwrite = true))
             found <- store.lookup(Visited.byLoans)(1).either
             counted <- store.count(Visited.byLoans)(1)
+            keys <- store.lookupKeys(Visited.byLoans)(1)
           yield assertTrue(
+            keys == List(ada, bob),
             found.left.toOption.collect { case undecodable: Defect.UndecodableRow => undecodable.key } ==
               Some(List("ada")),
             counted == 2L
@@ -260,18 +304,22 @@ object Counts:
           missing == Result.Invalid("The lookup byLoans takes 1 arguments, not 0")
         )
       ,
-      test("a lookup of every kind and answer counts as many rows as it finds with the same argument, alone or not"):
+      test(
+        "a lookup of every kind and answer counts the rows it finds with the same argument, alone or not, and has their keys"
+      ):
         check(Gen.listOfBounded(0, 12)(Agreement.labelling)): rows =>
           Conformance
             .store(database, Agreement.model)
             .use: store =>
               store.seed(())(rows.map(Agreement.labelled(_))*) *>
                 ZIO.foreach(compared(store)): compared =>
-                  (compared.found <*> compared.counted <*> compared.together)
-                    .map((found, counted, together) => (compared.lookup, found.toLong, counted, together))
+                  (compared.found <*> compared.counted <*> compared.together <*> compared.keys)
+                    .map((found, counted, together, keys) => (compared.lookup, found, counted, together, keys))
             .map: answers =>
               assertTrue(
-                answers.filterNot((_, found, counted, together) => found == counted && together.contains(found)) == Nil
+                answers.filterNot((_, found, counted, together, keys) =>
+                  found.size == counted && together.contains(counted) && keys == found
+                ) == Nil
               )
       @@ TestAspect.samples(10)
     )

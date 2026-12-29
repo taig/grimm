@@ -122,6 +122,9 @@ final class MemoryBackend[F[_]] private (
             .map(_._2)
           limit.fold(rows)(rows.take)
 
+  override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]] =
+    this.lookup(id, lookup, arguments, after = None, limit = None).map(_.map(_.key))
+
   override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[Json]]]): F[List[Long]] =
     F.fromEither(Backend.declared(readModels, id, lookup))
       .flatMap: (_, lookup) =>
