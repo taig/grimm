@@ -127,13 +127,10 @@ val directoryEntry: Json.Record[DirectoryEntry] =
   * nearest first, both a page at a time. Inline, so a conference is found by a new slug as soon as the rename returns.
   * The slug constraint keeps a slug to one conference, so `bySlug` is `single`.
   */
-val ConferenceDirectory = readModel(Directory, directoryEntry, version = 1, Inline)
-  .lookup("bySlug")(entry => Equal(entry.slug, Slug.schema))
-  .single
-  .lookup("byTitle")(entry => (Equal(entry.published, boolean), Ascending(entry.title, string)))
-  .paged
-  .lookup("near")(entry => (Equal(entry.published, boolean), Near(entry.venue)))
-  .paged
+object ConferenceDirectory extends ReadModel(Directory, directoryEntry, version = 1, Inline):
+  val bySlug = lookup(entry => Equal(entry.slug, Slug.schema)).single
+  val byTitle = lookup(entry => (Equal(entry.published, boolean), Ascending(entry.title, string))).paged
+  val near = lookup(entry => (Equal(entry.published, boolean), Near(entry.venue))).paged
 
 /** What every organizer's command needs about a conference: its status and who chairs it. */
 val Organizing = decisionModel("Organizing", (conference = Conference))

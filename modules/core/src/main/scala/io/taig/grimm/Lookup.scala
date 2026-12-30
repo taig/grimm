@@ -29,7 +29,7 @@ import scala.compiletime.ops.int.S as Succ
   */
 final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     val name: String,
-    val readModel: ReadModel[N, S, K, ?, ?, ?],
+    val readModel: ReadModel[N, S, K, ?, ?],
     val filters: List[Lookup.Filter[S, ?]],
     val orderings: List[Lookup.Ordering[S]],
     val answer: Lookup.Answer[S, Q]

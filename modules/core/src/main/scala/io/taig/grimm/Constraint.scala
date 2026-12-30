@@ -275,7 +275,7 @@ object Constraint:
         states => states.headOption.flatMap(_.asInstanceOf[Vector[Holding]].headOption).map(_.holder.asInstanceOf[H])
       )
 
-    override private[grimm] val projections: List[Projection[?, ?, ?, M]] = Nil
+    override private[grimm] val projections: List[Projection[?, ?, ?, ?, M]] = Nil
 
     override private[grimm] val constraints: List[Constraint[?, ?, ?, ?, ?, ?]] = List(constraint)
 

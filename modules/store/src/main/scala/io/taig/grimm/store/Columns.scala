@@ -25,15 +25,15 @@ import io.taig.otter.JsonSchema
   */
 private[store] object Columns:
   /** What derives each column of `readModel`. */
-  def apply[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): List[Lookup.Derived[S]] =
+  def apply[S](readModel: ReadModel[?, S, ?, ?, ?]): List[Lookup.Derived[S]] =
     readModel.lookups.flatMap(_.derived).distinctBy(_.path)
 
   /** What derives each column of `readModel`, with what the column holds. */
-  def derived[S](readModel: ReadModel[?, S, ?, ?, ?, ?]): List[(Lookup.Derived[S], Backend.Holds)] =
+  def derived[S](readModel: ReadModel[?, S, ?, ?, ?]): List[(Lookup.Derived[S], Backend.Holds)] =
     Columns(readModel).map(derived => derived -> holds(derived))
 
   /** The columns of `readModel` as a backend keeps them. */
-  def backend(readModel: ReadModel[?, ?, ?, ?, ?, ?]): List[Backend.Column] =
+  def backend(readModel: ReadModel[?, ?, ?, ?, ?]): List[Backend.Column] =
     derived(readModel).map((derived, holds) => Backend.Column(derived.path, holds))
 
   /** What the column that `derived` derives holds: a point for a nearness part, a span for an overlap part, the
@@ -56,7 +56,7 @@ private[store] object Columns:
   /** The first path of `readModel` that its lookups derive two different columns from, through different schemas, of
     * different values or from different paths within the value, so that the arguments for one never match the other.
     */
-  def conflict(readModel: ReadModel[?, ?, ?, ?, ?, ?]): Option[Defect.Conflicting] =
+  def conflict(readModel: ReadModel[?, ?, ?, ?, ?]): Option[Defect.Conflicting] =
     readModel.lookups
       .flatMap(_.derived)
       .groupBy(_.path)
@@ -71,7 +71,7 @@ private[store] object Columns:
     * range, an ordering or a highest value over text, numbers, booleans or date-times is the same in every store, over
     * anything else it isn't.
     */
-  def unorderable(readModel: ReadModel[?, ?, ?, ?, ?, ?]): Option[Defect.Unorderable] =
+  def unorderable(readModel: ReadModel[?, ?, ?, ?, ?]): Option[Defect.Unorderable] =
     readModel.lookups
       .flatMap(lookup => lookup.derived.map(lookup.name -> _))
       .collectFirst:

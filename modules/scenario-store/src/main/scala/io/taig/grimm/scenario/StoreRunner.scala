@@ -84,7 +84,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
     * is followed. Its rows are compared in order if the lookup orders them, and as a set if it doesn't, as the elements
     * are that a lookup counts by.
     */
-  private def read[S](readModel: ReadModel[?, S, ?, ?, ?, ?], scenario: Scenario.Read): F[Result] =
+  private def read[S](readModel: ReadModel[?, S, ?, ?, ?], scenario: Scenario.Read): F[Result] =
     /** Runs `answer` after the history and compares it with the expected outcome, both as `normal` leaves them. */
     def observe[O <: Outcome.Read](answer: Store[F, X] => F[O], normal: Outcome.Read => Outcome.Read): F[Result] =
       acquire

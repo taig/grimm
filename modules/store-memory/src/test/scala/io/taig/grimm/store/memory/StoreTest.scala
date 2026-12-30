@@ -8,6 +8,7 @@ import io.taig.grimm.Event
 import io.taig.grimm.EventModel
 import io.taig.grimm.Events
 import io.taig.grimm.Fixture.{*, given}
+import io.taig.grimm.Lookup
 import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
@@ -17,6 +18,7 @@ import io.taig.grimm.projection
 import io.taig.grimm.scenario.BeforeAppend
 import io.taig.grimm.scenario.Deliveries
 import io.taig.grimm.scenario.Inventory
+import io.taig.grimm.scenario.Returns
 import io.taig.grimm.scenario.Visitors
 import io.taig.grimm.store.Accepted
 import io.taig.grimm.store.AppendCondition
@@ -229,6 +231,33 @@ object StoreTest extends ZIOSpecDefault:
         "(store: Store[Task, Visitors.model.type]) => store.count(Visitors.Visited.byLoans)(1)"
       )
       assertTrue(foreign.exists(_.message.contains("has no read model named")), allowed.isEmpty)
+    ,
+    test("a lookup of a read model's object compiles only in a store of its event model, with its arguments"):
+      val foreign = typeCheckErrors(
+        "(store: Store[Task, Inventory.model.type]) => store.lookup(Returns.ShelfReturners.broughtBy)(alice)"
+      )
+      val otherArgument = typeCheckErrors(
+        "(store: Store[Task, Returns.eight.type]) => store.lookup(Returns.ShelfReturners.broughtBy)(front)"
+      )
+      val allowed = typeCheckErrors(
+        """(store: Store[Task, Returns.eight.type]) =>
+             val rows: Task[List[Lookup.Row[ShelfId, Visitors.Donors]]] =
+               store.lookup(Returns.ShelfReturners.broughtBy)(alice)"""
+      )
+      assertTrue(
+        foreign.exists(_.message.contains("has no read model named")),
+        otherArgument.exists(_.message.contains("Required: io.taig.grimm.Fixture.MemberId")),
+        allowed.isEmpty
+      )
+    ,
+    test("a read model's object is fetched only from a store of its event model"):
+      val foreign = typeCheckErrors(
+        "(store: Store[Task, Inventory.model.type]) => store.get(Returns.ShelfReturners, front)"
+      )
+      val allowed = typeCheckErrors(
+        "(store: Store[Task, Returns.eight.type]) => store.get(Returns.ShelfReturners, front)"
+      )
+      assertTrue(foreign.exists(_.message.contains("isn't a read model of the event model")), allowed.isEmpty)
     ,
     test("await compiles only for an async read model of the store's event model"):
       val inline = typeCheckErrors(

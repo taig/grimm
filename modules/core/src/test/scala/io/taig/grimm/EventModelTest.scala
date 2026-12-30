@@ -154,11 +154,12 @@ object EventModelTest extends ZIOSpecDefault:
       val Names = projection("Names", by = Member)(Option.empty[Personal[MemberId, String]])
         .on(introduced)((_, event) => Some(event.data.profile.name))
       val names = personal(Member, string).nullable
-      val revealed =
-        readModel(Names, names, version = 1, Inline).lookup("byName")(state => Equal(state.revealed, string)).list
-      val kept = readModel(Names, names, version = 1, Inline).lookup("byName")(state => Equal(state, names)).list
-      val reading = EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = revealed)
-      val keeping = EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = kept)
+      object Revealed extends ReadModel(Names, names, version = 1, Inline):
+        val byName = lookup(state => Equal(state.revealed, string)).list
+      object Kept extends ReadModel(Names, names, version = 1, Inline):
+        val byName = lookup(state => Equal(state, names)).list
+      val reading = EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = Revealed)
+      val keeping = EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = Kept)
       assertTrue(
         reading.validate.isEmpty,
         keeping.validate == List(Violation.PersonalLookup("readModel:Names/lookup:byName", Nil))
@@ -166,25 +167,27 @@ object EventModelTest extends ZIOSpecDefault:
     ,
     test("a lookup counts its rows by a personal value, or finds the highest one, only through revealed as well"):
       import JsonComponent.*
-      val name = personal(Member, string)
+      val personalName = personal(Member, string)
       val naming = (field("shelves", collection.list(shelfId).to[Set[ShelfId]]) :*
-        field("aliases", collection.list(name).to[Set[Personal[MemberId, String]]]) :*
-        field("latest", name).nullable).to[Naming]
+        field("aliases", collection.list(personalName).to[Set[Personal[MemberId, String]]]) :*
+        field("latest", personalName).nullable).to[Naming]
       val Names = projection("Names", by = Member)(Naming(Set.empty, Set.empty, None))
         .on(introduced)((naming, event) => naming.copy(latest = Some(event.data.profile.name)))
-      val declared = readModel(Names, naming, version = 1, Inline).lookup("counted")(_ => EmptyTuple)
-      def violations[L <: NamedTuple.AnyNamedTuple](
-          readModel: ReadModel["Names", Naming, MemberId, Delivery.Inline.type, Author, L]
-      ) =
+      object Revealed extends ReadModel(Names, naming, version = 1, Inline):
+        val counted =
+          lookup(_ => EmptyTuple).counted(state => Per(state.shelves, shelfId).highest(state.latest.revealed, string))
+      object PerAlias extends ReadModel(Names, naming, version = 1, Inline):
+        val counted = lookup(_ => EmptyTuple).counted(state => Per(state.aliases, personalName))
+      object Latest extends ReadModel(Names, naming, version = 1, Inline):
+        val counted =
+          lookup(_ => EmptyTuple).counted(state => Per(state.shelves, shelfId).highest(state.latest, personalName))
+      def violations(readModel: ReadModel["Names", Naming, MemberId, Delivery.Inline.type, Author]) =
         EventModel("Library")(events, constraints = EmptyTuple, commands = borrow, readModels = readModel).validate
       def refused(field: String) = List(Violation.PersonalLookup("readModel:Names/lookup:counted", List(field)))
       assertTrue(
-        violations(
-          declared.counted(state => Per(state.shelves, shelfId).highest(state.latest.revealed, string))
-        ).isEmpty,
-        violations(declared.counted(state => Per(state.aliases, name))) == refused("aliases"),
-        violations(declared.counted(state => Per(state.shelves, shelfId).highest(state.latest, name))) ==
-          refused("latest")
+        violations(Revealed).isEmpty,
+        violations(PerAlias) == refused("aliases"),
+        violations(Latest) == refused("latest")
       )
     ,
     test("a projection only consumes event types of the event set"):

@@ -112,13 +112,13 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * Compiles only for a read model of this store's event model. A row that doesn't decode is a [[Defect]], and so is a
     * key that no store holds, a [[Defect.Untaggable]].
     */
-  def get[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple](readModel: ReadModel[N, S, K, D, M, L], key: K)(using
-      Store.Reads[X, ReadModel[N, S, K, D, M, L]]
+  def get[N <: String, S, K, D <: Delivery, M](readModel: ReadModel[N, S, K, D, M], key: K)(using
+      Store.Reads[X, ReadModel[N, S, K, D, M]]
   ): F[S] = fetch(readModel, readModel.projection.printed(key))
 
   /** The state of the one row of `readModel`, whose projection is global. */
-  def get[N <: String, S, D <: Delivery, M, L <: AnyNamedTuple](readModel: ReadModel[N, S, Unit, D, M, L])(using
-      Store.Reads[X, ReadModel[N, S, Unit, D, M, L]]
+  def get[N <: String, S, D <: Delivery, M](readModel: ReadModel[N, S, Unit, D, M])(using
+      Store.Reads[X, ReadModel[N, S, Unit, D, M]]
   ): F[S] = get(readModel, ())
 
   /** The state of `readModel`'s row for `key` as the command `after` left it, whatever happened to the row since: what
@@ -131,21 +131,21 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * Compiles only for an inline read model of this store's event model: no command folds into an async one, which
     * [[await]] waits for. `after` is a command that this store accepted.
     */
-  def get[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple](
-      readModel: ReadModel[N, S, K, D, M, L],
+  def get[N <: String, S, K, D <: Delivery, M](
+      readModel: ReadModel[N, S, K, D, M],
       key: K,
       after: Accepted[?, ?]
-  )(using Store.Reads[X, ReadModel[N, S, K, D, M, L]], Store.LeavesRows[D]): F[S] =
+  )(using Store.Reads[X, ReadModel[N, S, K, D, M]], Store.LeavesRows[D]): F[S] =
     val printed = readModel.projection.printed(key)
     after
       .row(readModel.id, printed)
       .fold(fetch(readModel, printed))(row => Store.state(readModel, row).liftTo[F])
 
   /** The state of the one row of `readModel`, whose projection is global, as the command `after` left it. */
-  def get[N <: String, S, D <: Delivery, M, L <: AnyNamedTuple](
-      readModel: ReadModel[N, S, Unit, D, M, L],
+  def get[N <: String, S, D <: Delivery, M](
+      readModel: ReadModel[N, S, Unit, D, M],
       after: Accepted[?, ?]
-  )(using Store.Reads[X, ReadModel[N, S, Unit, D, M, L]], Store.LeavesRows[D]): F[S] = get(readModel, (), after)
+  )(using Store.Reads[X, ReadModel[N, S, Unit, D, M]], Store.LeavesRows[D]): F[S] = get(readModel, (), after)
 
   /** The state of `readModel`'s row for each of `keys`, as [[get]] answers it for one: the projection's initial state
     * for a key no event was folded into, and one entry for a key given twice. All of them are as of one moment, however
@@ -155,10 +155,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * Compiles only for a read model of this store's event model. A row that doesn't decode is a [[Defect]], and so is a
     * key that no store holds, a [[Defect.Untaggable]]: either fails the whole read.
     */
-  def getAll[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple](
-      readModel: ReadModel[N, S, K, D, M, L],
+  def getAll[N <: String, S, K, D <: Delivery, M](
+      readModel: ReadModel[N, S, K, D, M],
       keys: Iterable[K]
-  )(using Store.Reads[X, ReadModel[N, S, K, D, M, L]]): F[Map[K, S]] =
+  )(using Store.Reads[X, ReadModel[N, S, K, D, M]]): F[Map[K, S]] =
     val entries = keys.toList.fproduct(readModel.projection.printed)
     states(readModel, entries.map(_._2)).map(stateAt => entries.map((key, printed) => key -> stateAt(printed)).toMap)
 
@@ -344,14 +344,14 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       .flatMap(_.traverse(row => F.fromEither(Store.decoded(readModel, row)).tupleLeft(row)))
 
   /** The state of `readModel`'s row for the printed `key`, as a scenario names it. */
-  private[grimm] def fetch[S](readModel: ReadModel[?, S, ?, ?, ?, ?], key: List[String]): F[S] =
+  private[grimm] def fetch[S](readModel: ReadModel[?, S, ?, ?, ?], key: List[String]): F[S] =
     states(readModel, List(key)).map(stateAt => stateAt(key))
 
   /** The state of `readModel`'s row for each of the printed `keys`, all as of one moment: the projection's initial
     * state for one without a row.
     */
   private def states[S](
-      readModel: ReadModel[?, S, ?, ?, ?, ?],
+      readModel: ReadModel[?, S, ?, ?, ?],
       keys: List[List[String]]
   ): F[List[String] => S] =
     val names = readModel.projection.keptBy.map(_.name)
@@ -372,10 +372,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * Compiles only for an async read model of this store's event model: an inline one holds every command that returned
     * already.
     */
-  def await[N <: String, S, K, D <: Delivery, M, L <: AnyNamedTuple](
-      readModel: ReadModel[N, S, K, D, M, L],
+  def await[N <: String, S, K, D <: Delivery, M](
+      readModel: ReadModel[N, S, K, D, M],
       position: Position
-  )(using Store.Reads[X, ReadModel[N, S, K, D, M, L]], Store.Awaits[D]): F[Either[Timeout, Unit]] =
+  )(using Store.Reads[X, ReadModel[N, S, K, D, M]], Store.Awaits[D]): F[Either[Timeout, Unit]] =
     passing(Runners.checkpoint(backend, readModel.id), position)
 
   /** Waits until the erasure runner passed `position`, such as an [[Accepted]] erasure command's, so that every subject
@@ -1065,7 +1065,7 @@ object Store:
   private def backend[N <: String, S, K, D <: Delivery, M](
       events: Events[?, ?],
       metadata: Metadata[M],
-      readModel: ReadModel[N, S, K, D, M, ?]
+      readModel: ReadModel[N, S, K, D, M]
   ): Backend.ReadModel =
     val projection = readModel.projection
     val columns = Columns.derived(readModel)
@@ -1113,29 +1113,27 @@ object Store:
 
   /** `row` of `readModel` with its key and state decoded, or a [[Defect.UndecodableRow]]. */
   private def decoded[K, S](
-      readModel: ReadModel[?, S, K, ?, ?, ?],
+      readModel: ReadModel[?, S, K, ?, ?],
       row: Backend.Row
   ): Either[Defect.UndecodableRow, Lookup.Row[K, S]] =
     (Store.key(readModel, row.key), Store.state(readModel, row)).mapN((key, state) => (key = key, state = state))
 
   /** The key that a row of `readModel` has as `printed`, or a [[Defect.UndecodableRow]]. */
-  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def key[K](
-      readModel: ReadModel[?, ?, K, ?, ?, ?],
+      readModel: ReadModel[?, ?, K, ?, ?],
       printed: List[String]
   ): Either[Defect.UndecodableRow, K] =
-    // The projection reads a key of the tag type it is kept by, which is what the read model is fetched by
-    readModel.projection.key(printed).bimap(Defect.UndecodableRow(readModel.id, printed, _), _.asInstanceOf[K])
+    readModel.projection.key(printed).leftMap(Defect.UndecodableRow(readModel.id, printed, _))
 
   /** The state of `row` of `readModel`, or a [[Defect.UndecodableRow]]. */
   private def state[S](
-      readModel: ReadModel[?, S, ?, ?, ?, ?],
+      readModel: ReadModel[?, S, ?, ?, ?],
       row: Backend.Row
   ): Either[Defect.UndecodableRow, S] =
     Store.row(readModel, row.state).leftMap(Defect.UndecodableRow(readModel.id, row.key, _))
 
   /** The state a row of `readModel` holds as `state`, read through the read model's state schema. */
-  private def row[S](readModel: ReadModel[?, S, ?, ?, ?, ?], state: io.circe.Json): Either[String, S] =
+  private def row[S](readModel: ReadModel[?, S, ?, ?, ?], state: io.circe.Json): Either[String, S] =
     JsonCirce.decoder(readModel.schema).decodeJson(state).leftMap(_.getMessage)
 
   /** Operational settings, which are kept out of the event model, so tuning never changes a fingerprint.
@@ -1370,9 +1368,9 @@ object Store:
 
     /** Whether one of the read models `R` is named `N`, with the state `S` and the key `K`. */
     type Has[R <: Tuple, N, S, K] <: Boolean = R match
-      case ReadModel[N, S, K, ?, ?, ?] *: ? => true
-      case ? *: t                           => Has[t, N, S, K]
-      case EmptyTuple                       => false
+      case ReadModel[N, S, K, ?, ?] *: ? => true
+      case ? *: t                        => Has[t, N, S, K]
+      case EmptyTuple                    => false
 
   /** What answers the ports the automations call, each by the port's name: a [[io.taig.grimm.Port.Handler]], with its
     * request and response erased.
@@ -1446,9 +1444,10 @@ object Store:
   object Reacts:
     given [X, A] => (A <:< Tuple.Union[EventModel.Automations[X]]) => Reacts[X, A] = new Reacts[X, A] {}
 
-  /** Proof that `R` is one of the read models of the event model `X`. */
+  /** Proof that `R` is one of the read models of the event model `X`, whether that one is an object or a value. */
   @implicitNotFound("${R} isn't a read model of the event model ${X}")
   sealed trait Reads[X, R]
 
   object Reads:
-    given [X, R] => (R <:< Tuple.Union[EventModel.ReadModels[X]]) => Reads[X, R] = new Reads[X, R] {}
+    given [X, R] => (R <:< Tuple.Union[Tuple.Map[EventModel.ReadModels[X], ReadModel.Base]]) => Reads[X, R] =
+      new Reads[X, R] {}

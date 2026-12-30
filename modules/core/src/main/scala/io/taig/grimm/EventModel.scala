@@ -10,6 +10,10 @@ import scala.compiletime.summonAll
   *
   * Every store and runner interprets this one value. It can be walked without its types: what a rule needs that the
   * types don't carry, [[validate]] checks.
+  *
+  * It reads its read models when they are first asked for, not while it is declared: a read model's object needs its
+  * projection and schema, so where one object holds these, the read model and the event model, each of the two objects
+  * would otherwise need the other one to be initialized (ADR 0064).
   */
 final class EventModel[
     N <: String,
@@ -24,14 +28,17 @@ final class EventModel[
     val events: Events[T, M],
     val constraints: List[Constraint[?, ?, ?, ?, ?, ?]],
     val commands: List[Command[?, ?, ?, ?, ?, ?, ?, M]],
-    val readModels: List[ReadModel[?, ?, ?, ?, M, ?]],
+    declaredReadModels: => List[ReadModel[?, ?, ?, ?, M]],
     val automations: List[Automation[?, ?, ?, ?, ?, ?, ?, ?, M]]
 ):
+  /** The read models, in the order they are declared. Whatever reads them is lazy or a method as well. */
+  lazy val readModels: List[ReadModel[?, ?, ?, ?, M]] = declaredReadModels
+
   /** The command named `name`, if the model has one. */
   def command(name: String): Option[Command[?, ?, ?, ?, ?, ?, ?, M]] = commands.find(_.name == name)
 
   /** The read model named `name`, if the model has one. */
-  def readModel(name: String): Option[ReadModel[?, ?, ?, ?, M, ?]] = readModels.find(_.name == name)
+  def readModel(name: String): Option[ReadModel[?, ?, ?, ?, M]] = readModels.find(_.name == name)
 
   /** The automation named `name`, if the model has one. */
   def automation(name: String): Option[Automation[?, ?, ?, ?, ?, ?, ?, ?, M]] = automations.find(_.name == name)
@@ -51,7 +58,7 @@ final class EventModel[
   /** Every projection a decision model or a read model reads, once: the decision models' in the order they are reached,
     * then the read models'.
     */
-  val projections: List[Projection[?, ?, ?, M]] = once(
+  lazy val projections: List[Projection[?, ?, ?, ?, M]] = once(
     bound.flatMap(_.model.projections) ++ readModels.map(_.projection)
   )
 
@@ -80,13 +87,18 @@ final class EventModel[
       duplicates(once(readModels).map(_.name), "readModel") ++
       duplicates(once(automations).map(_.name), "automation") ++
       duplicates(ports.map(_.name), "port")
+    // Scala keeps the `val`s of a read model's object apart, but one of them may hold several lookups, named alike
+    val lookups = readModels.flatMap: readModel =>
+      duplicates(readModel.lookups.map(_.name), s"readModel:${readModel.name}/lookup")
     // What a command emits is checked at compile time, through its type
     val consumed = projections.flatMap(projection => unknown(s"projection:${projection.name}", projection.handles))
     // The metadata an upcaster reads is typed by whichever `Metadata` was given where it was declared
     val foreign = events.types
       .filter(_.upcasts.exists(_.metadata.exists(_ ne events.metadata)))
       .map(eventType => EventModel.Violation.ForeignMetadata(s"eventType:${eventType.name}"))
-    names ++ clashingTagTypes ++ clashingEventTypes ++ consumed ++ foreign ++ events.types.flatMap(personal) ++
+    names ++ lookups ++ clashingTagTypes ++ clashingEventTypes ++ consumed ++ foreign ++ events.types.flatMap(
+      personal
+    ) ++
       metadata ++ readModels.flatMap(revealing) ++ constraints.flatMap(claiming) ++ unregistered ++
       commands.flatMap(ambiguous) ++ automations.flatMap(reacting)
 
@@ -104,7 +116,7 @@ final class EventModel[
     * those it holds, a command by those it emits, a constraint by those that claim and release its values, a projection
     * by those it handles, and an automation by those that trigger it.
     */
-  private val eventTypeReferences: List[(String, List[EventType[?, ?, ?]])] =
+  private lazy val eventTypeReferences: List[(String, List[EventType[?, ?, ?]])] =
     val emitting = commands.map(command => s"command:${command.name}" -> command.emits)
     val constrained = reachedConstraints
       .map(constraint => s"constraint:${constraint.name}" -> constraint.edges.map(_.eventType))
@@ -118,7 +130,7 @@ final class EventModel[
     * Unlike a tag type, an event type is only the same as itself: its upcasters, and what converts a record to its
     * data, are functions, so nothing else could tell that two of them agree (ADR 0042).
     */
-  private val clashingEventTypes: List[EventModel.Violation] =
+  private lazy val clashingEventTypes: List[EventModel.Violation] =
     clashing(eventTypeReferences)(_.name).map(EventModel.Violation.DuplicateEventType(_, _))
 
   /** The names that several different ones of the things `references` holds share, each with the elements that refer to
@@ -181,7 +193,7 @@ final class EventModel[
   /** What `readModel`'s lookups read a personal value by as it is written, rather than through [[Path.revealed]], so a
     * shredded one would still be compared, ordered and counted as something.
     */
-  private def revealing(readModel: ReadModel[?, ?, ?, ?, ?, ?]): List[EventModel.Violation] =
+  private def revealing(readModel: ReadModel[?, ?, ?, ?, ?]): List[EventModel.Violation] =
     readModel.lookups.flatMap: lookup =>
       lookup.derived
         .filter(derived => Personal.Survey(derived.column.schema).subjects.nonEmpty)
@@ -299,7 +311,14 @@ object EventModel:
     ): EventModel[N, T, EmptyTuple, Several.Tupled[X], EmptyTuple, EmptyTuple, M] =
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
       emitsOnly[Several.Tupled[X], Tuple.Union[Tuple.Map[T, EventType.Name]]]
-      new EventModel(name, events, constraints = Nil, several.toList(commands), readModels = Nil, automations = Nil)
+      new EventModel(
+        name,
+        events,
+        constraints = Nil,
+        several.toList(commands),
+        declaredReadModels = Nil,
+        automations = Nil
+      )
 
     /** The event model of `events`, `constraints` and `commands`, each a single declaration or a tuple of them. No two
       * of its constraints or of its commands share a name, and its commands only emit event types of `events`, which is
@@ -315,12 +334,14 @@ object EventModel:
       new EventModel(name, events, constrained.toList(constraints), several.toList(commands), Nil, automations = Nil)
 
     /** The event model of `events`, `constraints`, `commands` and `readModels`, each a single declaration or a tuple of
-      * them. No two of its read models share a name, which is checked at compile time like its other names.
+      * them. No two of its read models share a name, which is checked at compile time like its other names. The read
+      * models are written out here, as a `val` that holds a tuple of them needs their objects before they are asked
+      * for.
       */
-    inline def apply[T <: Tuple, M, Y, X, Z](events: Events[T, M], constraints: Y, commands: X, readModels: Z)(using
+    inline def apply[T <: Tuple, M, Y, X, Z](events: Events[T, M], constraints: Y, commands: X, readModels: => Z)(using
         constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]],
-        read: Several[Z, ReadModel[?, ?, ?, ?, M, ?]]
+        read: Several[Z, ReadModel[?, ?, ?, ?, M]]
     ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], Several.Tupled[Z], EmptyTuple, M] =
       distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
       distinct["commands", Tuple.Map[Several.Tupled[X], Command.Name]]
@@ -343,12 +364,12 @@ object EventModel:
         events: Events[T, M],
         constraints: Y,
         commands: X,
-        readModels: Z,
+        readModels: => Z,
         automations: W
     )(using
         constrained: Several[Y, Constraint[?, ?, ?, ?, ?, ?]],
         several: Several[X, Command[?, ?, ?, ?, ?, ?, ?, M]],
-        read: Several[Z, ReadModel[?, ?, ?, ?, M, ?]],
+        read: Several[Z, ReadModel[?, ?, ?, ?, M]],
         reacting: Several[W, Automation[?, ?, ?, ?, ?, ?, ?, ?, M]]
     ): EventModel[N, T, Several.Tupled[Y], Several.Tupled[X], Several.Tupled[Z], Several.Tupled[W], M] =
       distinct["constraints", Tuple.Map[Several.Tupled[Y], Constraint.Name]]
