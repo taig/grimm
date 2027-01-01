@@ -197,7 +197,7 @@ The time an application version holds a store, from its takeover to the next one
 _Avoid_: Term, epoch, generation, fencing token, lease
 
 **Occupied Tenure**:
-A tenure that a node still has a store open in, from when it opened the store until its runners stopped, its last command ended and the store is closed, or until its process or its connection is gone. Once no node occupies it, the tenure is vacated. It only says whether anyone would be refused by a takeover: what the store lets a node write depends on the number of its tenure alone.
+A tenure that a node still has a store open in, from when it opened the store until its runners stopped, its last command ended and the store is closed, or until its process or its connection is gone. If it connects again, as a node does that has runners, it occupies the tenure again. Once no node occupies it, the tenure is vacated. It only says whether anyone would be refused by a takeover: what the store lets a node write depends on the number of its tenure alone.
 _Avoid_: Active tenure, live tenure, session, lease
 
 **Build**:
