@@ -1,6 +1,7 @@
 package io.taig.grimm.store
 
 import cats.MonadThrow
+import cats.effect.Resource
 import cats.effect.Temporal
 import cats.syntax.all.*
 import fs2.Stream
@@ -8,8 +9,6 @@ import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.Unreactable
 
-import java.time.Instant
-import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
 /** What runs a store's runners: the runner lock that decides which node runs them, a loop per async read model that
@@ -19,15 +18,16 @@ import scala.concurrent.duration.FiniteDuration
   */
 private[grimm] object Runners:
   /** Runs `readModels`' loops, which catch up through `commits`, `erasure`'s and `automations`' for as long as `node`
-    * holds the runner lock, renewing it three times per lease, and stands by while another node holds it, trying to
-    * take it as often. Each take and renewal is at the time `now` reads, the node's clock. Cancelling it stops the
-    * loops. It ends on its own only once another application version took the store over, which every write of
-    * `backend` is refused for from then on: whatever finds that out first, a loop or a renewal, stops all of them for
-    * good. However it ends, it releases the lock if `node` holds it.
+    * holds the runner lock of the tenure numbered `tenure`, and stands by while another node does, asking for it every
+    * [[Store.Settings.standby]]. Cancelling it stops the loops, and then gives the lock up.
     *
-    * Losing the lock, because a renewal found another holder or failed, stops the loops and goes back to standing by.
-    * The checkpoints keep a node that lost the lock without noticing yet from folding anything twice. Taking and losing
-    * the lock are reported to `signal`, as are the loops' failures.
+    * It ends on its own only once another application version took the store over, which every write of `backend` is
+    * refused for from then on: whatever finds that out first, a loop or an ask for the lock, stops all of them for
+    * good.
+    *
+    * Losing the lock, which a node does along with its connection to the store, stops the loops, and it asks for the
+    * lock again. The checkpoints keep a node that lost the lock without noticing yet from folding anything twice.
+    * Taking and losing the lock are reported to `signal`, as are the loops' failures.
     */
   def run[F[_]](
       backend: Backend[F],
@@ -36,19 +36,10 @@ private[grimm] object Runners:
       erasure: ErasureRunner[F],
       automations: List[Looped[F]],
       settings: Store.Settings,
-      node: UUID,
-      now: F[Instant],
+      node: Backend.Node[F],
+      tenure: TenureNumber,
       signal: Signal => F[Unit]
   )(using F: Temporal[F]): F[Unit] =
-    val renewal = settings.lease / 3
-    val take = Tenured.unlessReplaced(
-      now.flatMap(at => backend.transaction(_.takeRunnerLock(node, at, settings.lease))),
-      failed = false
-    )
-
-    def held: F[Unit] =
-      F.sleep(renewal) *> take.flatMap(renewed => if renewed then held else signal(Signal.Runner.LockLost(node)))
-
     // A refusal ends a loop as a value, so the first one stops the others and waits until they ended. Raised by several
     // loops at once, it would come out as a composite failure, which nobody recognizes
     val running: F[Unit] =
@@ -61,16 +52,18 @@ private[grimm] object Runners:
         .lastOrError
         .rethrow
 
-    def standby: F[Nothing] =
-      take
-        .flatMap: taken =>
-          if taken then signal(Signal.Runner.LockTaken(node)) *> F.race(running, held).void else F.sleep(renewal)
-        .flatMap(_ => standby)
+    def held(lock: Backend.RunnerLock[F]): F[Unit] =
+      signal(Signal.Runner.LockTaken(node.id)) *> F.race(running, lock.lost) *> signal(Signal.Runner.LockLost(node.id))
 
-    F.guarantee(
-      standby.void.recover { case _: Defect.Replaced => () },
-      backend.releaseRunnerLock(node).voidError
-    )
+    // A node that can't ask stands by as one that is refused
+    val asking: Resource[F, Option[Backend.RunnerLock[F]]] = node.runnerLock(tenure).handleError(_ => None)
+
+    // Neither asking for the lock nor holding it is a write, so only this finds out that the store was taken over
+    val turn: F[Unit] = asking
+      .use(lock => Tenured.confirm(backend) *> lock.traverse(held))
+      .flatMap(ended => F.sleep(settings.standby).whenA(ended.isEmpty))
+
+    turn.foreverM[Unit].recover { case _: Defect.Replaced => () }
 
   /** What a loop runs: the runner it reports as, whose registration records its failures, one `step` towards the head,
     * true if it is there, and where an `error` of a step failed it.

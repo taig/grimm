@@ -38,7 +38,9 @@ object Signal:
     /** `node` took the runner lock, and runs the runners until it loses it. */
     case LockTaken(node: UUID)
 
-    /** `node` lost the runner lock, because another node holds it or renewing it failed, and stopped the runners. */
+    /** `node` lost the runner lock along with its connection to the store, and stopped the runners until it takes the
+      * lock again.
+      */
     case LockLost(node: UUID)
 
   /** What a store reports about the tenure it was opened in. */

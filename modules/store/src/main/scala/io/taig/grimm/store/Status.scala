@@ -6,8 +6,7 @@ import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
 /** What a store's runners are doing, as every node sees it: the store's `head`, the node that holds the `runnerLock`,
-  * if one holds it whose lease hasn't expired, and each runner. It carries identifiers only, never event data, state,
-  * input or tag values.
+  * if one holds it, and each runner. It carries identifiers only, never event data, state, input or tag values.
   */
 final case class Status(head: Position, runnerLock: Option[UUID], runners: List[Status.Runner])
 

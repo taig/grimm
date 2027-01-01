@@ -94,7 +94,9 @@ private[postgres] object Migrations:
       // Whether the application version that holds the store declares this version, and so keeps it up (ADR 0057). Which
       // ones the last one before this column declared isn't known, so none of them is taken to be
       schema => s"ALTER TABLE $schema.read_model ADD COLUMN maintained boolean NOT NULL DEFAULT false"
-    )
+    ),
+    // The runner lock is an advisory lock (ADR 0066)
+    List(schema => s"DROP TABLE $schema.runner_lock")
   )
 
   /** The internal version a schema has once every migration is applied. */

@@ -65,7 +65,6 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.duration.*
 
 /** The contract every backend keeps, as fixed interleavings of its operations, plus the fixture library's scenarios,
   * inline read models and read model versions run on a store over it. A backend passes when every test here passes on a
@@ -99,6 +98,7 @@ object Conformance:
       Takeovers(database),
       Deploys(database),
       Handovers(database),
+      RunnerLocks(database),
       Migrations(database),
       catchUps(database),
       Fetches(database),
@@ -556,22 +556,6 @@ object Conformance:
             ahead.contains(Position(8)),
             moved.contains(Position(6))
           )
-      ,
-      on("a runner lock released while a transaction of either kind runs stays released once it commits"): backend =>
-        val node = UUID(1, 1)
-        val at = Instant.parse("2000-01-01T00:00:00Z")
-        for
-          beforeTransaction <- backend.takeRunnerLock(node, at, 1.minute)
-          _ <- backend.transaction: transaction =>
-            backend.releaseRunnerLock(node) *>
-              transaction.write(mentions, List(row("front", 1, 2)), overwrite = false)
-          afterTransaction <- backend.runnerLockHolder(at)
-          beforeAppending <- backend.takeRunnerLock(node, at, 1.minute)
-          _ <- backend.appending: transaction =>
-            backend.releaseRunnerLock(node) *>
-              transaction.insert(NonEmptyList.of(event(1, "A")), condition = None)
-          afterAppending <- backend.runnerLockHolder(at)
-        yield assertTrue(beforeTransaction, afterTransaction.isEmpty, beforeAppending, afterAppending.isEmpty)
     )
 
   /** A backend over `factory` that keeps `readModels`, and the commits a store makes through it, revealing with the
@@ -1364,13 +1348,6 @@ object Conformance:
     def positions(backend: Backend[Task]): Task[List[Position]] =
       backend.head.flatMap(head => backend.read(Query.All, Position.start, head).map(_.position).compile.toList)
 
-    // Far from the live clock and the test clock alike, so a backend that reads either judges the runner lock at the
-    // wrong time
-    val start = Instant.parse("2000-01-01T00:00:00Z")
-
-    /** The instant `seconds` after `start`. */
-    def at(seconds: Long): Instant = start.plusSeconds(seconds)
-
     suite("Async read models")(
       on("an append leaves an async read model as it was, and a catch-up folds it and moves its checkpoint along"):
         (store, backend, commits) =>
@@ -1560,54 +1537,6 @@ object Conformance:
             atBack.contains(Json.fromInt(20)),
             checkpoint.contains(head)
           )
-      ,
-      test("one node at a time holds the runner lock, and another takes it once its holder releases it or it expires") {
-        val (ada, bob) = (UUID(1, 1), UUID(1, 2))
-        Resource
-          .eval(database)
-          .flatMap(_.backend)
-          .use: backend =>
-            for
-              first <- backend.takeRunnerLock(ada, at(0), 1.minute)
-              standby <- backend.takeRunnerLock(bob, at(30), 1.minute)
-              renewed <- backend.takeRunnerLock(ada, at(30), 1.minute)
-              // Past the first lease, but not the renewed one
-              outlasted <- backend.takeRunnerLock(bob, at(61), 1.minute)
-              _ <- backend.releaseRunnerLock(ada)
-              released <- backend.takeRunnerLock(bob, at(61), 1.minute)
-              // The lease holds up to its very expiry
-              held <- backend.takeRunnerLock(ada, at(121), 1.minute)
-              expired <- backend.takeRunnerLock(ada, at(122), 1.minute)
-              lost <- backend.takeRunnerLock(bob, at(122), 1.minute)
-            yield assertTrue(first, !standby, renewed, !outlasted, released, !held, expired, !lost)
-      },
-      test("the runner lock's holder is the node that took it, until it releases it or its lease expires") {
-        val (ada, bob) = (UUID(1, 1), UUID(1, 2))
-        Resource
-          .eval(database)
-          .flatMap(_.backend)
-          .use: backend =>
-            for
-              nobody <- backend.runnerLockHolder(at(0))
-              _ <- backend.takeRunnerLock(ada, at(0), 1.minute)
-              _ <- backend.takeRunnerLock(bob, at(0), 1.minute)
-              taken <- backend.runnerLockHolder(at(0))
-              // The lease holds up to its very expiry
-              expiring <- backend.runnerLockHolder(at(60))
-              expired <- backend.runnerLockHolder(at(61))
-              _ <- backend.takeRunnerLock(bob, at(61), 1.minute)
-              takenOver <- backend.runnerLockHolder(at(61))
-              _ <- backend.releaseRunnerLock(bob)
-              released <- backend.runnerLockHolder(at(61))
-            yield assertTrue(
-              nobody.isEmpty,
-              taken.contains(ada),
-              expiring.contains(ada),
-              expired.isEmpty,
-              takenOver.contains(bob),
-              released.isEmpty
-            )
-      }
     )
 
   extension [E, A](result: Task[Either[E, A]])
@@ -1618,11 +1547,6 @@ object Conformance:
   /** A handler that records every signal it receives, and what it recorded so far, in order. */
   val recording: Task[(Signal => Task[Unit], Task[List[Signal]])] =
     Ref.make(List.empty[Signal]).map(signals => (signal => signals.update(_ :+ signal), signals.get))
-
-  /** A handler that records the node in `taken` once it takes the runner lock, and when it did. */
-  def takingAt(taken: Ref[Option[(UUID, Instant)]]): Signal => Task[Unit] =
-    case Signal.Runner.LockTaken(node) => Clock.instant.flatMap(at => taken.set(Some(node -> at)))
-    case _                             => ZIO.unit
 
   def signals(database: Database): Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*

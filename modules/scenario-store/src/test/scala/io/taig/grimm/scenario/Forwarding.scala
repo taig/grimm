@@ -14,9 +14,7 @@ import io.taig.grimm.store.Tagging
 import io.taig.grimm.store.TenureNumber
 import zio.Task
 
-import java.time.Instant
 import java.util.UUID
-import scala.concurrent.duration.FiniteDuration
 
 /** `backend` with every operation forwarded to it, for a test to change the one it interferes with. */
 open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
@@ -24,7 +22,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def transaction[A](body: Backend.Transaction[Task] => Task[A]) = backend.transaction(body)
   override def appending[A](body: Backend.Appending[Task] => Task[A]) = backend.appending(body)
   override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = backend.takingOver(body)
-  override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] = backend.node(version)
+  override def node(id: UUID, version: Fingerprint): Resource[Task, Backend.Node[Task]] = backend.node(id, version)
   override def idle: Task[Unit] = backend.idle
   override def occupied(tenure: TenureNumber): Task[Boolean] = backend.occupied(tenure)
   override def vacated(tenure: TenureNumber): Task[Unit] = backend.vacated(tenure)
@@ -49,16 +47,18 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def versions = backend.versions
   override def registry = backend.registry
   override def eventTypes = backend.eventTypes
-  override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
-  override def runnerLockHolder(at: Instant) = backend.runnerLockHolder(at)
+  override def runnerLockHolder: Task[Option[UUID]] = backend.runnerLockHolder
 
 object Forwarding:
   /** `node` with every operation forwarded to it, for a test to change the one it interferes with. */
   open class Node(node: Backend.Node[Task]) extends Backend.Node[Task]:
+    override def id: UUID = node.id
     override def takeBuild: Task[Backend.Builder] = node.takeBuild
     override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] = node.awaitBuild(accepted)
     override def endBuild: Task[Unit] = node.endBuild
     override def occupy(tenure: TenureNumber): Task[Unit] = node.occupy(tenure)
+    override def runnerLock(tenure: TenureNumber): Resource[Task, Option[Backend.RunnerLock[Task]]] =
+      node.runnerLock(tenure)
 
   /** `transaction` with every operation forwarded to it, for a test to change the one it interferes with. */
   open class Transaction(transaction: Backend.Transaction[Task]) extends Backend.Transaction[Task]:
@@ -79,8 +79,6 @@ object Forwarding:
       transaction.swap(id, from, next)
     override def index(readModel: Backend.ReadModel) = transaction.index(readModel)
     override def discard(id: ReadModel.Id) = transaction.discard(id)
-    override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration) =
-      transaction.takeRunnerLock(node, at, lease)
 
   /** `transaction` with every operation forwarded to it, for a test to change the one it interferes with. */
   open class Appending(transaction: Backend.Appending[Task])
@@ -100,5 +98,4 @@ object Forwarding:
     override def registry = transaction.registry
     override def replace(readModel: Backend.ReadModel) = transaction.replace(readModel)
     override def maintain(readModels: List[Backend.ReadModel]) = transaction.maintain(readModels)
-    override def freeRunnerLock: Task[Unit] = transaction.freeRunnerLock
     override def begin(version: Fingerprint) = transaction.begin(version)
