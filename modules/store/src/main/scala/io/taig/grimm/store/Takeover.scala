@@ -52,7 +52,7 @@ import scala.concurrent.duration.Duration
 final private[store] class Takeover[F[_]] private (
     backend: Backend[F],
     node: Backend.Node[F],
-    model: EventModel[?, ?, ?, ?, ?, ?, ?],
+    model: EventModel[?, ?, ?, ?, ?, ?, ?, ?],
     declared: List[Backend.ReadModel],
     reveal: Encryption.Reveal[F],
     settings: Store.Settings,
@@ -432,7 +432,7 @@ private[store] object Takeover:
   def prepare[F[_]](
       backend: Backend[F],
       node: Backend.Node[F],
-      model: EventModel[?, ?, ?, ?, ?, ?, ?],
+      model: EventModel[?, ?, ?, ?, ?, ?, ?, ?],
       declared: List[Backend.ReadModel],
       reveal: Encryption.Reveal[F],
       settings: Store.Settings,

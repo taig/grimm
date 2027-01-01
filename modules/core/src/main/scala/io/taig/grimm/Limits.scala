@@ -1,4 +1,4 @@
-package io.taig.grimm.store
+package io.taig.grimm
 
 import java.nio.charset.StandardCharsets
 

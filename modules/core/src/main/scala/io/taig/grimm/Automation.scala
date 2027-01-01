@@ -40,8 +40,8 @@ final class Automation[
     val triggers: List[EventType[?, ?, ?]],
     val narrowedBy: List[BareTagType[?]],
     val model: Option[DecisionModel.Bound[A, ?, S, M]],
-    val call: Option[Automation.Call[A, S, M]],
-    val issue: Option[Automation.Issue[A, S, I, E, Sup, M]]
+    val call: Option[Reaction.Call[Event[A, M], S]],
+    val issue: Option[Reaction.Issue[Event[A, M], S, I, E, Sup, M]]
 ):
   /** What triggers this automation: an event of one of its event types that carries every bare tag it is narrowed by.
     */
@@ -57,32 +57,10 @@ final class Automation[
   /** The rejections of its command that this automation drops: none if it issues no command. */
   val drops: List[Rejection[?]] = issue.fold(Nil)(_.drops)
 
-  /** Whether this automation drops what its command was `rejected` for, so it moves on past the event. */
-  def dropping(rejected: Rejected[String]): Boolean = dropped.contains(rejected.rejection.name)
-
   /** The names of the rejections this automation drops. */
   val dropped: List[String] = drops.map(_.name)
 
 object Automation:
-  /** What an automation calls: the `port`, with the request `request` builds from the triggering event and the state,
-    * or `None` to skip the event. The request is of the port's request type, which the typed declaration checked.
-    */
-  final class Call[A, S, M] private[grimm] (
-      val port: Port[?, ?, ?],
-      private[grimm] val request: (Event[A, M], S) => Option[Any]
-  )
-
-  /** What an automation issues: the `command`, with the input `input` builds from the triggering event, the state and
-    * the port's response, `()` if it calls no port, or `None` to skip the event, the rejections it `drops`, and the
-    * `metadata` it issues it with.
-    */
-  final class Issue[A, S, I, E <: String, Sup <: AnyNamedTuple, M] private[grimm] (
-      val command: Command[?, I, ?, ?, E, ?, Sup, M],
-      private[grimm] val input: (Event[A, M], S, Any) => Option[I],
-      val drops: List[Rejection[?]],
-      private[grimm] val metadata: Event[A, M] => M
-  )
-
   /** The name of an automation. */
   type Name[X] <: String = X match
     case Automation[n, ?, ?, ?, ?, ?, ?, ?, ?] => n
@@ -187,7 +165,7 @@ object Automation:
     def calls[PN <: String, Q, R](port: Port[PN, Q, R])(
         request: (Event[A, M], S) => Option[Q]
     ): Automation[N, T, A, S, Port[PN, Q, R] *: EmptyTuple, Nothing, Nothing, NamedTuple.Empty, M] =
-      Automation(name, schema, triggers, narrowedBy, model, Some(Call(port, request)), issue = None)
+      Automation(name, schema, triggers, narrowedBy, model, Some(Reaction.Call(port, request)), issue = None)
 
     /** Issues `command` with the input `input` builds from the triggering event, the state and `()`, which stands for
       * the response of the port it doesn't call, or skips the event with `None`.
@@ -268,7 +246,7 @@ object Automation:
       triggers: List[EventType[?, ?, ?]],
       narrowedBy: List[BareTagType[?]],
       model: Option[DecisionModel.Bound[A, ?, S, M]],
-      call: Option[Call[A, S, M]]
+      call: Option[Reaction.Call[Event[A, M], S]]
   )(
       command: Command[?, I, ?, ?, E, ?, Sup, M],
       input: (Event[A, M], S, Any) => Option[I],
@@ -282,4 +260,12 @@ object Automation:
 
     /** The metadata the command is issued with, from the triggering event: `.metadata(_ => Author(user = None))`. */
     def metadata(metadata: Event[A, M] => M): Automation[N, T, A, S, P, I, E, Sup, M] =
-      Automation(name, schema, triggers, narrowedBy, model, call, Some(Issue(command, input, drops, metadata)))
+      Automation(
+        name,
+        schema,
+        triggers,
+        narrowedBy,
+        model,
+        call,
+        Some(Reaction.Issue(command, input, drops, metadata))
+      )

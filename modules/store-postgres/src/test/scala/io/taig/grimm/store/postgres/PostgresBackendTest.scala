@@ -57,7 +57,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
   /** How many statements on its tables a store of `model` executes for `append`, once an earlier one wrote the rows it
     * folds into.
     */
-  def statements[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](model: X)(
+  def statements[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](model: X)(
       append: Store[Task, model.type] => Task[Unit]
   ): Task[Int] =
     for

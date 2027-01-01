@@ -52,7 +52,7 @@ object Races:
     /** The suite about `callers` at once on a store of `model`: the test that they `end` as `check` says, for each of
       * `retries`.
       */
-    def meeting[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](model: X)(callers: String, end: String)(
+    def meeting[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](model: X)(callers: String, end: String)(
         check: Store[Task, X] => Task[TestResult]
     ): Spec[Any, Throwable] =
       suite(callers)(
@@ -70,7 +70,7 @@ object Races:
       * once `first` has read, and has time to append before `first` does. Nothing for `second` if `first` read nothing
       * in the transaction that holds the lock.
       */
-    def whileReading[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton, A, B](
+    def whileReading[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton, A, B](
         model: X
     )(history: Store[Task, X] => Task[Unit])(
         first: Store[Task, X] => Task[A],

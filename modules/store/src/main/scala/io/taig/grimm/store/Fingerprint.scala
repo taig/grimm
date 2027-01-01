@@ -3,12 +3,11 @@ package io.taig.grimm.store
 import io.circe.Json
 import io.circe.Printer
 import io.circe.syntax.*
+import io.taig.grimm.Comparison
 import io.taig.grimm.EventModel
 import io.taig.grimm.Lookup
 import io.taig.grimm.ReadModel
 import io.taig.otter.JsonCirce
-import io.taig.otter.JsonSchemaProfile
-import io.taig.otter.codec.JsonSchemaRenderer
 
 import java.nio.charset.StandardCharsets
 
@@ -35,7 +34,7 @@ object Fingerprint:
       "name" := (readModel.name: String),
       "keptBy" := projection.keptBy.map(_.name),
       "handles" := projection.handles.toList.sorted,
-      "state" := render(readModel.schema),
+      "state" := Comparison.render(readModel.schema),
       "initial" := JsonCirce.encoder(readModel.schema)(projection.initial),
       "lookups" := readModel.lookups.map: lookup =>
         // The orderings after the first only where there are any, so every other fingerprint stays as it was
@@ -52,7 +51,7 @@ object Fingerprint:
       "columns" := Columns(readModel).map: derived =>
         // The paths within the value only for a column that reads them, so every other fingerprint stays as it was
         val inner = Option.when(derived.column.inner.nonEmpty)("inner" := derived.column.inner)
-        Json.fromFields(List("path" := derived.path, "schema" := render(derived.column.schema)) ++ inner)
+        Json.fromFields(List("path" := derived.path, "schema" := Comparison.render(derived.column.schema)) ++ inner)
     )
     hash(description.printWith(Printer.noSpacesSortKeys))
 
@@ -71,11 +70,11 @@ object Fingerprint:
     * Anything else may differ, such as the commands, the constraints and what the automations do: a node that decides
     * otherwise still appends events that every other node folds alike.
     */
-  private[store] def application(model: EventModel[?, ?, ?, ?, ?, ?, ?], format: Int): Fingerprint =
+  private[store] def application(model: EventModel[?, ?, ?, ?, ?, ?, ?, ?], format: Int): Fingerprint =
     val eventTypes = model.events.types.map: eventType =>
       (eventType.name: String) := Json.obj(
         "version" := eventType.version,
-        "schema" := render(eventType.schema),
+        "schema" := Comparison.render(eventType.schema),
         "tagging" := Tagging(eventType)
       )
     val readModels = model.readModels.map: readModel =>
@@ -86,7 +85,7 @@ object Fingerprint:
       )
     val description = Json.obj(
       "eventTypes" := Json.fromFields(eventTypes),
-      "metadata" := render(model.events.metadata.schema),
+      "metadata" := Comparison.render(model.events.metadata.schema),
       "readModels" := Json.fromFields(readModels),
       "automations" := model.automations.map(_.name: String).sorted,
       "erasing" := erasure(model.erasing).value,
@@ -111,10 +110,6 @@ object Fingerprint:
   private def counting(lookup: Lookup[?, ?, ?, ?, ?]): Option[(String, Json)] =
     lookup.counting.map: counting =>
       "counting" := Json.obj("per" := counting.per.path, "highest" := counting.highestAt.map(_.path))
-
-  /** `schema` as otter renders it to JSON Schema, which tells two schemas apart. */
-  private[store] def render[A](schema: io.taig.otter.Json[A]): Json =
-    JsonSchemaRenderer.writer(JsonSchemaProfile.Draft202012).render(schema).value
 
   /** A fingerprint as a backend stored it. */
   private[grimm] def stored(text: String): Fingerprint = text

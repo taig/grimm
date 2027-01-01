@@ -8,6 +8,7 @@ import cats.effect.Resource
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import fs2.Stream
+import io.taig.grimm.DateTime
 import io.taig.grimm.Emitted
 import io.taig.grimm.EventModel
 import io.taig.grimm.Metadata
@@ -20,7 +21,7 @@ import java.time.Instant
   */
 object Import:
   /** An event of the event model `X` as an import takes it: `Import.Of[model.type]`. */
-  type Of[X <: EventModel[?, ?, ?, ?, ?, ?, ?]] =
+  type Of[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] =
     Imported[Emitted[EventModel.EventTypeNames[X] & String], EventModel.Meta[X]]
 
   /** Appends every batch of `history`, in order, to the store of `model` that `backend` opens, such as a
@@ -46,7 +47,7 @@ object Import:
     */
   def apply[F[_]](using
       F: Async[F]
-  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
+  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
       backend: Backend.Factory[F],
       since: Instant
@@ -108,7 +109,7 @@ object Import:
     * recorded before `since` or after now a [[Defect.Untimely]].
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
-  private def stamp[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](
+  private def stamp[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]](
       model: X,
       since: Instant,
       ids: Ids[F],
@@ -119,7 +120,7 @@ object Import:
     for
       // The interpreter checks what a decision returns, which these events don't come from
       _ <- model.events.foreign(batch.toList.map(_.event)).traverse_(F.raiseError[Unit])
-      now <- DateTime.now[F]
+      now <- Time.now[F]
       events <- batch.traverse: imported =>
         val recorded = DateTime.truncated(imported.recorded)
         val untimely = recorded.isBefore(DateTime.truncated(since)) || recorded.isAfter(now)

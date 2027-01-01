@@ -83,7 +83,8 @@ object ReadModelTest extends ZIOSpecDefault:
       )
     ,
     test("a lookup of what is due ends with its instant, both as a filter and as an ordering, and reads it from a row"):
-      val due: Lookup.Due["Shelving", ShelfId, Shelved, (Bounds[Int], Instant)] = Inspected.byBooks
+      val due: Lookup.Due["Shelving", ShelfId, Shelved, (Bounds[Int], Instant), Delivery.Inline.type] =
+        Inspected.byBooks
       val at = Instant.parse("2024-01-01T12:00:00Z")
       assertTrue(
         due.filters.map(_.kind) == List(Lookup.Kind.Range, Lookup.Kind.Due),

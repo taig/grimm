@@ -71,7 +71,9 @@ object Lookup:
     * store.lookup(OpenTranslations.byUrgency)(now, Page(size = 20))
     * }}}
     * Every row has an instant, so it falls due at some time. A store also counts the rows that are due and those that
-    * are due later. Everything that takes a paged lookup takes this one as well, and its type tells it apart.
+    * are due later. Everything that takes a paged lookup takes this one as well, and its type tells it apart. It names
+    * the delivery `D` of its read model as well, since a [[Job]] takes its rows through one of an inline read model
+    * only.
     *
     * @param narrowing
     *   its other filters
@@ -80,13 +82,22 @@ object Lookup:
     * @param due
     *   the filter and ordering by its instant, the last of either
     */
-  final class Due[N <: String, K, S, A] private[grimm] (
+  final class Due[N <: String, K, S, A, D <: Delivery] private[grimm] (
       name: String,
-      readModel: ReadModel[N, S, K, ?, ?],
+      readModel: ReadModel[N, S, K, D, ?],
       narrowing: List[Filter[S, ?]],
       before: List[Ordering[S]],
       val due: DueBy[S]
-  ) extends Lookup[N, K, S, A, Paged](name, readModel, narrowing :+ due, before :+ due, Answer.Pages)
+  ) extends Lookup[N, K, S, A, Paged](name, readModel, narrowing :+ due, before :+ due, Answer.Pages):
+    /** The arguments of this lookup: `others`, those of its other filters, and after them the time `at`. */
+    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+    private[grimm] def timed(others: Untimed[A], at: Instant): A =
+      // `A` is the time alone, or a tuple that ends with it, and `Untimed` what is left of that as one argument
+      val arguments = narrowing match
+        case Nil     => at
+        case List(_) => (others, at)
+        case _       => others.asInstanceOf[Tuple] :* at
+      arguments.asInstanceOf[A]
 
   /** A row a lookup answers with: its key and its state. */
   type Row[K, S] = (key: K, state: S)
@@ -98,6 +109,11 @@ object Lookup:
 
   /** The arguments of a lookup of the parts `P` and, after them, of what is due by a time. */
   type Timed[S, P] = Arguments[Tuple.Append[Several.Tupled[P], DueBy[S]]]
+
+  /** The arguments `A` of a lookup of what is due, but for the time: `Unit` if that is the only one. */
+  type Untimed[A] = A match
+    case Instant => Unit
+    case h *: t  => Collapsed[Tuple.Init[h *: t]]
 
   /** The argument of each filter among the parts `T`. */
   type Taken[T <: Tuple] <: Tuple = T match

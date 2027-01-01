@@ -4,12 +4,12 @@ import cats.syntax.all.*
 import io.circe.Json
 import io.taig.grimm.Port
 
-/** A reaction scenario's port table, read through the port its automation calls: each request it answers, written
-  * through the port's request schema, with the response it answers it with. Requests and responses are erased, as an
-  * automation's call holds them.
+/** A scenario's port table, read through the port that its automation or job calls: each request it answers, written
+  * through the port's request schema, with the response it answers it with. Requests and responses are erased, as a
+  * call holds them.
   */
 final private class PortTable(write: Any => Json, rows: List[(Json, Any)]):
-  /** The response the table answers `request`, one the automation built for the port, with: that of the first row whose
+  /** The response the table answers `request`, one the step built for the port, with: that of the first row whose
     * request is the same JSON. Raises [[PortTable.Unmatched]] if no row is, as a port's failing handler raises.
     */
   def answer(request: Any): Either[Throwable, Any] =

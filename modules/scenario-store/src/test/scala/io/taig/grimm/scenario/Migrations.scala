@@ -122,7 +122,7 @@ object Migrations:
     /** `next` is refused as `refusal` says once it is opened, over what `change` makes of its database. Nothing is
       * migrated by then, and the running version goes on.
       */
-    def refused[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(
+    def refused[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(
         next: X,
         change: Backend.Factory[Task] => Backend.Factory[Task] = identity
     )(refusal: PartialFunction[Throwable, Any]) =
