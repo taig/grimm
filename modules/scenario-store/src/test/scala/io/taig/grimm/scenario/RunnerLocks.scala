@@ -27,7 +27,6 @@ import scala.concurrent.duration.*
   * each backend, as only it knows how to cut one.
   */
 object RunnerLocks:
-  import Handovers.Open
   import Handovers.eventually
   import Handovers.meanwhile
   import Handovers.opened
@@ -54,28 +53,30 @@ object RunnerLocks:
 
     val (first, second) = (TenureNumber(1), TenureNumber(2))
 
-    /** Two stores of one version run their runners, and the one that got the lock `leaves`. The other one takes it
-      * then, and handles what is appended from there on.
+    /** What releases `resource`, which is in use until then. */
+    def leaving(resource: Resource[Task, Any]): Resource[Task, Task[Unit]] =
+      Resource.make(opened(resource))(_.close).map(_.close)
+
+    /** Two stores of one version run their runners. The one that gets the lock is the `holder`, which leaves as it
+      * says. The other one takes the lock then, and handles what is appended from there on.
       */
-    def goesOver(name: String)(leaves: (Open[Store[Task, model.type]], Open[Unit]) => Task[Unit]) =
+    def goesOver(name: String)(holder: Resource[Task, Store[Task, model.type]] => Resource[Task, Task[Unit]]) =
       on(s"another node runs the runners once their holder $name"): factory =>
         for
           (record, recorded) <- Conformance.recording
-          holder <- opened(Store[Task](model, factory, settings, record))
-          running <- opened(holder.store.runners)
-          _ <- eventually(recorded.map(taken(_).nonEmpty))
-          (stoodBy, caughtUp, held) <- Store[Task](model, factory, settings, record).use: standby =>
-            standby.runners.surround:
-              for
-                _ <- meanwhile
-                stoodBy <- recorded.map(taken)
-                _ <- leaves(holder, running)
-                _ <- eventually(recorded.map(taken(_).sizeIs == 2))
-                accepted <- standby.execute(lend)(loan, "ada").accepted
-                caughtUp <- standby.await(Guestbook, accepted.position)
-                status <- standby.status
-              yield (stoodBy, caughtUp, status.runnerLock)
-          _ <- running.close *> holder.close
+          store = Store[Task](model, factory, settings, record)
+          (stoodBy, caughtUp, held) <- holder(store).use: leave =>
+            eventually(recorded.map(taken(_).nonEmpty)) *> store.use: standby =>
+              standby.runners.surround:
+                for
+                  _ <- meanwhile
+                  stoodBy <- recorded.map(taken)
+                  _ <- leave
+                  _ <- eventually(recorded.map(taken(_).sizeIs == 2))
+                  accepted <- standby.execute(lend)(loan, "ada").accepted
+                  caughtUp <- standby.await(Guestbook, accepted.position)
+                  status <- standby.status
+                yield (stoodBy, caughtUp, status.runnerLock)
           nodes <- recorded.map(taken)
         yield assertTrue(
           stoodBy.size == 1,
@@ -160,8 +161,8 @@ object RunnerLocks:
             yield (before.runnerLock, during.map(_.runnerLock), after.runnerLock)
           nodes <- recorded.map(taken)
         yield assertTrue(before.isEmpty, nodes.size == 1, during.forall(_ == nodes.headOption), after.isEmpty),
-      goesOver("stops them")((_, running) => running.close),
-      goesOver("closes its store, whether it stopped them or not")((holder, _) => holder.close),
+      goesOver("stops them")(_.flatMap(store => leaving(store.runners))),
+      goesOver("closes its store")(store => leaving(store.flatTap(_.runners))),
       on("two calls of one store to run the runners take turns as two nodes do"): factory =>
         for
           (record, recorded) <- Conformance.recording

@@ -841,6 +841,28 @@ object PostgresBackendTest extends ZIOSpecDefault:
             yield (waiting, taken)
       yield assertTrue(waiting, taken == Backend.Builder.Sibling)
     ,
+    test("what a node asks while its connection is cut is asked again over the next one, but not what fails otherwise"):
+      val named = (PostgresBackend.Lock.Runners, "cut")
+      for
+        config <- TestPostgres.fresh
+        id <- ZIO.succeed(java.util.UUID.randomUUID)
+        cuts <- Ref.make(0)
+        failures <- Ref.make(0)
+        (taken, failed) <- NodeConnection[Task](config, id)(_ => ZIO.unit).use: connection =>
+          for
+            taken <- connection.ask: link =>
+              link.take(named) <* cuts
+                .getAndUpdate(_ + 1)
+                .flatMap(cut => terminate(config).tupled(named).when(cut < 2)) <*
+                link.session.unique(sql"SELECT true".query(bool))
+            failed <- connection
+              .ask(link => failures.update(_ + 1) *> link.session.unique(sql"SELECT 1 / 0 = 1".query(bool)))
+              .exit
+          yield (taken, failed)
+        asked <- cuts.get
+        once <- failures.get
+      yield assertTrue(taken, asked == 3, failed.isFailure, once == 1)
+    ,
     test("nodes of one version that ask at once who builds never take each other for the one that does"):
       for
         config <- TestPostgres.fresh

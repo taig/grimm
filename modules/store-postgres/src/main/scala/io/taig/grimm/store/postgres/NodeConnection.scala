@@ -35,14 +35,18 @@ final private[postgres] class NodeConnection[F[_]] private (
   import NodeConnection.*
 
   /** Connects anew if the connection is lost. */
-  val connected: F[Unit] = connecting.lock.surround:
-    use(_.session.unique(alive)).void.handleErrorWith(_ => links.swap(connect))
+  val connected: F[Unit] = connecting.lock.surround(use(_.alive).ifM(F.unit, links.swap(connect)))
 
   /** Runs `asking` over the connection as it is, which fails if it is lost, and isn't closed meanwhile. */
   def use[A](asking: Link[F] => F[A]): F[A] = links.get.use(asking)
 
-  /** Runs `asking` over the connection, or over a new one if it is lost. */
-  def ask[A](asking: Link[F] => F[A]): F[A] = connected *> use(asking)
+  /** Runs `asking` over the connection, or over a new one if it is lost. If it is lost meanwhile, it runs again over
+    * the next one, as whatever it was given is gone with the one before.
+    */
+  def ask[A](asking: Link[F] => F[A]): F[A] =
+    val answer: F[Option[A]] = use: link =>
+      asking(link).map(_.some).handleErrorWith(error => link.alive.ifM(F.raiseError(error), F.pure(none)))
+    connected *> answer.flatMap(_.fold(ask(asking))(F.pure))
 
 private[postgres] object NodeConnection:
   /** What names an advisory lock: one of [[PostgresBackend.Lock]], and a text that is hashed. */
@@ -65,6 +69,9 @@ private[postgres] object NodeConnection:
   )(using F: Async[F]):
     /** Ends once the connection is gone, and every lock of its session with it. */
     val lost: F[Unit] = ended.get
+
+    /** Whether the session still has its connection. */
+    val alive: F[Boolean] = session.unique(answering).attempt.map(_.isRight)
 
     /** Whether the session was given the lock `named`, and still has it. */
     def holds(named: Named): F[Boolean] = held.get.map(_.contains(named))
@@ -162,7 +169,7 @@ private[postgres] object NodeConnection:
           )""".query(text)
 
   /** Succeeds while the session has its connection. */
-  private val alive: Query[Void, Boolean] = sql"SELECT true".query(bool)
+  private val answering: Query[Void, Boolean] = sql"SELECT true".query(bool)
 
   /** Takes the session's lock if it is free, and says whether it did. */
   private val tryLock: Query[Named, Boolean] = sql"SELECT pg_try_advisory_lock($int4, hashtext($text))".query(bool)
