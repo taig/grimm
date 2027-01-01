@@ -1,7 +1,6 @@
 package io.taig.grimm.store
 
 import cats.data.NonEmptyList
-import cats.data.OptionT
 import cats.effect.Async
 import cats.effect.Ref
 import cats.effect.Resource
@@ -50,10 +49,11 @@ final private[store] class AutomationRunner[F[_], R](
     )
 
   /** The steps of the runner, each of which starts to handle one event, up to the automation's concurrency at once: the
-    * next one that triggers it, or one that is due again, in turns, so neither holds up the other. A step is true if
-    * there is nothing to start. Once the resource is released, whatever is still handled was canceled.
+    * next one that triggers it, or one that is due again, in turns, so neither holds up the other. If there is nothing
+    * to start, a step says what to rest until: that the first event that was set aside is due, or that one ended that
+    * is handled. Once the resource is released, whatever is still handled was canceled.
     */
-  val steps: Resource[F, F[Boolean]] =
+  val steps: Resource[F, F[Option[Rest[F]]]] =
     Resource
       .eval(Turns[F])
       .flatMap: turns =>
@@ -78,17 +78,18 @@ final private[store] class AutomationRunner[F[_], R](
                   _.map: started =>
                     started.entry.key ->
                       attempt(started).flatMap(_.failed.traverse_(failure => failed.update(_ :+ failure)))
-          step.iterateUntil(identity) *> window.settled *> failed.get
+          step.iterateUntil(_.isDefined) *> window.settled *> failed.get
 
   /** Handles one event: one that is due again, or otherwise the next one that triggers the automation. None if there is
     * neither.
     */
-  val step: F[Option[Attempted[R]]] = again(besides = Set.empty).orElse(take).semiflatMap(attempt).value
+  val step: F[Option[Attempted[R]]] =
+    again(besides = Set.empty).flatMap(_.fold(_ => take, _.some.pure[F])).flatMap(_.traverse(attempt))
 
   /** Takes the next event after the checkpoint that triggers the automation. None if there is none up to the head,
     * which the checkpoint is at by then.
     */
-  private def take: OptionT[F, Started[F]] = OptionT:
+  private def take: F[Option[Started[F]]] =
     (backend.head, checkpoint).flatMapN: (head, from) =>
       if from >= head then F.pure(None)
       else
@@ -111,15 +112,17 @@ final private[store] class AutomationRunner[F[_], R](
                     )
                     .map(Option.when(_)(started))
           // Another node moved the checkpoint, so this one goes on from where that one left it
-          .flatMap(_.fold(take.value)(F.pure))
+          .flatMap(_.fold(take)(F.pure))
 
-  /** The event that is due for longest, unless it is one of those `besides`. None if none is due. */
-  private def again(besides: Set[Backend.Entry.Key]): OptionT[F, Started[F]] = OptionT:
+  /** The event that is due for longest, unless it is one of those `besides`. If none is due, when the first one will
+    * be, if there is any.
+    */
+  private def again(besides: Set[Backend.Entry.Key]): F[Either[Option[Instant], Started[F]]] =
     (backend.entries(id, limit = Some(besides.size + 1)), now).mapN: (entries, at) =>
       entries
         .find(entry => !besides(entry.key))
-        .filterNot(_.due.isAfter(at))
-        .map(entry => Started(entry, read(entry.key)))
+        .toRight(None)
+        .flatMap(entry => Either.cond(!entry.due.isAfter(at), Started(entry, read(entry.key)), Some(entry.due)))
 
   /** The event whose entry has the key `key`, as it is stored. */
   private def read(key: Backend.Entry.Key): F[StoredEvent] = key match
@@ -193,12 +196,15 @@ private[store] object AutomationRunner:
     * again.
     */
   final private class Turns[F[_]](retried: Ref[F, Boolean])(using F: Async[F]):
-    /** What `fresh` or `again` finds, whichever didn't have the last turn first. */
-    def next[A](fresh: OptionT[F, A], again: OptionT[F, A]): F[Option[A]] =
+    /** What `fresh` or `again` finds, whichever didn't have the last turn first. If neither does, what `again` says
+      * instead.
+      */
+    def next[A, B](fresh: F[Option[A]], again: F[Either[B, A]]): F[Either[B, A]] =
       retried.get.flatMap: retried =>
-        val newly = fresh.semiflatTap(_ => this.retried.set(false))
-        val anew = again.semiflatTap(_ => this.retried.set(true))
-        (if retried then newly.orElse(anew) else anew.orElse(newly)).value
+        val newly = fresh.flatTap(_.traverse_(_ => this.retried.set(false)))
+        val anew = again.flatTap(_.traverse_(_ => this.retried.set(true)))
+        if retried then newly.flatMap(_.fold(anew)(_.asRight[B].pure[F]))
+        else anew.flatMap(_.fold(instead => newly.map(_.toRight(instead)), _.asRight[B].pure[F]))
 
   private object Turns:
     def apply[F[_]](using F: Async[F]): F[Turns[F]] = Ref.of[F, Boolean](false).map(new Turns(_))

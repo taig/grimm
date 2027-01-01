@@ -2,6 +2,7 @@ package io.taig.grimm.scenario
 
 import cats.data.NonEmptyList
 import cats.effect.Resource
+import fs2.Stream
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
@@ -62,6 +63,7 @@ object Forwarding:
     override def occupy(tenure: TenureNumber): Task[Unit] = node.occupy(tenure)
     override def runnerLock(tenure: TenureNumber): Resource[Task, Option[Backend.RunnerLock[Task]]] =
       node.runnerLock(tenure)
+    override def appended: Stream[Task, Unit] = node.appended
 
   /** `transaction` with every operation forwarded to it, for a test to change the one it interferes with. */
   open class Transaction(transaction: Backend.Transaction[Task]) extends Backend.Transaction[Task]:

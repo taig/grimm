@@ -217,6 +217,8 @@ final private class PostgresBackend[F[_]](
         )(_.traverse_(_.release(named).voidError))
         .map(_.map(link => Backend.RunnerLock(link.lost)))
 
+    override val appended: Stream[F, Unit] = Stream.eval(connection.ask(_.pure[F])).flatMap(_.appended)
+
   override def occupied(tenure: TenureNumber): F[Boolean] = sessions.use(occupied(_, tenure))
 
   /** Takes the lock that the nodes in the tenure share, for itself and only if it is free. That is a transaction of its
@@ -896,6 +898,8 @@ final private class PostgresBackend[F[_]](
 
   /** The events as one `jsonb` array, inserted in order unless one of their ids is stored already or `condition`
     * selects a stored event. It returns each inserted id with its position, and each id stored already without one.
+    *
+    * If it inserts any, every node is told so once the transaction commits (ADR 0067).
     */
   private def inserting(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]): AppliedFragment =
     val guard = condition.foldMap: condition =>
@@ -910,8 +914,10 @@ final private class PostgresBackend[F[_]](
             WHERE NOT EXISTS (SELECT FROM duplicate)""".apply((Arr(events.toList.map(_.id)*), records(events))) |+|
       guard |+|
       sql""" ORDER BY appended.ordinal RETURNING id, position
-          )
-          SELECT id, position FROM inserted UNION ALL SELECT id, NULL FROM duplicate""".apply(Void)
+          ),
+          told AS (SELECT pg_notify($text, '') FROM inserted LIMIT 1)
+          SELECT id, position FROM inserted, told UNION ALL SELECT id, NULL FROM duplicate"""
+        .apply(NodeConnection.channel(config.schema))
 
   /** The events as one `jsonb` array of records, each with its `ordinal` among them. */
   private def records(events: NonEmptyList[NewEvent]): Json =

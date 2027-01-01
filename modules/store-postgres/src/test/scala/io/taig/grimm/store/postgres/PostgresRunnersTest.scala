@@ -1,9 +1,13 @@
 package io.taig.grimm.store.postgres
 
+import cats.data.NonEmptyList
 import cats.effect.Resource
 import cats.syntax.all.*
+import fs2.Stream
 import io.taig.grimm.Fixture.BookId
 import io.taig.grimm.Fixture.Move
+import io.taig.grimm.Position
+import io.taig.grimm.Query
 import io.taig.grimm.scenario.Conformance
 import io.taig.grimm.scenario.Conformance.accepted
 import io.taig.grimm.scenario.Deliveries
@@ -11,8 +15,12 @@ import io.taig.grimm.scenario.Deliveries.*
 import io.taig.grimm.scenario.Deploys
 import io.taig.grimm.scenario.Forwarding
 import io.taig.grimm.scenario.Handovers
+import io.taig.grimm.scenario.Hearing
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.scenario.RunnerLocks
+import io.taig.grimm.scenario.RunnerLocks.named
+import io.taig.grimm.store.Backend
+import io.taig.grimm.store.Runners
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.TenureNumber
@@ -27,7 +35,7 @@ import scala.concurrent.duration.DurationInt
   * I/O would race (ADR 0030). Tagged `postgres`, so a run without Docker can leave it out.
   */
 object PostgresRunnersTest extends ZIOSpecDefault:
-  /** Polling every few milliseconds, so a wait ends as soon as a runner gets there, and a standby soon asks again. */
+  /** Waits look every few milliseconds, so they end as soon as a runner gets there, and a standby soon asks again. */
   val settings: Store.Settings = Store.Settings(poll = 10.milliseconds, standby = 100.milliseconds)
 
   val move: Move = Move(BookId("1"), front, back)
@@ -112,4 +120,104 @@ object PostgresRunnersTest extends ZIOSpecDefault:
             yield (before, lost, again)
           closed <- occupied
         yield assertTrue(before, !lost, again, !closed)
+      ,
+      test("an append by one store wakes the runners of another one, and so does one made while that one was cut off"):
+        for
+          config <- TestPostgres.fresh
+          factory = PostgresBackend.factory[Task](config)
+          (record, recorded) <- Conformance.recording
+          asks <- Ref.make(0)
+          reconnect <- Promise.make[Nothing, Unit]
+          cutOff = Deploys.withNodes(factory): node =>
+            new Forwarding.Node(node):
+              override def runnerLock(tenure: TenureNumber) =
+                Resource.eval(asks.getAndUpdate(_ + 1).flatMap(ask => reconnect.await.when(ask == 1))) *>
+                  node.runnerLock(tenure)
+          resting = Store[Task](Deliveries.model, cutOff, settings, record)
+          (woken, missed) <- (resting, Store[Task](Deliveries.model, factory, settings)).tupled.use: (resting, other) =>
+            resting.runners.surround:
+              for
+                _ <- Handovers.eventually(recorded.map(RunnerLocks.taken(_).nonEmpty))
+                // They took their first look by then, and the next one without an append is an hour away
+                _ <- Handovers.meanwhile
+                first <- other.execute(Inventory.limitedMove)(move, author).accepted
+                woken <- other.await(AllMoves, first.position)
+                _ <- PostgresBackendTest.terminate(config)(
+                  PostgresBackend.Lock.Runners,
+                  PostgresBackend.inTenure(config.schema, TenureNumber(1))
+                )
+                _ <- Handovers.eventually(asks.get.map(_ > 1))
+                second <- other.execute(Inventory.limitedMove)(move.copy(from = back, to = front), author).accepted
+                _ <- reconnect.succeed(())
+                missed <- other.await(AllMoves, second.position)
+              yield (woken, missed)
+        yield assertTrue(woken == Right(()), missed == Right(()))
+      ,
+      test("a follower at rest reads what another node appends, and what it did while the follower was cut off"):
+        for
+          config <- TestPostgres.fresh
+          asks <- Ref.make(0)
+          reconnect <- Promise.make[Nothing, Unit]
+          read <- Ref.make(List.empty[Position])
+          tenure = TenureNumber(1)
+          reading = (count: Int) => Handovers.eventually(read.get.map(_.sizeIs == count))
+          append = (backend: Backend[Task], id: Long) =>
+            backend.appending(_.insert(NonEmptyList.of(Conformance.event(id, "A")), condition = None))
+          _ <- (
+            PostgresBackend.factory[Task](config).backend.mproduct(_.named("ada")),
+            PostgresBackend.factory[Task](config).backend
+          ).tupled.use: (opened, other) =>
+            val (backend, node) = opened
+            val cutOff = new Forwarding.Node(node):
+              override def appended =
+                Stream.exec(
+                  asks.getAndUpdate(_ + 1).flatMap(ask => reconnect.await.when(ask == 1)).unit
+                ) ++ node.appended
+            val following =
+              Runners
+                .follow(backend, cutOff, Query.All, Position.start)
+                .evalMap(event => read.update(_ :+ event.position))
+            // Only so that its connection can be told apart
+            node.occupy(tenure) *> following.compile.drain.fork.flatMap: following =>
+              for
+                _ <- append(other, 1) *> reading(1) *> Handovers.meanwhile
+                _ <- append(other, 2) *> reading(2)
+                _ <- PostgresBackendTest.terminate(config)(
+                  PostgresBackend.Lock.Occupancy,
+                  PostgresBackend.inTenure(config.schema, tenure)
+                )
+                _ <- Handovers.eventually(asks.get.map(_ > 1))
+                _ <- append(other, 3)
+                _ <- reconnect.succeed(())
+                _ <- reading(3)
+                _ <- following.interrupt
+              yield ()
+          read <- read.get
+        yield assertTrue(read == List(Position(1), Position(2), Position(3)))
+      ,
+      test("an append isn't told to the nodes of another store, however much alike the names of the two schemas are"):
+        for
+          config <- TestPostgres.fresh
+          // As long as a schema's name may be, and quoted wherever it is used
+          schema = (config.schema + "-Of-The-City-Library").padTo(62, 'x')
+          opened = List("a", "b").map(last =>
+            PostgresBackend.factory[Task](config.copy(schema = schema + last)).backend
+          )
+          (before, after) <- opened
+            .traverse(_.mproduct(_.named("ada")))
+            .use:
+              case List((backend, node), (other, neighbor)) =>
+                for
+                  told <- Hearing.told(backend, node)
+                  neighborTold <- Hearing.told(other, neighbor)
+                  _ <- Handovers.eventually(neighborTold.heads.map(_.nonEmpty))
+                  before <- neighborTold.heads
+                  _ <- backend.appending(_.insert(NonEmptyList.of(Conformance.event(1, "A")), condition = None))
+                  _ <- Handovers.eventually(told.heads.map(_.lastOption.contains(Position(1))))
+                  _ <- Handovers.meanwhile
+                  after <- neighborTold.heads
+                  _ <- told.telling.interrupt *> neighborTold.telling.interrupt
+                yield (before, after)
+              case _ => ZIO.fail(IllegalStateException("There are two stores"))
+        yield assertTrue(before == List(Position.start), after == before)
     ) @@ TestAspect.tag("postgres") @@ TestAspect.withLiveClock @@ TestAspect.timeout(Handovers.limit)

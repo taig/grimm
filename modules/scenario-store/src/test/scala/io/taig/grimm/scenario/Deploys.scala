@@ -4,6 +4,7 @@ import cats.data.NonEmptyList
 import cats.effect.Resource
 import cats.syntax.all.*
 import fs2.Stream
+import fs2.concurrent.SignallingRef
 import io.taig.grimm.Async
 import io.taig.grimm.EventModel
 import io.taig.grimm.Inline
@@ -162,6 +163,16 @@ object Deploys:
       new Forwarding(backend):
         override def node(id: UUID, version: Fingerprint): Resource[Task, Backend.Node[Task]] =
           backend.node(id, version).map(change)
+
+  /** `factory`, and what has its nodes say that something may have been appended although nothing was. */
+  def hinting(factory: Backend.Factory[Task]): Task[(Backend.Factory[Task], Task[Unit])] =
+    SignallingRef
+      .of[Task, Int](0)
+      .map: hints =>
+        val hinted = withNodes(factory): node =>
+          new Forwarding.Node(node):
+            override val appended = node.appended.mergeHaltL(hints.discrete.tail.void)
+        (hinted, hints.update(_ + 1))
 
   /** `factory`, whose backends let any number of nodes build at once, as nodes do that lost their lock. */
   def unguarded(factory: Backend.Factory[Task]): Backend.Factory[Task] =

@@ -223,9 +223,10 @@ object Backend:
     case Other
 
   /** What a node of the store holds beside its transactions, over as many of them as it takes, for the other nodes to
-    * see (ADR 0058). It is there to save work and to tell when to go on. A node that is cut off from the store loses
-    * all of it, and may notice late, so nothing that keeps the store's data right depends on it. Once it asks for
-    * something again, it is connected again. It occupies its tenure then as before, and has to ask for anything else.
+    * see (ADR 0058), and how it hears of what any of them [[appended]]. It is there to save work and to tell when to go
+    * on. A node that is cut off from the store loses all of it, and may notice late, so nothing that keeps the store's
+    * data right depends on it. Once it asks for something again, it is connected again. It occupies its tenure then as
+    * before, and has to ask for anything else.
     */
   trait Node[F[_]]:
     /** What the other nodes know this one by. */
@@ -258,6 +259,16 @@ object Backend:
       * with each other, so a new application version never waits for the lock of the one before.
       */
     def runnerLock(tenure: TenureNumber): Resource[F, Option[RunnerLock[F]]]
+
+    /** Says each time that something may have been appended, by this node, another one or an import (ADR 0067). It is a
+      * hint and doesn't say what: several appends may be said as one, and something may be said although nothing was
+      * appended. But whatever is appended is said once it is committed, so whoever reads the head then finds it.
+      *
+      * It says so at first as well, once it would miss nothing that is appended from there on, as it may have missed
+      * what was before. It ends once this node is cut off from the store. Used again, it connects again, or fails if it
+      * can't.
+      */
+    def appended: Stream[F, Unit]
 
   /** The runner lock of a tenure, as the node has it that holds it.
     *

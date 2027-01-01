@@ -63,7 +63,7 @@ final class MemoryBackend[F[_]] private (
   override def node(id: UUID, version: Fingerprint): Resource[F, Backend.Node[F]] =
     Resource
       .make(database.nodes.update(_.including(id)))(_ => database.nodes.update(_.without(id)))
-      .as(MemoryBackend.Node(id, version, database.nodes))
+      .as(MemoryBackend.Node(id, version, database))
 
   override def occupied(tenure: TenureNumber): F[Boolean] = database.nodes.get.map(_.occupied(tenure))
 
@@ -176,13 +176,15 @@ final class MemoryBackend[F[_]] private (
     (state.get, database.nodes.get).mapN((state, nodes) => state.tenure.flatMap(held => nodes.runners.get(held.number)))
 
 object MemoryBackend:
-  /** The node `id` of the application version `version` among all `nodes` that have the database open. */
+  /** The node `id` of the application version `version` among all that have the `database` open. */
   final private class Node[F[_]](
       override val id: UUID,
       version: Fingerprint,
-      nodes: SignallingRef[F, MemoryDatabase.Nodes]
+      database: MemoryDatabase[F]
   )(using F: Concurrent[F])
       extends Backend.Node[F]:
+    private val nodes: SignallingRef[F, MemoryDatabase.Nodes] = database.nodes
+
     override val takeBuild: F[Backend.Builder] = changing(asking)
 
     override def awaitBuild(accepted: Backend.Builder => Boolean): F[Backend.Builder] =
@@ -214,6 +216,14 @@ object MemoryBackend:
         if nodes.runners.get(tenure).contains(id) then nodes.copy(runners = nodes.runners.removed(tenure)) else nodes
       val lost = nodes.waitUntil(!_.runners.get(tenure).contains(id))
       Resource.make(taking)(givingUp.whenA(_)).map(Option.when(_)(Backend.RunnerLock(lost)))
+
+    /** The head says it, which an append alone moves, and it is there from the start. */
+    override val appended: Stream[F, Unit] =
+      Stream.exec(changing((_, ()))) ++ database.state.discrete
+        .map(_.head)
+        .changes
+        .void
+        .interruptWhen(nodes.waitUntil(!_.open.contains(id)).attempt)
 
     /** Changes `nodes` by `change`, unless this node is gone: it can't hold anything anymore then. */
     private def changing[A](change: MemoryDatabase.Nodes => (MemoryDatabase.Nodes, A)): F[A] =

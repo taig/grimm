@@ -2,22 +2,29 @@ package io.taig.grimm.store.memory
 
 import cats.effect.Resource
 import cats.syntax.all.*
+import fs2.Stream
+import io.taig.grimm.Noticing
 import io.taig.grimm.Position
+import io.taig.grimm.Query
 import io.taig.grimm.scenario.Conformance
 import io.taig.grimm.scenario.Conformance.accepted
+import io.taig.grimm.scenario.Counting
 import io.taig.grimm.scenario.Deliveries
 import io.taig.grimm.scenario.Deploys
 import io.taig.grimm.scenario.Erased
 import io.taig.grimm.scenario.Erasing
 import io.taig.grimm.scenario.Forwarding
 import io.taig.grimm.scenario.Fragility
+import io.taig.grimm.scenario.Handovers
 import io.taig.grimm.scenario.Inventory
+import io.taig.grimm.scenario.NoticingScenarios
 import io.taig.grimm.scenario.Outage
 import io.taig.grimm.scenario.Ports
 import io.taig.grimm.scenario.RunnerLocks
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.ErasureRunner
+import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Runners
 import io.taig.grimm.store.Signal
@@ -243,19 +250,22 @@ object RunnerTimingTest extends ZIOSpecDefault:
         MemoryDatabase
           .empty[Task]
           .flatMap: database =>
-            (database.store(Deliveries.model), database.factory.open(Store.readModels(Deliveries.model))).tupled.use:
-              (store, backend) =>
-                for
-                  _ <- store
-                    .seed(author)(bookMoved(BookMoved(BookId("1"), front, back)), shelfBuilt(ShelfBuilt(front, 4)))
-                  following <- Runners.follow(backend, moved, Position.start, settings.poll).take(3).compile.toList.fork
-                  _ <- store.seed(author)(bookMoved(BookMoved(BookId("2"), front, back)))
-                  _ <- store
-                    .seed(author)(shelfBuilt(ShelfBuilt(back, 4)), bookMoved(BookMoved(BookId("3"), back, front)))
-                  followed <- waiting("The follower reading three moves")(following.join)
-                yield assertTrue(
-                  followed.map(_.data.hcursor.get[String]("book").toOption) == List("1", "2", "3").map(Some(_))
-                )
+            (
+              database.store(Deliveries.model),
+              database.factory.backend.mproduct(_.node(UUID(0, 1), Fingerprint.stored("library")))
+            ).tupled.use: (store, opened) =>
+              val (backend, node) = opened
+              for
+                _ <- store
+                  .seed(author)(bookMoved(BookMoved(BookId("1"), front, back)), shelfBuilt(ShelfBuilt(front, 4)))
+                following <- Runners.follow(backend, node, moved, Position.start).take(3).compile.toList.fork
+                _ <- store.seed(author)(bookMoved(BookMoved(BookId("2"), front, back)))
+                _ <- store
+                  .seed(author)(shelfBuilt(ShelfBuilt(back, 4)), bookMoved(BookMoved(BookId("3"), back, front)))
+                followed <- following.join
+              yield assertTrue(
+                followed.map(_.data.hcursor.get[String]("book").toOption) == List("1", "2", "3").map(Some(_))
+              )
     )
 
   val signals: Spec[Any, Throwable] =
@@ -371,12 +381,15 @@ object RunnerTimingTest extends ZIOSpecDefault:
         for
           (record, recorded) <- Conformance.recording
           database <- MemoryDatabase.empty[Task]
-          status <- Store[Task](Deliveries.model, database.factory.map(Outage(_, down)), signals = record).use: store =>
+          (factory, hint) <- Deploys.hinting(database.factory.map(Outage(_, down)))
+          status <- Store[Task](Deliveries.model, factory, signals = record).use: store =>
             store.runners.surround:
               for
                 _ <- until("The node taking the runner lock")(recorded.map(lockTaken))
                 // Not even its checkpoint, so it can't tell where it failed
                 _ <- ZIO.succeed(down.set(Set(Outage.Read.Head, Outage.Read.Checkpoint)))
+                // At rest, they would find out with the next event
+                _ <- hint
                 _ <- until("A runner backing off where it can't tell")(recorded.map(_.exists:
                   case Signal.Runner.BackingOff(_, None, `failed`, _) => true
                   case _                                              => false))
@@ -733,5 +746,197 @@ object RunnerTimingTest extends ZIOSpecDefault:
         )
     )
 
+  val resting: Spec[Any, Throwable] =
+    import io.taig.grimm.Fixture.*
+    import Deliveries.*
+
+    val move = Move(BookId("1"), front, back)
+
+    /** Waits until whatever goes on waits for the clock, or for something to happen. The clock stands still. */
+    val settled: UIO[Unit] = advance(Duration.Zero)
+
+    /** How long it is since `started`. */
+    def since(started: Instant): UIO[FiniteDuration] =
+      Clock.instant.map(at => java.time.Duration.between(started, at).toNanos.nanos)
+
+    /** `factory`, and how often a store that it opens asked its backend for anything. */
+    def counted(factory: Backend.Factory[Task]): UIO[(Backend.Factory[Task], UIO[Int])] =
+      Ref.make(0).map(asked => (factory.map(Counting(_, asked.update(_ + 1))), asked.get))
+
+    suite("Resting")(
+      test("runners at rest ask the backend nothing until something is appended, which wakes them at once"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          (factory, asked) <- counted(database.factory)
+          (before, rested, started, ended, mentioned, moves) <- Store[Task](Deliveries.model, factory).use: store =>
+            store.runners.surround:
+              for
+                _ <- settled
+                before <- asked
+                _ <- advance(59.minutes)
+                rested <- asked
+                started <- Clock.instant
+                _ <- store.execute(Inventory.limitedMove)(move, author).accepted
+                _ <- settled
+                ended <- Clock.instant
+                mentioned <- store.get(Mentions, front)
+                moves <- store.get(AllMoves)
+              yield (before, rested, started, ended, mentioned, moves)
+        yield assertTrue(before > 0, rested == before, ended == started, mentioned == 1, moves == 1)
+      ,
+      test("what is appended while a runner takes its last look is handled without the clock moving on"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          interleave <- Ref.make[Task[Unit]](ZIO.unit)
+          // Every look finds the head first, and what is appended after that isn't there for it
+          looking = database.factory.map: backend =>
+            new Forwarding(backend):
+              override val head = backend.head <* interleave.getAndSet(ZIO.unit).flatten
+          (factory, hint) <- Deploys.hinting(looking)
+          (others, after) <- Store[Task](Deliveries.model, factory).use: store =>
+            /** How many runners are at the head. */
+            val atHead = store.status.map(status => status.runners.count(_.checkpoint == status.head))
+            store.runners.surround:
+              for
+                _ <- settled
+                others <- Promise.make[Nothing, Int]
+                // The other three handle it, and by then everybody was told of it
+                _ <- interleave.set(
+                  store.seed(author)(bookMoved(BookMoved(BookId("1"), front, back))) *>
+                    Handovers.eventually(atHead.map(_ == 3)) *> Handovers.meanwhile *>
+                    atHead.flatMap(others.succeed(_)).unit
+                )
+                // It wakes the runners although there is nothing to do, so the first one to look takes its last look
+                _ <- hint
+                others <- others.await
+                _ <- settled
+                after <- atHead
+              yield (others, after)
+        yield assertTrue(others == 3, after == 4)
+      ,
+      test("an event that was set aside is tried when it is due, and until then, its runner asks for nothing"):
+        import Ports.*
+        val pauses = Store.Settings.Backoff(initial = 30.minutes, limit = 30.minutes)
+        val pausing = Store.Settings(automations = Map("RingLoans" -> Store.Settings.Automation(pauses = pauses)))
+        for
+          database <- MemoryDatabase.empty[Task]
+          (factory, asked) <- counted(database.factory)
+          started <- Clock.instant
+          rung <- Ref.make(List.empty[FiniteDuration])
+          ring = (_: BookId) => since(started).flatMap(at => rung.update(_ :+ at)) *> ZIO.fail(Broken())
+          (before, rested, once, twice) <- Store[Task](ringing, factory, pausing).use: store =>
+            store.seed(Noticing.automaton)(NoticingScenarios.lend(NoticingScenarios.alice, "1")) *> store
+              .runners((Bell = ring))
+              .surround:
+                for
+                  _ <- settled
+                  before <- asked
+                  _ <- advance(30.minutes - 1.millisecond)
+                  rested <- asked
+                  once <- rung.get
+                  _ <- advance(1.millisecond)
+                  twice <- rung.get
+                yield (before, rested, once, twice)
+        yield assertTrue(rested == before, once == List(Duration.Zero), twice == List(Duration.Zero, 30.minutes))
+      ,
+      test("an event that fails while its runner rests already is tried again once its pause is over"):
+        import Ports.*
+        for
+          database <- MemoryDatabase.empty[Task]
+          started <- Clock.instant
+          rung <- Ref.make(List.empty[FiniteDuration])
+          ring = (_: BookId) =>
+            since(started).flatMap(at => rung.update(_ :+ at)) *> ZIO.sleep(zio.Duration.fromScala(10.minutes)) *>
+              ZIO.fail(Broken())
+          rung <- database
+            .store(ringing, bell(concurrency = 2))
+            .use: store =>
+              store.seed(Noticing.automaton)(NoticingScenarios.lend(NoticingScenarios.alice, "1")) *>
+                store.runners((Bell = ring)).surround(advance(10.minutes + 1.second) *> rung.get)
+        yield assertTrue(rung == List(Duration.Zero, 10.minutes + 1.second))
+      ,
+      test("a store that fails at an event while its runner rests already makes the runner back off at once"):
+        import Ports.*
+        for
+          (record, recorded) <- Conformance.recording
+          database <- MemoryDatabase.empty[Task]
+          failing = database.factory.map: backend =>
+            new Forwarding(backend):
+              override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+                backend.transaction: transaction =>
+                  body:
+                    new Forwarding.Transaction(transaction):
+                      override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key) =
+                        ZIO.fail(IllegalStateException("The disk is full"))
+          (before, after) <- Store[Task](ringing, failing, bell(concurrency = 2), record).use: store =>
+            val backingOff = recorded.map(_.exists { case _: Signal.Runner.BackingOff => true; case _ => false })
+            store.seed(Noticing.automaton)(NoticingScenarios.lend(NoticingScenarios.alice, "1")) *> store
+              .runners((Bell = (_: BookId) => ZIO.sleep(zio.Duration.fromScala(10.minutes))))
+              .surround:
+                for
+                  _ <- advance(10.minutes - 1.millisecond)
+                  before <- backingOff
+                  _ <- advance(1.millisecond)
+                  after <- backingOff
+                yield (before, after)
+        yield assertTrue(!before, after)
+      ,
+      test("runners that heard of nothing for an hour look once, which finds what they weren't told of"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          deaf = Deploys.withNodes(database.factory): node =>
+            new Forwarding.Node(node):
+              override val appended = node.appended.take(1) ++ Stream.never[Task]
+          (factory, asked) <- counted(deaf)
+          (missed, before, rested, moves, looked, restedAgain) <- Store[Task](Deliveries.model, factory).use: store =>
+            store.runners.surround:
+              for
+                _ <- settled
+                _ <- store.seed(author)(bookMoved(BookMoved(BookId("1"), front, back)))
+                _ <- settled
+                missed <- store.get(AllMoves)
+                before <- asked
+                _ <- advance(1.hour - 1.millisecond)
+                rested <- asked
+                _ <- advance(1.millisecond)
+                moves <- store.get(AllMoves)
+                looked <- asked
+                _ <- advance(1.hour - 1.millisecond)
+                restedAgain <- asked
+              yield (missed, before, rested, moves, looked, restedAgain)
+        yield assertTrue(missed == 0, rested == before, moves == 1, restedAgain == looked)
+      ,
+      test("a follower at rest asks the backend nothing until something is appended, which it reads at once"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          (factory, asked) <- counted(database.factory)
+          read <- Ref.make(0)
+          (before, rested, started, ended) <- (
+            database.store(Deliveries.model),
+            factory.backend.mproduct(_.node(UUID(0, 1), Fingerprint.stored("library")))
+          ).tupled.use: (store, opened) =>
+            val (backend, node) = opened
+            Runners
+              .follow(backend, node, Query.All, Position.start)
+              .evalMap(_ => read.update(_ + 1))
+              .compile
+              .drain
+              .forkScoped
+              .zipRight:
+                for
+                  _ <- settled
+                  before <- asked
+                  _ <- advance(59.minutes)
+                  rested <- asked
+                  started <- Clock.instant
+                  _ <- store.seed(author)(bookMoved(BookMoved(BookId("1"), front, back)))
+                  _ <- settled
+                  ended <- Clock.instant
+                yield (before, rested, started, ended)
+              .provideSomeLayer(zio.Scope.default)
+          followed <- read.get
+        yield assertTrue(before > 0, rested == before, ended == started, followed == 1)
+    )
+
   override val spec: Spec[TestEnvironment, Any] =
-    suite("RunnerTimingTest")(runners, signals, erasure, automations, ports)
+    suite("RunnerTimingTest")(runners, signals, erasure, automations, ports, resting)

@@ -100,6 +100,7 @@ object Conformance:
       Deploys(database),
       Handovers(database),
       RunnerLocks(database),
+      Hearing(database),
       Migrations(database),
       catchUps(database),
       Fetches(database),

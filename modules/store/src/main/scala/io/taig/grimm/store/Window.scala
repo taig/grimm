@@ -7,6 +7,8 @@ import cats.effect.std.Supervisor
 import cats.syntax.all.*
 import fs2.concurrent.SignallingRef
 
+import java.time.Instant
+
 /** The concurrency window of a runner: what it handles at once, each in a fiber of its own and known by a key `K`, and
   * never more than `concurrency`. One step of the runner fills one place of it and doesn't wait for what it started, so
   * something slow holds up nothing but its own place.
@@ -23,19 +25,21 @@ final private[store] class Window[F[_], K] private (
     supervisor: Supervisor[F]
 )(using F: Async[F]):
   /** Waits for a free place, and starts there what `next` finds, given the keys of what runs already, which it never
-    * answers with. True if it found nothing, so there is nothing to start for now.
+    * answers with. If it finds nothing to start, it says when the next thing it knows of falls due, and this what to
+    * rest until: that, or the end of anything that runs, as there may be something to start then, or to raise.
     */
-  def step(next: Set[K] => F[Option[(K, F[Unit])]]): F[Boolean] =
+  def step(next: Set[K] => F[Either[Option[Instant], (K, F[Unit])]]): F[Option[Rest[F]]] =
     val stepped = for
       _ <- state.waitUntil(state => state.failed.isDefined || state.running.size < concurrency)
-      _ <- failing
+      // Before it raises what failed, so that whatever ends from here on, or fails, ends the rest
       before <- state.get
+      _ <- failing
       found <- next(before.running)
       _ <- found.traverse_ : (key, work) =>
         start(key, work) *>
           (state.waitUntil(state => state.failed.isDefined || !state.running(key)) *> failing).whenA(before.doubtful)
       _ <- state.update(_.copy(doubtful = false)).whenA(before.doubtful)
-    yield found.isEmpty
+    yield found.swap.toOption.map(Rest(_, stirred = state.waitUntil(_.ended != before.ended)))
     stepped.onError(_ => state.update(_.copy(doubtful = true)))
 
   /** Waits until nothing runs, and raises what failed the runner, if anything did. */
@@ -60,20 +64,20 @@ final private[store] class Window[F[_], K] private (
     state.update(_.started(key)) *> supervisor.supervise(ending).void
 
 private[store] object Window:
-  /** What is `running`, by its key, what `failed` the runner since it was last raised, and whether the runner failed
-    * last, so it is `doubtful` that it gets anything done.
+  /** What is `running`, by its key, how much has `ended` so far, what `failed` the runner since it was last raised, and
+    * whether the runner failed last, so it is `doubtful` that it gets anything done.
     */
-  final private case class State[K](running: Set[K], failed: Option[Throwable], doubtful: Boolean):
+  final private case class State[K](running: Set[K], ended: Long, failed: Option[Throwable], doubtful: Boolean):
     def started(key: K): State[K] = copy(running = running + key)
 
     def ended(key: K, failed: Option[Throwable]): State[K] =
-      copy(running = running - key, failed = this.failed.orElse(failed))
+      copy(running = running - key, ended = ended + 1, failed = this.failed.orElse(failed))
 
   /** A window of `concurrency` places, for as long as the resource is in use. Once it is released, whatever runs in it
     * is canceled and has ended.
     */
   def apply[F[_], K](concurrency: Int)(using F: Async[F]): Resource[F, Window[F, K]] =
     (
-      Resource.eval(SignallingRef.of[F, State[K]](State(Set.empty, failed = None, doubtful = false))),
+      Resource.eval(SignallingRef.of[F, State[K]](State(Set.empty, ended = 0, failed = None, doubtful = false))),
       Supervisor[F](await = false)
     ).mapN(new Window(concurrency, _, _))

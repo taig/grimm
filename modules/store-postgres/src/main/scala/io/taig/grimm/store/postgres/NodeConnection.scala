@@ -6,12 +6,15 @@ import cats.effect.Ref
 import cats.effect.Resource
 import cats.effect.std.Mutex
 import cats.effect.std.NonEmptyHotswap
-import cats.effect.syntax.all.*
+import cats.effect.std.Supervisor
 import cats.syntax.all.*
+import fs2.Stream
+import fs2.concurrent.SignallingRef
 import fs2.io.net.SocketOption
 import jdk.net.ExtendedSocketOptions
 import skunk.*
 import skunk.codec.all.*
+import skunk.data.Identifier
 import skunk.implicits.*
 
 import java.nio.channels.SocketChannel
@@ -21,7 +24,7 @@ import scala.util.Using
 
 /** The one connection that a node holds outside of its pools for as long as it lasts (ADR 0058). What its session locks
   * is what the node holds for the others to see, so Postgres frees all of it once the connection is gone, however that
-  * came about, and nothing has to be done to keep it.
+  * came about, and nothing has to be done to keep it. On it, the node is also told of every append (ADR 0067).
   *
   * A connection that is lost says so at once, as [[NodeConnection.Link.lost]], and the node connects anew as soon as it
   * asks for anything. Each connection is a [[NodeConnection.Link]] of its own, so nothing that was held by the one
@@ -54,6 +57,8 @@ private[postgres] object NodeConnection:
 
   /** One connection of a node, from when it is made until it is gone.
     *
+    * @param appends
+    *   how often it was told of an append
     * @param held
     *   the locks that its session was given by [[take]]
     * @param taking
@@ -63,12 +68,18 @@ private[postgres] object NodeConnection:
     */
   final class Link[F[_]] private[NodeConnection] (
       val session: Session[F],
+      appends: SignallingRef[F, Long],
       held: Ref[F, Set[Named]],
       taking: Mutex[F],
       ended: Deferred[F, Unit]
   )(using F: Async[F]):
     /** Ends once the connection is gone, and every lock of its session with it. */
     val lost: F[Unit] = ended.get
+
+    /** Says that something may have been appended: at once, for what came before the connection, and then each time it
+      * is told of an append. Ends once the connection is gone.
+      */
+    val appended: Stream[F, Unit] = appends.discrete.void.interruptWhen(lost.attempt)
 
     /** Whether the session still has its connection. */
     val alive: F[Boolean] = session.unique(answering).attempt.map(_.isRight)
@@ -98,25 +109,34 @@ private[postgres] object NodeConnection:
     val connect = link(config, id).evalTap(resuming)
     (NonEmptyHotswap(connect), Resource.eval(Mutex[F])).mapN(new NodeConnection(_, connect, _))
 
-  /** Connects, and hears of it when the connection is lost. Skunk reads what Postgres sends as it comes in, and tells
-    * whoever listens to a channel that it can't anymore. Nobody notifies this one.
+  /** Connects, and listens to the store's [[channel]], before anybody is given the connection, so they miss nothing
+    * that is appended from there on. By listening, it also hears of it when the connection is lost: skunk reads what
+    * Postgres sends as it comes in, and tells whoever listens that it can't anymore.
+    *
+    * It listens until after the session is closed, as skunk reads nothing else while a notification waits for whoever
+    * listens. Nor does it ever ask Postgres to stop: that fails once the connection is lost, and not every effect
+    * recovers from a finalizer that fails.
     *
     * Closing it fails nothing: if it is lost already, there is nothing left to close.
     */
   private def link[F[_]](config: PostgresConfig, id: UUID)(using F: Async[F]): Resource[F, Link[F]] =
     val linked =
       for
+        outlasting <- Supervisor[F]
         options <- Resource.eval(probing[F])
         session <- PostgresBackend.pool(config, size = 1, Session.DefaultSocketOptions ++ options).flatten
         _ <- Resource.eval(session.unique(enduring)(name(id)))
+        channel <- Resource.eval(
+          Identifier.fromValue(channel(config.schema)).leftMap(IllegalArgumentException(_)).liftTo[F]
+        )
+        (notifications, _) <- Resource.eval(session.channel(channel).listenR(maxQueued = 1).allocated)
+        appends <- Resource.eval(SignallingRef.of[F, Long](0))
         ended <- Resource.eval(Deferred[F, Unit])
-        // Never as a resource: it can't stop listening once the connection is lost, and not every effect recovers from
-        // a finalizer that fails. A stream raises it like any other error
-        listening = session.channel(ident"grimm").listen(maxQueued = 1).compile.drain.voidError
-        _ <- F.guarantee(listening, ended.complete(()).void).background
+        listening = notifications.evalMap(_ => appends.update(_ + 1)).compile.drain.voidError
+        _ <- Resource.eval(outlasting.supervise(F.guarantee(listening, ended.complete(()).void)))
         held <- Resource.eval(Ref.of[F, Set[Named]](Set.empty))
         taking <- Resource.eval(Mutex[F])
-      yield Link(session, held, taking, ended)
+      yield Link(session, appends, held, taking, ended)
     Resource
       .makeFull[F, (Link[F], F[Unit])](poll => poll(linked.allocated))((_, close) => close.voidError)
       .map((link, _) => link)
@@ -144,6 +164,12 @@ private[postgres] object NodeConnection:
     val count: Int = 3
 
   private val prefix: String = "grimm "
+
+  /** The channel on which every append to the store in `schema` is told. It is that schema's name: that isn't longer
+    * than a channel's may be, and no other store in the database has it, so none wakes the runners of another one. No
+    * later release may change it, as for every [[PostgresBackend.Lock]].
+    */
+  def channel(schema: String): String = schema
 
   /** What Postgres shows the connection of the node `id` as, which tells the other nodes whose it is. No later release
     * may change it, as for every [[PostgresBackend.Lock]].
