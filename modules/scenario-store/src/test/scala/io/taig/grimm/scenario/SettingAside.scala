@@ -32,6 +32,7 @@ import io.taig.grimm.store.Settled
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.Tried
 import io.taig.grimm.store.Unanswered
 import io.taig.otter.component.JsonComponent.int
 import zio.Promise
@@ -145,7 +146,7 @@ object SettingAside:
               rung <- bell.lately
             yield assertTrue(
               rung == books("1", "2", "3"),
-              settled == Settled(List(Settled.Failed("RingLoans", positions.head, failures = 1)(Broken())))
+              settled == Settled(List(Settled.Failed(Tried.Event("RingLoans", positions.head), failures = 1)(Broken())))
             ),
         on("as a port dies, which its handler never meant to raise"): factory =>
           Store[Task](ringing, factory).use: store =>
@@ -155,7 +156,7 @@ object SettingAside:
               _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"), lend(alice, "3"))
               settled <- store.settle((Bell = ring))
               rung <- rung.get
-            yield assertTrue(rung == books("1", "2", "3"), settled.failed.map(_.automation) == List("RingLoans")),
+            yield assertTrue(rung == books("1", "2", "3"), classes(settled) == List("Unanswered")),
         on("as its command is rejected for a reason the automation doesn't drop"): factory =>
           Store[Task](model, factory).use: store =>
             for
@@ -422,7 +423,7 @@ object SettingAside:
             _ <- store.seed(automaton)(lend(alice, "1"))
             settled <- store.settle((Bell = bell.ring))
           yield assertTrue(settled.failed.map(_.cause) match
-            case List(unanswered @ Unanswered("RingLoans", "Bell", _)) =>
+            case List(unanswered @ Unanswered(Tried.Event("RingLoans", _), "Bell")) =>
               unanswered.cause match
                 case _: Broken => true
                 case _         => false
@@ -552,7 +553,7 @@ object SettingAside:
             backend.transaction: transaction =>
               body:
                 new Forwarding.Transaction(transaction):
-                  override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key) =
-                    unless(down)(transaction.deleteEntry(runner, key))
+                  override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken) =
+                    unless(down)(transaction.deleteEntry(runner, taken))
       )
     )

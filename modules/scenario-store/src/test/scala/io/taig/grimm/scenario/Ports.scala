@@ -142,7 +142,7 @@ object Ports:
       on("a store refuses settings that give an automation a window of no event"): factory =>
         Store[Task](ringing, factory, bell(concurrency = 0)).use_.exit.map: exit =>
           assertTrue(exit match
-            case Exit.Failure(cause) => cause.failureOption.contains(Defect.Windowless("RingLoans", 0))
+            case Exit.Failure(cause) => cause.failureOption.contains(Defect.Windowless(runner, 0))
             case Exit.Success(_)     => false),
       test("the runners and settling compile only once every port the automations call is bound to a handler"):
         val bound = typeCheckErrors("""

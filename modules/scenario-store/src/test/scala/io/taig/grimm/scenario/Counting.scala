@@ -19,5 +19,13 @@ final class Counting(backend: Backend[Task], asked: UIO[Unit]) extends Forwardin
   override def rows(id: io.taig.grimm.ReadModel.Id, keys: List[List[String]]) = asked *> backend.rows(id, keys)
   override val registry = asked *> backend.registry
   override def entries(runner: RunnerId, limit: Option[Int]) = asked *> backend.entries(runner, limit)
+  override def startable(
+      id: io.taig.grimm.ReadModel.Id,
+      lookup: String,
+      arguments: List[Option[io.circe.Json]],
+      runner: RunnerId,
+      at: java.time.Instant,
+      limit: Int
+  ) = asked *> backend.startable(id, lookup, arguments, runner, at, limit)
   override val tenure = asked *> backend.tenure
   override val runnerLockHolder = asked *> backend.runnerLockHolder

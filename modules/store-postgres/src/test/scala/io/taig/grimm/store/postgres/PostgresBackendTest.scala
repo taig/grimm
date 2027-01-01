@@ -1,6 +1,7 @@
 package io.taig.grimm.store.postgres
 
 import cats.data.NonEmptyList
+import cats.syntax.all.*
 import io.circe.Json
 import io.taig.grimm.EventModel
 import io.taig.grimm.Fixture.*
@@ -22,6 +23,7 @@ import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Import
 import io.taig.grimm.store.Imported
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.TenureNumber
@@ -459,6 +461,43 @@ object PostgresBackendTest extends ZIOSpecDefault:
           List("by_priority", "by_priority", "by_time", "asked_first", "filtered")
             .map(name => Some(s"noting_v1_lookup_$name")),
         plans.filter(_.contains("Sort")) == Nil
+      )
+    @@ TestAspect.timeout(1.minute),
+    test("what a job may take is read from the lookup's index in its order, past the rows that wait, without sorting"):
+      import io.taig.grimm.scenario.Dues
+      import io.taig.grimm.scenario.Dues.{Errand, Open, noon, noted}
+      // The most urgent thousand failed and wait
+      val errands = List.tabulate(5_000): index =>
+        Errand(f"errand$index%04d", noon.minusSeconds(60), Some(if index < 1_000 then 3 else 1))
+      val runner = RunnerId.Job("RunErrands")
+      for
+        config <- TestPostgres.explaining
+        _ <- ZIO.foreachDiscard(TestPostgres.extensions)(name => execute(config)(s"CREATE EXTENSION $name"))
+        _ <- Store.postgres[Task](Dues.model, config).use(_.seed(())(errands.map(noted(_))*))
+        readModels = Store.readModels(Dues.model)
+        found <- PostgresBackend
+          .factory[Task](config)
+          .open(readModels)
+          .use: backend =>
+            def startable(limit: Int) =
+              backend.startable(Open.id, "byPriority", List(Some(Json.fromString(noon.toString))), runner, noon, limit)
+            for
+              waiting <- startable(1_000)
+              _ <- backend.transaction: transaction =>
+                waiting.traverse_ : found =>
+                  val taken = Backend.Entry.Taken.Row(found.row.key, found.row.position)
+                  val failure = Backend.Entry.Failure(since = noon, times = 1, exception = "Closed")
+                  transaction.writeEntry(runner, Backend.Entry(taken, noon.plusSeconds(1), Some(failure), start = None))
+              _ <- execute(config)(s"ANALYZE ${config.schema}.noting_v1")
+              _ <- execute(config)(s"ANALYZE ${config.schema}.entry")
+              found <- startable(1)
+            yield found.map(_.row.key)
+        plans <- TestPostgres.plans(config, "entry.position <> stored.position").repeatUntil(_.sizeIs >= 2)
+      yield assertTrue(
+        found == List(List("errand1000")),
+        "Index Scan using (\\w+)".r.findAllMatchIn(plans.last).map(_.group(1)).toList ==
+          List("noting_v1_lookup_by_priority", "entry_pkey"),
+        !plans.last.contains("Sort")
       )
     @@ TestAspect.timeout(1.minute),
     test("the B-tree of a lookup holds the first of its orderings, as many as fit an entry"):

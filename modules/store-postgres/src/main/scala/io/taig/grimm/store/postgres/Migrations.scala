@@ -96,8 +96,8 @@ private[postgres] object Migrations:
       schema => s"ALTER TABLE $schema.read_model ADD COLUMN maintained boolean NOT NULL DEFAULT false"
     ),
     List(
-      // What each runner took and isn't done with, by the key of it: the position of an event, as a number. If it
-      // failed, it says when the first try that did was started, how often it failed, and the class of the last error
+      // What each runner took and isn't done with, by the key of it: the position of an event, as a number, or the key
+      // of a row, as an array of texts. An entry of a row says at which position it took it (ADR 0071). If it failed, it says when the first try that did was started, how often it failed, and the class of the last error
       // (ADR 0065). If a try of it began and hasn't ended, it says on which node and when (ADR 0070). The runner is named
       // as in `checkpoint`
       schema => s"""CREATE TABLE $schema.entry (
@@ -105,6 +105,7 @@ private[postgres] object Migrations:
                    |  name text NOT NULL,
                    |  version integer NOT NULL,
                    |  key jsonb NOT NULL,
+                   |  position bigint,
                    |  tried timestamptz,
                    |  due timestamptz NOT NULL,
                    |  failures integer NOT NULL,
@@ -112,6 +113,7 @@ private[postgres] object Migrations:
                    |  node uuid,
                    |  started timestamptz,
                    |  PRIMARY KEY (kind, name, version, key),
+                   |  CHECK (jsonb_typeof(key) = CASE WHEN position IS NULL THEN 'number' ELSE 'array' END),
                    |  CHECK ((failures > 0) = (failure IS NOT NULL)),
                    |  CHECK ((tried IS NULL) = (failure IS NULL)),
                    |  CHECK ((node IS NULL) = (started IS NULL))

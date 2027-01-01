@@ -26,19 +26,25 @@ final private[store] class Starts[F[_]] private (
 )(using F: Async[F]):
   import Starts.*
 
-  /** Begins to try for the first time, `at` a time, what the runner takes in `transaction`, and writes its `entry`. */
-  def take(transaction: Backend.Transaction[F], entry: Backend.Entry, at: Instant): F[Started] =
-    val started = Started(entry, Backend.Entry.Start(node, at))
-    keep(started) *> transaction.writeEntry(runner, started.noted).as(started)
-
-  /** Begins to try again, `at` a time, what has the entry `entry`. None if another node changed that meanwhile. */
-  def retry(entry: Backend.Entry, at: Instant): F[Option[Started]] =
+  /** Begins in `transaction` to try, `at` a time, what has the entry `entry` from then on, in place of the one that was
+    * `found` of it, if there was any. None if another node changed that meanwhile. None as well, and what was `found`
+    * stays, if what is tried isn't there anymore, which `there` says. It is asked only once the entry is written, so
+    * nobody else who begins to try it does so until the transaction ends, and whoever was done with it before is seen.
+    */
+  def begin[A](
+      transaction: Backend.Transaction[F],
+      found: Option[Backend.Entry],
+      entry: Backend.Entry,
+      at: Instant
+  )(there: F[Option[A]]): F[Option[(Started, A)]] =
     val started = Started(entry.copy(start = None), Backend.Entry.Start(node, at))
-    keep(started) *>
-      backend
-        .transaction(_.swapEntry(runner, entry, Some(started.noted)))
-        .flatTap(forget(started).unlessA(_))
-        .map(Option.when(_)(started))
+    val writing = found.fold(transaction.writeEntry(runner, started.noted))(
+      transaction.swapEntry(runner, _, Some(started.noted))
+    )
+    val begun = writing.flatMap:
+      case false => F.pure(None)
+      case true  => there.flatTap(there => transaction.swapEntry(runner, started.noted, found).whenA(there.isEmpty))
+    keep(started) *> begun.flatTap(begun => forget(started).whenA(begun.isEmpty)).map(_.tupleLeft(started))
 
   /** What became of the last try of what has the entry `entry`, as far as anybody can tell. */
   def last(entry: Backend.Entry): F[Last] = entry.start.filter(_.node != node) match
@@ -54,11 +60,13 @@ final private[store] class Starts[F[_]] private (
     backend.transaction(_.swapEntry(runner, started.noted, next)) <* forget(started)
 
   /** Ends what was `started` as if it had never begun. */
-  def takeBack(started: Started): F[Unit] = fail(started, Some(started.entry)).void
+  def takeBack(started: Started): F[Unit] = fail(started, started.before).void
 
-  /** Ends what was `started` with nothing left to do, whatever another node made of its entry meanwhile. */
+  /** Ends what was `started` with nothing left to do, whatever another node made of its entry meanwhile. What another
+    * node took of a row after that changed is another piece of work, and keeps its entry.
+    */
   def done(started: Started): F[Unit] =
-    backend.transaction(_.deleteEntry(runner, started.entry.key)) *> forget(started)
+    backend.transaction(_.deleteEntry(runner, started.entry.taken)) *> forget(started)
 
   /** Takes back whatever is still open, in one transaction, for [[patience]] at most. What can't be taken back stays as
     * if the node had crashed.
@@ -66,7 +74,7 @@ final private[store] class Starts[F[_]] private (
   private val takeBackAll: F[Unit] =
     open.get.flatMap: open =>
       val takingBack = backend.transaction: transaction =>
-        open.values.toList.traverse_(started => transaction.swapEntry(runner, started.noted, Some(started.entry)))
+        open.values.toList.traverse_(started => transaction.swapEntry(runner, started.noted, started.before))
       F.timeoutAndForget(takingBack, patience).voidError.whenA(open.nonEmpty)
 
   private def keep(started: Started): F[Unit] = open.update(_.updated(started.entry.key, started))
@@ -74,10 +82,17 @@ final private[store] class Starts[F[_]] private (
   private def forget(started: Started): F[Unit] = open.update(_.removed(started.entry.key))
 
 private[store] object Starts:
-  /** A try that began: its `start`, and the `entry` as it was before, which has none. */
+  /** A try that began: its `start`, and the `entry` of what is tried without it. */
   final case class Started(entry: Backend.Entry, start: Backend.Entry.Start):
     /** The entry for as long as the try runs. */
     val noted: Backend.Entry = entry.copy(start = Some(start))
+
+    /** The entry there is if the try never began. An event stays taken. A row that never failed is open as its read
+      * model says, and needs none.
+      */
+    val before: Option[Backend.Entry] = entry.taken match
+      case Backend.Entry.Taken.Row(_, _) if entry.failure.isEmpty => None
+      case _                                                      => Some(entry)
 
     /** When the first try began that failed, or this one, if none did before. */
     val since: Instant = entry.failure.fold(start.at)(_.since)

@@ -374,17 +374,16 @@ final private class PostgresBackend[F[_]](
                 sql"SELECT NOT EXISTS (SELECT FROM #$checkpoints WHERE (kind, name, version) = ($runner))".query(bool)
               )(id)
 
-    override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Unit] =
+    /** Waits for another transaction that wrote the entry to end. */
+    override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Boolean] =
       session
         .execute(
-          sql"""INSERT INTO #$entryTable (kind, name, version, key, tried, due, failures, failure, node, started)
+          sql"""INSERT INTO #$entryTable
+                  (kind, name, version, key, position, tried, due, failures, failure, node, started)
                 VALUES (${PostgresBackend.runner}, $entryKey, $attempts)
-                ON CONFLICT (kind, name, version, key) DO UPDATE
-                  SET (tried, due, failures, failure, node, started) =
-                    (excluded.tried, excluded.due, excluded.failures, excluded.failure, excluded.node, excluded.started)
-             """.command
+                ON CONFLICT (kind, name, version, key) DO NOTHING""".command
         )((runner, entry.key, entry))
-        .void
+        .map(_ == Completion.Insert(1))
 
     /** One statement, which waits for another one on the same entry to commit, and then compares what that one wrote. */
     override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]): F[Boolean] =
@@ -392,9 +391,9 @@ final private class PostgresBackend[F[_]](
         case Some(next) =>
           session
             .execute(
-              sql"""UPDATE #$entryTable SET (tried, due, failures, failure, node, started) = ($attempts)
+              sql"""UPDATE #$entryTable SET (position, tried, due, failures, failure, node, started) = ($attempts)
                     WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
-                      AND (tried, due, failures, failure, node, started) IS NOT DISTINCT FROM ($attempts)""".command
+                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM ($attempts)""".command
             )((next, runner, from.key, from))
             .map(_ == Completion.Update(1))
         case None =>
@@ -402,16 +401,17 @@ final private class PostgresBackend[F[_]](
             .execute(
               sql"""DELETE FROM #$entryTable
                     WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
-                      AND (tried, due, failures, failure, node, started) IS NOT DISTINCT FROM ($attempts)""".command
+                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM ($attempts)""".command
             )((runner, from.key, from))
             .map(_ == Completion.Delete(1))
 
-    override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key): F[Boolean] =
+    override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken): F[Boolean] =
       session
         .execute(
           sql"""DELETE FROM #$entryTable
-                WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey""".command
-        )((runner, key))
+                WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
+                  AND position IS NOT DISTINCT FROM ${int8.opt}""".command
+        )((runner, Backend.Entry.Key.of(taken), PostgresBackend.rowPosition(taken)))
         .map(_ == Completion.Delete(1))
 
     override def deleteEntries(runner: RunnerId): F[Unit] =
@@ -595,6 +595,35 @@ final private class PostgresBackend[F[_]](
           )
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
 
+  /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. Each row is joined
+    * with its entry, so Postgres reads the rows in the index's order and probes the entry of each, and it stops once it
+    * has as many as it may have.
+    */
+  override def startable(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Option[Json]],
+      runner: RunnerId,
+      at: Instant,
+      limit: Int
+  ): F[List[Backend.Startable]] =
+    F.fromEither(Backend.declared(readModels, id, lookup))
+      .flatMap: (readModel, lookup) =>
+        val statement =
+          sql"""SELECT #${key(readModel)}, stored.state, stored.position, #$entryColumns
+                FROM #${table(readModel)} stored
+                  CROSS JOIN (SELECT $jsonb AS arguments) request
+                  LEFT JOIN #$entryTable entry
+                    ON (entry.kind, entry.name, entry.version) = (${PostgresBackend.runner})
+                      AND entry.key = to_jsonb(#${key(readModel)})
+                WHERE #${matches(readModel, lookup, arguments)}
+                  AND (entry.key IS NULL OR entry.due <= ${PostgresBackend.instant} OR entry.position <> stored.position)
+                #${ordered(readModel, lookup)}
+                LIMIT $int4""".query(rowOf *: PostgresBackend.entry.opt)
+        sessions
+          .use(_.execute(statement)((PostgresBackend.encoded(lookup, arguments), runner, at, limit)))
+          .map(_.map(Backend.Startable(_, _)))
+
   /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. It answers one row,
     * whose array holds the keys one after the other: a row of its own for each costs far more than what is in it. A
     * global read model's one row has a key without a value, so whether it is there says it all.
@@ -739,7 +768,7 @@ final private class PostgresBackend[F[_]](
   override def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]] =
     sessions.use(
       _.execute(
-        sql"""SELECT key, tried, due, failures, failure, node, started FROM #$entryTable
+        sql"""SELECT #$entryColumns FROM #$entryTable entry
               WHERE (kind, name, version) = (${PostgresBackend.runner})
               ORDER BY due, key LIMIT ${int8.opt}""".query(entry)
       )((runner, limit.map(_.toLong)))
@@ -1091,12 +1120,13 @@ object PostgresBackend:
 
   /** A runner's identity, as the `kind`, `name` and `version` columns of the registry: a read model version by its read
     * model's name and its version, the erasure runner by the fingerprint of what it erases, and an automation by its
-    * name, both with version 0.
+    * name, as is a job, all with version 0.
     */
   private val runner: Encoder[RunnerId] = (text *: text *: int4).contramap:
     case RunnerId.ReadModel(id)    => ("read_model", id.name, id.version)
     case RunnerId.Erasure(erasing) => ("erasure", erasing.value, 0)
     case RunnerId.Automation(name) => ("automation", name, 0)
+    case RunnerId.Job(name)        => ("job", name, 0)
 
   /** A registration, as the `position`, `failed_position`, `failure`, `paused_until`, `refusals` and `paused_for`
     * columns of the registry.
@@ -1120,6 +1150,7 @@ object PostgresBackend:
           case "read_model" => Right(RunnerId.ReadModel(ReadModel.Id(name, version)))
           case "erasure"    => Right(RunnerId.Erasure(Fingerprint.stored(name)))
           case "automation" => Right(RunnerId.Automation(name))
+          case "job"        => Right(RunnerId.Job(name))
           case _            => Left(s"No runner is of the kind $kind")
         id.map: id =>
           id -> Backend.Registration(
@@ -1129,19 +1160,29 @@ object PostgresBackend:
             pausedFor
           )
 
-  /** The key of an entry, as its `key` column: an event by its position. */
-  private val entryKey: Codec[Backend.Entry.Key] =
-    jsonb[Long].imap(position => Backend.Entry.Key.Event(Position(position))) {
-      case Backend.Entry.Key.Event(position) =>
-        position.value
-    }
+  /** The key of an entry, as its `key` column: an event by its position, and a row by the texts of its key. */
+  private val entryKey: Encoder[Backend.Entry.Key] = jsonb.contramap:
+    case Backend.Entry.Key.Event(position) => Json.fromLong(position.value)
+    case Backend.Entry.Key.Row(key)        => Json.fromValues(key.map(Json.fromString))
 
-  /** What an entry says of its key, as the `tried`, `due`, `failures`, `failure`, `node` and `started` columns of
-    * `entry`.
+  /** What an entry is of, as its `key` and `position` columns: the position is there for a row alone. */
+  private val entryTaken: Decoder[Backend.Entry.Taken] = (jsonb *: int8.opt).emap:
+    case (key, None)           => key.as[Long].bimap(_.getMessage, at => Backend.Entry.Taken.Event(Position(at)))
+    case (key, Some(position)) =>
+      key.as[List[String]].bimap(_.getMessage, Backend.Entry.Taken.Row(_, Position(position)))
+
+  /** The `position` column of an entry of what was `taken`. An event has its position as its key already. */
+  private def rowPosition(taken: Backend.Entry.Taken): Option[Long] = taken match
+    case Backend.Entry.Taken.Event(_)         => None
+    case Backend.Entry.Taken.Row(_, position) => Some(position.value)
+
+  /** What an entry says of its key, as the `position`, `tried`, `due`, `failures`, `failure`, `node` and `started`
+    * columns of `entry`.
     */
   private val attempts: Encoder[Backend.Entry] =
-    (instant.opt *: instant *: int4 *: text.opt *: uuid.opt *: instant.opt).contramap: entry =>
+    (int8.opt *: instant.opt *: instant *: int4 *: text.opt *: uuid.opt *: instant.opt).contramap: entry =>
       (
+        rowPosition(entry.taken),
         entry.failure.map(_.since),
         entry.due,
         entry.failure.fold(0)(_.times),
@@ -1150,12 +1191,16 @@ object PostgresBackend:
         entry.start.map(_.at)
       )
 
+  /** The columns of `entry`, aliased so, that [[entry]] reads. */
+  private val entryColumns: String =
+    List("key", "position", "tried", "due", "failures", "failure", "node", "started").map("entry." + _).mkString(", ")
+
   /** A row of `entry`, but for the runner it is of. */
   private val entry: Decoder[Backend.Entry] =
-    (entryKey *: timestamptz.opt *: timestamptz *: int4 *: text.opt *: uuid.opt *: timestamptz.opt).map:
-      (key, tried, due, failures, exception, node, started) =>
+    (entryTaken *: timestamptz.opt *: timestamptz *: int4 *: text.opt *: uuid.opt *: timestamptz.opt).map:
+      (taken, tried, due, failures, exception, node, started) =>
         Backend.Entry(
-          key,
+          taken,
           due.toInstant,
           (tried, exception).mapN((tried, exception) =>
             Backend.Entry.Failure(tried.toInstant, failures, exception)

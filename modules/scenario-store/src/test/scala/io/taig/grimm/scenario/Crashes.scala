@@ -21,6 +21,7 @@ import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Settled
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.Tried
 import io.taig.grimm.store.TenureNumber
 import zio.Promise
 import zio.Ref
@@ -122,7 +123,7 @@ object Crashes:
           signals <- recorded.map(automations)
           loan <- loans(factory).map(_.head)
         yield assertTrue(
-          settled == Settled(List(Settled.Failed("RingLoans", loan, failures = 1)(Crashed(runner, node)))),
+          settled == Settled(List(Settled.Failed(Tried.Event("RingLoans", loan), failures = 1)(Crashed(runner, node)))),
           settled.failed.map(_.cause) == List(Crashed(runner, node)),
           signals == List(
             Signal.Automation.Crashed("RingLoans", loan, node),
@@ -213,7 +214,7 @@ object Crashes:
                   eventually(tried(factory).map(_ == 1)) *> advance(1.minute) *> store.settle((Bell = bell.ring))
                 rung <- bell.lately
                 loans <- loans(factory)
-              yield assertTrue(settled.failed.map(_.position) == loans.take(1), rung == books("2"))
+              yield assertTrue(settled.failed.map(_.tried.position) == loans.take(1), rung == books("2"))
       ,
       suite("An event that is cut off counts no failure, and the next node handles it at once")(
         on("as the runners stop"): factory =>

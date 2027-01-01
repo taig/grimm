@@ -42,6 +42,7 @@ final private[grimm] class Tenured[F[_]] private (
     registry,
     rows,
     runnerLockHolder,
+    startable,
     tenure,
     vacated,
     versions

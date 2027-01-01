@@ -13,3 +13,6 @@ enum RunnerId:
 
   /** The runner of the automation named `name`. */
   case Automation(name: String)
+
+  /** The runner of the job named `name`, which has no checkpoint: its registration's never leaves the start. */
+  case Job(name: String)

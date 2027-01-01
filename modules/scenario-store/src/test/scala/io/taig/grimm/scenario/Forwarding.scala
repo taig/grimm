@@ -15,6 +15,7 @@ import io.taig.grimm.store.Tagging
 import io.taig.grimm.store.TenureNumber
 import zio.Task
 
+import java.time.Instant
 import java.util.UUID
 
 /** `backend` with every operation forwarded to it, for a test to change the one it interferes with. */
@@ -39,6 +40,14 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
       after: Option[Backend.After],
       limit: Option[Int]
   ) = backend.lookup(id, lookup, arguments, after, limit)
+  override def startable(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Option[io.circe.Json]],
+      runner: RunnerId,
+      at: Instant,
+      limit: Int
+  ) = backend.startable(id, lookup, arguments, runner, at, limit)
   override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[io.circe.Json]]]) =
     backend.count(id, lookup, arguments)
   override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
@@ -85,7 +94,7 @@ object Forwarding:
     override def writeEntry(runner: RunnerId, entry: Backend.Entry) = transaction.writeEntry(runner, entry)
     override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]) =
       transaction.swapEntry(runner, from, next)
-    override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key) = transaction.deleteEntry(runner, key)
+    override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken) = transaction.deleteEntry(runner, taken)
     override def deleteEntries(runner: RunnerId) = transaction.deleteEntries(runner)
     override def index(readModel: Backend.ReadModel) = transaction.index(readModel)
     override def discard(id: ReadModel.Id) = transaction.discard(id)

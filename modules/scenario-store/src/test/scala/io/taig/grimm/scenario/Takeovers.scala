@@ -452,7 +452,7 @@ object Takeovers:
 
     /** What `notify` started and isn't done with. */
     val started = Backend.Entry(
-      Backend.Entry.Key.Event(Position(1)),
+      Backend.Entry.Taken.Event(Position(1)),
       due = Instant.EPOCH,
       failure = None,
       Some(Backend.Entry.Start(UUID(1, 1), at = Instant.EPOCH))
@@ -642,7 +642,7 @@ object Takeovers:
         uncommitted(
           "being done with an event",
           prepared = _.transaction(_.writeEntry(notify, started))
-        )((backend, _) => backend.transaction(_.deleteEntry(notify, started.key)))
+        )((backend, _) => backend.transaction(_.deleteEntry(notify, started.taken)))
       ),
       suite("What runs while another version takes the store over")(
         on("an append is refused, or it is stored and in the read models of the new version"): factory =>

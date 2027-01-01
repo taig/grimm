@@ -176,9 +176,9 @@ object Automations:
                     body:
                       new Forwarding.Transaction(transaction):
                         // The first event to be done with crashes
-                        override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key) =
+                        override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken) =
                           if failing.getAndSet(false) then ZIO.fail(IllegalStateException("crashed"))
-                          else transaction.deleteEntry(runner, key)
+                          else transaction.deleteEntry(runner, taken)
           Store[Task](model, crashing).use: store =>
             for
               _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))

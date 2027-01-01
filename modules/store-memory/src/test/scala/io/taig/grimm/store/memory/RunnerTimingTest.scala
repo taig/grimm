@@ -23,6 +23,7 @@ import io.taig.grimm.scenario.NoticingScenarios
 import io.taig.grimm.scenario.Outage
 import io.taig.grimm.scenario.Ports
 import io.taig.grimm.scenario.RunnerLocks
+import io.taig.grimm.scenario.WorkingOff
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.ErasureRunner
@@ -61,6 +62,17 @@ object RunnerTimingTest extends ZIOSpecDefault:
   def advance(duration: FiniteDuration): UIO[Unit] =
     // Qualified, as `scala.concurrent.duration.Duration` is imported
     TestClock.adjust(zio.Duration.fromScala(duration))
+
+  /** Waits until whatever goes on waits for the clock, or for something to happen. The clock stands still. */
+  val settled: UIO[Unit] = advance(Duration.Zero)
+
+  /** How long it is since `started`. */
+  def since(started: Instant): UIO[FiniteDuration] =
+    Clock.instant.map(at => java.time.Duration.between(started, at).toNanos.nanos)
+
+  /** `factory`, and how often a store that it opens asked its backend for anything. */
+  def counted(factory: Backend.Factory[Task]): UIO[(Backend.Factory[Task], UIO[Int])] =
+    Ref.make(0).map(asked => (factory.map(Counting(_, asked.update(_ + 1))), asked.get))
 
   /** Whether `condition` came to hold within `span`, looking before each step as the test clock advances by the poll
     * interval.
@@ -800,9 +812,9 @@ object RunnerTimingTest extends ZIOSpecDefault:
                 backend.transaction: transaction =>
                   body:
                     new Forwarding.Transaction(transaction):
-                      override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key) =
+                      override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken) =
                         ZIO.whenZIO(down.get)(ZIO.fail(IllegalStateException("The disk is full"))) *>
-                          transaction.deleteEntry(runner, key)
+                          transaction.deleteEntry(runner, taken)
           (calls, status, after) <- Store[Task](ringing, failing, signals = record).use: store =>
             store.seed(automaton)(lend(alice, "1")) *> store
               .runners((Bell = (_: BookId) => rung.update(_ + 1)))
@@ -842,9 +854,9 @@ object RunnerTimingTest extends ZIOSpecDefault:
                 backend.transaction: transaction =>
                   body:
                     new Forwarding.Transaction(transaction):
-                      override def deleteEntry(id: RunnerId, key: Backend.Entry.Key) =
+                      override def deleteEntry(id: RunnerId, taken: Backend.Entry.Taken) =
                         ZIO.whenZIO(down.get)(ZIO.fail(IllegalStateException("The disk is full"))) *>
-                          transaction.deleteEntry(id, key)
+                          transaction.deleteEntry(id, taken)
 
                       // The first time that a failure is cleared, the pause begins right before
                       override def swap(
@@ -941,17 +953,6 @@ object RunnerTimingTest extends ZIOSpecDefault:
     import Deliveries.*
 
     val move = Move(BookId("1"), front, back)
-
-    /** Waits until whatever goes on waits for the clock, or for something to happen. The clock stands still. */
-    val settled: UIO[Unit] = advance(Duration.Zero)
-
-    /** How long it is since `started`. */
-    def since(started: Instant): UIO[FiniteDuration] =
-      Clock.instant.map(at => java.time.Duration.between(started, at).toNanos.nanos)
-
-    /** `factory`, and how often a store that it opens asked its backend for anything. */
-    def counted(factory: Backend.Factory[Task]): UIO[(Backend.Factory[Task], UIO[Int])] =
-      Ref.make(0).map(asked => (factory.map(Counting(_, asked.update(_ + 1))), asked.get))
 
     suite("Resting")(
       test("runners at rest ask the backend nothing until something is appended, which wakes them at once"):
@@ -1082,7 +1083,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
                 backend.transaction: transaction =>
                   body:
                     new Forwarding.Transaction(transaction):
-                      override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key) =
+                      override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken) =
                         ZIO.fail(IllegalStateException("The disk is full"))
           (before, after) <- Store[Task](ringing, failing, bell(concurrency = 2), record).use: store =>
             val backingOff = recorded.map(_.exists { case _: Signal.Runner.BackingOff => true; case _ => false })
@@ -1154,5 +1155,176 @@ object RunnerTimingTest extends ZIOSpecDefault:
         yield assertTrue(before > 0, rested == before, ended == started, followed == 1)
     )
 
+  /** When a job takes its rows. The supplier of each test says when it was asked, and for which book. */
+  val jobs: Spec[Any, Throwable] =
+    import io.taig.grimm.Fixture.BookId
+    import Noticing.automaton
+    import WorkingOff.*
+    import io.taig.grimm.Wishing.*
+
+    /** What the supplier was asked for, and when, each time since the test began. */
+    final class Asked(asked: Ref[List[(String, FiniteDuration)]]):
+      val all: UIO[List[(String, FiniteDuration)]] = asked.get
+
+      /** Answers each request as `answer` does, once it is recorded. */
+      def supply(answer: BookId => Task[Int]): BookId => Task[Int] = book =>
+        since(Instant.EPOCH).flatMap(at => asked.update(_ :+ (book.value -> at))) *> answer(book)
+
+      /** Answers each request at once. */
+      val supply: BookId => Task[Int] = supply(_ => ZIO.succeed(7))
+
+    val asked: UIO[Asked] = Ref.make(List.empty[(String, FiniteDuration)]).map(Asked(_))
+
+    suite("Jobs")(
+      test("a row that is due is taken as soon as it is asked for, and until the next one is, the job asks for nothing"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          (factory, operations) <- counted(database.factory)
+          asked <- asked
+          (before, rested, early) <- Store[Task](placings, factory).use: store =>
+            store
+              .runners((Supplier = asked.supply))
+              .surround:
+                for
+                  _ <- advance(1.minute) *> store.seed(automaton)(wishes("1"), wishes("2", due = after(31.minutes)))
+                  _ <- settled
+                  before <- operations
+                  _ <- advance(30.minutes - 1.millisecond)
+                  rested <- operations
+                  early <- asked.all
+                  _ <- advance(1.millisecond)
+                yield (before, rested, early)
+          all <- asked.all
+        yield assertTrue(
+          rested == before,
+          early == List("1" -> 1.minute),
+          all == List("1" -> 1.minute, "2" -> 31.minutes)
+        )
+      ,
+      test("each row is taken when it is due, also if it is asked for while the job rests until a later one is"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          asked <- asked
+          _ <- database
+            .store(placings)
+            .use: store =>
+              store.seed(automaton)(
+                wishes("day", priority = 9, due = after(1.day)),
+                wishes("minute", due = after(1.minute)),
+                wishes("hour", priority = 3, due = after(1.hour))
+              ) *> store
+                .runners((Supplier = asked.supply))
+                .surround:
+                  advance(30.minutes) *> store.seed(automaton)(wishes("between", due = after(45.minutes))) *>
+                    advance(15.minutes) *> advance(15.minutes) *> advance(23.hours)
+          all <- asked.all
+        yield assertTrue(all == List("minute" -> 1.minute, "between" -> 45.minutes, "hour" -> 1.hour, "day" -> 1.day))
+      ,
+      test("a row that fails is tried when its pause is over, and until then, the job goes on and then asks for nothing"):
+        val pauses = Store.Settings.Backoff(initial = 30.minutes, limit = 30.minutes)
+        for
+          database <- MemoryDatabase.empty[Task]
+          (factory, operations) <- counted(database.factory)
+          asked <- asked
+          supply = asked.supply(book => if book.value == "1" then ZIO.fail(Closed()) else ZIO.succeed(7))
+          settings = Store.Settings(jobs = Map("PlaceOrders" -> Store.Settings.Job(pauses = pauses)))
+          (before, rested, once) <- Store[Task](placings, factory, settings).use: store =>
+            store.seed(automaton)(wishes("1", priority = 2), wishes("2")) *> store
+              .runners((Supplier = supply))
+              .surround:
+                for
+                  _ <- settled
+                  before <- operations
+                  _ <- advance(30.minutes - 1.millisecond)
+                  rested <- operations
+                  once <- asked.all
+                  _ <- advance(1.millisecond)
+                yield (before, rested, once)
+          all <- asked.all
+        yield assertTrue(
+          rested == before,
+          once == List("1" -> Duration.Zero, "2" -> Duration.Zero),
+          all == once :+ ("1" -> 30.minutes)
+        )
+      ,
+      test("a slow row holds up no other, and if it fails while the job rests, it is tried again after its pause"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          asked <- asked
+          supply = asked.supply: book =>
+            if book.value == "slow" then ZIO.sleep(zio.Duration.fromScala(10.minutes)) *> ZIO.fail(Closed())
+            else ZIO.succeed(7)
+          _ <- database
+            .store(placings, pausing(concurrency = 2))
+            .use: store =>
+              store.seed(automaton)(wishes("slow", priority = 2), wishes("1")) *>
+                store.runners((Supplier = supply)).surround(advance(5.minutes) *>
+                  store.seed(automaton)(wishes("2")) *> advance(5.minutes) *> advance(1.second))
+          all <- asked.all
+        yield assertTrue(
+          all.take(2).toSet == Set("slow" -> Duration.Zero, "1" -> Duration.Zero),
+          all.drop(2) == List("2" -> 5.minutes, "slow" -> (10.minutes + 1.second))
+        )
+      ,
+      test("a job whose port asks to be left alone until a time takes no row before it, whatever is due or asked for"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          asked <- asked
+          refusing <- Ref.make(true)
+          supply = asked.supply: _ =>
+            refusing.get.flatMap(if _ then ZIO.fail(Port.NotNow(Some(after(30.minutes)))) else ZIO.succeed(7))
+          _ <- database
+            .store(placings)
+            .use: store =>
+              store.seed(automaton)(wishes("1"), wishes("2", due = after(10.minutes))) *> store
+                .runners((Supplier = supply))
+                .surround:
+                  advance(20.minutes) *> store.seed(automaton)(wishes("3", priority = 3)) *> refusing.set(false) *>
+                    advance(10.minutes - 1.millisecond) *> advance(1.millisecond)
+          all <- asked.all
+        yield assertTrue(
+          all == List("1" -> Duration.Zero, "3" -> 30.minutes, "1" -> 30.minutes, "2" -> 30.minutes)
+        )
+      ,
+      test("the runners never run a job that is switched off, while they run every other runner"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          asked <- asked
+          open <- database
+            .store(placings, pausing(enabled = false))
+            .use: store =>
+              store
+                .runners((Supplier = asked.supply))
+                .surround(store.seed(automaton)(wishes("1")) *> advance(2.hours) *> store.get(OpenWishes, WishId("1")))
+          all <- asked.all
+        yield assertTrue(all.isEmpty, open.open)
+      ,
+      test("a store that fails once the port answered makes the job back off ever longer, and its row waits for nothing"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          asked <- asked
+          (record, recorded) <- Conformance.recording
+          down <- Ref.make(true)
+          failing = database.factory.map: backend =>
+            new Forwarding(backend):
+              override def appending[A](body: Backend.Appending[Task] => Task[A]) =
+                ZIO.whenZIO(down.get)(ZIO.fail(IllegalStateException("The disk is full"))) *> backend.appending(body)
+          open <- Store[Task](placings, failing, signals = record).use: store =>
+            down.set(false) *> store.seed(automaton)(wishes("1")) *> down.set(true) *> store
+              .runners((Supplier = asked.supply))
+              .surround(advance(7.seconds) *> down.set(false) *> advance(1.minute) *> store.get(OpenWishes, WishId("1")))
+          all <- asked.all
+          signals <- recorded
+        yield assertTrue(
+          signals.exists:
+            case Signal.Runner.BackingOff(WorkingOff.runner, _, _, _) => true
+            case _                                                    => false
+          ,
+          all.size >= 3,
+          all.map((_, at) => at).distinct == all.map((_, at) => at),
+          !open.open
+        )
+    )
+
   override val spec: Spec[TestEnvironment, Any] =
-    suite("RunnerTimingTest")(runners, signals, erasure, automations, ports, resting)
+    suite("RunnerTimingTest")(runners, signals, erasure, automations, ports, resting, jobs)

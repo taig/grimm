@@ -86,6 +86,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   private val enabled: List[Automation[?, ?, ?, ?, ?, ?, ?, ?, ?]] =
     model.automations.filter(automation => settings.automation(automation.name).enabled)
 
+  /** The jobs that the settings don't switch off, which the runners and [[settle]] run. */
+  private val enabledJobs: List[Job[?, ?, ?, ?, ?, ?, ?, ?, ?]] =
+    model.jobs.filter(job => settings.job(job.name).enabled)
+
   /** `events` as every append stores them, sealed under this store's keys. */
   private def seal(events: NonEmptyList[NewEvent]): F[NonEmptyList[NewEvent]] = Store.seal(keys, random)(events)
 
@@ -420,23 +424,24 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     F.race(F.sleep(settings.timeout), passed).map(_.leftMap(_ => Timeout(settings.timeout)))
 
   /** Runs the store's runners while the resource is in use, as [[runners(ports:P)*]] does, for an event model whose
-    * automations call no port.
+    * automations and jobs call no port.
     */
   def runners(using Store.Unported[EventModel.Ports[X]]): Resource[F, Unit] = running(Map.empty)
 
   /** Runs the store's runners while the resource is in use: one loop per async read model, which catches it up from its
     * checkpoint whenever events came after it, the erasure runner, which erases the subjects that erasure events name,
-    * and one per automation that the settings don't switch off, which handles the events that trigger it. Once there is
-    * nothing to do, they ask the store for nothing until any process appends something, an event that was set aside is
-    * due, a pause is over, or an hour passed (ADR 0067). They run on one node at a time, the one that holds the store's
+    * one per automation that the settings don't switch off, which handles the events that trigger it, and one per job
+    * that they don't switch off, which works off the rows that are due. Once there is nothing to do, they ask the store
+    * for nothing until any process appends something, a row or an event that was set aside is due, a pause is over, or
+    * an hour passed (ADR 0067). They run on one node at a time, the one that holds the store's
     * runner lock. Every other node that runs them stands by, and asks for the lock every [[Store.Settings.standby]]. It
     * gets it once its holder gave it up, which it does when its resource is released, or is gone, however it ended (ADR
     * 0066). A node that loses its connection to the store loses the lock with it, and stops its runners until it holds
     * the lock again.
     *
-    * An automation calls its port through the handler `ports` names it by: `(Translator = translate, Mailer = mail)`,
-    * each a [[io.taig.grimm.Port.Handler]]. Compiles only if `ports` binds every port the event model's automations
-    * call. It handles up to its concurrency window's events at once.
+    * An automation or a job calls its port through the handler `ports` names it by: `(Translator = translate, Mailer =
+    * mail)`, each a [[io.taig.grimm.Port.Handler]]. Compiles only if `ports` binds every port the event model's
+    * automations and jobs call. It handles up to its concurrency window's events or rows at once.
     *
     * An automation sets an event aside that fails: one that its port didn't answer, whose command ended in a rejection
     * that it doesn't drop, or at which something it declares threw. It goes on with the next one, and tries that event
@@ -444,12 +449,16 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     * event may be handled before an earlier one. An event whose process died while it was handled is handled again,
     * too.
     *
-    * If a port's handler raises a [[io.taig.grimm.Port.NotNow]], the automation pauses until the time that names, or
-    * for a minute and twice as long each next time, up to half an hour. It starts nothing until then, and no event
-    * failed. Every node sees the pause, and a restart doesn't end it (ADR 0069).
+    * A job takes the most urgent of the rows that are due each time, so one that was asked for last may come first. A
+    * row that fails for one of these reasons waits like such an event, and the job goes on with the other ones. Once an
+    * event changed a row, it is another piece of work, and what failed before doesn't count anymore (ADR 0071).
     *
-    * Any other runner that fails, such as on a fold that throws, and an automation if the store fails, records the
-    * failure where every node sees it and tries again after its backoff, for good, never skipping the event it fails
+    * If a port's handler raises a [[io.taig.grimm.Port.NotNow]], the automation or the job pauses until the time that
+    * names, or for a minute and twice as long each next time, up to half an hour. It starts nothing until then, and no
+    * event and no row failed. Every node sees the pause, and a restart doesn't end it (ADR 0069).
+    *
+    * Any other runner that fails, such as on a fold that throws, and an automation or a job if the store fails, records
+    * the failure where every node sees it and tries again after its backoff, for good, never skipping the event it fails
     * at. The other runners go on.
     *
     * Reports taking and losing the runner lock, a runner backing off and resuming, and one that pauses and whose port
@@ -466,22 +475,26 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   /** Runs the store's runners, calling the ports through `handlers`. */
   @publicInBinary
   private[store] def running(handlers: Store.Handlers[F]): Resource[F, Unit] =
-    val automations = enabled.map(looping(_, handlers))
+    // What an automation or a job fails at doesn't fail it, so what does is the store's failure: at no event, but at
+    // the checkpoint
+    val attempting = attempts(handlers).map: runner =>
+      Runners.Looped(runner.id, runner.steps, failedAt = _ => runner.checkpoint)
     Resource
       .make(
-        F.start(Runners.run(backend, commits, asynchronous, erasure, automations, settings, node, tenure, signal))
+        F.start(Runners.run(backend, commits, asynchronous, erasure, attempting, settings, node, tenure, signal))
       )(_.cancel)
       .void
 
-  /** Runs every async read model, the erasure runner and every automation that the settings don't switch off until all
-    * of them are idle at the head, as [[settle(ports:P)*]] does, for an event model whose automations call no port.
+  /** Runs every async read model, the erasure runner, and every automation and job that the settings don't switch off
+    * until all of them are idle at the head, as [[settle(ports:P)*]] does, for an event model whose automations and
+    * jobs call no port.
     */
   def settle(using Store.Unported[EventModel.Ports[X]]): F[Settled] = settling(Map.empty)
 
-  /** Runs every async read model, the erasure runner and every automation that the settings don't switch off, its port
-    * bound to the handler `ports` names it by, until all of them are idle at the same head: what an automation's
-    * command appends is handled in turn, by the read models, the erasure runner and any automation it triggers. It ends
-    * once a round of all of them appended nothing.
+  /** Runs every async read model, the erasure runner, and every automation and job that the settings don't switch off,
+    * its port bound to the handler `ports` names it by, until all of them are idle at the same head: what the command
+    * of an automation or a job appends is handled in turn, by the read models, the erasure runner, any automation it
+    * triggers and any job whose lookup finds another row by then. It ends once a round of all of them appended nothing.
     *
     * It is what a test does in place of the runners, to observe what they lead to without waiting: "one registration
     * sends exactly one mail". It takes no runner lock, so it runs beside no runners.
@@ -491,8 +504,12 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     * more if it is due by this node's clock, but none that failed while this settles. What fails any other runner, such
     * as a fold that throws, is raised, and so is what the store fails with.
     *
-    * An automation whose port asks to be left alone, or that pauses already as it did, is settled no further, and the
-    * answer says until when it pauses (ADR 0069). The other ones go on.
+    * A job works off every row that is due by this node's clock, those that failed before included. It tries a row once
+    * as it is, whatever came of that, and once more if an event changed the row and it is still due. So a job whose
+    * command changes a row and always leaves it due never settles, like an automation that triggers itself.
+    *
+    * An automation or a job whose port asks to be left alone, or that pauses already as it did, is settled no further,
+    * and the answer says until when it pauses (ADR 0069). The other ones go on.
     */
   inline def settle[P <: AnyNamedTuple](ports: P): F[Settled] =
     Store.Bound.check[EventModel.Ports[X], P, F]
@@ -501,18 +518,20 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   /** Settles every runner, calling the ports through `handlers`. */
   @publicInBinary
   private[store] def settling(handlers: Store.Handlers[F]): F[Settled] =
-    /** One round after those that left `undone` what they did, by the automations in the order they are declared in. */
-    def round(undone: List[AutomationRunner.Undone]): F[Settled] =
+    /** One round, in which each of the `runners` goes on from how far it came in the ones before. */
+    def round(runners: List[(AttemptRunner[F, ?], AttemptRunner.Settling)]): F[Settled] =
       for
         before <- backend.head
         _ <- settleReadModels
-        undone <- enabled.zip(undone).traverse((automation, undone) => runner(automation, handlers).settle(undone))
+        runners <- runners.traverse((runner, settling) => runner.settle(settling).tupleLeft(runner))
         after <- backend.head
         settled <-
-          if after == before then F.pure(Settled(undone.flatMap(_.failed.sortBy(_.position)), undone.flatMap(_.paused)))
-          else round(undone)
+          if after == before then
+            val settled = runners.map((_, settling) => settling)
+            F.pure(Settled(settled.flatMap(_.failed.sortBy(_.tried.position)), settled.flatMap(_.paused)))
+          else round(runners)
       yield settled
-    round(enabled.as(AutomationRunner.Undone.nothing))
+    round(attempts(handlers).tupleRight(AttemptRunner.Settling.nothing))
 
   /** What the store's runners are doing, read from the backend, so every node answers alike, whichever runs them: the
     * head, the node that holds the runner lock, the runner of each async read model, then of each automation, in the
@@ -569,7 +588,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   private def setAside(id: RunnerId): F[List[Status.SetAside]] =
     backend
       .entries(id, limit = None)
-      .map(_.collect { case Backend.Entry(Backend.Entry.Key.Event(position), due, Some(failure), _) =>
+      .map(_.collect { case Backend.Entry(Backend.Entry.Taken.Event(position), due, Some(failure), _) =>
         Status.SetAside(position, failure.times, failure.exception, due)
       })
 
@@ -582,7 +601,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   private def runner[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
       automation: Automation[?, ?, A, S, ?, I, E, Sup, M],
       handlers: Store.Handlers[F]
-  ): AutomationRunner[F, List[Event[Any, M]]] =
+  ): AttemptRunner[F, List[Event[Any, M]]] =
     AutomationRunner(
       backend,
       node.id,
@@ -611,15 +630,29 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       signal
     )
 
-  /** The loop of `automation`, which calls its port through `handlers`. An event that fails doesn't fail it, so what
-    * does is the store's failure, and it fails at the checkpoint.
-    */
-  private def looping(
-      automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?],
+  /** The runner of `job`, which calls its port through `handlers`. */
+  private def runner[K, S, E <: String, Sup <: AnyNamedTuple, M](
+      job: Job[?, K, S, ?, E, Sup, ?, ?, M],
       handlers: Store.Handlers[F]
-  ): Runners.Looped[F] =
-    val automated = runner(automation, handlers)
-    Runners.Looped(automated.id, automated.steps, failedAt = _ => automated.checkpoint)
+  ): AttemptRunner[F, List[Event[Any, M]]] =
+    JobRunner(
+      backend,
+      node.id,
+      job,
+      readModels,
+      settings.job(job.name),
+      at => comparable(job.lookup, job.taking.arguments(at)),
+      (taken, calling) =>
+        attempt(job, taken, handlers, supplied = None, Store.unreactable(job.name, taken.position), calling),
+      now,
+      signal
+    )
+
+  /** The runners of the automations and then of the jobs that the settings don't switch off, which call their ports
+    * through `handlers`.
+    */
+  private def attempts(handlers: Store.Handlers[F]): List[AttemptRunner[F, ?]] =
+    enabled.map(runner(_, handlers)) ++ enabledJobs.map(runner(_, handlers))
 
   /** Takes one step of `automation`, which calls no port, as [[step(automation:*,ports:Ps)*]] does. */
   def step[N <: String, T <: String, A, S, P <: Tuple, I, E <: String, Sup <: AnyNamedTuple, M](
@@ -752,10 +785,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     found(job.lookup, job.taking.arguments(at), after = None, limit)
       .map(_.map((stored, row) => Job.Taken(row, stored.position)))
 
-  /** One attempt of `job` at the row it took, `taken`, as [[io.taig.grimm.Reaction.step]] makes it: reads the decision
-    * model at the head as it is now, calls the port through the handler `handlers` holds for it, and runs the command,
-    * with its supplied values pinned to `supplied` if there are any, else derived from the job's name, the row's key
-    * and the position of the last event in it.
+  /** One attempt of `job` at the row it took, `taken`, as a scenario makes it: what the command throws fails it as it
+    * is, as in a command scenario, and every call of the port is made.
     */
   private[grimm] def attempt[K, S, E <: String, Sup <: AnyNamedTuple, M](
       job: Job[?, K, S, ?, E, Sup, ?, ?, M],
@@ -763,14 +794,29 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       handlers: Store.Handlers[F],
       supplied: Option[Sup]
   ): F[Reaction[Any, List[Event[Any, M]]]] =
+    attempt(job, taken, handlers, supplied, Store.thrown, calling = identity)
+
+  /** One attempt of `job` at the row it took, `taken`, as [[io.taig.grimm.Reaction.step]] makes it: reads the decision
+    * model at the head as it is now, calls the port through the handler `handlers` holds for it, as `calling` lets it,
+    * and runs the command, deciding as `deciding` does, with its supplied values pinned to `supplied` if there are any,
+    * else derived from the job's name, the row's key and the position of the last event in it.
+    */
+  private def attempt[K, S, E <: String, Sup <: AnyNamedTuple, M](
+      job: Job[?, K, S, ?, E, Sup, ?, ?, M],
+      taken: Job.Taken[K, S],
+      handlers: Store.Handlers[F],
+      supplied: Option[Sup],
+      deciding: Interpreter.Evaluation[F],
+      calling: F[Any] => F[Any]
+  ): F[Reaction[Any, List[Event[Any, M]]]] =
     reading(job, taken).flatMap: read =>
       val derived = derivedFor(job, taken, Ids.Issued.Attempt)
       // Binding the model reads the row, which happens before `F` runs
       F.defer(
         Reaction.step(job, taken)(
           read,
-          answering(job.name, job.port, handlers),
-          [I] => (command, input: I, metadata) => issuing(supplied, derived, Store.thrown)(command, input, metadata)
+          request => calling(answering(job.name, job.port, handlers)(request)),
+          [I] => (command, input: I, metadata) => issuing(supplied, derived, deciding)(command, input, metadata)
         )
       )
 
@@ -1031,13 +1077,11 @@ object Store:
   private def thrown[F[_]](using F: Async[F]): Interpreter.Evaluation[F] =
     [Y] => (value: () => Y) => F.catchNonFatal(value())
 
-  /** Raises what a declaration's own work throws as [[io.taig.grimm.Unreactable]], as it was the automation named
-    * `automation` that needed it for the event at `position`.
+  /** Raises what a declaration's own work throws as [[io.taig.grimm.Unreactable]], as it was the automation or the job
+    * `name` that needed it for the event at `position`, a job's being the last one in the row it took.
     */
-  private def unreactable[F[_]](automation: String, position: Position)(using
-      F: Async[F]
-  ): Interpreter.Evaluation[F] =
-    [Y] => (value: () => Y) => F.catchNonFatal(value()).adaptError(Unreactable(automation, position)(_))
+  private def unreactable[F[_]](name: String, position: Position)(using F: Async[F]): Interpreter.Evaluation[F] =
+    [Y] => (value: () => Y) => F.catchNonFatal(value()).adaptError(Unreactable(name, position)(_))
 
   /** `answer`, a port's, which raises an error however it fails to answer. An effect may also die of what it didn't
     * expect, as ZIO's do, or cancel itself, which only shows in a fiber of its own.
@@ -1242,7 +1286,7 @@ object Store:
     )
 
   /** `row` of `readModel` with its key and state decoded, or a [[Defect.UndecodableRow]]. */
-  private def decoded[K, S](
+  private[store] def decoded[K, S](
       readModel: ReadModel[?, S, K, ?, ?],
       row: Backend.Row
   ): Either[Defect.UndecodableRow, Lookup.Row[K, S]] =
@@ -1291,6 +1335,8 @@ object Store:
     *   before it takes the store over anyway, or migrates Grimm's own tables if it has to
     * @param automations
     *   the settings of the automations, by name: one not named here has the defaults of [[Settings.Automation]]
+    * @param jobs
+    *   the settings of the jobs, by name: one not named here has the defaults of [[Settings.Job]]
     */
   final case class Settings(
       retries: Int = 3,
@@ -1300,10 +1346,14 @@ object Store:
       backoff: Settings.Backoff = Settings.Backoff(),
       timeout: FiniteDuration = 10.seconds,
       handover: FiniteDuration = 1.minute,
-      automations: Map[String, Settings.Automation] = Map.empty
+      automations: Map[String, Settings.Automation] = Map.empty,
+      jobs: Map[String, Settings.Job] = Map.empty
   ):
     /** The settings of the automation named `name`: its own, or the defaults. */
     def automation(name: String): Settings.Automation = automations.getOrElse(name, Settings.Automation())
+
+    /** The settings of the job named `name`: its own, or the defaults. */
+    def job(name: String): Settings.Job = jobs.getOrElse(name, Settings.Job())
 
   object Settings:
     /** Every setting at its default: three retries, batches of a thousand events, waits of ten seconds that look four
@@ -1327,6 +1377,24 @@ object Store:
       *   tries an event once more right as that is over, even if the pause would last longer
       */
     final case class Automation(
+        concurrency: Int = 1,
+        enabled: Boolean = true,
+        pauses: Backoff = Backoff(initial = 1.second, limit = 1.hour)
+    )
+
+    /** How the runners run the job named by its key in [[Settings.jobs]].
+      *
+      * @param concurrency
+      *   how many rows it works on at once, one by default, and never on one row twice. It starts them from the most
+      *   urgent one on
+      * @param enabled
+      *   whether it runs at all. Switched off, it takes no row, and keeps what it knows of those that failed. Once it is
+      *   switched on again, it goes on with what is open by then
+      * @param pauses
+      *   how long it waits at least before it tries a row again that failed: a second after the first failure, and
+      *   twice as long after each next one, up to an hour. A row that an event changed meanwhile doesn't wait
+      */
+    final case class Job(
         concurrency: Int = 1,
         enabled: Boolean = true,
         pauses: Backoff = Backoff(initial = 1.second, limit = 1.hour)
@@ -1364,7 +1432,7 @@ object Store:
     * Refuses an event model that [[EventModel#validate]] finds violations in, a read model with two parts that would
     * write one column in two ways, as a [[Defect.Conflicting]], one that ranges over or orders by values that aren't
     * scalars, as a [[Defect.Unorderable]], or read models whose columns, tables, views or indexes can't be named apart,
-    * as a [[Defect.Unnameable]], and settings that give an automation a concurrency window of no event, as a
+    * as a [[Defect.Unnameable]], and settings that give an automation or a job a concurrency window of nothing, as a
     * [[Defect.Windowless]], all before it acquires the backend. Then:
     *
     *   - If this application version holds the store already, there is nothing to prepare.
@@ -1393,7 +1461,7 @@ object Store:
     * dropped, and the version that holds the store never noticed.
     *
     * One application version holds a store at a time (ADR 0056): what the model declares of the store's contents, but
-    * for commands, constraints and what automations do.
+    * for commands, constraints and what automations and jobs do.
     *
     * `signals` receives everything the store reports: what preparing and opening it reports, and later each time a
     * command decides again, what its runners report (ADR 0025), and that another application version took the store
@@ -1419,11 +1487,13 @@ object Store:
           case Some(refused) => Resource.raiseError[F, Prepared[F, X], Throwable](refused)
           case None          => prepare(model, backend, declared, settings, signals)
 
-  /** The first automation of `model` whose settings give it a concurrency window of fewer than one event. */
+  /** The first automation or job of `model` whose settings give it a concurrency window of less than one. */
   private def windowless(model: EventModel[?, ?, ?, ?, ?, ?, ?, ?], settings: Settings): Option[Defect.Windowless] =
-    model.automations
-      .map(automation => automation.name -> settings.automation(automation.name).concurrency)
-      .collectFirst { case (name, concurrency) if concurrency < 1 => Defect.Windowless(name, concurrency) }
+    val automations =
+      model.automations.map(automation => RunnerId.Automation(automation.name) -> settings.automation(automation.name).concurrency)
+    val jobs = model.jobs.map(job => RunnerId.Job(job.name) -> settings.job(job.name).concurrency)
+    (automations ++ jobs).collectFirst:
+      case (runner, concurrency) if concurrency < 1 => Defect.Windowless(runner, concurrency)
 
   private def prepare[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]](
       model: X,

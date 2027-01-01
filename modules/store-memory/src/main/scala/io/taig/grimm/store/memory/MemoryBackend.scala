@@ -29,6 +29,7 @@ import io.taig.grimm.store.StoredEvent
 import io.taig.grimm.store.Tagging
 import io.taig.grimm.store.TenureNumber
 
+import java.time.Instant
 import java.util.UUID
 
 /** The backend that keeps its events and read model versions in a [[MemoryDatabase]], as the same JSON a Postgres
@@ -105,21 +106,28 @@ final class MemoryBackend[F[_]] private (
     F.fromEither(Backend.declared(readModels, id, lookup))
       .flatMap: (_, lookup) =>
         state.get.map: current =>
-          val order = MemoryBackend.order(lookup.orderings)
-          // What a row, or the one a page ended at, is ordered by, given its value in each ordering
-          def orderedBy(values: List[Option[Json]]): List[Option[Json]] =
-            lookup.orderings
-              .zip(values)
-              .map((ordering, value) => value.map(MemoryBackend.orderedBy(lookup, ordering, arguments)))
-          val rows = MemoryBackend
-            .matching(current, id, lookup, arguments)
-            .map(row => (orderedBy(lookup.orderings.map(ordering => row.columns.get(ordering.column))), row.row))
-            .filter((values, row) =>
-              after.forall(after => order.gt((values, row.key), (orderedBy(after.orderings), after.key)))
-            )
-            .sortBy((values, row) => (values, row.key))(using order)
-            .map(_._2)
+          val rows = MemoryBackend.ordered(current, id, lookup, arguments, after)
           limit.fold(rows)(rows.take)
+
+  override def startable(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Option[Json]],
+      runner: RunnerId,
+      at: Instant,
+      limit: Int
+  ): F[List[Backend.Startable]] =
+    F.fromEither(Backend.declared(readModels, id, lookup))
+      .flatMap: (_, lookup) =>
+        state.get.map: current =>
+          val entries = current.entries.getOrElse(runner, Map.empty)
+          MemoryBackend
+            .ordered(current, id, lookup, arguments, after = None)
+            .map(row => Backend.Startable(row, entries.get(Backend.Entry.Key.Row(row.key))))
+            .filter(found =>
+              found.entry.forall(entry => !entry.due.isAfter(at) || entry.taken.position != found.row.position)
+            )
+            .take(limit)
 
   override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]] =
     this.lookup(id, lookup, arguments, after = None, limit = None).map(_.map(_.key))
@@ -358,8 +366,11 @@ object MemoryBackend:
           case None                                   =>
             Right(Decision(true, current => current.copy(registry = current.registry.updatedWith(id)(_ => next))))
 
-    override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Unit] =
-      decide(_ => Right(Decision.changing(_.entered(runner)(_.updated(entry.key, entry)))))
+    override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Boolean] =
+      decide: state =>
+        Right:
+          if state.entries.get(runner).exists(_.contains(entry.key)) then Decision.unchanged(false)
+          else Decision(true, _.entered(runner)(_.updated(entry.key, entry)))
 
     override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]): F[Boolean] =
       decide: state =>
@@ -368,10 +379,12 @@ object MemoryBackend:
             Decision(true, _.entered(runner)(_.updatedWith(from.key)(_ => next)))
           else Decision.unchanged(false)
 
-    override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key): F[Boolean] =
+    override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken): F[Boolean] =
+      val key = Backend.Entry.Key.of(taken)
       decide: state =>
         Right:
-          if state.entries.get(runner).exists(_.contains(key)) then Decision(true, _.entered(runner)(_.removed(key)))
+          if state.entries.get(runner).flatMap(_.get(key)).exists(_.taken == taken) then
+            Decision(true, _.entered(runner)(_.removed(key)))
           else Decision.unchanged(false)
 
     override def deleteEntries(runner: RunnerId): F[Unit] =
@@ -417,6 +430,27 @@ object MemoryBackend:
                     )
                 )
               )
+
+  /** The rows of the read model `id` that `lookup` matches with `arguments` and that come past `after`, in its order.
+    */
+  private def ordered(
+      state: MemoryDatabase.State,
+      id: ReadModel.Id,
+      lookup: Backend.Lookup,
+      arguments: List[Option[Json]],
+      after: Option[Backend.After]
+  ): List[Backend.Row] =
+    val order = this.order(lookup.orderings)
+    // What a row, or the one a page ended at, is ordered by, given its value in each ordering
+    def by(values: List[Option[Json]]): List[Option[Json]] =
+      lookup.orderings
+        .zip(values)
+        .map((ordering, value) => value.map(orderedBy(lookup, ordering, arguments)))
+    matching(state, id, lookup, arguments)
+      .map(row => (by(lookup.orderings.map(ordering => row.columns.get(ordering.column))), row.row))
+      .filter((values, row) => after.forall(after => order.gt((values, row.key), (by(after.orderings), after.key))))
+      .sortBy((values, row) => (values, row.key))(using order)
+      .map(_._2)
 
   /** The rows of the read model `id` that `lookup` matches with `arguments`, in no particular order. */
   private def matching(

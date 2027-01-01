@@ -297,8 +297,8 @@ final private[store] class Takeover[F[_]] private (
     closer(than = Long.MaxValue)
 
   /** Takes the store over in one transaction, which no other one runs beside, now that `build` is done: folds what was
-    * appended since, makes every declared version current, registers the erasure runner and the automations, records
-    * the taggings and begins the tenure. If any of it fails, none of it happened. It goes by what is stored when it
+    * appended since, makes every declared version current, registers the erasure runner, the automations and the jobs,
+    * records the taggings and begins the tenure. If any of it fails, none of it happened. It goes by what is stored when it
     * begins, and never by what this node remembers to have built. Whether the version before had `vacated` the store is
     * only reported.
     */
@@ -319,9 +319,10 @@ final private[store] class Takeover[F[_]] private (
           transaction.index(readModel) *> transaction.replace(readModel)
         _ <- transaction.maintain(declared)
         automations = model.automations.map(_.name)
-        undeclared = Registry.undeclared(registry, erasure, automations)
+        jobs = model.jobs.map(_.name)
+        undeclared = Registry.undeclared(registry, erasure, automations, jobs)
         swaps = Registry.erasure(registry, erasure, erasingAgain(due, build)).toList ++ undeclared ++
-          Registry.missing(registry, automations, head)
+          Registry.missing(registry, automations, jobs, head)
         _ <- swaps.traverse_(_.in(transaction))
         // What an undeclared runner isn't done with goes with it, as nobody is left to handle it
         _ <- undeclared.traverse_(swap => transaction.deleteEntries(swap.id))

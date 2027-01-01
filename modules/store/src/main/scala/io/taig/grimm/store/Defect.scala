@@ -102,21 +102,18 @@ object Defect:
   final case class Unswappable(readModel: ReadModel.Id)
       extends Defect(s"The checkpoint of the read model ${readModel.show} moves only together with its rows")
 
-  /** The automation `automation` issued its command for the event at `position`, which ended in the rejection named
-    * `rejection` that the automation doesn't drop, so it sets the event aside and tries it again later. Only the
-    * rejection's name is held, never its data, which may be personal.
+  /** An automation or a job issued its command for what it `tried`, which ended in the rejection named `rejection` that
+    * it doesn't drop, so it tries that again later. Only the rejection's name is held, never its data, which may be
+    * personal.
     */
-  final case class Undropped(automation: String, position: Position, rejection: String)
-      extends Defect(
-        s"The automation $automation doesn't drop $rejection, which its command ended in for the event at position " +
-          position.value
-      )
+  final case class Undropped(tried: Tried, rejection: String)
+      extends Defect(s"The command that ${tried.by} issued for ${tried.what} ended in $rejection, which isn't dropped")
 
-  /** The settings give the automation `automation` a concurrency window of `concurrency` events, fewer than one, so it
-    * could never handle an event. Acquiring the store refused to start.
+  /** The settings give the automation or the job that `runner` runs a concurrency window of `concurrency`, less than
+    * one, so it could never handle anything. Acquiring the store refused to start.
     */
-  final case class Windowless(automation: String, concurrency: Int)
-      extends Defect(s"The automation $automation has a concurrency window of $concurrency events, fewer than one")
+  final case class Windowless(runner: RunnerId, concurrency: Int)
+      extends Defect(s"The runner $runner has a concurrency window of $concurrency, less than one")
 
   /** A catch-up was asked to fold up to `upTo`, past the head `head`: it would move its checkpoint past events appended
     * later, which it would then never fold.

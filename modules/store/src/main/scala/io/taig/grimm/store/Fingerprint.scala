@@ -65,10 +65,10 @@ object Fingerprint:
   /** The fingerprint of the application version that `model` declares over a backend whose tables are at `format`: what
     * two nodes have to agree on to write to one store (ADR 0056), whatever order it is declared in. It is every event
     * type with its version, schema and tagging, the schema of the metadata, every read model version with its own
-    * fingerprint and its delivery, the names of the automations, what is erased, and `format`.
+    * fingerprint and its delivery, the names of the automations and of the jobs, what is erased, and `format`.
     *
-    * Anything else may differ, such as the commands, the constraints and what the automations do: a node that decides
-    * otherwise still appends events that every other node folds alike.
+    * Anything else may differ, such as the commands, the constraints and what the automations and the jobs do: a node
+    * that decides otherwise still appends events that every other node folds alike.
     */
   private[store] def application(model: EventModel[?, ?, ?, ?, ?, ?, ?, ?], format: Int): Fingerprint =
     val eventTypes = model.events.types.map: eventType =>
@@ -88,6 +88,7 @@ object Fingerprint:
       "metadata" := Comparison.render(model.events.metadata.schema),
       "readModels" := Json.fromFields(readModels),
       "automations" := model.automations.map(_.name: String).sorted,
+      "jobs" := model.jobs.map(_.name: String).sorted,
       "erasing" := erasure(model.erasing).value,
       "format" := format
     )

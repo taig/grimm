@@ -110,7 +110,7 @@ object GivingUp:
               Signal.Automation.GivenUp("RingLoans", loan, failures = 3, broken)
             ),
             // It failed this time as well, so settling says so
-            settled.failed.map(failed => failed.position -> failed.failures) == List(loan -> 3)
+            settled.failed.map(failed => failed.tried.position -> failed.failures) == List(loan -> 3)
           )
       ,
       on("no signal reports that an event was given up which another node handled meanwhile"): factory =>

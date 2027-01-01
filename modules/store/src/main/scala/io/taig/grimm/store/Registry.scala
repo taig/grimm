@@ -51,28 +51,37 @@ private[store] object Registry:
         again.filter(_ < registration.checkpoint).map(again => advance(erasure, registration, again))
 
   /** The deletes of every registration in `registry` that isn't declared: an erasure runner other than `erasure`, which
-    * erases something else, and an automation that isn't among `automations`, so one declared again later starts at the
-    * head.
+    * erases something else, an automation that isn't among `automations`, so one declared again later starts at the
+    * head, and a job that isn't among `jobs`.
     */
   def undeclared(
       registry: Map[RunnerId, Backend.Registration],
       erasure: RunnerId.Erasure,
-      automations: List[String]
+      automations: List[String],
+      jobs: List[String]
   ): List[Swap] =
     registry.toList.collect:
       case (id: RunnerId.Erasure, registration) if id != erasure =>
         Swap(id, Some(registration), next = None)
       case (id @ RunnerId.Automation(name), registration) if !automations.contains(name) =>
         Swap(id, Some(registration), next = None)
+      case (id @ RunnerId.Job(name), registration) if !jobs.contains(name) =>
+        Swap(id, Some(registration), next = None)
 
-  /** The inserts at `head` of every automation among `declared` that `registry` lacks, so it reacts to what happens
-    * from now on. One that is registered keeps its checkpoint, whatever changed in its declaration.
+  /** The inserts of every automation among `automations` and every job among `jobs` that `registry` lacks. An automation
+    * starts at `head`, so it reacts to what happens from now on. A job has no checkpoint, so its registration says the
+    * start, and it begins with whatever is open. What is registered stays as it is, whatever changed in its
+    * declaration.
     */
-  def missing(registry: Map[RunnerId, Backend.Registration], declared: List[String], head: Position): List[Swap] =
-    declared
-      .map(RunnerId.Automation(_))
-      .filterNot(registry.contains)
-      .map(Swap(_, from = None, Some(Backend.Registration(head, failure = None))))
+  def missing(
+      registry: Map[RunnerId, Backend.Registration],
+      automations: List[String],
+      jobs: List[String],
+      head: Position
+  ): List[Swap] =
+    (automations.map(RunnerId.Automation(_) -> head) ++ jobs.map(RunnerId.Job(_) -> Position.start))
+      .filterNot((id, _) => registry.contains(id))
+      .map((id, position) => Swap(id, from = None, Some(Backend.Registration(position, failure = None))))
 
   /** Moves the checkpoint of the runner `id` from where `registration` has it to `to`, which clears its failure. */
   def advance(id: RunnerId, registration: Backend.Registration, to: Position): Swap =

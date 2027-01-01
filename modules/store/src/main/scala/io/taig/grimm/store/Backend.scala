@@ -189,8 +189,22 @@ trait Backend[F[_]]:
     */
   def registry: F[Map[RunnerId, Backend.Registration]]
 
+  /** What the runner `runner` may start `at` a time of the rows that [[lookup]] finds with the same arguments, past no
+    * cursor: at most `limit` of them, in the same order, each with the entry that the runner has of it, if it has one.
+    * It leaves out a row whose entry isn't due by then, unless that is of the row at another position, and so says
+    * nothing of the row as it is. All of it is as of one moment.
+    */
+  def startable(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Option[Json]],
+      runner: RunnerId,
+      at: Instant,
+      limit: Int
+  ): F[List[Backend.Startable]]
+
   /** The entries of `runner`, at most `limit` of them, those due earliest first, and those due at once in the order of
-    * their positions. Which of them are due already is up to the store, as nothing behind this port reads a clock (ADR
+    * their keys: events by their positions, and rows as a lookup without an ordering answers with them. Which of them are due already is up to the store, as nothing behind this port reads a clock (ADR
     * 0030).
     */
   def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]]
@@ -343,8 +357,10 @@ object Backend:
       */
     def swap(id: RunnerId, from: Option[Backend.Registration], next: Option[Backend.Registration]): F[Boolean]
 
-    /** Writes `entry` of `runner`, in place of its entry of that key, if it has one. */
-    def writeEntry(runner: RunnerId, entry: Entry): F[Unit]
+    /** Writes `entry` of `runner`, only if that has no entry of its key: true if it wrote. Otherwise another node wrote
+      * one, and this writes nothing.
+      */
+    def writeEntry(runner: RunnerId, entry: Entry): F[Boolean]
 
     /** Writes `next`, an entry of the same key, in place of `runner`'s entry `from`, or deletes that one if `next` is
       * none, only if the stored entry is `from`: true if it wrote. Otherwise another node changed the entry or is done
@@ -352,10 +368,10 @@ object Backend:
       */
     def swapEntry(runner: RunnerId, from: Entry, next: Option[Entry]): F[Boolean]
 
-    /** Deletes the entry of `runner` that has the key `key`, whatever else it says: true if there was one. Otherwise
-      * another node is done with it already.
+    /** Deletes the entry of `runner` of what was `taken`, whatever else it says: true if there was one. Otherwise
+      * another node is done with it already, or the entry is of the row as it is by now, at another position.
       */
-    def deleteEntry(runner: RunnerId, key: Entry.Key): F[Boolean]
+    def deleteEntry(runner: RunnerId, taken: Entry.Taken): F[Boolean]
 
     /** Deletes every entry of `runner`. */
     def deleteEntries(runner: RunnerId): F[Unit]
@@ -504,6 +520,8 @@ object Backend:
   /** Something a runner took and isn't done with (ADR 0065): it is being handled, whatever handled it was cut off or
     * crashed, or it failed and waits. It holds identifiers and times only, never data.
     *
+    * @param taken
+    *   what it is. An entry says nothing of a row that is at another position by now (ADR 0071)
     * @param due
     *   when it may be tried again. Something that never failed is due since it was taken
     * @param failure
@@ -511,16 +529,48 @@ object Backend:
     * @param start
     *   the try that began last, if nobody noted yet how it ended. It runs, or its node died with it (ADR 0070)
     */
-  final case class Entry(key: Entry.Key, due: Instant, failure: Option[Entry.Failure], start: Option[Entry.Start])
+  final case class Entry(
+      taken: Entry.Taken,
+      due: Instant,
+      failure: Option[Entry.Failure],
+      start: Option[Entry.Start]
+  ):
+    /** What the runner has one entry of at most. */
+    val key: Entry.Key = Entry.Key.of(taken)
 
   object Entry:
-    /** What a runner started, which it has one entry of at most. */
+    /** What a runner took. */
+    enum Taken:
+      /** The position of the event, or of the last one in the row. */
+      def position: Position
+
+      /** The event at `position`. */
+      case Event(position: Position)
+
+      /** The row at `key`, one printed value per tag type that its read model is kept by, as the event at `position`
+        * left it, the last one folded into it.
+        */
+      case Row(key: List[String], position: Position)
+
+    /** What a runner has one entry of at most: an event, or a row, whatever position that is at. */
     enum Key:
       /** The event at `position`. */
       case Event(position: Position)
 
+      /** The row at `key`. */
+      case Row(key: List[String])
+
     object Key:
-      given Ordering[Key] = Ordering.by { case Event(position) => position }
+      /** The key of an entry of what was `taken`. */
+      def of(taken: Taken): Key = taken match
+        case Taken.Event(position) => Event(position)
+        case Taken.Row(key, _)     => Row(key)
+
+      /** A runner takes either events or rows, so which of them come first decides nothing. */
+      given Ordering[Key] = Ordering.by[Key, (Option[Position], Option[List[String]])] {
+        case Event(position) => (Some(position), None)
+        case Row(key)        => (None, Some(key))
+      }(using Ordering.Tuple2(using Ordering.Option, Ordering.Option(using Backend.keys)))
 
     /** That it failed `times` times, once at least, `since` the first try that failed began, by the runner's
       * [[Registration.active]] clock, and the class of the `exception` it failed with last, never its message, which
@@ -589,6 +639,11 @@ object Backend:
     * the last event folded into it.
     */
   final case class Row(key: List[String], state: Json, position: Position)
+
+  /** A `row` that a runner may start, and the `entry` it has of it, if it has one: of a try that ended or not, or of
+    * the row at another position.
+    */
+  final case class Startable(row: Row, entry: Option[Entry])
 
   /** A row as a fold wrote it, with its derived `columns` by path: each value the row's state holds there, written as
     * JSON. A column without a value is missing.

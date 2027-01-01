@@ -15,7 +15,7 @@ import io.taig.grimm.Unreactable
   * and asks the store for nothing until something wakes it (ADR 0067).
   */
 private[grimm] object Runners:
-  /** Runs `readModels`' loops, which catch up through `commits`, `erasure`'s and `automations`' for as long as `node`
+  /** Runs `readModels`' loops, which catch up through `commits`, `erasure`'s and `attempting`'s, those of the automations and the jobs, for as long as `node`
     * holds the runner lock of the tenure numbered `tenure`, and stands by while another node does, asking for it every
     * [[Store.Settings.standby]]. Cancelling it stops the loops, and then gives the lock up.
     *
@@ -33,7 +33,7 @@ private[grimm] object Runners:
       commits: Commits[F],
       readModels: List[Backend.ReadModel],
       erasure: ErasureRunner[F],
-      automations: List[Looped[F]],
+      attempting: List[Looped[F]],
       settings: Store.Settings,
       node: Backend.Node[F],
       tenure: TenureNumber,
@@ -43,7 +43,7 @@ private[grimm] object Runners:
     // loops at once, it would come out as a composite failure, which nobody recognizes
     def running(waking: Waking[F]): F[Unit] =
       Stream
-        .emits(erasing(erasure) :: readModels.map(catchingUp(commits, _, settings.batch)) ++ automations)
+        .emits(erasing(erasure) :: readModels.map(catchingUp(commits, _, settings.batch)) ++ attempting)
         .map: runner =>
           Stream.eval(
             runner.steps.use(loop(backend, runner, _, waking, settings, signal)).attemptNarrow[Defect.Replaced]
