@@ -169,7 +169,7 @@ The sequence position up to which a read model version, whatever its delivery, o
 _Avoid_: Offset, cursor (where a page ended), bookmark, subscription position
 
 **Runner**:
-A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock. A failing runner records why, backs off and tries again for good, never skipping the event it fails at. An automation fails only if the store does, and sets aside an event that fails. The runners of a replaced application version stop.
+A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock. A runner that finds nothing to do rests until an append wakes it, or something is due that it waits for. A failing runner records why, backs off and tries again for good, never skipping the event it fails at. An automation fails only if the store does, and sets aside an event that fails. The runners of a replaced application version stop.
 _Avoid_: Worker, processor, subscription, consumer group
 
 **Runner Lock**:
