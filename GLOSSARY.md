@@ -287,7 +287,7 @@ A typed report of something that happened while the store started, served or ran
 _Avoid_: Log event, notification, hook, alert
 
 **Status**:
-What a store's runners are doing, as every node reads it from the store: the head, the node that holds the runner lock, and each runner's checkpoint, how long the oldest event after it has waited, whether it runs, backs off, pauses and until when, or is switched off, and what it set aside.
+What a store's runners are doing, as every node reads it from the store: the head, the node that holds the runner lock, and of each runner whether it runs, backs off, pauses and until when, or is switched off. Of one that processes events, it shows the checkpoint and how long the oldest event has waited that it hasn't tried yet. Of a job, it shows the backlog as the job would take it: without the rows that it works on, and without those that wait for their next attempt. Of an automation and a job, it shows which events or rows are being attempted, which an attempt began with on a node that is gone, and which are set aside. Of those, it lists the few that failed most and counts the others. It names a row by its key, and holds no state and no event data.
 _Avoid_: Health, metrics, lag report
 
 ### The whole

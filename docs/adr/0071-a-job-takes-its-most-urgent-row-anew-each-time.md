@@ -5,7 +5,7 @@ the nodes as well. Amends ADR 0031: a job has a registration, whose checkpoint n
 of the jobs are part of the application version. Amends ADR 0065: an entry can be one of a row, and then says at which
 position the row was taken. Amends ADR 0067: a job rests until its next row falls due. Amends ADR 0070: what was handled
 is done whatever its entry says, unless that is of the row as it is by then. Amends ADR 0075: a store reads the rows
-that a job may start without those that wait.
+that a job may start without those that wait. Amended by ADR 0074: the status shows the jobs.
 
 A job declares which rows it works off (ADR 0068). This is how a store does (#179, part of #170).
 
@@ -93,4 +93,5 @@ declare different jobs don't share a store.
 - **A row whose command leaves it as it was is taken again at once** by the runners, as long as it is due. That a try like
   that counts as a failure comes with #180, and so do the number of attempts, the last command and the signals. Until then,
   a row that fails is tried for good.
-- **The status doesn't list jobs yet** (#181). If the store fails a job, signals report it as they do for every runner.
+- **The status lists jobs by what they have to do** (ADR 0074). If the store fails a job, signals report it as they do for
+  every runner.

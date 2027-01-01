@@ -9,7 +9,8 @@ set aside. Amends ADR 0031: what of the events before a checkpoint is still open
 0033: an unanswered port and an undropped rejection neither stop a runner nor are raised by `settle`. Amended by ADR
 0069: a port that asks to be left alone fails no event, the automation pauses, and that takes nothing of the time for
 which it tries an event. Amended by ADR 0070: an entry says which try of its event runs, and a try that a crash left
-behind counts as a failure. Amended by ADR 0071: the key of an entry may be that of a row, which a job took.
+behind counts as a failure. Amended by ADR 0071: the key of an entry may be that of a row, which a job took. Amended by
+ADR 0074: the status lists at most 20 of the events that an automation set aside, and counts the others.
 
 An automation goes on past an event that fails (#171, part of #170). Before, it stopped there until the event succeeded,
 so one mail that no provider accepts held up every other mail. Now the event is **set aside**: the automation tries it

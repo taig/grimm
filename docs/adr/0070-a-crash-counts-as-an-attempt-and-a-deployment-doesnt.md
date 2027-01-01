@@ -6,7 +6,8 @@ as an automation pauses does have its entry written, as the try that began is ta
 reports each crash. Amends ADR 0057, under which whatever an automation was handling at a takeover is handled again as
 after a crash. Amends ADR 0066: who holds the runner lock also decides what crashed. Amended by ADR 0071: what is said
 of an event here holds for a row that a job works on, and a node that is done with a row leaves an entry alone that is
-of the row as it is by then.
+of the row as it is by then. Amended by ADR 0074: the status shows apart what crashed and wasn't counted yet, and an
+event whose try was taken back as pending.
 
 An event that takes its process down with it, such as one whose request needs more memory than there is, was started
 over and over. Nobody was left to count it, so it never got a pause, its automation never gave it up, and nothing showed

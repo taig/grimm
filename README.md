@@ -292,7 +292,8 @@ For running a store, Grimm also has:
 - **Imports** of the history an application had before Grimm.
 - **Deploys beside the running version.** A new version builds its read models first and then takes the store over. Only
   a release of Grimm that migrates its own tables has to build while nobody serves.
-- **Typed signals and a status** instead of log lines. Neither ever holds event data.
+- **Typed signals and a status** instead of log lines. The status shows what keeps failing, and whether each job keeps up.
+  Neither ever holds event data.
 
 Erasure has limits, such as backups that still hold a key. Read [what it doesn't cover](docs/erasure.md) before you rely
 on it.

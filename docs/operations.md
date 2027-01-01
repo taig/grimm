@@ -326,7 +326,8 @@ after a pause that doubles with each failure, from a second up to an hour by def
 it declares a time for that, so what fails for good stays where you find it.
 
 - **`store.status` lists what is set aside** for each automation: the event's position, how often it failed, the class of
-  the last error and when it is tried next.
+  the last error and when it is tried next. It lists the 20 that failed most, and says how many `others` there are
+  (ADR 0074).
 - **`Signal.Automation.SetAside` reports each failure** as it happens, and `Signal.Automation.Recovered` the event that
   succeeded after one. A single failure is normal. Raise an alert for an event with many `failures`, or for many events
   set aside at once.
@@ -373,7 +374,7 @@ aside. So you can also get rid of one by executing a command that makes it point
   shows as `BackingOff`, and goes on where it was.
 
 An async read model and the erasure runner still stop at an event they fail at, and try it again for good, as they can't
-leave one out. `BackingOff` names the position and the error's class.
+leave one out. The status shows them as `BackingOffAt`, which names the position and the error's class.
 
 ## When a process crashes
 
@@ -381,6 +382,9 @@ An event may be what brings the process down, such as one whose request needs mo
 node was handling as it crashed has failed once (ADR 0070). The next node that runs the runners reports
 `Signal.Automation.Crashed`, sets the event aside, and tries it again after its pause. The status shows
 `io.taig.grimm.store.Crashed` as the class of its last error.
+
+Until a node comes across it, the status lists the event as `crashed`, with the id of the node that handled it. It stays
+there for as long as no node runs the runners, or the automation pauses or is switched off.
 
 - **One crash says little.** It hits everything that was being handled, and most of that succeeds on its next try. Raise an
   alert if the same position crashes again: that event is most likely the cause. Switch its automation off, or give it a
@@ -411,11 +415,39 @@ was switched off for a month.
 It works from the most urgent row that is due down to the least urgent one, and looks at the whole list again after each.
 So what is asked for meanwhile doesn't wait for the old rows to be done, if it is more urgent.
 
+## Whether a job keeps up
+
+`store.status` shows for each job what it has to do and what it began with (ADR 0074). Every node answers alike, whether it
+runs the runners or not.
+
+- **`backlog.due` says how many rows the job would take right now,** and since when the `first` of them is due. If both grow
+  for longer than you expect, the job doesn't keep up. Raise an alert for how long the first one has waited, as a number
+  that is fine for one job is too much for another.
+- **`backlog.later` says how many rows are due later,** and when the `first` of them is.
+- **`attempts.running` lists the rows that it works on,** which are as many as its `concurrency` at most. If they stay the
+  same, a call of its port hangs.
+- **`attempts.setAside` lists the rows that failed,** the 20 that failed most, and how many `others` there are. They aren't
+  due before their pause is over, so they don't make the backlog longer until then.
+- **`attempts.crashed` lists the rows whose node is gone,** which the job hasn't come across yet. See
+  [When a process crashes](#when-a-process-crashes).
+- **`state` says why it takes nothing,** if it doesn't: it is `Paused`, `Disabled` or `BackingOff`, as the store fails it.
+  It is `Running` also if no node holds the `runnerLock`, so look at that as well.
+
+If a job doesn't keep up, give it a higher `concurrency` in `Store.Settings.jobs`, as long as its provider can take that
+many requests at once.
+
+**A row is listed by its key,** which is personal if you made it so, such as an email address. Then show the status only to
+those who may see that. It never holds anything else of the row.
+
+The status counts all rows that are on the list of each job. With hundreds of thousands of them, this takes a few hundred
+milliseconds. So have a dashboard ask for it every few seconds and not for each of its viewers.
+
 ## When a row of a job keeps failing
 
 A job doesn't stop at a row that fails either. The row waits for a pause that doubles with each failure, from a second up
 to an hour by default, and the job goes on with the next one. Once the pause is over, the row is taken by its urgency. What
-makes it fail, and what helps, is the same as [for an event](#when-an-event-keeps-failing).
+makes it fail, and what helps, is the same as [for an event](#when-an-event-keeps-failing). The status
+[lists the rows that failed](#whether-a-job-keeps-up), those that failed most first.
 
 - **An event in the row starts it over.** Whatever changes the row makes it another piece of work, which is tried at once
   and hasn't failed yet. So if a row fails because of what it says, correct that, and there is no need to wait.
@@ -444,9 +476,10 @@ val mail: Mailer.Handler[IO] = request =>
   The first answer starts that over.
 - **No event counts a failure for it,** and none is given up because of it. What was refused is handled after the pause.
 
-`store.status` shows `Paused` with the time the automation goes on at. `Signal.Runner.Paused` reports when a pause begins
-or gets longer, and `Signal.Runner.Unpaused` when the provider answered again. Raise an alert if an automation pauses again
-and again without an `Unpaused` in between: its provider may have blocked you.
+`store.status` shows `Paused` with the time the automation goes on at. What it was refused shows as pending meanwhile, in
+`progress.oldestPending`. `Signal.Runner.Paused` reports when a pause begins or gets longer, and `Signal.Runner.Unpaused`
+when the provider answered again. Raise an alert if an automation pauses again and again without an `Unpaused` in between:
+its provider may have blocked you.
 
 - **A restart doesn't end a pause,** and neither does a deploy. If you know that the provider is back, wait for the end
   that the status shows. It is half an hour at most, unless the provider named a later one.
