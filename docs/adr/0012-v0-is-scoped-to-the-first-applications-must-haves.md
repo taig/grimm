@@ -1,6 +1,6 @@
 # v0 is scoped to the first application's must-haves
 
-Supersedes ADRs 0006 and 0007, and amends ADRs 0005 and 0009.
+Supersedes ADRs 0006 and 0007, and amends ADRs 0005 and 0009. Amended by ADR 0066: the runner lock is no lease anymore, but held by a connection.
 
 The first application to be built on Grimm is an existing API that is to move onto it. Grimm v0 builds what that move needs and nothing that the survey of the API (#6) rated a nice-to-have. The simplification review of the v0 spec (#27) cut the following, each because no must-have needs it and adding it later doesn't break anything:
 

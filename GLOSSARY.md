@@ -173,8 +173,8 @@ A consumer that processes the event store from its own checkpoint, such as an as
 _Avoid_: Worker, processor, subscription, consumer group
 
 **Runner Lock**:
-A lease, one per store, that lets the node holding it run every runner. Its holder renews it, and each node judges its expiry by its own clock, never the store's; a node that stands by takes it once it is released or expired. A takeover frees it.
-_Avoid_: Leader election, mutex, runner lease
+The lock that lets the node holding it run every runner. Each tenure has its own, so a takeover never waits for the one of the version before. It is held by the node's connection to the store: nothing renews it, and it is free once its holder stops the runners, closes its store or loses that connection. A node that stands by asks for it every few seconds.
+_Avoid_: Leader election, mutex, lease, runner lease
 
 **Store-Wide Lock**:
 The lock that every append holds while it writes its events and folds them into the inline read models, so positions are commit order. The last attempt of a command takes it before it reads, so nothing it decides on changes before it appends. An import holds it from its first batch to its last. A rebuild holds it only to fold the events appended while it built. A takeover holds it from its first step to its last, and so does a migration, so each waits for the appends that run, and later ones wait for it. A build doesn't hold it. A catch-up needn't hold it: the fold-once rule keeps it from folding an event twice.

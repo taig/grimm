@@ -143,7 +143,7 @@ is deployed by the same steps, but nothing is built before the old nodes stopped
      dropped.
    - It registers every automation that is new at the head, so it handles only events appended from now on, and
      forgets every automation the new code no longer declares.
-   - It ends the old version's hold on the store, and frees the runner lock.
+   - It ends the old version's hold on the store.
 
 Automations are at least once (ADR 0004). An event an automation was handling at the takeover, or when its node stopped,
 is handled again after the deploy, so it may call its port again.
@@ -194,7 +194,8 @@ migrates Grimm's own tables, it waits before that, and `Signal.Startup.Migrated`
 - **An old node whose process was killed isn't waited for.** Postgres notices at once, and after half a minute if its whole
   machine is gone.
 - **An old node may not be waited for although it runs,** if it lost its connection to Postgres since it opened its store,
-  as after a restart of the database. It goes on serving, and is refused its writes after the takeover.
+  as after a restart of the database. It goes on serving, and is refused its writes after the takeover. A node that uses
+  `store.runners` connects again within seconds, and is waited for like before.
 - **A new node that is prepared connects again** if it lost its connection, once it opens its store. What it built isn't
   lost with it. But if the database is restarted between the two steps and another new node opens its store first, that one
   builds everything again, while the requests wait. If the old nodes still run then, start the new ones again as above
@@ -256,9 +257,10 @@ yield ()
 - **If two versions keep replacing each other,** `Defect.Replaced` turns up on both sides, and the tenure numbers it
   names go up. Something starts old nodes again: stop those, then start the version you want once more.
 
-A node notices with its next write. One that runs the runners, or stands by for them, writes at least three times per
-lease (`Store.Settings.lease`), so it takes ten seconds at most by default. One that only serves requests notices with
-the next command that would append something, or that fails on what the new version wrote.
+A node notices with its next write. One that runs the runners notices as soon as they have something to do, which the
+next event gives them. One that stands by for them asks each time it asks for the runner lock
+(`Store.Settings.standby`), so it takes five seconds at most by default. One that only serves requests notices with the
+next command that would append something, or that fails on what the new version wrote.
 
 ## Rolling back
 
@@ -321,8 +323,13 @@ Every node opens two pools of its own (ADR 0005), set in `PostgresConfig`:
   pool waits for that lock
 
 Besides them, it holds one connection from when it prepares its store until it closes it. The locks that say who builds,
-and who has the store open, belong to that connection's session (ADR 0058). So connect Grimm to Postgres directly, or
-through a pooler that keeps a session on one connection, such as PgBouncer in session mode, and not in transaction mode.
+who has the store open (ADR 0058) and who runs the runners (ADR 0066) belong to that connection's session. So connect
+Grimm to Postgres directly, or through a pooler that keeps a session on one connection, such as PgBouncer in session mode,
+and not in transaction mode. `pg_stat_activity` shows that connection as `grimm` and the id of the node, which is the one
+that `store.status` names as the holder of the runner lock. If you end it there, another node takes the runners over.
+
+A Java runtime that you put together with `jlink` needs the module `jdk.net`, with which a node has its system watch that
+connection.
 
 Your application connects to the same database with pools of its own, for its tables and any SQL over the read models'
 views. Grimm shares no connection with them. So the database's `max_connections` has to hold, at once:
