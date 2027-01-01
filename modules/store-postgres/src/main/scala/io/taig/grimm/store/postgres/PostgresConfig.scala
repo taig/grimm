@@ -17,8 +17,8 @@ import scala.concurrent.duration.*
   * @param poolSize
   *   the most connections the store's pool holds open at once. Besides them, a node holds one more for as long as it
   *   has the store prepared or open, by which the other nodes see that it does, and whether it runs the runners (ADR
-  *   0058, ADR 0066). Postgres shows that one as `grimm` and the node's id. It has to reach Postgres itself, or a
-  *   pooler that keeps one session per connection
+  *   0058, ADR 0066), and on which Postgres tells it of every append (ADR 0067). Postgres shows that one as `grimm` and
+  *   the node's id. It has to reach Postgres itself, or a pooler that keeps one session per connection
   * @param keyPoolSize
   *   the most connections the key store holds open at once, besides the store's, so an append holding the store-wide
   *   lock can always fetch its keys

@@ -404,10 +404,11 @@ Every node opens two pools of its own (ADR 0005), set in `PostgresConfig`:
   pool waits for that lock
 
 Besides them, it holds one connection from when it prepares its store until it closes it. The locks that say who builds,
-who has the store open (ADR 0058) and who runs the runners (ADR 0066) belong to that connection's session. So connect
-Grimm to Postgres directly, or through a pooler that keeps a session on one connection, such as PgBouncer in session mode,
-and not in transaction mode. `pg_stat_activity` shows that connection as `grimm` and the id of the node, which is the one
-that `store.status` names as the holder of the runner lock. If you end it there, another node takes the runners over.
+who has the store open (ADR 0058) and who runs the runners (ADR 0066) belong to that connection's session, and with
+`LISTEN`, Postgres tells it of every append, which wakes the runners (ADR 0067). So connect Grimm to Postgres directly, or
+through a pooler that keeps a session on one connection, such as PgBouncer in session mode, and not in transaction mode.
+`pg_stat_activity` shows that connection as `grimm` and the id of the node, which is the one that `store.status` names as
+the holder of the runner lock. If you end it there, another node takes the runners over.
 
 A Java runtime that you put together with `jlink` needs the module `jdk.net`, with which a node has its system watch that
 connection.

@@ -1,14 +1,10 @@
 package io.taig.grimm.store
 
-import io.taig.grimm.Position
-
 import java.util.UUID
 
-/** The node `node` began to handle the event at `position` for the automation named `automation` and never said how that
-  * ended, so its process died meanwhile, or it lost the store. Whoever runs the automation next counts that as a
-  * failure of the event, which may well have brought the process down (ADR 0070).
+/** The node `node` began to try something for the runner `runner` and never said how that ended, so its process died
+  * meanwhile, or it lost the store. Whoever runs the runner next counts that as a failure of what was tried, as that may
+  * well be what brought the process down (ADR 0070).
   */
-final case class Crashed(automation: String, position: Position, node: UUID)
-    extends RuntimeException(
-      s"The node $node never finished handling the event at position ${position.value} for the automation $automation"
-    )
+final case class Crashed(runner: RunnerId, node: UUID)
+    extends RuntimeException(s"The node $node never finished what it tried for the runner $runner")

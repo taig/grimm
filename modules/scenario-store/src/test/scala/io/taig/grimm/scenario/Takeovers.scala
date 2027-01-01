@@ -772,14 +772,16 @@ object Takeovers:
         on("stop even if they fail on what the other version deleted, and never back off"): factory =>
           for
             (record, recorded) <- Conformance.recording
-            // Nothing is appended after the takeover, so only the automation without a checkpoint can notice
-            _ <- Store[Task](model, factory, polling, record).use: store =>
+            (hinted, hint) <- Deploys.hinting(factory)
+            _ <- Store[Task](model, hinted, polling, record).use: store =>
               store.runners.surround:
                 for
                   accepted <- store.execute(lend)(loan, "ada").accepted
                   _ <- store.await(Guestbook, accepted.position)
                   _ <- store.awaitErasure(accepted.position)
                   _ <- Store[Task](Changed.automations, factory, impatient).use_
+                  // Nothing was appended since, so only the automation without a checkpoint can notice
+                  _ <- hint
                   _ <- until(recorded.map(_.exists(isReplaced)))
                 yield ()
             signals <- recorded

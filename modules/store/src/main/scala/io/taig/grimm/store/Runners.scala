@@ -9,12 +9,10 @@ import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.Unreactable
 
-import scala.concurrent.duration.FiniteDuration
-
 /** What runs a store's runners: the runner lock that decides which node runs them, a loop per async read model that
   * catches it up, step by step, each step one commit of at most a batch of events and the checkpoint they move, a loop
-  * that runs the erasure runner, and a loop per automation, each step one event. All of it polls: nothing tells a
-  * runner that an event was appended.
+  * that runs the erasure runner, and a loop per automation, each step one event. A loop that finds nothing to do rests,
+  * and asks the store for nothing until something wakes it (ADR 0067).
   */
 private[grimm] object Runners:
   /** Runs `readModels`' loops, which catch up through `commits`, `erasure`'s and `automations`' for as long as `node`
@@ -26,8 +24,9 @@ private[grimm] object Runners:
     * good.
     *
     * Losing the lock, which a node does along with its connection to the store, stops the loops, and it asks for the
-    * lock again. The checkpoints keep a node that lost the lock without noticing yet from folding anything twice.
-    * Taking and losing the lock are reported to `signal`, as are the loops' failures.
+    * lock again. So does no longer hearing of appends, which comes of the same. The checkpoints keep a node that lost
+    * the lock without noticing yet from folding anything twice. Taking and losing the lock are reported to `signal`, as
+    * are the loops' failures.
     */
   def run[F[_]](
       backend: Backend[F],
@@ -42,12 +41,12 @@ private[grimm] object Runners:
   )(using F: Temporal[F]): F[Unit] =
     // A refusal ends a loop as a value, so the first one stops the others and waits until they ended. Raised by several
     // loops at once, it would come out as a composite failure, which nobody recognizes
-    val running: F[Unit] =
+    def running(waking: Waking[F]): F[Unit] =
       Stream
         .emits(erasing(erasure) :: readModels.map(catchingUp(commits, _, settings.batch)) ++ automations)
         .map: runner =>
           Stream.eval(
-            runner.steps.use(loop(backend, runner, _, settings, signal)).attemptNarrow[Defect.Replaced]
+            runner.steps.use(loop(backend, runner, _, waking, settings, signal)).attemptNarrow[Defect.Replaced]
           )
         .parJoinUnbounded
         .head
@@ -56,7 +55,10 @@ private[grimm] object Runners:
         .rethrow
 
     def held(lock: Backend.RunnerLock[F]): F[Unit] =
-      signal(Signal.Runner.LockTaken(node.id)) *> F.race(running, lock.lost) *> signal(Signal.Runner.LockLost(node.id))
+      signal(Signal.Runner.LockTaken(node.id)) *>
+        Waking[F].flatMap: waking =>
+          F.race(running(waking), F.race(lock.lost, waking.hearing(node).voidError))
+        *> signal(Signal.Runner.LockLost(node.id))
 
     // A node that can't ask stands by as one that is refused
     val asking: Resource[F, Option[Backend.RunnerLock[F]]] = node.runnerLock(tenure).handleError(_ => None)
@@ -69,28 +71,28 @@ private[grimm] object Runners:
     turn.foreverM[Unit].recover { case _: Defect.Replaced => () }
 
   /** What a loop runs: the runner it reports as, whose registration records its failures, its `steps`, each of them one
-    * towards the head, true if it found nothing to do, and where an `error` of a step failed it. The steps may start
-    * something that goes on after them, until the resource is released.
+    * towards the head, which says what to rest until if it found nothing to do, and where an `error` of a step failed
+    * it. The steps may start something that goes on after them, until the resource is released.
     */
   final private[grimm] case class Looped[F[_]](
       runner: RunnerId,
-      steps: Resource[F, F[Boolean]],
+      steps: Resource[F, F[Option[Rest[F]]]],
       failedAt: Throwable => F[Position]
   )
 
   /** The runner of `readModel`, which catches it up through `commits` in steps of at most `batch` events. */
   private def catchingUp[F[_]](commits: Commits[F], readModel: Backend.ReadModel, batch: Int)(using
-      F: MonadThrow[F]
+      F: Temporal[F]
   ): Looped[F] =
     Looped(
       RunnerId.ReadModel(readModel.id),
-      Resource.pure(commits.stepTowardsHead(readModel, batch)),
+      Resource.pure(commits.stepTowardsHead(readModel, batch).map(Option.when(_)(Rest.untilAppended))),
       failedAt(commits, readModel, _)
     )
 
   /** The erasure runner, which erases one erasure event per step. */
-  private def erasing[F[_]](erasure: ErasureRunner[F]): Looped[F] =
-    Looped(erasure.id, Resource.pure(erasure.step), erasure.failedAt)
+  private def erasing[F[_]](erasure: ErasureRunner[F])(using F: Temporal[F]): Looped[F] =
+    Looped(erasure.id, Resource.pure(erasure.step.map(Option.when(_)(Rest.untilAppended))), erasure.failedAt)
 
   /** Records `failure` for the runner `id` in the registry, keeping its checkpoint: lost if the registration changed
     * meanwhile, as a stale failure never sticks to a checkpoint that moved on, or if recording it fails. The next
@@ -110,11 +112,11 @@ private[grimm] object Runners:
     val cleared = backend.registry.flatMap(Registry.recover(_, id).forallM(_.on(backend)))
     Tenured.unlessReplaced(cleared.iterateUntil(identity).void, failed = ())
 
-  /** Takes `runner`'s steps, as `step` does one, for as long as they find something to do, and waits
-    * [[Store.Settings.poll]] once one finds nothing. A failing step records its failure with a swap on the runner's
-    * registration in `backend`, reports that it backs off, and waits for its backoff before it tries again. The first
-    * step that succeeds after one failed clears the failure with another, even if it had nothing to do, and reports
-    * that the runner resumed.
+  /** Takes `runner`'s steps, as `step` does one, for as long as they find something to do, and rests once one finds
+    * nothing, until `waking` or what the step says wakes it. A failing step records its failure with a swap on the
+    * runner's registration in `backend`, reports that it backs off, and waits for its backoff before it tries again.
+    * The first step that succeeds after one failed clears the failure with another, even if it had nothing to do, and
+    * reports that the runner resumed.
     *
     * Ends as a [[Defect.Replaced]] if the store was taken over. What a step only reads isn't refused then, but may be
     * gone, so a failing step first asks with a transaction that does nothing.
@@ -122,17 +124,18 @@ private[grimm] object Runners:
   private def loop[F[_]](
       backend: Backend[F],
       runner: Looped[F],
-      step: F[Boolean],
+      step: F[Option[Rest[F]]],
+      waking: Waking[F],
       settings: Store.Settings,
       signal: Signal => F[Unit]
   )(using F: Temporal[F]): F[Nothing] =
     def from(failures: Int): F[Nothing] =
-      step.attempt.flatMap:
-        case Right(idle) =>
+      (waking.heard, step.attempt).flatMapN:
+        case (heard, Right(rest)) =>
           (recover(backend, runner.runner) *> signal(Signal.Runner.Resumed(runner.runner)))
             .whenA(failures > 0) *>
-            F.sleep(settings.poll).whenA(idle) *> from(failures = 0)
-        case Left(error) =>
+            rest.traverse_(waking.rest(_, heard)) *> from(failures = 0)
+        case (_, Left(error)) =>
           val retryIn = settings.backoff.after(failures + 1)
           val exception = exceptionOf(error)
           // Reported before it is recorded, so no node sees a failure its signal hasn't announced. A failure whose
@@ -169,17 +172,21 @@ private[grimm] object Runners:
       case unanswered: Unanswered         => unanswered.cause.getClass.getName
       case _                              => error.getClass.getName
 
-  /** The events `query` selects after `after`, those appended later too, in order, looking for new ones every `poll`.
-    * Each read goes up to a head, after which no event ever appears at or below it, so a follower skips nothing.
+  /** The events `query` selects after `after`, those appended later too, in order, resting as a runner does once it
+    * read all of them, as `node` hears of new ones. It needs no runner lock. If that node is cut off from the store, it
+    * connects again. Each read goes up to a head, after which no event ever appears at or below it, so a follower skips
+    * nothing.
     */
-  def follow[F[_]](backend: Backend[F], query: Query, after: Position, poll: FiniteDuration)(using
+  def follow[F[_]](backend: Backend[F], node: Backend.Node[F], query: Query, after: Position)(using
       F: Temporal[F]
   ): Stream[F, StoredEvent] =
-    Stream
-      .eval(backend.head)
-      .flatMap: head =>
-        if head <= after then Stream.sleep_[F](poll) ++ follow(backend, query, after, poll)
-        else backend.read(query, after, head) ++ follow(backend, query, head, poll)
+    def from(waking: Waking[F], after: Position): Stream[F, StoredEvent] =
+      Stream
+        .eval((waking.heard, backend.head).tupled)
+        .flatMap: (heard, head) =>
+          if head <= after then Stream.exec(waking.rest(Rest.untilAppended, heard)) ++ from(waking, after)
+          else backend.read(query, after, head) ++ from(waking, head)
+    Stream.eval(Waking[F]).flatMap(waking => from(waking, after).concurrently(Stream.repeatEval(waking.hearing(node))))
 
   /** The checkpoint of the read model version `id` in the registry, if it is registered. */
   def checkpoint[F[_]](backend: Backend[F], id: io.taig.grimm.ReadModel.Id)(using

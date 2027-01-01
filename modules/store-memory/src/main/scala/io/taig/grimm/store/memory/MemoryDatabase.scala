@@ -1,7 +1,6 @@
 package io.taig.grimm.store.memory
 
 import cats.effect.Async
-import cats.effect.Ref
 import cats.effect.Resource
 import cats.effect.Temporal
 import cats.effect.std.Mutex
@@ -29,7 +28,7 @@ import java.util.UUID
   * [[Store.Settings.handover]], by the effect's clock, unless it closes that one or sets it to zero.
   */
 final class MemoryDatabase[F[_]] private (
-    private[memory] val state: Ref[F, MemoryDatabase.State],
+    private[memory] val state: SignallingRef[F, MemoryDatabase.State],
     private[memory] val lock: Mutex[F],
     private[memory] val nodes: SignallingRef[F, MemoryDatabase.Nodes],
     val keys: MemoryKeyStore[F]
@@ -52,7 +51,7 @@ object MemoryDatabase:
   /** A database without events, read models or keys. */
   def empty[F[_]](using Async[F]): F[MemoryDatabase[F]] =
     (
-      Ref.of[F, State](
+      SignallingRef.of[F, State](
         State(
           Vector.empty,
           Set.empty,

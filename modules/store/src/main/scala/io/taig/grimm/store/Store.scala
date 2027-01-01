@@ -426,12 +426,13 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
 
   /** Runs the store's runners while the resource is in use: one loop per async read model, which catches it up from its
     * checkpoint whenever events came after it, the erasure runner, which erases the subjects that erasure events name,
-    * and one per automation that the settings don't switch off, which handles the events that trigger it, each looking
-    * every [[Store.Settings.poll]] once it is at the head. They run on one node at a time, the one that holds the
-    * store's runner lock. Every other node that runs them stands by, and asks for the lock every
-    * [[Store.Settings.standby]]. It gets it once its holder gave it up, which it does when its resource is released, or
-    * is gone, however it ended (ADR 0066). A node that loses its connection to the store loses the lock with it, and
-    * stops its runners until it holds the lock again.
+    * and one per automation that the settings don't switch off, which handles the events that trigger it. Once there is
+    * nothing to do, they ask the store for nothing until any process appends something, an event that was set aside is
+    * due, a pause is over, or an hour passed (ADR 0067). They run on one node at a time, the one that holds the store's
+    * runner lock. Every other node that runs them stands by, and asks for the lock every [[Store.Settings.standby]]. It
+    * gets it once its holder gave it up, which it does when its resource is released, or is gone, however it ended (ADR
+    * 0066). A node that loses its connection to the store loses the lock with it, and stops its runners until it holds
+    * the lock again.
     *
     * An automation calls its port through the handler `ports` names it by: `(Translator = translate, Mailer = mail)`,
     * each a [[io.taig.grimm.Port.Handler]]. Compiles only if `ports` binds every port the event model's automations
@@ -1274,7 +1275,9 @@ object Store:
     * @param batch
     *   how many events one step of a catch-up folds at most, in one commit with its checkpoint
     * @param poll
-    *   how long a runner that caught up to the head, or a wait, waits before it looks at the store again
+    *   how long a wait pauses before it looks at the store again: [[Store.await]], [[Store.awaitErasure]] and
+    *   [[Prepared.open]] while it waits for the version before. Nothing else does: a runner looks once something was
+    *   appended, however long this is (ADR 0067)
     * @param standby
     *   how long a node that runs the runners waits before it asks for the runner lock again while another node holds
     *   it, and so how long nobody runs them at most once that one is gone
@@ -1303,8 +1306,8 @@ object Store:
     def automation(name: String): Settings.Automation = automations.getOrElse(name, Settings.Automation())
 
   object Settings:
-    /** Every setting at its default: three retries, batches of a thousand events, polling four times a second, asking
-      * for the runner lock every five seconds, a backoff from a second up to a minute, waits of ten seconds, and a
+    /** Every setting at its default: three retries, batches of a thousand events, waits of ten seconds that look four
+      * times a second, asking for the runner lock every five seconds, a backoff from a second up to a minute, and a
       * handover of a minute.
       */
     val default: Settings = Settings()
