@@ -352,8 +352,9 @@ aside. So you can also get rid of one by executing a command that makes it point
   more requests.
 - **For how long an event is tried** is declared with the automation, `.givesUp(after = 1.day)`, because it decides what
   gets lost. The time counts from the first try and goes on while nothing runs, but an event whose time is over by then
-  has another try before it is given up. It stands still while the automation pauses, as its provider asked for. Nodes that declare different times share the store, and the one that runs the
-  runners goes by its own. So a longer or a shorter time also applies to what is set aside already.
+  has another try before it is given up. It stands still while the automation pauses, as its provider asked for. Nodes
+  that declare different times share the store, and the one that runs the runners goes by its own. So a longer or a
+  shorter time also applies to what is set aside already.
 - **While an automation is switched off,** nothing it set aside is tried or given up. Once it is on again, whatever is
   due is tried.
 - **The order isn't kept.** A later event may be handled before one that failed, even with a `concurrency` of one. If the

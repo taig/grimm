@@ -245,7 +245,7 @@ What an automation does with an event that fails: it tries the event again after
 _Avoid_: Dead letter, parked, skipped (an event that needs nothing done), retry queue
 
 **Give Up**:
-What an automation does with an event that still fails once the time is over for which it declares that it tries one: the event is no longer set aside and never tried again, and only a signal says so. The time counts from the event's first attempt, not from when it was appended, and stands still while the automation pauses, and only a failure gives an event up, so each has one attempt at least. An automation that declares no time never gives up.
+What an automation does with an event that still fails once the time is over for which it declares that it tries one: the event is no longer set aside and never tried again, and only a signal says so. The time counts from the event's first attempt, not from when it was appended, and stands still while the automation pauses. Only a failure gives an event up, so each has one attempt at least. An automation that declares no time never gives up.
 _Avoid_: Expire, time out, discard, drop (a rejection), dead letter
 
 **Pause**:
