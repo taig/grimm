@@ -113,6 +113,13 @@ private[postgres] object Migrations:
                    |)""".stripMargin,
       // A runner asks for the one due first, however many there are
       schema => s"CREATE INDEX entry_due ON $schema.entry (kind, name, version, due, key)"
+    ),
+    List(
+      // Until when a runner pauses, as its port asked to be left alone, and how often in a row that did (ADR 0069)
+      schema => s"""ALTER TABLE $schema.checkpoint
+                   |  ADD COLUMN paused_until timestamptz,
+                   |  ADD COLUMN refusals integer,
+                   |  ADD CHECK ((paused_until IS NULL) = (refusals IS NULL))""".stripMargin
     )
   )
 

@@ -24,14 +24,18 @@ import java.time.Instant
   * Only an event that failed is set aside. If the store failed, nothing is known of the event, so its entry stays as it
   * was, and whoever runs the automation hears of it.
   *
+  * If the port asks to be left alone, the event didn't fail either. The runner pauses, and starts nothing before that
+  * is over. Then the event is due again (ADR 0069).
+  *
   * @param handle
-  *   handles an event as it is stored, at the head as it is by then
+  *   handles an event as it is stored, at the head as it is by then. It is given what each call of the port has to go
+  *   through, as [[Pausing.attempt]] says
   */
 final private[store] class AutomationRunner[F[_], R](
     backend: Backend[F],
     automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?],
     settings: Store.Settings.Automation,
-    handle: StoredEvent => F[Reaction[Any, R]],
+    handle: (StoredEvent, F[Any] => F[Any]) => F[Reaction[Any, R]],
     now: F[Instant],
     signal: Signal => F[Unit]
 )(using F: Async[F]):
@@ -41,85 +45,121 @@ final private[store] class AutomationRunner[F[_], R](
 
   private val trigger: Query = Query.Items(NonEmptyList.one(automation.trigger))
 
-  /** The automation's checkpoint, which acquiring the store registered. */
-  val checkpoint: F[Position] =
-    backend.registry.flatMap(
-      _.get(id)
-        .map(_.checkpoint)
-        .liftTo[F](IllegalStateException(s"The automation ${automation.name} isn't registered"))
-    )
+  /** The automation's registration, which acquiring the store made. */
+  private val registration: F[Backend.Registration] = Registry.registration(backend, id)
+
+  /** The automation's checkpoint. */
+  val checkpoint: F[Position] = registration.map(_.checkpoint)
+
+  /** What decides over the runner's pauses, for as long as it runs. */
+  private val pausing: F[Pausing[F]] = Pausing(backend, id, now, signal)
 
   /** The steps of the runner, each of which starts to handle one event, up to the automation's concurrency at once: the
     * next one that triggers it, or one that is due again, in turns, so neither holds up the other. A step is true if
-    * there is nothing to start. Once the resource is released, whatever is still handled was canceled.
+    * there is nothing to start, or if the runner pauses. Once the resource is released, whatever is still handled was
+    * canceled.
     */
   val steps: Resource[F, F[Boolean]] =
     Resource
-      .eval(Turns[F])
-      .flatMap: turns =>
+      .eval((Turns[F], pausing).tupled)
+      .flatMap: (turns, pausing) =>
         Window[F, Backend.Entry.Key](settings.concurrency).map: window =>
           window.step: running =>
-            turns.next(take, again(running)).map(_.map(started => started.entry.key -> attempt(started).void))
+            unlessPaused(registration => turns.next(take(registration), again(registration, running)))
+              .map(_.toOption.flatten.map(started => started.entry.key -> attempt(pausing, started).void))
 
-  /** Handles every event that triggers the automation up to the head, and every one that is due, and answers with those
-    * that failed. It tries none of the events again that `failed` already, however short their pause is, so it ends.
+  /** Handles every event that triggers the automation up to the head, and every one that is due, and answers with what
+    * it left undone, beside what was left `before`. It tries none of the events again that failed already, however
+    * short their pause is, and starts nothing once it met a pause of the runner, so it ends.
     */
-  def settle(failed: List[Settled.Failed]): F[List[Settled.Failed]] =
-    (Resource.eval(Turns[F]), Window[F, Backend.Entry.Key](settings.concurrency)).tupled.use: (turns, window) =>
-      Ref
-        .of[F, List[Settled.Failed]](failed)
-        .flatMap: failed =>
-          val step = window.step: running =>
-            failed.get.flatMap: before =>
-              val tried = before.map(failed => Backend.Entry.Key.Event(failed.position)).toSet
-              turns
-                .next(take, again(running ++ tried))
-                .map:
-                  _.map: started =>
-                    started.entry.key ->
-                      attempt(started).flatMap(_.failed.traverse_(failure => failed.update(_ :+ failure)))
-          step.iterateUntil(identity) *> window.settled *> failed.get
+  def settle(before: Undone): F[Undone] =
+    if before.paused.isDefined then F.pure(before)
+    else
+      (Resource.eval((Turns[F], pausing).tupled), Window[F, Backend.Entry.Key](settings.concurrency)).tupled.use:
+        case ((turns, pausing), window) =>
+          Ref
+            .of[F, Undone](before)
+            .flatMap: undone =>
+              val step = window.step: running =>
+                undone.get.flatMap: before =>
+                  val tried = before.failed.map(failed => Backend.Entry.Key.Event(failed.position)).toSet
+                  val found =
+                    if before.paused.isDefined then F.pure(Right(None))
+                    else
+                      unlessPaused(registration =>
+                        turns.next(take(registration), again(registration, running ++ tried))
+                      )
+                  found.flatMap:
+                    case Left(paused)   => undone.update(_.and(paused)).as(None)
+                    case Right(started) =>
+                      F.pure:
+                        started.map: started =>
+                          started.entry.key ->
+                            attempt(pausing, started).flatMap(_.left.traverse_(left => undone.update(_.and(left))))
+              step.iterateUntil(identity) *> window.settled *> undone.get
 
   /** Handles one event: one that is due again, or otherwise the next one that triggers the automation. None if there is
-    * neither.
+    * neither, or if the runner pauses.
     */
-  val step: F[Option[Attempted[R]]] = again(besides = Set.empty).orElse(take).semiflatMap(attempt).value
+  val step: F[Option[Attempted[R]]] =
+    unlessPaused(registration => again(registration, besides = Set.empty).orElse(take(registration)).value)
+      .flatMap(_.toOption.flatten.traverse(started => pausing.flatMap(attempt(_, started))))
 
-  /** Takes the next event after the checkpoint that triggers the automation. None if there is none up to the head,
-    * which the checkpoint is at by then.
+  /** What `find` finds to start, given the runner's registration, or that the runner pauses, if it does. */
+  private def unlessPaused(
+      find: Backend.Registration => F[Option[Started[F]]]
+  ): F[Either[Settled.Paused, Option[Started[F]]]] =
+    (registration, now).flatMapN: (registration, at) =>
+      registration.pause
+        .filter(_.lasts(at))
+        .map(pause => Settled.Paused(id, pause.until))
+        .toLeft(registration)
+        .traverse(find)
+
+  /** Takes the next event after the checkpoint of `registration` that triggers the automation. None if there is none up
+    * to the head, which the checkpoint is at by then.
     */
-  private def take: OptionT[F, Started[F]] = OptionT:
-    (backend.head, checkpoint).flatMapN: (head, from) =>
-      if from >= head then F.pure(None)
+  private def take(registration: Backend.Registration): OptionT[F, Started[F]] = OptionT:
+    backend.head.flatMap: head =>
+      if registration.checkpoint >= head then F.pure(None)
       else
         now
           .flatMap: at =>
             backend.transaction: transaction =>
               transaction
-                .events(trigger, after = from, upTo = head, limit = Some(1))
+                .events(trigger, after = registration.checkpoint, upTo = head, limit = Some(1))
                 .flatMap: next =>
                   val started = next.headOption.map: event =>
                     Started(
                       Backend.Entry(Backend.Entry.Key.Event(event.position), tried = at, due = at, failure = None),
-                      F.pure(event)
+                      F.pure(event),
+                      registration.pause
                     )
                   Registry
-                    .advance(id, from, next.headOption.fold(head)(_.position))
+                    .advance(id, registration, next.headOption.fold(head)(_.position))
                     .within(transaction)
                     .flatTap(moved =>
                       started.traverse_(started => transaction.writeEntry(id, started.entry)).whenA(moved)
                     )
                     .map(Option.when(_)(started))
-          // Another node moved the checkpoint, so this one goes on from where that one left it
-          .flatMap(_.fold(take.value)(F.pure))
+          // Something changed the registration, such as another node that moved the checkpoint or a call that began a
+          // pause, so this looks again
+          .flatMap(_.fold(unlessPaused(take(_).value).map(_.toOption.flatten))(F.pure))
 
-  /** The event that is due for longest, unless it is one of those `besides`. None if none is due. */
-  private def again(besides: Set[Backend.Entry.Key]): OptionT[F, Started[F]] = OptionT:
-    (backend.entries(id, limit = Some(besides.size + 1)), now).mapN: (entries, at) =>
-      entries
-        .find(entry => !besides(entry.key))
-        .filterNot(_.due.isAfter(at))
-        .map(entry => Started(entry, read(entry.key)))
+  /** The event that is due for longest, unless it is one of those `besides`. None if none is due.
+    *
+    * If it never failed, whatever it was started for before was cut off or held back by a pause, which is no try, so
+    * this is its first one.
+    */
+  private def again(registration: Backend.Registration, besides: Set[Backend.Entry.Key]): OptionT[F, Started[F]] =
+    OptionT:
+      (backend.entries(id, limit = Some(besides.size + 1)), now).mapN: (entries, at) =>
+        entries
+          .find(entry => !besides(entry.key))
+          .filterNot(_.due.isAfter(at))
+          .map: entry =>
+            val begun = if entry.failure.isEmpty then entry.copy(tried = at) else entry
+            Started(begun, read(entry.key), registration.pause)
 
   /** The event whose entry has the key `key`, as it is stored. */
   private def read(key: Backend.Entry.Key): F[StoredEvent] = key match
@@ -130,20 +170,27 @@ final private[store] class AutomationRunner[F[_], R](
         .last
         .flatMap(_.liftTo[F](IllegalStateException(s"There is no event at position ${position.value}")))
 
-  /** Handles the event that was `started`, and then deletes its entry or sets the event aside. Raises what failed
-    * neither the event nor its reaction, and leaves the entry as it was.
+  /** Handles the event that was `started`, and then deletes its entry or sets the event aside. If its port asked to be
+    * left alone, the runner pauses and the event is due again after that. Raises what failed neither the event nor its
+    * reaction, and leaves the entry as it was.
     */
-  private def attempt(started: Started[F]): F[Attempted[R]] =
+  private def attempt(pausing: Pausing[F], started: Started[F]): F[Attempted[R]] =
     val position = started.entry.key match
       case Backend.Entry.Key.Event(position) => position
-    started.event
-      .flatMap(handle)
+    pausing
+      .attempt(started.since)(calling => started.event.flatMap(handle(_, calling)))
       .attempt
       .flatMap: outcome =>
-        outcome.fold(Option(_).filter(blamesEvent), failure(position, _)) match
-          case Some(cause) =>
-            setAside(started.entry, position, cause).map(failed => Attempted(outcome, Some(failed)))
-          case None => outcome.liftTo[F] *> done(started.entry, position).as(Attempted(outcome, failed = None))
+        val refused = outcome match
+          case Right(Reaction.Unanswered(_, cause)) => pausing.refused(started.since, cause)
+          case _                                    => F.pure(None)
+        refused.flatMap:
+          case Some(until) => holdBack(started.entry, until).as(Attempted(outcome, Some(Settled.Paused(id, until))))
+          case None        =>
+            outcome.fold(Option(_).filter(blamesEvent), failure(position, _)) match
+              case Some(cause) =>
+                setAside(started.entry, position, cause).map(failed => Attempted(outcome, Some(failed)))
+              case None => outcome.liftTo[F] *> done(started.entry, position).as(Attempted(outcome, left = None))
 
   /** What failed the event at `position`, if `reaction` to it says that it failed. */
   private def failure(position: Position, reaction: Reaction[Any, R]): Option[Throwable] = reaction match
@@ -153,6 +200,12 @@ final private[store] class AutomationRunner[F[_], R](
       Some(Defect.Undropped(automation.name, position, rejected.rejection.name))
     case Reaction.Idle | Reaction.Skipped(_) | Reaction.Called(_) | Reaction.Issued(_, _) | Reaction.Dropped(_, _) =>
       None
+
+  /** Writes to the `entry` of an event that it is due again once the runner's pause is over, which lasts `until` then.
+    * It didn't fail, so it keeps the failures it had.
+    */
+  private def holdBack(entry: Backend.Entry, until: Instant): F[Unit] =
+    backend.transaction(_.updateEntry(id, entry.copy(due = until))).void
 
   /** Writes to the `entry` of the event at `position` that it failed with `cause` once more, and when it is due again,
     * and then reports it, unless another node was done with the event meanwhile.
@@ -183,11 +236,30 @@ final private[store] class AutomationRunner[F[_], R](
         )
 
 private[store] object AutomationRunner:
-  /** What handling an event once led to: its reaction, or what was thrown, and how the event `failed`, if it did. */
-  final case class Attempted[R](outcome: Either[Throwable, Reaction[Any, R]], failed: Option[Settled.Failed])
+  /** What handling an event once led to: its reaction, or what was thrown, and why the event is `left` undone, if it
+    * is: because it failed, or because the runner pauses.
+    */
+  final case class Attempted[R](
+      outcome: Either[Throwable, Reaction[Any, R]],
+      left: Option[Settled.Failed | Settled.Paused]
+  )
 
-  /** An event that a runner begins to handle: its entry, and the event as it is stored. */
-  final private case class Started[F[_]](entry: Backend.Entry, event: F[StoredEvent])
+  /** What settling an automation left undone: the events that `failed`, in the order they did, and that the runner
+    * `paused`, if it did, which ends it.
+    */
+  final case class Undone(failed: List[Settled.Failed], paused: Option[Settled.Paused]):
+    /** This and what else was `left`. Of several calls that are refused at once, the latest time holds. */
+    def and(left: Settled.Failed | Settled.Paused): Undone = left match
+      case failure: Settled.Failed => copy(failed = failed :+ failure)
+      case pause: Settled.Paused   => copy(paused = (paused.toList :+ pause).maxByOption(_.until))
+
+  object Undone:
+    val nothing: Undone = Undone(failed = Nil, paused = None)
+
+  /** An event that a runner begins to handle: its entry, the event as it is stored, and the pause there was when it was
+    * started, over by then, if the port didn't answer `since`.
+    */
+  final private case class Started[F[_]](entry: Backend.Entry, event: F[StoredEvent], since: Option[Backend.Pause])
 
   /** Whose turn it is: after an event that is due again comes a new one, and after a new one comes one that is due
     * again.

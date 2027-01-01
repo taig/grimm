@@ -100,8 +100,9 @@ private[grimm] object Runners:
   private def erasing[F[_]](erasure: ErasureRunner[F]): Looped[F] =
     Looped(erasure.id, Resource.pure(erasure.step), erasure.failedAt)
 
-  /** Records `failure` for the runner `id` in the registry, keeping its checkpoint: lost if the checkpoint moved
-    * meanwhile, as a stale failure never sticks to a checkpoint that moved on, or if recording it fails.
+  /** Records `failure` for the runner `id` in the registry, keeping its checkpoint: lost if the registration changed
+    * meanwhile, as a stale failure never sticks to a checkpoint that moved on, or if recording it fails. The next
+    * failure is recorded again.
     */
   private def fail[F[_]](backend: Backend[F], id: RunnerId, failure: Backend.Failure)(using F: MonadThrow[F]): F[Unit] =
     Tenured.unlessReplaced(
@@ -109,11 +110,13 @@ private[grimm] object Runners:
       failed = ()
     )
 
-  /** Clears the failure recorded for the runner `id` in the registry, if any, keeping its checkpoint. A failure that
-    * can't be cleared stays until the checkpoint next advances.
+  /** Clears the failure recorded for the runner `id` in the registry, if any, keeping its checkpoint. If the
+    * registration changed meanwhile, such as by a pause that began, this looks again, as nothing else clears it before
+    * the checkpoint next advances. A failure that can't be cleared stays until then.
     */
   private def recover[F[_]](backend: Backend[F], id: RunnerId)(using F: MonadThrow[F]): F[Unit] =
-    Tenured.unlessReplaced(backend.registry.flatMap(Registry.recover(_, id).traverse_(_.on(backend))), failed = ())
+    val cleared = backend.registry.flatMap(Registry.recover(_, id).forallM(_.on(backend)))
+    Tenured.unlessReplaced(cleared.iterateUntil(identity).void, failed = ())
 
   /** Takes `runner`'s steps, as `step` does one, for as long as they find something to do, and waits
     * [[Store.Settings.poll]] once one finds nothing. A failing step records its failure with a swap on the runner's

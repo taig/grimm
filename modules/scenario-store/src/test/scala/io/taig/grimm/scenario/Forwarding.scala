@@ -78,7 +78,7 @@ object Forwarding:
       transaction.move(readModel, from, to)
     override def record(taggings: Map[String, Tagging]) = transaction.record(taggings)
     override def register(readModel: Backend.ReadModel) = transaction.register(readModel)
-    override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
+    override def swap(id: RunnerId, from: Option[Backend.Registration], next: Option[Backend.Registration]) =
       transaction.swap(id, from, next)
     override def writeEntry(runner: RunnerId, entry: Backend.Entry) = transaction.writeEntry(runner, entry)
     override def updateEntry(runner: RunnerId, entry: Backend.Entry) = transaction.updateEntry(runner, entry)

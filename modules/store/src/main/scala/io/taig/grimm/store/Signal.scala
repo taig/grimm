@@ -4,6 +4,7 @@ import cats.Applicative
 import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
 
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
@@ -34,6 +35,15 @@ object Signal:
 
     /** The runner `runner`, which failed before, took a step again, and its failure is cleared. */
     case Resumed(runner: RunnerId)
+
+    /** The port of the runner `runner` asked to be left alone, so the runner pauses `until` a time, by the clock of
+      * this node, and starts nothing before it. Reported again if the port asks for it once more after that, which
+      * makes the pause longer, and if another call that ran at once was told a later time (ADR 0069).
+      */
+    case Paused(runner: RunnerId, until: Instant)
+
+    /** The port of the runner `runner` answered again, for the first time since the runner paused, so that is over. */
+    case Unpaused(runner: RunnerId)
 
     /** `node` took the runner lock, and runs the runners until it loses it. */
     case LockTaken(node: UUID)

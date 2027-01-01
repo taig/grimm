@@ -486,17 +486,18 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** Settles every runner, calling the ports through `handlers`. */
   @publicInBinary
   private[store] def settling(handlers: Store.Handlers[F]): F[Settled] =
-    /** One round after those that the events `failed` in, by their automations in the order they are declared in. */
-    def round(failed: List[List[Settled.Failed]]): F[Settled] =
+    /** One round after those that left `undone` what they did, by the automations in the order they are declared in. */
+    def round(undone: List[AutomationRunner.Undone]): F[Settled] =
       for
         before <- backend.head
         _ <- settleReadModels
-        failed <- enabled.zip(failed).traverse((automation, failed) => runner(automation, handlers).settle(failed))
+        undone <- enabled.zip(undone).traverse((automation, undone) => runner(automation, handlers).settle(undone))
         after <- backend.head
         settled <-
-          if after == before then F.pure(Settled(failed.flatMap(_.sortBy(_.position)))) else round(failed)
+          if after == before then F.pure(Settled(undone.flatMap(_.failed.sortBy(_.position)), undone.flatMap(_.paused)))
+          else round(undone)
       yield settled
-    round(enabled.as(Nil))
+    round(enabled.as(AutomationRunner.Undone.nothing))
 
   /** What the store's runners are doing, read from the backend, so every node answers alike, whichever runs them: the
     * head, the node that holds the runner lock, the runner of each async read model, then of each automation, in the
@@ -518,7 +519,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
         registry
           .get(id)
           .liftTo[F](IllegalStateException(s"The runner $id isn't registered"))
-          .flatMap(registration => runner(id, registration.checkpoint, registration.failure, head, asked))
+          .flatMap(registration => runner(id, registration, head, asked))
           .map: status =>
             id match
               case RunnerId.Automation(name) if !settings.automation(name).enabled =>
@@ -526,23 +527,26 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
               case _ => status
     yield Status(head, runnerLock, runners)
 
-  /** The status of the runner `id` at `checkpoint`, which failed as `failure` says, if it did, with the store at `head`
-    * and its oldest pending event's wait measured up to `asked`.
+  /** The status of the runner `id`, whose registration is `registration`, with the store at `head`, its oldest pending
+    * event's wait measured up to `asked`, and its pause judged then. A runner that backs off can't even tell whether it
+    * pauses.
     */
   private def runner(
       id: RunnerId,
-      checkpoint: Position,
-      failure: Option[Backend.Failure],
+      registration: Backend.Registration,
       head: Position,
       asked: Instant
   ): F[Status.Runner] =
-    (oldestPending(checkpoint, head), setAside(id)).mapN: (recorded, setAside) =>
+    (oldestPending(registration.checkpoint, head), setAside(id)).mapN: (recorded, setAside) =>
       Status.Runner(
         id,
-        checkpoint,
+        registration.checkpoint,
         // Qualified, as `scala.concurrent.duration.Duration` is imported
         recorded.map(recorded => java.time.Duration.between(recorded, asked).toNanos.max(0).nanoseconds),
-        failure.fold(Status.State.Running)(failure => Status.State.BackingOff(failure.position, failure.exception)),
+        registration.failure
+          .map(failure => Status.State.BackingOff(failure.position, failure.exception))
+          .orElse(registration.pause.filter(_.lasts(asked)).map(pause => Status.State.Paused(pause.until)))
+          .getOrElse(Status.State.Running),
         setAside
       )
 
@@ -568,7 +572,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       backend,
       automation,
       settings.automation(automation.name),
-      stored =>
+      (stored, calling) =>
         // Revealed each time it is tried, so a subject that was erased meanwhile reads shredded
         Stream
           .emit(stored)
@@ -578,7 +582,14 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
           .compile
           .lastOrError
           .flatMap(
-            handle(automation, _, handlers, supplied = None, Store.unreactable(automation.name, stored.position))
+            handle(
+              automation,
+              _,
+              handlers,
+              supplied = None,
+              Store.unreactable(automation.name, stored.position),
+              calling
+            )
           ),
       now,
       signal
@@ -674,13 +685,13 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
               .compile
               .lastOrError
               // What the command throws fails the run as it is, as in a command scenario
-              .flatMap(handle(automation, _, handlers, supplied, Store.thrown))
+              .flatMap(handle(automation, _, handlers, supplied, Store.thrown, calling = identity))
 
   /** Handles `stored`, an event that triggers `automation`, as [[io.taig.grimm.Reaction.step]] does, without moving the
     * checkpoint: reads the decision model at the head as it is now, after whatever the events handled before it
-    * appended, calls the port through the handler `handlers` holds for it, and runs the command, with its supplied
-    * values pinned to `supplied` if there are any, else derived from the event's id and the automation's name. Reports
-    * what it skips and drops.
+    * appended, calls the port through the handler `handlers` holds for it, as `calling` lets it, and runs the command,
+    * with its supplied values pinned to `supplied` if there are any, else derived from the event's id and the
+    * automation's name. Reports what it skips and drops.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def handle[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
@@ -688,7 +699,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       stored: StoredEvent,
       handlers: Store.Handlers[F],
       supplied: Option[Sup],
-      deciding: Interpreter.Evaluation[F]
+      deciding: Interpreter.Evaluation[F],
+      calling: F[Any] => F[Any]
   ): F[Reaction[Any, List[Event[Any, M]]]] =
     val position = stored.position
     val evaluate = Store.unreactable(automation.name, position)
@@ -696,7 +708,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       automation.port
         .flatMap(port => handlers.get(port.name))
         .liftTo[F](IllegalStateException(s"The port of the automation ${automation.name} isn't bound"))
-        .flatMap(handler => Store.contained(F.defer(handler(request))))
+        .flatMap(handler => calling(Store.contained(F.defer(handler(request)))))
     def execute(
         command: Command[?, I, ?, ?, E, ?, Sup, M],
         input: I,

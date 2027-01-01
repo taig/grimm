@@ -324,12 +324,16 @@ object MemoryBackend:
                   .updated(RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None))
               )
 
-    override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
+    override def swap(
+        id: RunnerId,
+        from: Option[Backend.Registration],
+        next: Option[Backend.Registration]
+    ): F[Boolean] =
       decide: state =>
         Backend.unswappable(id, from, next) match
-          case Some(refused)                                            => Left(refused)
-          case None if state.registry.get(id).map(_.checkpoint) != from => Right(Decision.unchanged(false))
-          case None                                                     =>
+          case Some(refused)                          => Left(refused)
+          case None if state.registry.get(id) != from => Right(Decision.unchanged(false))
+          case None                                   =>
             Right(Decision(true, current => current.copy(registry = current.registry.updatedWith(id)(_ => next))))
 
     override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Unit] =

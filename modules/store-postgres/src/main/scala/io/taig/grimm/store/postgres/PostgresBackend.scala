@@ -314,16 +314,21 @@ final private class PostgresBackend[F[_]](
         // Only with the version it registers, so a version stored already keeps its checkpoint
         _ <- session
           .execute(
-            sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure)
+            sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure, paused_until, refusals)
                   VALUES ($runner, $registration)""".command
           )((RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None)))
           .whenA(inserted == Completion.Insert(1))
       yield ()
 
-    /** One statement: an insert that does nothing on a registration, or an update or delete conditioned on the
-      * checkpoint.
+    /** One statement: an insert that does nothing on a registration, or an update or delete conditioned on what it
+      * replaces. Either waits for another one on the same registration to commit, and then compares what that one
+      * wrote.
       */
-    override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
+    override def swap(
+        id: RunnerId,
+        from: Option[Backend.Registration],
+        next: Option[Backend.Registration]
+    ): F[Boolean] =
       Backend.unswappable(id, from, next) match
         case Some(refused) => F.raiseError(refused)
         case None          =>
@@ -331,22 +336,29 @@ final private class PostgresBackend[F[_]](
             case (None, Some(next)) =>
               session
                 .execute(
-                  sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure)
+                  sql"""INSERT INTO #$checkpoints
+                          (kind, name, version, position, failed_position, failure, paused_until, refusals)
                         VALUES ($runner, $registration) ON CONFLICT DO NOTHING""".command
                 )((id, next))
                 .map(_ == Completion.Insert(1))
             case (Some(from), Some(next)) =>
               session
                 .execute(
-                  sql"""UPDATE #$checkpoints SET (position, failed_position, failure) = ($registration)
-                        WHERE (kind, name, version) = ($runner) AND position = $int8""".command
-                )((next, id, from.value))
+                  sql"""UPDATE #$checkpoints
+                        SET (position, failed_position, failure, paused_until, refusals) = ($registration)
+                        WHERE (kind, name, version) = ($runner)
+                          AND (position, failed_position, failure, paused_until, refusals)
+                            IS NOT DISTINCT FROM ($registration)""".command
+                )((next, id, from))
                 .map(_ == Completion.Update(1))
             case (Some(from), None) =>
               session
                 .execute(
-                  sql"DELETE FROM #$checkpoints WHERE (kind, name, version) = ($runner) AND position = $int8".command
-                )((id, from.value))
+                  sql"""DELETE FROM #$checkpoints
+                        WHERE (kind, name, version) = ($runner)
+                          AND (position, failed_position, failure, paused_until, refusals)
+                            IS NOT DISTINCT FROM ($registration)""".command
+                )((id, from))
                 .map(_ == Completion.Delete(1))
             // Deleting what isn't there writes nothing, but holds only while nothing is
             case (None, None) =>
@@ -712,7 +724,10 @@ final private class PostgresBackend[F[_]](
   /** Every registration in the registry: one statement on `session`. */
   private def registrations(session: Session[F]): F[Map[RunnerId, Backend.Registration]] =
     session
-      .execute(sql"SELECT kind, name, version, position, failed_position, failure FROM #$checkpoints".query(registered))
+      .execute(
+        sql"""SELECT kind, name, version, position, failed_position, failure, paused_until, refusals
+              FROM #$checkpoints""".query(registered)
+      )
       .map(_.toMap)
 
   override def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]] =
@@ -1078,28 +1093,34 @@ object PostgresBackend:
     case RunnerId.Erasure(erasing) => ("erasure", erasing.value, 0)
     case RunnerId.Automation(name) => ("automation", name, 0)
 
-  /** A registration, as the `position`, `failed_position` and `failure` columns of the registry. */
+  /** A registration, as the `position`, `failed_position`, `failure`, `paused_until` and `refusals` columns of the
+    * registry.
+    */
   private val registration: Encoder[Backend.Registration] =
-    (int8 *: int8.opt *: text.opt).contramap: registration =>
+    (int8 *: int8.opt *: text.opt *: instant.opt *: int4.opt).contramap: registration =>
       (
         registration.checkpoint.value,
         registration.failure.map(_.position.value),
-        registration.failure.map(_.exception)
+        registration.failure.map(_.exception),
+        registration.pause.map(_.until),
+        registration.pause.map(_.refusals)
       )
 
   /** A row of the registry: the runner it registers, and its registration. */
   private val registered: Decoder[(RunnerId, Backend.Registration)] =
-    (text *: text *: int4 *: int8 *: int8.opt *: text.opt).emap: (kind, name, version, position, failedAt, failure) =>
-      val id = kind match
-        case "read_model" => Right(RunnerId.ReadModel(ReadModel.Id(name, version)))
-        case "erasure"    => Right(RunnerId.Erasure(Fingerprint.stored(name)))
-        case "automation" => Right(RunnerId.Automation(name))
-        case _            => Left(s"No runner is of the kind $kind")
-      id.map: id =>
-        id -> Backend.Registration(
-          Position(position),
-          (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
-        )
+    (text *: text *: int4 *: int8 *: int8.opt *: text.opt *: timestamptz.opt *: int4.opt).emap:
+      (kind, name, version, position, failedAt, failure, pausedUntil, refusals) =>
+        val id = kind match
+          case "read_model" => Right(RunnerId.ReadModel(ReadModel.Id(name, version)))
+          case "erasure"    => Right(RunnerId.Erasure(Fingerprint.stored(name)))
+          case "automation" => Right(RunnerId.Automation(name))
+          case _            => Left(s"No runner is of the kind $kind")
+        id.map: id =>
+          id -> Backend.Registration(
+            Position(position),
+            (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception)),
+            (pausedUntil, refusals).mapN((until, refusals) => Backend.Pause(until.toInstant, refusals))
+          )
 
   /** The key of an entry, as its `key` column: an event by its position. */
   private val entryKey: Codec[Backend.Entry.Key] =

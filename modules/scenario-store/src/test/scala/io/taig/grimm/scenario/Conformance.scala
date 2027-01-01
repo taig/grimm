@@ -116,8 +116,13 @@ object Conformance:
       Automations(database),
       Imports(database),
       Ports(database),
-      SettingAside(database)
+      SettingAside(database),
+      Pauses(database)
     )
+
+  /** The registration of a runner at `position`, which failed last as `failure` says, if it did, and never paused. */
+  def registered(position: Position, failure: Option[Backend.Failure] = None): Backend.Registration =
+    Backend.Registration(position, failure)
 
   /** The keys of the rows of a paged `lookup`, `size` rows at a time, each page past the cursor of the one before,
     * printed and parsed.
@@ -235,8 +240,8 @@ object Conformance:
         val version = RunnerId.ReadModel(ReadModel.Id("Mentions", 1))
         for
           inserted <- backend.swap(version, from = None, Some(Backend.Registration(Position.start, None))).exit
-          deleted <- backend.swap(version, Some(Position.start), next = None).exit
-          moved <- backend.swap(version, Some(Position.start), Some(Backend.Registration(Position(1), None))).exit
+          deleted <- backend.swap(version, Some(registered(Position.start)), next = None).exit
+          moved <- backend.swap(version, Some(registered(Position.start)), Some(registered(Position(1)))).exit
         yield assertTrue(
           List(inserted, deleted, moved).forall(_ == Exit.fail(Defect.Unswappable(ReadModel.Id("Mentions", 1))))
         )
@@ -291,15 +296,19 @@ object Conformance:
         val failure = Backend.Failure(Position(3), "java.lang.ArithmeticException")
         for
           _ <- backend.register(first)
-          recorded <- backend.swap(id, Some(Position.start), Some(Backend.Registration(Position.start, Some(failure))))
+          recorded <- backend.swap(
+            id,
+            Some(registered(Position.start)),
+            Some(registered(Position.start, Some(failure)))
+          )
           failed <- backend.registry
-          cleared <- backend.swap(id, Some(Position.start), Some(Backend.Registration(Position.start, failure = None)))
+          cleared <- backend.swap(id, Some(registered(Position.start, Some(failure))), Some(registered(Position.start)))
           recovered <- backend.registry
-          stale <- backend.swap(id, Some(Position(1)), Some(Backend.Registration(Position(1), Some(failure))))
+          stale <- backend.swap(id, Some(registered(Position(1))), Some(registered(Position(1), Some(failure))))
           unregistered <- backend.swap(
             RunnerId.ReadModel(second.id),
-            Some(Position.start),
-            Some(Backend.Registration(Position.start, Some(failure)))
+            Some(registered(Position.start)),
+            Some(registered(Position.start, Some(failure)))
           )
           kept <- backend.registry
         yield assertTrue(
@@ -359,7 +368,7 @@ object Conformance:
     suite("Transactions")(
       on("a transaction that fails leaves nothing it wrote, moved or advanced"): backend =>
         for
-          _ <- backend.swap(id, Some(Position.start), Some(Backend.Registration(Position.start, Some(failure))))
+          _ <- backend.swap(id, Some(registered(Position.start)), Some(registered(Position.start, Some(failure))))
           failed <- backend
             .transaction: transaction =>
               transaction.write(mentions, List(row("front", 1, 2)), overwrite = false) *>
@@ -717,10 +726,10 @@ object Conformance:
       on("a swap from a stale checkpoint writes nothing, and one from the stored checkpoint moves it"): backend =>
         for
           _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
-          stale <- backend.swap(notify, Some(Position(1)), Some(Backend.Registration(Position(3), failure = None)))
-          unknown <- backend.swap(translate, Some(Position(2)), Some(Backend.Registration(Position(3), failure = None)))
+          stale <- backend.swap(notify, Some(registered(Position(1))), Some(registered(Position(3))))
+          unknown <- backend.swap(translate, Some(registered(Position(2))), Some(registered(Position(3))))
           kept <- backend.registry
-          moved <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(3), failure = None)))
+          moved <- backend.swap(notify, Some(registered(Position(2))), Some(registered(Position(3))))
           registry <- backend.registry
         yield assertTrue(
           !stale,
@@ -733,8 +742,8 @@ object Conformance:
         for
           _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
           _ <- backend.swap(translate, from = None, Some(Backend.Registration(Position.start, failure = None)))
-          stale <- backend.swap(notify, Some(Position(1)), next = None)
-          deleted <- backend.swap(notify, Some(Position(2)), next = None)
+          stale <- backend.swap(notify, Some(registered(Position(1))), next = None)
+          deleted <- backend.swap(notify, Some(registered(Position(2))), next = None)
           registry <- backend.registry
           reinserted <- backend.swap(notify, from = None, Some(Backend.Registration(Position(4), failure = None)))
           again <- backend.registry
@@ -756,27 +765,41 @@ object Conformance:
           !present,
           registry == Map(notify -> Backend.Registration(Position(2), failure = None))
         ),
-      on("a swap records a failure and clears it without moving the checkpoint, comparing the checkpoint alone"):
-        backend =>
-          val failure = Backend.Failure(Position(3), "java.lang.IllegalStateException")
-          for
-            _ <- backend.swap(notify, from = None, Some(Backend.Registration(Position(2), failure = None)))
-            recorded <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(2), Some(failure))))
-            failed <- backend.registry
-            // The failure isn't compared, so a swap that clears it needn't know it
-            cleared <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(2), failure = None)))
-            recovered <- backend.registry
-            _ <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(2), Some(failure))))
-            advanced <- backend.swap(notify, Some(Position(2)), Some(Backend.Registration(Position(5), failure = None)))
-            moved <- backend.registry
-          yield assertTrue(
-            recorded,
-            failed == Map(notify -> Backend.Registration(Position(2), Some(failure))),
-            cleared,
-            recovered == Map(notify -> Backend.Registration(Position(2), failure = None)),
-            advanced,
-            moved == Map(notify -> Backend.Registration(Position(5), failure = None))
-          )
+      on("a swap records a failure and a pause and clears them without moving the checkpoint"): backend =>
+        val failed = registered(Position(2), Some(Backend.Failure(Position(3), "java.lang.IllegalStateException")))
+        val until = Instant.parse("2027-01-01T12:00:00.123456Z")
+        val paused = registered(Position(2)).copy(pause = Some(Backend.Pause(until, refusals = 3)))
+        val both = failed.copy(pause = paused.pause)
+        // From each one to the next
+        val changes =
+          List(registered(Position(2)), failed, registered(Position(2)), paused, both, paused, registered(Position(5)))
+        for
+          _ <- backend.swap(notify, from = None, changes.headOption)
+          stored <- changes
+            .zip(changes.drop(1))
+            .traverse: (from, next) =>
+              (backend.swap(notify, Some(from), Some(next)), backend.registry.map(_.get(notify))).tupled
+        yield assertTrue(stored == changes.drop(1).map(next => (true, Some(next))))
+      ,
+      on("a swap from a registration that changed since writes nothing, whatever of it changed"): backend =>
+        val failure = Backend.Failure(Position(3), "java.lang.IllegalStateException")
+        val pause = Backend.Pause(Instant.parse("2027-01-01T12:00:00Z"), refusals = 1)
+        val stored = Backend.Registration(Position(2), Some(failure), Some(pause))
+        val stale = List(
+          stored.copy(checkpoint = Position(1)),
+          stored.copy(failure = None),
+          stored.copy(failure = Some(failure.copy(position = Position(4)))),
+          stored.copy(failure = Some(failure.copy(exception = "java.lang.ArithmeticException"))),
+          stored.copy(pause = None),
+          stored.copy(pause = Some(pause.copy(until = pause.until.plusMillis(1)))),
+          stored.copy(pause = Some(pause.copy(refusals = 2)))
+        )
+        for
+          _ <- backend.swap(notify, from = None, Some(stored))
+          moved <- stale.traverse(from => backend.swap(notify, Some(from), Some(registered(Position(5)))))
+          deleted <- stale.traverse(from => backend.swap(notify, Some(from), next = None))
+          registry <- backend.registry
+        yield assertTrue((moved ++ deleted).forall(!_), registry == Map(notify -> stored))
     )
 
   def scenarios(database: Database): Spec[Any, Throwable] =
@@ -1495,8 +1518,8 @@ object Conformance:
                 failed = Backend.Failure(head, "java.lang.ArithmeticException")
                 _ <- failing.swap(
                   RunnerId.ReadModel(Mentions.id),
-                  Some(Position.start),
-                  Some(Backend.Registration(Position.start, Some(failed)))
+                  Some(registered(Position.start)),
+                  Some(registered(Position.start, Some(failed)))
                 )
                 recorded <- failure
                 _ <- commits.catchUp(mentions, Position.start, head, maxBatch = 10)
@@ -1512,8 +1535,8 @@ object Conformance:
             // A runner that read the checkpoint before the catch-up, and only now records its failure
             recorded <- backend.swap(
               RunnerId.ReadModel(Mentions.id),
-              Some(Position.start),
-              Some(Backend.Registration(Position.start, Some(Backend.Failure(head, "java.lang.ArithmeticException"))))
+              Some(registered(Position.start)),
+              Some(registered(Position.start, Some(Backend.Failure(head, "java.lang.ArithmeticException"))))
             )
             registry <- backend.registry
           yield assertTrue(
