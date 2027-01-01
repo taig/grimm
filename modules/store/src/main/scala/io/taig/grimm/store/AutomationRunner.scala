@@ -20,12 +20,13 @@ import scala.concurrent.duration.*
   *
   * Taking an event moves the checkpoint past it and writes an entry that it was started, in one transaction. Once it is
   * handled, its entry goes. So the checkpoint says which events were taken, and the entries which of those are still
-  * open: what runs, what was cut off as the process died, and what failed. An event that failed is set aside. Its entry
-  * says how often it failed and when it is due again, and the automation goes on with the next one (ADR 0065). Once it
-  * fails after the time for which the automation tries an event, it is given up, and its entry goes.
+  * open: what runs, what was cut off or crashed, and what failed. An event that failed is set aside. Its entry says how
+  * often it failed and when it is due again, and the automation goes on with the next one (ADR 0065). Once it fails
+  * after the time for which the automation tries an event, it is given up, and its entry goes.
   *
-  * Only an event that failed is set aside. If the store failed, nothing is known of the event, so its entry stays as it
-  * was, and whoever runs the automation hears of it.
+  * Only an event that failed is set aside. One whose node crashed failed as well, which the next node to run this finds
+  * out. One that is cut off as this stops did not, so the entry is made what it was before (ADR 0070). If the store
+  * failed, nothing is known of the event, so its entry stays as it is, and whoever runs the automation hears of it.
   *
   * If the port asks to be left alone, the event didn't fail either. The runner pauses, and starts nothing before that
   * is over. Then the event is due again (ADR 0069).
@@ -170,9 +171,9 @@ final private[store] class AutomationRunner[F[_], R](
           // pause, so this looks again
           .flatMap(_.fold(unlessPaused(take(starts, _)).map(_.toOption.flatten))(F.pure))
 
-  /** The event that is due for longest, unless it is one of those `besides` or another node may still handle it. If none
-    * is due, when the first one will be, if there is any. If the last try of it crashed, this finds that, and doesn't
-    * begin another one.
+  /** The event that is due for longest, unless it is one of those `besides` or another node may still handle it. If
+    * none is due, when the first one will be, if there is any. If the last try of it crashed, this finds that, and
+    * doesn't begin another one.
     */
   private def again(
       starts: Starts[F],
@@ -181,21 +182,16 @@ final private[store] class AutomationRunner[F[_], R](
   ): F[Either[Option[Instant], Found[F]]] =
     (backend.entries(id, limit = Some(besides.size + 1)), now).flatMapN: (entries, at) =>
       entries.find(entry => !besides(entry.key)) match
-        case None                               => F.pure(Left(None))
+        case None                                 => F.pure(Left(None))
         case Some(entry) if entry.due.isAfter(at) => F.pure(Left(Some(entry.due)))
-        case Some(entry)                        =>
+        case Some(entry)                          =>
           starts
-            .last(entry)
+            .retry(entry, registration.active(at))
             .flatMap:
-              case Starts.Last.Running          => again(starts, registration, besides + entry.key)
-              case Starts.Last.Crashed(started) => F.pure(Right(Crash(started)))
-              case Starts.Last.Over             =>
-                starts
-                  .retry(entry, registration.active(at))
-                  .flatMap:
-                    case Some(started) => F.pure(Right(Begun(started, read(entry.key), registration.pause)))
-                    // Another node got to it first, so this looks again
-                    case None => finding(again(starts, _, besides))
+              case Starts.Retry.Begun(started)   => F.pure(Right(Begun(started, read(entry.key), registration.pause)))
+              case Starts.Retry.Crashed(started) => F.pure(Right(Crash(started)))
+              case Starts.Retry.Running          => again(starts, registration, besides + entry.key)
+              case Starts.Retry.Changed          => finding(again(starts, _, besides))
 
   /** The event whose entry has the key `key`, as it is stored. */
   private def read(key: Backend.Entry.Key): F[StoredEvent] =
@@ -206,7 +202,8 @@ final private[store] class AutomationRunner[F[_], R](
       .last
       .flatMap(_.liftTo[F](IllegalStateException(s"There is no event at position ${position.value}")))
 
-  /** Handles the event that was `found`, or counts that its last try crashed. Answers why it is left undone, if it is. */
+  /** Handles the event that was `found`, or counts that its last try crashed. Answers why it is left undone, if it is.
+    */
   private def work(
       starts: Starts[F],
       pausing: Pausing[F],
@@ -290,9 +287,9 @@ final private[store] class AutomationRunner[F[_], R](
       // Once it is written, nothing keeps the runner from saying so
       F.uncancelable(poll => poll(starts.fail(started, next)).flatTap((before *> signal(report)).whenA(_)))
 
-  /** How long an event whose first try began at `since`, and whose `failures`th one ended at `ended`, waits for its next
-    * one from `now` on: for its pause, or for as long as the automation still tries it, whichever is shorter. None if the
-    * automation's time was over as the try ended, so the event is given up. All of them are
+  /** How long an event whose first try began at `since`, and whose `failures`th one ended at `ended`, waits for its
+    * next one from `now` on: for its pause, or for as long as the automation still tries it, whichever is shorter. None
+    * if the automation's time was over as the try ended, so the event is given up. All of them are
     * [[Backend.Registration.active]] times, so the runner's pauses take nothing of the automation's time.
     */
   private def retryIn(since: Instant, failures: Int, ended: Instant, now: Instant): Option[FiniteDuration] =

@@ -10,13 +10,13 @@ import java.util.UUID
 import scala.concurrent.duration.*
 
 /** The tries that the runner `runner` began on the node `node` and that haven't ended yet, for as long as it runs there
-  * (ADR 0070).
+  * (ADR 0070). It knows what is tried by the key of its entry alone, so it serves whatever a runner tries.
   *
-  * The entry of what is tried says so from the moment the try begins until it ends, whatever it ends in. So an entry
-  * that still says so of a node that is gone tells of a crash, which is how whoever runs the runner next finds out.
+  * The entry says that a try runs, and where, from the moment it begins until it ends, whatever it ends in. So if the
+  * node is gone and the entry still says so, the try crashed, and whoever tries it next finds that out.
   *
   * @param open
-  *   what is being tried, by its key. It is kept here before it is written, so it never misses one that was written
+  *   what is being tried, by its key. It is kept here before it is written, so this misses nothing that was written
   */
 final private[store] class Starts[F[_]] private (
     backend: Backend[F],
@@ -31,21 +31,21 @@ final private[store] class Starts[F[_]] private (
     val started = Started(entry, Backend.Entry.Start(node, at))
     keep(started) *> transaction.writeEntry(runner, started.noted).as(started)
 
-  /** Begins to try again, `at` a time, what has the entry `entry`. None if another node changed that meanwhile. */
-  def retry(entry: Backend.Entry, at: Instant): F[Option[Started]] =
-    val started = Started(entry.copy(start = None), Backend.Entry.Start(node, at))
-    keep(started) *>
-      backend
-        .transaction(_.swapEntry(runner, entry, Some(started.noted)))
-        .flatTap(forget(started).unlessA(_))
-        .map(Option.when(_)(started))
-
-  /** What became of the last try of what has the entry `entry`, as far as anybody can tell. */
-  def last(entry: Backend.Entry): F[Last] = entry.start.filter(_.node != node) match
-    case None        => F.pure(Last.Over)
-    case Some(start) =>
-      backend.runnerLockHolder.map: holder =>
-        if holder.contains(start.node) then Last.Running else Last.Crashed(Started(entry.copy(start = None), start))
+  /** Begins to try again, `at` a time, what has the entry `entry`, unless the last try of it still runs on another node
+    * or crashed there. One that this node began is over: it was cut off, and this node couldn't write that.
+    */
+  def retry(entry: Backend.Entry, at: Instant): F[Retry] =
+    val before = entry.copy(start = None)
+    entry.start.filter(_.node != node) match
+      case Some(start) =>
+        backend.runnerLockHolder.map: holder =>
+          if holder.contains(start.node) then Retry.Running else Retry.Crashed(Started(before, start))
+      case None =>
+        val started = Started(before, Backend.Entry.Start(node, at))
+        keep(started) *>
+          backend
+            .transaction(_.swapEntry(runner, entry, Some(started.noted)))
+            .ifM(F.pure(Retry.Begun(started)), forget(started).as(Retry.Changed))
 
   /** Ends what was `started` in a failure, which leaves the entry `next`, or none if it is given up. False if another
     * node changed the entry meanwhile, which then stays as it is.
@@ -85,16 +85,21 @@ private[store] object Starts:
     /** How often it failed if this try fails, too. */
     val failures: Int = entry.failure.fold(1)(_.times + 1)
 
-  /** What became of the last try of something that has an entry. */
-  enum Last:
-    /** It ended, or this node cut it off and couldn't write that, so nothing keeps it from being tried again. */
-    case Over
+  /** What comes of trying something again that has an entry. */
+  enum Retry:
+    /** The try began. */
+    case Begun(started: Started)
 
-    /** It may still run, on the node that runs the runners. */
+    /** The last try was `started` on a node that died with it, and is to be ended as a failure before there is another
+      * one. Every node that doesn't run the runners counts as dead, as nothing tells it from one that is.
+      */
+    case Crashed(started: Started)
+
+    /** The last try may still run, on the node that runs the runners. */
     case Running
 
-    /** The node died with it. Any node that doesn't run the runners counts as dead, as nothing tells it from one. */
-    case Crashed(started: Started)
+    /** Another node changed the entry since it was read, or is done with it. */
+    case Changed
 
   /** For how long a node that stops its runners tries to take back what it cut off. The store answers that within
     * milliseconds, or the connection to it is gone, and then the process is to end all the same.

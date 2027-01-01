@@ -441,8 +441,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     * An automation sets an event aside that fails: one that its port didn't answer, whose command ended in a rejection
     * that it doesn't drop, or at which something it declares threw. It goes on with the next one, and tries that event
     * again after a pause that grows with each failure, for as long as it declares, or for good (ADR 0065). So a later
-    * event may be handled before an earlier one. An event whose process died while it was handled is handled again,
-    * too.
+    * event may be handled before an earlier one. An event whose process died while it was handled failed as well, which
+    * the node that runs the runners next finds out. One that is cut off as the runners stop didn't: it is handled again
+    * at once by whoever runs them next. The runners don't wait for its port then, and stop within seconds even if the
+    * store doesn't answer (ADR 0070).
     *
     * If a port's handler raises a [[io.taig.grimm.Port.NotNow]], the automation pauses until the time that names, or
     * for a minute and twice as long each next time, up to half an hour. It starts nothing until then, and no event
@@ -454,7 +456,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     *
     * Reports taking and losing the runner lock, a runner backing off and resuming, and one that pauses and whose port
     * answers again to the store's signal handler, as [[Signal.Runner]]s, and what the automations drop, skip, set aside
-    * and give up, as [[Signal.Automation]]s.
+    * and give up, and which events crashed, as [[Signal.Automation]]s.
     *
     * Once another application version took the store over, the runners stop for good, although the resource stays in
     * use, and the store reports a [[Signal.Tenure.Replaced]] (ADR 0056).
@@ -484,7 +486,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     * once a round of all of them appended nothing.
     *
     * It is what a test does in place of the runners, to observe what they lead to without waiting: "one registration
-    * sends exactly one mail". It takes no runner lock, so it runs beside no runners.
+    * sends exactly one mail". It takes no runner lock, so it runs beside no runners: to whoever runs them, or settles
+    * on another node, what this is handling crashed.
     *
     * An automation sets aside or gives up what fails, as it does while the runners run, and the answer says what did,
     * so a test that ignores it may miss a port that raises an error. An event that was set aside before is tried once
@@ -630,8 +633,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   ): F[Reaction[Automation.Request[P], List[Event[Any, M]]]] =
     stepping(automation, Map.empty)
 
-  /** Takes one step of `automation`: handles the event that is due for longest, one that it set aside or that a process
-    * died with, and if there is none, the next event after its checkpoint that triggers it, as
+  /** Takes one step of `automation`: handles the event that is due for longest, one that it set aside or that was cut
+    * off, and if there is none, the next event after its checkpoint that triggers it, as
     * [[io.taig.grimm.Reaction.step]] does. If there is neither, it is [[io.taig.grimm.Reaction.Idle]], with the
     * checkpoint at the head, and so it is while the automation pauses, wherever its checkpoint is. It reads the
     * automation's decision model at the head, unguarded, and calls its port through the handler `ports` names it by.

@@ -18,7 +18,8 @@ final case class Settled(failed: List[Settled.Failed], paused: List[Settled.Paus
 object Settled:
   /** The automation named `automation` failed with `cause` at the event at `position`, for the `failures`th time: its
     * port didn't answer, which is an [[Unanswered]], its command ended in a rejection that it doesn't drop, which is a
-    * [[Defect.Undropped]], or something it declares threw, which is an [[io.taig.grimm.Unreactable]].
+    * [[Defect.Undropped]], something it declares threw, which is an [[io.taig.grimm.Unreactable]], or the node that
+    * handled it before crashed, which is a [[Crashed]].
     */
   final case class Failed(automation: String, position: Position, failures: Int)(val cause: Throwable)
 
