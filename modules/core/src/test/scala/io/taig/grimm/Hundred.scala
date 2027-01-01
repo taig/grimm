@@ -9,6 +9,7 @@ import io.taig.otter.component.JsonComponent.*
 
 import scala.compiletime.constValueTuple
 import scala.compiletime.ops.any.ToString
+import scala.compiletime.ops.int.+
 import scala.compiletime.ops.int.S
 
 /** An event model of a hundred of everything that has a name of its own, `1` to `100`.
@@ -25,11 +26,29 @@ object Hundred:
     case 0    => After
     case S[n] => UpTo[n, ToString[N] *: After]
 
+  /** The names of the jobs, `101` to `200`, as an automation and a job share none. */
+  type JobNames = After[100, EmptyTuple]
+
+  /** The numbers from 101 to 100 and `N` as strings, followed by `Rest`. */
+  type After[N <: Int, Rest <: Tuple] <: Tuple = N match
+    case 0    => Rest
+    case S[n] => After[n, ToString[100 + N] *: Rest]
+
   /** What `declare` makes of each of the names, typed as if every one of them was written out. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   def of[F[_ <: String]](declare: [N <: String & Singleton] => (name: N) => F[N]): Tuple.Map[Names, F] =
-    val names = constValueTuple[Names].toList.map(_.toString)
-    Tuple.fromArray(names.map(name => declare[name.type](name)).toArray[Any]).asInstanceOf[Tuple.Map[Names, F]]
+    declared(constValueTuple[Names], declare).asInstanceOf[Tuple.Map[Names, F]]
+
+  /** What `declare` makes of each of the names of the jobs, as [[of]]. */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  def ofJobs[F[_ <: String]](declare: [N <: String & Singleton] => (name: N) => F[N]): Tuple.Map[JobNames, F] =
+    declared(constValueTuple[JobNames], declare).asInstanceOf[Tuple.Map[JobNames, F]]
+
+  private def declared[F[_ <: String]](
+      names: Tuple,
+      declare: [N <: String & Singleton] => (name: N) => F[N]
+  ): Tuple =
+    Tuple.fromArray(names.toList.map(_.toString).map(name => declare[name.type](name)).toArray[Any])
 
   val eventTypes = of[[N <: String] =>> EventType[N, MemberId, "Rare"]]([N <: String & Singleton] =>
     (name: N) => event(name)(memberId).tags(_ => Rare.always)
@@ -71,6 +90,25 @@ object Hundred:
     (name: N) => automation(name).triggeredBy(eventTypes.head).calls(Bell)((event, _) => Some(event.data))
   )
 
+  val jobs = ofJobs[[N <: String] =>> Job[
+    N,
+    Wishing.WishId,
+    Wishing.Standing,
+    EmptyTuple,
+    "1",
+    NamedTuple.Empty,
+    "1",
+    NamedTuple.Empty,
+    Author
+  ]]([N <: String & Singleton] =>
+    (name: N) =>
+      job(name)
+        .takes(Wishing.OpenWishes.byUrgency)(true)
+        .issues(commands.head)((row, _, _) => Some(row.state.member))
+        .givesUp(attempts = 1)(commands.head)((row, _) => row.state.member)
+        .metadata(_ => Noticing.automaton)
+  )
+
   val Total = projection("Total", by = global)(0)
 
   val reads: NamedTuple.NamedTuple[
@@ -79,4 +117,4 @@ object Hundred:
   ] =
     of[[_] =>> GlobalProjection["Total", Int, Nothing, Author]]([N <: String & Singleton] => (_: N) => Total)
 
-  val model = EventModel("Hundred")(events, constraints, commands, readModels, automations)
+  val model = EventModel("Hundred")(events, constraints, commands, readModels, automations, jobs)

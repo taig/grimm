@@ -114,6 +114,7 @@ object Conformance:
       Erased(database),
       signals(database),
       Automations(database),
+      Jobs(database),
       Imports(database),
       Ports(database),
       SettingAside(database),
@@ -135,7 +136,7 @@ object Conformance:
     from(after = None)
 
   /** A store of `model` over a fresh database from `database`, reporting to `signals`. */
-  def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
+  def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](
       database: Database,
       model: X,
       settings: Store.Settings = Store.Settings.default,
@@ -1326,7 +1327,7 @@ object Conformance:
     * `change`, with the commits a store makes through it, as another node's: the store writes events as the application
     * does, and the backend and its commits are what the test drives.
     */
-  def deployed[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
+  def deployed[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](
       database: Database,
       model: X,
       change: Backend[Task] => Backend[Task] = identity

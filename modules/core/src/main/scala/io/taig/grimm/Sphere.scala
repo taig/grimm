@@ -1,10 +1,8 @@
-package io.taig.grimm.store
+package io.taig.grimm
 
 import io.circe.Json
-import io.taig.grimm.Circle
-import io.taig.grimm.Point
 
-/** Distances on a sphere of the Earth's mean radius, as every store measures them for [[io.taig.grimm.Near]].
+/** Distances on a sphere of the Earth's mean radius, as every store measures them for [[Near]].
   *
   * A point is its unit vector, which the store computes once, here, and hands every backend. Two points are as far
   * apart as the [[chord]] between their vectors says: the square of the straight line through the sphere, which is four

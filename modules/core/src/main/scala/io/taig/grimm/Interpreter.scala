@@ -22,7 +22,7 @@ object Interpreter:
 
   /** Decides `command` of `model` over `events`, a plain list in position order, and guards the model's constraints.
     */
-  def decide[X <: EventModel[?, ?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
+  def decide[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
     String
   ], Sup <: AnyNamedTuple, M](
       model: X
@@ -47,7 +47,7 @@ object Interpreter:
     * [[ForeignEvent]], before anything reads the event's data.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
-  def execute[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
+  def execute[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?], I, Rep, S, E <: String, Rej <: Rejected[
     String
   ], Sup <: AnyNamedTuple, M](
       model: X
@@ -78,17 +78,17 @@ object Interpreter:
                 .as(Decision(accept, NonEmptyList.fromList(condition.distinct).map(Query.Items(_))))
     yield result
 
-  /** The state `automation` reacts to the triggering `event` with: it reads the automation's decision model through
-    * `read`, step by step as far as it reaches, unguarded. The port it calls and the command it issues build their
-    * request and input from the event and this state, and the command guards again.
+  /** The state that an automation reacts to an event with, or a job to a row: it reads `model`, if it has any, bound to
+    * `input`, the event's data or the row, through `read`, step by step as far as it reaches, unguarded. The port it
+    * calls and the command it issues build their request and input from this state, and the command guards again.
     *
-    * Binding the model to the event, folding the events and assembling the state is the model's own work, which runs
+    * Binding the model to the input, folding the events and assembling the state is the model's own work, which runs
     * through `evaluate`, so that what it throws is told apart from what `read` raises.
     */
-  private[grimm] def react[F[_], A, S, M](automation: Automation[?, ?, A, S, ?, ?, ?, ?, M])(event: Event[A, M])(
+  private[grimm] def react[F[_], B, S, M](model: Option[DecisionModel.Bound[B, ?, S, M]], input: B)(
       read: NonEmptyList[QueryItem] => F[List[Event[Any, M]]]
   )(evaluate: Evaluation[F])(using F: Monad[F]): F[S] =
-    evaluate(() => start(automation.model, event.data))
+    evaluate(() => start(model, input))
       .flatMap(settle(_, read, evaluate))
       .flatMap(settled => evaluate(() => settled.fold.state))
 

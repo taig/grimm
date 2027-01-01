@@ -17,7 +17,7 @@ opaque type Tagging = Map[String, Set[List[String]]]
 
 object Tagging:
   /** The tagging of every event type of `model`, by its name. */
-  private[store] def of(model: EventModel[?, ?, ?, ?, ?, ?, ?]): Map[String, Tagging] =
+  private[store] def of(model: EventModel[?, ?, ?, ?, ?, ?, ?, ?]): Map[String, Tagging] =
     model.events.types.map(eventType => (eventType.name: String) -> Tagging(eventType)).toMap
 
   /** The tagging that `eventType` declares. */

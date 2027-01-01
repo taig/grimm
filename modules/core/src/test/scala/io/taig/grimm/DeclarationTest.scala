@@ -931,9 +931,9 @@ object DeclarationTest extends ZIOSpecDefault:
             val filtered = lookup(task =>
               (Contains(task.topics, string).optional, Descending(task.priority, int), Equal(task.priority, int))
             ).due(task => task.at)
-          val byTime: Lookup.Due["Tasks", MemberId, Task, Instant] = Tasks.byTime
-          val byPriority: Lookup.Due["Tasks", MemberId, Task, Instant] = Tasks.byPriority
-          val filtered: Lookup.Due["Tasks", MemberId, Task, (Option[String], Int, Instant)] = Tasks.filtered
+          val byTime: Lookup.Due["Tasks", MemberId, Task, Instant, Delivery.Inline.type] = Tasks.byTime
+          val byPriority: Lookup.Due["Tasks", MemberId, Task, Instant, Delivery.Inline.type] = Tasks.byPriority
+          val filtered: Lookup.Due["Tasks", MemberId, Task, (Option[String], Int, Instant), Delivery.Inline.type] = Tasks.filtered
           val paged: Lookup["Tasks", MemberId, Task, Instant, Paged] = Tasks.byPriority
       """)
       val other = typeCheckErrors("""
@@ -941,7 +941,7 @@ object DeclarationTest extends ZIOSpecDefault:
         import io.taig.otter.component.JsonComponent.*
         object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
           val mostLoans = lookup(state => Descending(state.loans, int)).paged
-        val due: Lookup.Due["Visiting", MemberId, Visits, Unit] = Visited.mostLoans
+        val due: Lookup.Due["Visiting", MemberId, Visits, Unit, Delivery.Inline.type] = Visited.mostLoans
       """)
       assertTrue(messages(due) == "", messages(other).contains("Required: io.taig.grimm.Lookup.Due["))
     ,

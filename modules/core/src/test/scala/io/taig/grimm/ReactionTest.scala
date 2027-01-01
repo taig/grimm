@@ -124,7 +124,7 @@ object ReactionTest extends ZIOSpecDefault:
     * command decided with `supplied` over the history, each with whether [[Reaction.reaches]] accepts its ending.
     */
   def law[A, S, I, E <: String, Sup <: NamedTuple.AnyNamedTuple](
-      model: EventModel[?, ?, ?, ?, ?, ?, Author],
+      model: EventModel[?, ?, ?, ?, ?, ?, ?, Author],
       automation: Automation[?, ?, A, S, ?, I, E, Sup, Author],
       supplied: Sup
   ): List[(Attempt[Reaction[Any, List[Emitted[E]]]], Either[String, Unit])] =
@@ -149,11 +149,11 @@ object ReactionTest extends ZIOSpecDefault:
       )
       reaction -> verdict
 
-  /** Whether `reaction` raised [[Unreactable]] for `automation` at `position`, caused by [[boom]]. */
-  def unreactable(reaction: Attempt[Reaction[Any, ?]], automation: String, position: Long): Boolean =
+  /** Whether `reaction` raised [[Unreactable]] for the automation or job `name` at `position`, caused by [[boom]]. */
+  def unreactable(reaction: Attempt[Reaction[Any, ?]], name: String, position: Long): Boolean =
     reaction match
       case Left(unreactable: Unreactable) =>
-        unreactable == Unreactable(automation, Position(position))(boom) && (unreactable.cause eq boom)
+        unreactable == Unreactable(name, Position(position))(boom) && (unreactable.cause eq boom)
       case _ => false
 
   override val spec: Spec[TestEnvironment, Any] = suite("ReactionTest")(
@@ -409,7 +409,7 @@ object ReactionTest extends ZIOSpecDefault:
         Reaction.reaches(model, noticeLoans)(
           Reaction.Ending.Undropped(requested = false, rejection = "AlreadyNoticed")
         ) ==
-          Left("NoticeLoans drops AlreadyNoticed, so no event fails on it"),
+          Left("NoticeLoans drops AlreadyNoticed, so it never fails on it"),
         Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, rejection = "Lost")) ==
           Left("Notice has no rejection Lost"),
         Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, rejection = "NoMember")) ==
