@@ -4,13 +4,13 @@ import io.taig.otter.Json
 
 import java.time.Instant
 
-/** A declared external system that an automation calls: a permanent literal name `N`, the shape of its requests `Q` and
-  * of its responses `R`. The application supplies what answers it, a [[Port.Handler]], when it runs the store's
-  * runners.
+/** A declared external system that an automation or a job calls: a permanent literal name `N`, the shape of its
+  * requests `Q` and of its responses `R`. The application supplies what answers it, a [[Port.Handler]], when it runs
+  * the store's runners.
   *
   * A failure the domain should record, such as a mail that bounced, belongs in `R`. Anything the handler raises fails
-  * the event, which the automation calls the port for again later, but for a [[Port.NotNow]], which pauses the
-  * automation and fails nothing.
+  * the event or the row, which the port is called for again later, but for a [[Port.NotNow]], which pauses what called
+  * the port and fails nothing.
   */
 final class Port[N <: String, Q, R] private[grimm] (val name: N, val request: Json[Q], val response: Json[R]):
   /** What answers this port in `F`: each request with its response. */

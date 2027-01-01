@@ -163,6 +163,54 @@ object JsonTest extends ZIOSpecDefault:
           Some(Json.obj("outcome" -> Json.fromString("called"), "request" -> Json.fromString("1")))
       )
     ,
+    test("the scenarios of jobs survive a JSON round trip, read against the model that declares the jobs"):
+      val jobs: List[Scenario] = WishingScenarios.attempts ++ WishingScenarios.givingUp
+      val decoder = Scenario.decoder(io.taig.grimm.Wishing.model)
+      assertTrue(
+        jobs.map(scenario => decoder.decodeJson(encode(scenario))) == jobs.map(Right(_)),
+        jobs.map(encode).forall(decode(_).isLeft)
+      )
+    ,
+    test(
+      "a job's scenario is written as the row's key, the time and the supplied values, with the port table beside it"
+    ):
+      val attempt = encode(WishingScenarios.orders.head).hcursor
+      val givingUp = encode(WishingScenarios.givingUp.head).hcursor
+      val id = Json.fromString("00000000-0000-0000-0000-0000000000c1")
+      val noon = Json.fromString("2026-03-04T12:00:00Z")
+      assertTrue(
+        attempt.keys.map(_.toList) == Some(List("kind", "job", "title", "given", "when", "portTable", "then")),
+        attempt.get[String]("kind") == Right("attempt"),
+        attempt.get[String]("job") == Right("OrderBooks"),
+        attempt.downField("when").focus == Some(
+          Json.obj("key" -> Json.arr(Json.fromString("1")), "at" -> noon, "supplied" -> Json.obj("id" -> id))
+        ),
+        attempt.get[List[Json]]("portTable") ==
+          Right(List(Json.obj("request" -> Json.fromString("1"), "response" -> Json.fromInt(7)))),
+        givingUp.keys.map(_.toList) == Some(List("kind", "job", "title", "given", "when", "then")),
+        givingUp.get[String]("kind") == Right("givingUp"),
+        givingUp.downField("when").focus == Some(
+          Json.obj(
+            "key" -> Json.arr(Json.fromString("1")),
+            "at" -> noon,
+            "supplied" -> Json.obj("id" -> id, "now" -> noon)
+          )
+        ),
+        WishingScenarios.orders.head.element == "job:OrderBooks",
+        WishingScenarios.givingUp.head.element == "job:OrderBooks"
+      )
+    ,
+    test("decoding refuses what a job can't reach, and says why"):
+      val decoder = Scenario.decoder(io.taig.grimm.Wishing.model)
+      def refused(scenario: Scenario, outcome: Json): Either[String, Scenario] =
+        decoder.decodeJson(changed(scenario)(_.downField("then"), outcome)).left.map(_.message)
+      val called = Json.obj("outcome" -> Json.fromString("called"), "request" -> Json.fromString("1"))
+      assertTrue(
+        refused(WishingScenarios.orders.head, called) == Left("OrderBooks issues Order after it calls its port"),
+        refused(WishingScenarios.givingUp.head, called) ==
+          Left("OrderBooks gives a row up without calling a port")
+      )
+    ,
     test("a rejection whose data is JSON null survives the round trip"):
       val nothing = Scenario.Command(
         "Borrow",

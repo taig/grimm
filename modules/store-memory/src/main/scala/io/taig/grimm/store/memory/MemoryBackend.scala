@@ -11,19 +11,20 @@ import fs2.Stream
 import fs2.concurrent.SignallingRef
 import io.circe.Json
 import io.taig.grimm.CodePoints
+import io.taig.grimm.Comparison
+import io.taig.grimm.DateTime
 import io.taig.grimm.Lookup
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
+import io.taig.grimm.Sphere
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Backlog
-import io.taig.grimm.store.DateTime
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
-import io.taig.grimm.store.Sphere
 import io.taig.grimm.store.StoredEvent
 import io.taig.grimm.store.Tagging
 import io.taig.grimm.store.TenureNumber
@@ -144,7 +145,7 @@ final class MemoryBackend[F[_]] private (
               Backend.Counted(
                 MemoryBackend.first(holding.map((element, _) => element)),
                 holding.size.toLong,
-                holding.flatMap((_, highest) => highest).maxOption(using Backend.values)
+                holding.flatMap((_, highest) => highest).maxOption(using Comparison.values)
               )
             .toList
 
@@ -157,7 +158,7 @@ final class MemoryBackend[F[_]] private (
             .partition(MemoryBackend.matches(lookup, arguments))
           def rows(rows: List[Backend.Folded]): F[Option[Backlog.Rows]] = rows
             .flatMap(_.columns.get(lookup.filters(timed).column))
-            .minOption(using Backend.values)
+            .minOption(using Comparison.values)
             .flatMap(_.asString)
             .traverse(first => F.fromEither(DateTime.parse(first).leftMap(IllegalStateException(_))))
             .map(_.map(Backlog.Rows(rows.size.toLong, _)))
@@ -445,74 +446,14 @@ object MemoryBackend:
         val tenure = Backend.Tenure(state.tenure.fold(TenureNumber.first)(_.number.next), version)
         Right(Decision(tenure, _.copy(tenure = Some(tenure))))
 
-  /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument
-    * with. A row without a value in a filter's column matches no argument, but for a filter by what a row doesn't hold,
-    * which it matches whatever the argument. Every row matches a filter that is left out.
-    */
+  /** Whether `lookup` finds `row` with `arguments`. */
   private def matches(lookup: Backend.Lookup, arguments: List[Option[Json]])(row: Backend.Folded): Boolean =
-    lookup.filters
-      .zip(arguments)
-      .collect { case (filter, Some(argument)) => (filter, argument) }
-      .forall: (filter, argument) =>
-        val value = row.columns.get(filter.column)
-        filter.kind match
-          case Lookup.Kind.Equal        => value.contains(argument)
-          case Lookup.Kind.Range        => value.exists(within(_, argument))
-          case Lookup.Kind.Contains     => value.exists(contains(_, argument))
-          case Lookup.Kind.ContainsNone => !value.flatMap(_.asArray).orEmpty.exists(contains(argument, _))
-          case Lookup.Kind.StartsWith   => value.exists(startsWith(_, argument))
-          case Lookup.Kind.Near         => value.exists(near(_, argument))
-          case Lookup.Kind.Overlaps     => value.exists(overlaps(_, argument))
-          case Lookup.Kind.Due          => value.exists(Backend.values.lteq(_, argument))
-          // An ordering is never among the filters
-          case Lookup.Kind.Ascending | Lookup.Kind.Descending => true
+    Comparison.matches(lookup.filters.map(filter => (filter.kind, filter.column)), arguments)(row.columns)
 
   /** The one of `elements`, which are equal, that comes first as text, code point by code point. They differ in the
     * zeros at the end of their numbers' decimals alone.
     */
   private def first(elements: List[Json]): Json = elements.minBy(_.noSpaces)(using CodePoints)
-
-  /** Whether the array `elements` has one that is equal to `element`. */
-  private def contains(elements: Json, element: Json): Boolean = elements.asArray.exists(_.contains(element))
-
-  /** Whether each text in the array `beginnings` begins one of those in the array `value`. */
-  private def startsWith(value: Json, beginnings: Json): Boolean =
-    val held = Backend.texts(value)
-    Backend.texts(beginnings).forall(beginning => held.exists(_.startsWith(beginning)))
-
-  /** Whether the point `value`, `[x, y, z]`, lies within `circle`, `{"center": [x, y, z], "within": …}`: its chord from
-    * the center is at most the greatest one within. The margin only ever narrows down what an index scans.
-    */
-  private def near(value: Json, circle: Json): Boolean =
-    (Sphere.Vector.read(value), center(circle), circle.hcursor.downField("within").focus.flatMap(_.asNumber))
-      .mapN((point, center, within) => Sphere.chord(point, center) <= within.toDouble)
-      .contains(true)
-
-  /** The center of `circle`, `{"center": [x, y, z], …}`. */
-  private def center(circle: Json): Option[Sphere.Vector] =
-    circle.hcursor.downField("center").focus.flatMap(Sphere.Vector.read)
-
-  /** Whether the span `value`, `{"start": …, "end": …}`, which starts before it ends, overlaps `bounds`, `{"lower":
-    * {"value": …, "inclusive": …} | null, "upper": … | null}`, all canonical date-times: the bounds hold an instant,
-    * the span ends after the lower bound and starts before the upper bound, or at it if that is inclusive.
-    */
-  private def overlaps(value: Json, bounds: Json): Boolean =
-    def bound(side: String): Option[(String, Boolean)] =
-      val bound = bounds.hcursor.downField(side)
-      (
-        bound.downField("value").focus.flatMap(_.asString),
-        bound.downField("inclusive").focus.flatMap(_.asBoolean)
-      ).tupled
-    val (lower, upper) = (bound("lower"), bound("upper"))
-    val held = (lower, upper) match
-      case (Some((lower, inclusive)), Some((upper, upperInclusive))) =>
-        lower < upper || (lower == upper && inclusive && upperInclusive)
-      case _ => true
-    (value.hcursor.get[String]("start").toOption, value.hcursor.get[String]("end").toOption)
-      .mapN: (start, end) =>
-        held && lower.forall((lower, _) => lower < end) &&
-          upper.forall((upper, inclusive) => start < upper || (inclusive && start == upper))
-      .contains(true)
 
   /** What `ordering` orders rows of `lookup` by, given the `value` of its column: the value itself, or, for a nearness
     * ordering, the chord between the point and its argument's center.
@@ -524,22 +465,9 @@ object MemoryBackend:
       .measuredFrom(ordering)
       .flatMap(arguments.lift)
       .flatten
-      .flatMap(center)
+      .flatMap(Comparison.center)
       .fold(value): center =>
         Sphere.Vector.read(value).map(point => Json.fromDoubleOrNull(Sphere.chord(point, center))).getOrElse(Json.Null)
-
-  /** Whether `value` lies within `bounds`, `{"lower": {"value": …, "inclusive": …} | null, "upper": … | null}`. */
-  private def within(value: Json, bounds: Json): Boolean =
-    def bound(side: String)(holds: Int => Boolean): Boolean =
-      bounds.hcursor
-        .downField(side)
-        .focus
-        .filterNot(_.isNull)
-        .forall: bound =>
-          val compared = bound.hcursor.downField("value").focus.map(Backend.values.compare(value, _))
-          val inclusive = bound.hcursor.downField("inclusive").focus.flatMap(_.asBoolean).contains(true)
-          compared.exists(compared => holds(compared) || (inclusive && compared == 0))
-    bound("lower")(_ > 0) && bound("upper")(_ < 0)
 
   /** The order of rows by their value in each of `orderings`, one after another, those without one last in it, then by
     * their keys in the direction of the last ordering. Without an ordering, by their keys.
@@ -551,7 +479,7 @@ object MemoryBackend:
       directions.iterator
         .zip(left._1.iterator.zip(right._1))
         .map:
-          case (direction, (Some(left), Some(right))) => direction * Backend.values.compare(left, right)
+          case (direction, (Some(left), Some(right))) => direction * Comparison.values.compare(left, right)
           case (_, (Some(_), None))                   => -1
           case (_, (None, Some(_)))                   => 1
           case (_, (None, None))                      => 0

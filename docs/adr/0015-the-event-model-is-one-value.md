@@ -1,6 +1,6 @@
 # The event model is one value; types check what they know, validation checks the rest
 
-Amended by ADR 0064: a read model with lookups is an object, and its lookups are its vals, so Scala keeps their names distinct and apart from its members.
+Amended by ADR 0064: a read model with lookups is an object, and its lookups are its vals, so Scala keeps their names distinct and apart from its members. Amended by ADR 0068: jobs are part of the event model, and `validate` checks what they refer to, as it does for automations.
 
 An application declares its bounded context as one `EventModel` value: its event set, constraints, commands, read models and automations. Projections, decision models and ports are reached through what references them. The pure interpreter, the in-memory store, the Postgres store and the scenario runners all interpret this one erased value. The typed declarations are thin wrappers that carry its types. We chose this over deriving separate forms from the typed declarations (a `ProjectionDef` for the backends, an export graph, a scenario encoding, four fingerprint rules), because each new feature then had to be added to every form and kept in sync with them. One value interpreted by both stores is also the most direct way to keep the in-memory store's guarantees identical to Postgres's.
 

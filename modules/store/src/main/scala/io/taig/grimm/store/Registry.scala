@@ -2,6 +2,7 @@ package io.taig.grimm.store
 
 import cats.MonadThrow
 import cats.syntax.all.*
+import io.taig.grimm.DateTime
 import io.taig.grimm.Position
 
 import java.time.Instant

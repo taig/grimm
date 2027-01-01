@@ -59,7 +59,7 @@ object Steps:
     * once in the meantime: right before the `amid`th read that `run` makes of the backend, or without one, at the
     * latest point, right before it takes the store-wide lock.
     */
-  def interleaved[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton, A](
+  def interleaved[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton, A](
       database: Database,
       model: X,
       amid: Option[Int] = None,

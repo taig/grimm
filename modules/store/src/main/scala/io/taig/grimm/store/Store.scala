@@ -9,7 +9,9 @@ import cats.syntax.all.*
 import fs2.Stream
 import io.taig.grimm.Automation
 import io.taig.grimm.Command
+import io.taig.grimm.Comparison
 import io.taig.grimm.Cursor
+import io.taig.grimm.DateTime
 import io.taig.grimm.Delivery
 import io.taig.grimm.Emitted
 import io.taig.grimm.Event
@@ -17,6 +19,8 @@ import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
 import io.taig.grimm.Events
 import io.taig.grimm.Interpreter
+import io.taig.grimm.Job
+import io.taig.grimm.Limits
 import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
 import io.taig.grimm.NormalForm
@@ -54,7 +58,7 @@ import scala.concurrent.duration.*
   * models goes through the model's declarations, which encode, decode and derive the tags. There is no raw append or
   * read.
   */
-final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
+final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     model: X,
     backend: Backend[F],
     node: Backend.Node[F],
@@ -70,7 +74,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   private val ids: Ids[F] = Ids(random)
 
   /** The clock's time, truncated to the microsecond, which is as fine as Postgres keeps when an event was recorded. */
-  private val now: F[Instant] = DateTime.now[F]
+  private val now: F[Instant] = Time.now[F]
 
   /** The erasure runner over this store's keys and the read models it keeps. */
   private val erasure: ErasureRunner[F] = ErasureRunner(backend, commits, keys, model.erasing, readModels)
@@ -178,7 +182,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       Store.Looks[X, N, S, K],
       Store.Whole[Q]
   )(arguments: A): F[Q[Lookup.Row[K, S]]] =
-    rows(lookup, Columns.arguments(lookup, arguments)).map(Store.Whole[Q].of)
+    rows(lookup, Comparison.arguments(lookup, arguments)).map(Store.Whole[Q].of)
 
   /** The `page` of rows of `lookup`'s read model that it matches with `arguments`, in the lookup's order, and a cursor
     * at its last row if more rows follow, which the next page starts after. The rows of a cursor's page that changed
@@ -189,7 +193,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   def lookup[N <: String, K, S, A](lookup: Lookup[N, K, S, A, Paged])(using
       Store.Looks[X, N, S, K]
   )(arguments: A, page: Page): F[Paged[Lookup.Row[K, S]]] =
-    this.page(lookup, Columns.arguments(lookup, arguments), page)
+    this.page(lookup, Comparison.arguments(lookup, arguments), page)
 
   /** The keys of the rows of `lookup`'s read model that it matches with `arguments`, in the lookup's order: of every
     * row, whether it answers with one row, every row or pages of them. Two rows that a `single` lookup matches are two
@@ -206,7 +210,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       Store.Looks[X, N, S, K]
   )(arguments: A): F[List[K]] =
     val readModel = lookup.readModel
-    comparable(lookup, Columns.arguments(lookup, arguments))
+    comparable(lookup, Comparison.arguments(lookup, arguments))
       .flatMap(backend.keys(readModel.id, lookup.name, _))
       .flatMap(_.traverse(Store.key(readModel, _)).liftTo[F])
 
@@ -222,7 +226,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     */
   def count[N <: String, K, S, A, Q[_]](lookup: Lookup[N, K, S, A, Q])(using
       Store.Looks[X, N, S, K]
-  )(arguments: A): F[Long] = counted(lookup, Columns.arguments(lookup, arguments))
+  )(arguments: A): F[Long] = counted(lookup, Comparison.arguments(lookup, arguments))
 
   /** How many rows of `lookup`'s read model it matches with each of `arguments`, as [[count]] answers it for one: zero
     * for one that matches none, and one entry for one given twice. All of them are as of one moment, however many
@@ -235,7 +239,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       Store.Looks[X, N, S, K]
   )(arguments: Iterable[A]): F[Map[A, Long]] =
     val distinct = arguments.toList.distinct
-    counts(lookup, distinct.map(Columns.arguments(lookup, _))).map(distinct.zip(_).toMap)
+    counts(lookup, distinct.map(Comparison.arguments(lookup, _))).map(distinct.zip(_).toMap)
 
   /** How many of the rows of `lookup`'s read model that it matches with `arguments` hold each element that it counts
     * them by, and, if it asks for it, the highest value among those. An element that none of them holds is missing. An
@@ -249,7 +253,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       Store.Looks[X, N, S, K]
   )(arguments: A): F[Map[E, C]] =
     lookup.answer match
-      case Lookup.Answer.Counts(counting) => countedPer(lookup, counting, Columns.arguments(lookup, arguments))
+      case Lookup.Answer.Counts(counting) => countedPer(lookup, counting, Comparison.arguments(lookup, arguments))
 
   /** How much `lookup`, which is one of what is due, leaves to do at the time in `arguments`, its last one: how many of
     * the rows that its filters match are due by then and since when the first of them is, and how many are due later
@@ -261,10 +265,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * Compiles only for a lookup of a read model of this store's event model. An argument that no two stores compare
     * alike is a [[Defect.Incomparable]].
     */
-  def backlog[N <: String, K, S, A](lookup: Lookup.Due[N, K, S, A])(using
+  def backlog[N <: String, K, S, A](lookup: Lookup.Due[N, K, S, A, ?])(using
       Store.Looks[X, N, S, K]
   )(arguments: A): F[Backlog] =
-    comparable(lookup, Columns.arguments(lookup, arguments))
+    comparable(lookup, Comparison.arguments(lookup, arguments))
       .flatMap(backend.backlog(lookup.readModel.id, lookup.name, _))
 
   /** The rows `lookup` matches with `arguments` as JSON, as a scenario holds them, in the order it answers with them.
@@ -286,7 +290,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       arguments: List[io.circe.Json],
       page: Page
   ): F[Paged[Lookup.Row[K, S]]] =
-    val orderings = lookup.orderings.map(ordering => ordering -> Columns.holds(ordering))
+    val orderings = lookup.orderings.map(ordering => ordering -> Comparison.holds(ordering))
     F.raiseWhen(page.size < 1)(Defect.Unpageable(page.size)) *>
       page.after
         .traverse(Columns.after(lookup, _))
@@ -315,7 +319,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
 
   /** How many rows `lookup` matches with each of `arguments`, in their order, all as of one moment. */
   private def counts(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[List[io.circe.Json]]): F[List[Long]] =
-    val comparable = Columns.comparable(lookup)
+    val comparable = Comparison.comparable(lookup)
     arguments
       .traverse(comparable)
       .leftMap(Defect.Incomparable(lookup.readModel.id, lookup.name, _))
@@ -345,7 +349,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       lookup: Lookup[?, ?, ?, ?, ?],
       arguments: List[io.circe.Json]
   ): F[List[Option[io.circe.Json]]] =
-    Columns
+    Comparison
       .comparable(lookup)(arguments)
       .leftMap(Defect.Incomparable(lookup.readModel.id, lookup.name, _))
       .liftTo[F]
@@ -704,7 +708,6 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * with its supplied values pinned to `supplied` if there are any, else derived from the event's id and the
     * automation's name. Reports what it skips and drops.
     */
-  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def handle[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
       automation: Automation[?, ?, A, S, ?, I, E, Sup, M],
       stored: StoredEvent,
@@ -715,33 +718,120 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   ): F[Reaction[Any, List[Event[Any, M]]]] =
     val position = stored.position
     val evaluate = Store.unreactable(automation.name, position)
-    def answer(request: Any): F[Any] =
-      automation.port
-        .flatMap(port => handlers.get(port.name))
-        .liftTo[F](IllegalStateException(s"The port of the automation ${automation.name} isn't bound"))
-        .flatMap(handler => calling(Store.contained(F.defer(handler(request)))))
-    def execute(
-        command: Command[?, I, ?, ?, E, ?, Sup, M],
-        input: I,
-        metadata: M
-    ): F[Either[Rejected[String], List[Event[Any, M]]]] =
-      supplied
-        .fold(supply(command, Some(stored.id -> automation.name)))(F.pure)
-        .flatMap(run(command, deciding)(input, _, metadata))
-        // A command's outcome other than acceptance is a rejection, its own or a constraint's
-        .map(_.bimap(_.asInstanceOf[Rejected[String]], _.events))
     for
       event <- evaluate(() => Store.decode(model.events, automation.metadata)(stored)).flatMap(_.liftTo[F])
       head <- backend.head
       // Binding the model reads the event's data, which happens before `F` runs
       read = reading(automation.metadata, backend.read(_, after = Position.start, upTo = head), evaluate)
-      reaction <- F.defer(Reaction.step(automation, event)(read, answer, execute))
+      reaction <- F.defer(
+        Reaction.step(automation, event)(
+          read,
+          request => calling(answering(automation.name, automation.port, handlers)(request)),
+          issuing(supplied, Ids.derived(stored.id, automation.name, _), deciding)
+        )
+      )
       _ <- reaction match
         case Reaction.Skipped(_)           => signal(Signal.Automation.Skipped(automation.name, position))
         case Reaction.Dropped(_, rejected) =>
           signal(Signal.Automation.Dropped(automation.name, position, rejected.rejection.name))
         case _ => F.unit
     yield reaction
+
+  /** The rows that `job` takes at the time `at`, in the order it takes them and at most `limit` of them, each with the
+    * position of the last event in it.
+    */
+  private[grimm] def due[K, S](
+      job: Job[?, K, S, ?, ?, ?, ?, ?, ?],
+      at: Instant,
+      limit: Option[Int]
+  ): F[List[Job.Taken[K, S]]] =
+    found(job.lookup, job.taking.arguments(at), after = None, limit)
+      .map(_.map((stored, row) => Job.Taken(row, stored.position)))
+
+  /** One attempt of `job` at the row it took, `taken`, as [[io.taig.grimm.Reaction.step]] makes it: reads the decision
+    * model at the head as it is now, calls the port through the handler `handlers` holds for it, and runs the command,
+    * with its supplied values pinned to `supplied` if there are any, else derived from the job's name, the row's key
+    * and the position of the last event in it.
+    */
+  private[grimm] def attempt[K, S, E <: String, Sup <: AnyNamedTuple, M](
+      job: Job[?, K, S, ?, E, Sup, ?, ?, M],
+      taken: Job.Taken[K, S],
+      handlers: Store.Handlers[F],
+      supplied: Option[Sup]
+  ): F[Reaction[Any, List[Event[Any, M]]]] =
+    reading(job, taken).flatMap: read =>
+      val derived = derivedFor(job, taken, Ids.Issued.Attempt)
+      // Binding the model reads the row, which happens before `F` runs
+      F.defer(
+        Reaction.step(job, taken)(
+          read,
+          answering(job.name, job.port, handlers),
+          [I] => (command, input: I, metadata) => issuing(supplied, derived, Store.thrown)(command, input, metadata)
+        )
+      )
+
+  /** Gives up the row that `job` took, `taken`, as [[io.taig.grimm.Reaction.givingUp]] does. It reads the decision
+    * model and runs the last command as [[attempt]] does, whose derived values are others than those of an attempt.
+    */
+  private[grimm] def giveUp[K, S, E <: String, Sup <: AnyNamedTuple, M](
+      job: Job[?, K, S, ?, ?, ?, E, Sup, M],
+      taken: Job.Taken[K, S],
+      supplied: Option[Sup]
+  ): F[Reaction[Any, List[Event[Any, M]]]] =
+    reading(job, taken).flatMap: read =>
+      val derived = derivedFor(job, taken, Ids.Issued.GivingUp)
+      F.defer(
+        Reaction.givingUp(job, taken)(
+          read,
+          [I] => (command, input: I, metadata) => issuing(supplied, derived, Store.thrown)(command, input, metadata)
+        )
+      )
+
+  /** What reads the decision model of `job` for the row it took, `taken`, at the head as it is now. */
+  private def reading[K, S, M](
+      job: Job[?, K, S, ?, ?, ?, ?, ?, M],
+      taken: Job.Taken[K, S]
+  ): F[NonEmptyList[QueryItem] => F[List[Event[Any, M]]]] =
+    backend.head.map: head =>
+      val evaluate = Store.unreactable(job.name, taken.position)
+      reading(job.metadata, backend.read(_, after = Position.start, upTo = head), evaluate)
+
+  /** What mints the `fresh` values of the `issued` command of `job` by their names, for the row it took, `taken`. */
+  private def derivedFor[K, S](
+      job: Job[?, K, S, ?, ?, ?, ?, ?, ?],
+      taken: Job.Taken[K, S],
+      issued: Ids.Issued
+  ): String => UUID =
+    val key = job.lookup.readModel.projection.printed(taken.row.key)
+    Ids.derived(job.name, issued, key, taken.position, _)
+
+  /** Answers a request that the automation or job `name` makes of its `port` through the handler `handlers` holds for
+    * it.
+    */
+  private def answering(name: String, port: Option[Port[?, ?, ?]], handlers: Store.Handlers[F])(request: Any): F[Any] =
+    port
+      .flatMap(port => handlers.get(port.name))
+      .liftTo[F](IllegalStateException(s"The port of $name isn't bound"))
+      .flatMap(handler => Store.contained(F.defer(handler(request))))
+
+  /** Runs the `command` that an automation or a job issues, with its supplied values pinned to `supplied` if there are
+    * any, else with each `fresh` one `derived` by its name, deciding as `deciding` does.
+    */
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+  private def issuing[I, E <: String, Sup <: AnyNamedTuple, M](
+      supplied: Option[Sup],
+      derived: String => UUID,
+      deciding: Interpreter.Evaluation[F]
+  )(
+      command: Command[?, I, ?, ?, E, ?, Sup, M],
+      input: I,
+      metadata: M
+  ): F[Either[Rejected[String], List[Event[Any, M]]]] =
+    supplied
+      .fold(supply(command, Some(derived)))(F.pure)
+      .flatMap(run(command, deciding)(input, _, metadata))
+      // A command's outcome other than acceptance is a rejection, its own or a constraint's
+      .map(_.bimap(_.asInstanceOf[Rejected[String]], _.events))
 
   /** Reads the events that any of `items` selects through `read`, which gives them as they are stored, revealed and
     * decoded with the metadata `schema`, as `evaluate` runs it. A tag whose value no store holds is a
@@ -909,23 +999,24 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     (ids.next, now).flatMapN((id, recorded) => Store.stamp(schema, metadata, event, id, recorded).liftTo[F])
 
   /** The values the runtime supplies to `command`, minted once per execution so every retry decides with the same. A
-    * command an automation issues for a `trigger`, the event's id and the automation's name, is supplied `fresh` values
-    * derived from them, so the event handled again mints the same.
+    * command that an automation or a job issues is supplied `fresh` values `derived` by their names from what it is
+    * issued for, so the event or the row handled again mints the same.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def supply[Sup <: AnyNamedTuple](
       command: Command[?, ?, ?, ?, ?, ?, Sup, ?],
-      trigger: Option[(UUID, String)] = None
+      derived: Option[String => UUID] = None
   ): F[Sup] =
     command.supplies
       .traverse[F, Any]:
         case (_, _: Supply.Now)             => now.widen
         case (name, fresh: Supply.Fresh[?]) =>
-          val minted = trigger.fold(ids.next)((id, automation) => F.pure(Ids.derived(id, automation, name)))
-          minted.flatMap: id =>
-            JsonTextDecoder
-              .decode(fresh.schema, id.toString)
-              .fold(violations => F.raiseError(Defect.Unsuppliable(name, violations.toString)), F.pure)
+          derived
+            .fold(ids.next)(derived => F.pure(derived(name)))
+            .flatMap: id =>
+              JsonTextDecoder
+                .decode(fresh.schema, id.toString)
+                .fold(violations => F.raiseError(Defect.Unsuppliable(name, violations.toString)), F.pure)
       // A named tuple is a tuple at run time, its values in the order `supplies` declared them
       .map(values => Tuple.fromArray(values.toArray[Any]).asInstanceOf[Sup])
 
@@ -1089,7 +1180,7 @@ object Store:
     * and the row, folding, and encoding the state again, unless its schema wouldn't read it again (ADR 0040) or it
     * holds what no store does.
     */
-  private[grimm] def readModels[M](model: EventModel[?, ?, ?, ?, ?, ?, M]): List[Backend.ReadModel] =
+  private[grimm] def readModels[M](model: EventModel[?, ?, ?, ?, ?, ?, ?, M]): List[Backend.ReadModel] =
     model.readModels.map(backend(model.events, model.events.metadata, _))
 
   private def backend[N <: String, S, K, D <: Delivery, M](
@@ -1135,7 +1226,7 @@ object Store:
               .leftMap(held => Backend.Unstepped(s"The row holds $held, which no store holds"))
             // From the state as it is read again, which is what a lookup answers with
             written <- Either
-              .catchNonFatal(Columns.write(columns, row.value))
+              .catchNonFatal(Comparison.write(columns, row.value))
               .leftMap(error => Backend.Unstepped(s"A column failed: $error", Some(error)))
               .flatMap(_.leftMap(reason => Backend.Unstepped(s"A column failed: $reason")))
           yield Backend.Stepped(row.value, row.json, written)
@@ -1246,7 +1337,7 @@ object Store:
     */
   def apply[F[_]](using
       F: Async[F]
-  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
+  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
       backend: Backend.Factory[F],
       settings: Settings = Settings.default,
@@ -1298,7 +1389,7 @@ object Store:
     */
   def prepare[F[_]](using
       F: Async[F]
-  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
+  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
       backend: Backend.Factory[F],
       settings: Settings = Settings.default,
@@ -1317,12 +1408,12 @@ object Store:
           case None          => prepare(model, backend, declared, settings, signals)
 
   /** The first automation of `model` whose settings give it a concurrency window of fewer than one event. */
-  private def windowless(model: EventModel[?, ?, ?, ?, ?, ?, ?], settings: Settings): Option[Defect.Windowless] =
+  private def windowless(model: EventModel[?, ?, ?, ?, ?, ?, ?, ?], settings: Settings): Option[Defect.Windowless] =
     model.automations
       .map(automation => automation.name -> settings.automation(automation.name).concurrency)
       .collectFirst { case (name, concurrency) if concurrency < 1 => Defect.Windowless(name, concurrency) }
 
-  private def prepare[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](
+  private def prepare[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]](
       model: X,
       backend: Backend.Factory[F],
       declared: List[Backend.ReadModel],

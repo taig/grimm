@@ -13,6 +13,8 @@ import fs2.io.net.Network
 import fs2.io.net.SocketOption
 import io.circe.Json
 import io.circe.syntax.*
+import io.taig.grimm.Comparison
+import io.taig.grimm.Limits
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
@@ -23,7 +25,6 @@ import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Backlog
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
-import io.taig.grimm.store.Limits
 import io.taig.grimm.store.Names
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
@@ -893,7 +894,7 @@ final private class PostgresBackend[F[_]](
       case io.taig.grimm.Lookup.Kind.StartsWith => s"stored.$name @@ ($argument #>> '{}')::tsquery"
       case io.taig.grimm.Lookup.Kind.Near       =>
         // The GiST index serves the box around the center, the chord decides
-        val box = s"cube_enlarge(${cast(Backend.Holds.Point, s"($argument -> 'center')")}, " +
+        val box = s"cube_enlarge(${cast(Comparison.Holds.Point, s"($argument -> 'center')")}, " +
           s"($argument ->> 'margin')::float8, 3)"
         s"(stored.$name <@ $box AND ${chord(s"stored.$name", argument)} <= ($argument ->> 'within')::float8)"
       case io.taig.grimm.Lookup.Kind.Overlaps =>
@@ -1201,61 +1202,61 @@ object PostgresBackend:
   private[postgres] def column(path: List[String]): String = Names.column(path)
 
   /** The quoted name of `readModel`'s derived column at `path`, and what it holds. */
-  private def derived(readModel: Backend.ReadModel, path: List[String]): (String, Backend.Holds) =
-    (quote(column(path)), readModel.columns.find(_.path == path).fold(Backend.Holds.Document)(_.holds))
+  private def derived(readModel: Backend.ReadModel, path: List[String]): (String, Comparison.Holds) =
+    (quote(column(path)), readModel.columns.find(_.path == path).fold(Comparison.Holds.Document)(_.holds))
 
   /** The SQL type of a derived column that holds `holds`: text in the `C` collation, so it compares code points, a
     * date-time as a `timestamptz`, which holds its canonical text's six fraction digits exactly, a point as the `cube`
     * of its unit vector, whose coordinates are the `float8`s the store computed, a span as a `tstzrange`, and the
     * beginnings of texts as a `tsvector`, each a lexeme of its own.
     */
-  private def columnType(holds: Backend.Holds): String = holds match
-    case Backend.Holds.Text                                 => "text COLLATE \"C\""
-    case Backend.Holds.Number                               => "numeric"
-    case Backend.Holds.Boolean                              => "boolean"
-    case Backend.Holds.Instant                              => "timestamptz"
-    case Backend.Holds.Point                                => "cube"
-    case Backend.Holds.Span                                 => "tstzrange"
-    case Backend.Holds.Beginnings                           => "tsvector"
-    case Backend.Holds.PlainValues | Backend.Holds.Document => "jsonb"
+  private def columnType(holds: Comparison.Holds): String = holds match
+    case Comparison.Holds.Text                                    => "text COLLATE \"C\""
+    case Comparison.Holds.Number                                  => "numeric"
+    case Comparison.Holds.Boolean                                 => "boolean"
+    case Comparison.Holds.Instant                                 => "timestamptz"
+    case Comparison.Holds.Point                                   => "cube"
+    case Comparison.Holds.Span                                    => "tstzrange"
+    case Comparison.Holds.Beginnings                              => "tsvector"
+    case Comparison.Holds.PlainValues | Comparison.Holds.Document => "jsonb"
 
   /** The `jsonb` expression `json` as a value of a derived column that holds `holds`, or `NULL` if it is. A date-time's
     * canonical text names its offset, so it reads the same whatever the session's time zone. A point's coordinates,
     * written as the shortest decimals that name them, are read back as exactly the same `float8`s.
     */
-  private def cast(holds: Backend.Holds, json: String): String = holds match
-    case Backend.Holds.Text    => s"($json #>> '{}')"
-    case Backend.Holds.Number  => s"($json)::numeric"
-    case Backend.Holds.Boolean => s"($json)::boolean"
-    case Backend.Holds.Instant => s"($json #>> '{}')::timestamptz"
-    case Backend.Holds.Point   => s"(translate(($json)::text, '[]', '()'))::cube"
+  private def cast(holds: Comparison.Holds, json: String): String = holds match
+    case Comparison.Holds.Text    => s"($json #>> '{}')"
+    case Comparison.Holds.Number  => s"($json)::numeric"
+    case Comparison.Holds.Boolean => s"($json)::boolean"
+    case Comparison.Holds.Instant => s"($json #>> '{}')::timestamptz"
+    case Comparison.Holds.Point   => s"(translate(($json)::text, '[]', '()'))::cube"
     // Without bounds, a range is unbounded rather than `NULL`
-    case Backend.Holds.Span =>
+    case Comparison.Holds.Span =>
       s"(CASE WHEN $json IS NULL THEN NULL " +
         s"ELSE tstzrange(($json ->> 'start')::timestamptz, ($json ->> 'end')::timestamptz, '[)') END)"
     // The texts as they are, without a parser, a dictionary or a configuration, which would know a language
-    case Backend.Holds.Beginnings =>
+    case Comparison.Holds.Beginnings =>
       s"(CASE WHEN $json IS NULL THEN NULL " +
         s"ELSE array_to_tsvector(ARRAY(SELECT jsonb_array_elements_text($json))) END)"
-    case Backend.Holds.PlainValues | Backend.Holds.Document => json
+    case Comparison.Holds.PlainValues | Comparison.Holds.Document => json
 
   /** The highest value of the derived column `column`, which holds the scalar `holds`, among the rows of a group, as
     * the `jsonb` a backend compares, or `NULL` if none of them has one. Text compares in the collation of its column.
     */
-  private def highest(holds: Backend.Holds, column: String): String = holds match
-    case Backend.Holds.Boolean => s"to_jsonb(bool_or($column))"
-    case Backend.Holds.Instant =>
+  private def highest(holds: Comparison.Holds, column: String): String = holds match
+    case Comparison.Holds.Boolean => s"to_jsonb(bool_or($column))"
+    case Comparison.Holds.Instant =>
       s"to_jsonb(to_char(max($column) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))"
     // A store refuses to look for the highest of anything that isn't a scalar
-    case Backend.Holds.Text | Backend.Holds.Number | Backend.Holds.Point | Backend.Holds.Span |
-        Backend.Holds.Beginnings | Backend.Holds.PlainValues | Backend.Holds.Document =>
+    case Comparison.Holds.Text | Comparison.Holds.Number | Comparison.Holds.Point | Comparison.Holds.Span |
+        Comparison.Holds.Beginnings | Comparison.Holds.PlainValues | Comparison.Holds.Document =>
       s"to_jsonb(max($column))"
 
   /** The `argument` of `filter` as a statement's parameter holds it, for the filter's condition to read: as the store
     * gives it, but for the beginnings of texts, which are the text of a [[tsquery]].
     */
   private def parameter(filter: Backend.Part, argument: Json): Json = filter.kind match
-    case io.taig.grimm.Lookup.Kind.StartsWith => Json.fromString(tsquery(Backend.texts(argument)))
+    case io.taig.grimm.Lookup.Kind.StartsWith => Json.fromString(tsquery(Comparison.texts(argument)))
     case _                                    => argument
 
   /** The text of a `tsquery` that a `tsvector` matches if each of `beginnings` begins one of its lexemes. A quoted text
@@ -1272,16 +1273,16 @@ object PostgresBackend:
   /** What an index holds of `value`, a value of a derived column that holds `holds`: the first characters of a text and
     * the hash of `jsonb`, so that it fits an entry whatever its length, and anything else as it is (ADR 0039).
     */
-  private def indexed(holds: Backend.Holds, value: String): String = holds match
-    case Backend.Holds.Text                                 => s"left($value, ${Limits.characters})"
-    case Backend.Holds.PlainValues | Backend.Holds.Document => s"jsonb_hash_extended($value, 0)"
-    case _                                                  => value
+  private def indexed(holds: Comparison.Holds, value: String): String = holds match
+    case Comparison.Holds.Text                                    => s"left($value, ${Limits.characters})"
+    case Comparison.Holds.PlainValues | Comparison.Holds.Document => s"jsonb_hash_extended($value, 0)"
+    case _                                                        => value
 
   /** Whether the derived column `column`, which holds `holds`, compares as `operator`, one of `=`, `>=` and `<=`, with
     * `value`. If an index holds less than the whole of either, what it holds of both is compared first, which narrows
     * the rows down through the index: it compares alike wherever the whole does.
     */
-  private def compares(holds: Backend.Holds, column: String, operator: String, value: String): String =
+  private def compares(holds: Comparison.Holds, column: String, operator: String, value: String): String =
     val whole = s"$column $operator $value"
     if indexed(holds, column) == column then whole
     else s"(${indexed(holds, column)} $operator ${indexed(holds, value)} AND $whole)"
@@ -1289,10 +1290,10 @@ object PostgresBackend:
   /** The condition that the `jsonb` array `elements`, a value of a derived column that holds `holds` or an argument of
     * the same schema, has an element equal to `element`. A GIN index over `elements` serves it.
     */
-  private def contains(holds: Backend.Holds, elements: String, element: String): String =
+  private def contains(holds: Comparison.Holds, elements: String, element: String): String =
     val containment = s"$elements @> jsonb_build_array($element)"
     holds match
-      case Backend.Holds.PlainValues => containment
+      case Comparison.Holds.PlainValues => containment
       // It also holds for an element that merely contains the one looked for, as an object or an array may. An
       // unqualified `element` would be the column of that name that a read model derives, if it does
       case _ =>
@@ -1302,9 +1303,9 @@ object PostgresBackend:
   /** The bytes a value of a column that holds `holds` takes at most in an entry of an index, aligned and with the
     * header of one whose length varies.
     */
-  private def width(holds: Backend.Holds): Int = holds match
-    case Backend.Holds.Text | Backend.Holds.Number => Limits.bytes + 8
-    case _                                         => 8
+  private def width(holds: Comparison.Holds): Int = holds match
+    case Comparison.Holds.Text | Comparison.Holds.Number => Limits.bytes + 8
+    case _                                               => 8
 
   /** The first of `columns`, each with the bytes it takes at most, that fit `room` bytes together and that one index
     * takes: an index over them holds every row, however long its values are, and only narrows the rows down, or gives
@@ -1315,8 +1316,8 @@ object PostgresBackend:
     columns.zip(sizes).takeWhile(_._2 <= room).take(Room.Columns).map(_._1._1)
 
   /** The square of the chord between the `cube` `point` and the center of the `jsonb` circle `circle`, `[x, y, z]`
-    * under `center`, computed exactly as [[io.taig.grimm.store.Sphere.chord]] computes it: three differences, three
-    * squares and two sums, from the left, each its own `float8` operator, so no two of them are ever fused.
+    * under `center`, computed exactly as [[io.taig.grimm.Sphere.chord]] computes it: three differences, three squares
+    * and two sums, from the left, each its own `float8` operator, so no two of them are ever fused.
     */
   private def chord(point: String, circle: String): String =
     chord(index => s"cube_ll_coord($point, ${index + 1})", circle)
@@ -1443,7 +1444,7 @@ object PostgresBackend:
       readModel.lookups.exists: lookup =>
         val served = lookup.parts.filter(this.method(_).contains(method)).map(_.column).distinct
         served.nonEmpty && joined(readModel, lookup, method).sizeIs > served.size
-    val points = readModels.exists(_.columns.exists(_.holds == Backend.Holds.Point))
+    val points = readModels.exists(_.columns.exists(_.holds == Comparison.Holds.Point))
     List(
       Option.when(joins(Names.Method.Gin))("btree_gin"),
       Option.when(joins(Names.Method.Gist))("btree_gist"),
@@ -1652,7 +1653,7 @@ object PostgresBackend:
       val keys = if lookup.counting.isDefined then Nil
       else
         readModel.keys.map: key =>
-          (s"${quote(snake(key))} COLLATE \"C\" ${ofKeys.sql}", width(Backend.Holds.Text))
+          (s"${quote(snake(key))} COLLATE \"C\" ${ofKeys.sql}", width(Comparison.Holds.Text))
       val btree = fitting(Room.Btree)((equal ++ others).map(held).distinct ++ orderings ++ keys).mkString(", ")
       def using(name: Option[String], method: Names.Method) = name.map: name =>
         val columns = joined(readModel, lookup, method).mkString(", ")

@@ -37,7 +37,7 @@ final class MemoryDatabase[F[_]] private (
   /** The store of `model` over this database, reporting what acquiring it does to `signals`. */
   def store(using
       F: Async[F]
-  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
+  )[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](
       model: X,
       settings: Store.Settings = Store.Settings.default,
       signals: Signal => F[Unit] = Signal.ignore[F]

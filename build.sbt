@@ -92,13 +92,15 @@ lazy val jvmModules: List[CrossProject] = List(
 /** Declarations, the pure interpreter and the export document
   *
   * Pure: nothing effectful may enter here, neither cats-effect nor fs2, otel4s or ZIO. Schemas come from otter's JSON
-  * alphabet, and the export's own JSON Schema from otter's renderer.
+  * alphabet, and the export's own JSON Schema from otter's renderer. Whether a lookup finds a row is decided on the
+  * circe `Json` that otter's interpreter writes of its state, as a store decides it.
   */
 lazy val core = module(identifier = Some("core"))
   .settings(
     libraryDependencies ++=
       "io.taig" %% "otter-core-java-time" % Version.Otter ::
         "io.taig" %% "otter-core-json" % Version.Otter ::
+        "io.taig" %% "otter-core-json-circe" % Version.Otter ::
         "io.taig" %% "otter-core-json-schema" % Version.Otter ::
         "org.typelevel" %% "cats-core" % Version.Cats ::
         Nil
@@ -146,8 +148,8 @@ lazy val storePostgres = module(identifier = Some("store-postgres"), jvmOnly = t
 /** Scenarios as data, their typed builder and the Pure runner
   *
   * A scenario holds its payloads as circe `Json`, the same documents a backend moves, so encoding through the
-  * declarations' otter schemas needs otter's circe interpreter here, where `core` stays free of any JSON library. A
-  * payload crosses otter's dynamic JSON as `data`'s documents, which keep every decimal exact from 0.0.5 on.
+  * declarations' otter schemas needs otter's circe interpreter here. A payload crosses otter's dynamic JSON as `data`'s
+  * documents, which keep every decimal exact from 0.0.5 on.
   */
 lazy val scenario = module(identifier = Some("scenario"))
   .settings(
