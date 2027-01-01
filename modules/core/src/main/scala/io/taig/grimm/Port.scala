@@ -9,8 +9,8 @@ import java.time.Instant
   * the store's runners.
   *
   * A failure the domain should record, such as a mail that bounced, belongs in `R`. Anything the handler raises fails
-  * the event or the row, which the port is called for again later, but for a [[Port.NotNow]], which pauses what called
-  * the port and fails nothing.
+  * the event or the row, which the port is called for again later, until whatever calls it gives up, if it ever does.
+  * Only a [[Port.NotNow]] fails nothing, and pauses whatever calls the port.
   */
 final class Port[N <: String, Q, R] private[grimm] (val name: N, val request: Json[Q], val response: Json[R]):
   /** What answers this port in `F`: each request with its response. */

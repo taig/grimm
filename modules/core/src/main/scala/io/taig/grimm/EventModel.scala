@@ -3,6 +3,8 @@ package io.taig.grimm
 import scala.annotation.implicitNotFound
 import scala.annotation.publicInBinary
 import scala.compiletime.summonAll
+import scala.concurrent.duration.Duration
+import scala.concurrent.duration.FiniteDuration
 
 /** The complete declaration of one bounded context, with a permanent literal name `N`: its event set `T`, its
   * constraints `K`, its commands `C`, its read models `R`, its automations `A` and its jobs `J`, with the metadata `M`.
@@ -107,7 +109,8 @@ final class EventModel[
       personal
     ) ++
       metadata ++ readModels.flatMap(revealing) ++ constraints.flatMap(claiming) ++ unregistered ++
-      commands.flatMap(ambiguous) ++ automations.flatMap(reacting) ++ jobs.flatMap(working)
+      commands.flatMap(ambiguous) ++ automations.flatMap(reacting) ++ automations.flatMap(impatient) ++
+      jobs.flatMap(working)
 
   /** The jobs that have the name of an automation, under which both would run. */
   private def shared: List[EventModel.Violation] =
@@ -260,6 +263,12 @@ final class EventModel[
       .filterNot(returned.contains)
       .map(EventModel.Violation.UnreturnedRejection(element, issued.map(_.name), _))
     undeclared ++ impossible
+
+  /** What breaks the rule that the time for which an automation tries an event isn't negative. */
+  private def impatient(automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, M]): Option[EventModel.Violation] =
+    automation.givesUpAfter
+      .filter(_ < Duration.Zero)
+      .map(EventModel.Violation.NegativeTime(s"automation:${automation.name}", _))
 
   /** What breaks the rules of a constraint's claims and releases: an event type outside the event set, a path that
     * isn't a tag selector its event type declares for that tag type, or a bare tag type it doesn't declare at all.
@@ -559,6 +568,9 @@ object EventModel:
       */
     case UnreturnedRejection(element: String, commands: List[String], rejection: String)
 
+    /** The automation `element` gives an event up once `after` has passed since its first try, which is negative. */
+    case NegativeTime(element: String, after: FiniteDuration)
+
     /** The violation as a reader would want it explained. */
     def message: String = this match
       case DuplicateName(element)              => s"Two different declarations are named $element"
@@ -596,6 +608,7 @@ object EventModel:
           case List(command) => s"its command $command can't return"
           case _             => s"neither ${commands.mkString(" nor ")} can return"
         s"$element drops the rejection $rejection, which $unable"
+      case NegativeTime(element, after) => s"$element gives an event up after a negative time, $after"
 
     /** Where each of several things of one name is referred to, `elements` holding the elements that refer to it. */
     private def uses(elements: List[List[String]]): String =

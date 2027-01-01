@@ -7,6 +7,7 @@ import scala.annotation.implicitNotFound
 import scala.annotation.publicInBinary
 import scala.collection.immutable.SortedSet
 import scala.compiletime.summonAll
+import scala.concurrent.duration.FiniteDuration
 
 /** A declared reaction to the events that trigger it, as they occur: a permanent literal name `N`, the event types it
   * is triggered by, whose names are the union `T` and whose data is `A`, narrowed by bare tags it may name, the
@@ -19,8 +20,9 @@ import scala.compiletime.summonAll
   * from the event, the state and the port's response, or skips the event, and issues the command, which guards again,
   * as every command does. The rejections it lists are dropped. An event fails on any other, and on a port that raises
   * an error: it is set aside and tried again later, while the automation goes on with the events after it (ADR 0065). A
-  * port that raises a [[Port.NotNow]] fails no event, and the automation pauses instead (ADR 0069). It reads every
-  * event with the metadata `metadata`.
+  * port that raises a [[Port.NotNow]] fails no event, and the automation pauses instead (ADR 0069). It tries an event
+  * for `givesUpAfter`, counted from its first try and without the pauses, and gives up one that still fails then.
+  * Without such a time it never gives up. It reads every event with the metadata `metadata`.
   *
   * It is at least once (ADR 0004): a port may be called again for an event, and the command's `fresh` values are
   * derived from the triggering event's id, so an event handled again issues the command with the same ids.
@@ -42,7 +44,8 @@ final class Automation[
     val narrowedBy: List[BareTagType[?]],
     val model: Option[DecisionModel.Bound[A, ?, S, M]],
     val call: Option[Reaction.Call[Event[A, M], S]],
-    val issue: Option[Reaction.Issue[Event[A, M], S, I, E, Sup, M]]
+    val issue: Option[Reaction.Issue[Event[A, M], S, I, E, Sup, M]],
+    val givesUpAfter: Option[FiniteDuration]
 ):
   /** What triggers this automation: an event of one of its event types that carries every bare tag it is narrowed by.
     */
@@ -109,7 +112,25 @@ object Automation:
       )(
         command,
         answered,
-        drops = Nil
+        drops = Nil,
+        automation.givesUpAfter
+      )
+
+    /** Gives an event up that still fails once `after` has passed since its first try, as [[Issuing.givesUp]] does:
+      * `.calls(Mailer)((event, state) => …).givesUp(after = 1.day)`.
+      */
+    def givesUp(
+        after: FiniteDuration
+    ): Automation[N, T, A, S, Port[PN, Q, R] *: EmptyTuple, Nothing, Nothing, NamedTuple.Empty, M] =
+      Automation(
+        automation.name,
+        automation.metadata,
+        automation.triggers,
+        automation.narrowedBy,
+        automation.model,
+        automation.call,
+        automation.issue,
+        givesUpAfter = Some(after)
       )
 
   /** An automation being declared, before it knows what triggers it. */
@@ -166,7 +187,16 @@ object Automation:
     def calls[PN <: String, Q, R](port: Port[PN, Q, R])(
         request: (Event[A, M], S) => Option[Q]
     ): Automation[N, T, A, S, Port[PN, Q, R] *: EmptyTuple, Nothing, Nothing, NamedTuple.Empty, M] =
-      Automation(name, schema, triggers, narrowedBy, model, Some(Reaction.Call(port, request)), issue = None)
+      Automation(
+        name,
+        schema,
+        triggers,
+        narrowedBy,
+        model,
+        Some(Reaction.Call(port, request)),
+        issue = None,
+        givesUpAfter = None
+      )
 
     /** Issues `command` with the input `input` builds from the triggering event, the state and `()`, which stands for
       * the response of the port it doesn't call, or skips the event with `None`.
@@ -175,7 +205,12 @@ object Automation:
         input: (Event[A, M], S, Unit) => Option[I]
     ): Issuing[N, T, A, S, EmptyTuple, I, E, Sup, M] =
       val answered = (event: Event[A, M], state: S, _: Any) => input(event, state, ())
-      Issuing(name, schema, triggers, narrowedBy, model, call = None)(command, answered, drops = Nil)
+      Issuing(name, schema, triggers, narrowedBy, model, call = None)(
+        command,
+        answered,
+        drops = Nil,
+        givesUpAfter = None
+      )
 
   /** An automation being declared that knows what triggers it, before it reads anything, which it may do once, with
     * either form of `reads`.
@@ -251,13 +286,24 @@ object Automation:
   )(
       command: Command[?, I, ?, ?, E, ?, Sup, M],
       input: (Event[A, M], S, Any) => Option[I],
-      drops: List[Rejection[?]]
+      drops: List[Rejection[?]],
+      givesUpAfter: Option[FiniteDuration]
   ):
     /** The rejections of its command that this automation drops, moving on past the event, a single one or a tuple of
       * them: `.drops(AbstractChanged)`. The event fails on any other and is tried again later.
       */
     def drops[X](rejections: X)(using several: Several[X, Rejection[?]]): Issuing[N, T, A, S, P, I, E, Sup, M] =
-      Issuing(name, schema, triggers, narrowedBy, model, call)(command, input, several.toList(rejections))
+      Issuing(name, schema, triggers, narrowedBy, model, call)(command, input, several.toList(rejections), givesUpAfter)
+
+    /** Gives an event up that still fails once `after` has passed since its first try: `.givesUp(after = 1.day)`. Only
+      * a signal tells of it, so a failure that the application should record belongs in the port's response. An
+      * automation that doesn't say so never gives up.
+      *
+      * The time doesn't count from when the event was appended, so each one is tried at least once, even if `after` is
+      * zero. It stands still while the automation pauses, as its port asked to be left alone (ADR 0069).
+      */
+    def givesUp(after: FiniteDuration): Issuing[N, T, A, S, P, I, E, Sup, M] =
+      Issuing(name, schema, triggers, narrowedBy, model, call)(command, input, drops, givesUpAfter = Some(after))
 
     /** The metadata the command is issued with, from the triggering event: `.metadata(_ => Author(user = None))`. */
     def metadata(metadata: Event[A, M] => M): Automation[N, T, A, S, P, I, E, Sup, M] =
@@ -268,5 +314,6 @@ object Automation:
         narrowedBy,
         model,
         call,
-        Some(Reaction.Issue(command, input, drops, metadata))
+        Some(Reaction.Issue(command, input, drops, metadata)),
+        givesUpAfter
       )

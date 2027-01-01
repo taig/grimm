@@ -12,6 +12,7 @@ import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 
+import java.time.Duration
 import java.time.Instant
 import java.util.UUID
 
@@ -339,8 +340,10 @@ object Backend:
       */
     def updateEntry(runner: RunnerId, entry: Entry): F[Boolean]
 
-    /** Deletes the entry of `runner` that has the key `key`, if there is one. */
-    def deleteEntry(runner: RunnerId, key: Entry.Key): F[Unit]
+    /** Deletes the entry of `runner` that has the key `key`: true if there was one. Otherwise another node is done with
+      * it already.
+      */
+    def deleteEntry(runner: RunnerId, key: Entry.Key): F[Boolean]
 
     /** Deletes every entry of `runner`. */
     def deleteEntries(runner: RunnerId): F[Unit]
@@ -464,10 +467,17 @@ object Backend:
   final case class Tenure(number: TenureNumber, version: Fingerprint)
 
   /** A runner as the registry stores it, or a read model version, inline ones included: the `checkpoint` up to which it
-    * processed the event store, why its runner failed, if it hasn't advanced since, and its `pause`, if its port asked
-    * to be left alone and hasn't answered since.
+    * processed the event store, why its runner failed, if it hasn't advanced since, its `pause`, if its port asked to
+    * be left alone and hasn't answered since, and how long it `pausedFor` in all, `pause` included up to its end.
     */
-  final case class Registration(checkpoint: Position, failure: Option[Failure], pause: Option[Pause] = None)
+  final case class Registration(
+      checkpoint: Position,
+      failure: Option[Failure],
+      pause: Option[Pause] = None,
+      pausedFor: Duration = Duration.ZERO
+  ):
+    /** What a clock shows `at` a time that stands still whenever the runner pauses. */
+    def active(at: Instant): Instant = pause.filter(_.lasts(at)).fold(at)(_.until).minus(pausedFor)
 
   /** That a runner's port asked to be left alone `until` a time, before which the runner starts nothing (ADR 0069). It
     * stays once that time is over, until the port answers.
@@ -483,7 +493,8 @@ object Backend:
     * or it failed and waits. It holds identifiers and times only, never data.
     *
     * @param tried
-    *   when it was first tried
+    *   when it was first tried, by the runner's [[Registration.active]] clock. As long as it never failed, nothing
+    *   tried it to the end, so its next try is its first
     * @param due
     *   when it may be tried again. Something that never failed is due since it was started
     * @param failure

@@ -118,6 +118,7 @@ object Conformance:
       Imports(database),
       Ports(database),
       SettingAside(database),
+      GivingUp(database),
       Pauses(database)
     )
 
@@ -753,7 +754,10 @@ object Conformance:
       on("a swap records a failure and a pause and clears them without moving the checkpoint"): backend =>
         val failed = registered(Position(2), Some(Backend.Failure(Position(3), "java.lang.IllegalStateException")))
         val until = Instant.parse("2027-01-01T12:00:00.123456Z")
-        val paused = registered(Position(2)).copy(pause = Some(Backend.Pause(until, refusals = 3)))
+        // As long as a pause can be at most
+        val longest = java.time.Duration.between(Instant.EPOCH, Instant.parse("9999-12-31T23:59:59.999999Z"))
+        val paused =
+          registered(Position(2)).copy(pause = Some(Backend.Pause(until, refusals = 3)), pausedFor = longest)
         val both = failed.copy(pause = paused.pause)
         // From each one to the next
         val changes =
@@ -777,7 +781,8 @@ object Conformance:
           stored.copy(failure = Some(failure.copy(exception = "java.lang.ArithmeticException"))),
           stored.copy(pause = None),
           stored.copy(pause = Some(pause.copy(until = pause.until.plusMillis(1)))),
-          stored.copy(pause = Some(pause.copy(refusals = 2)))
+          stored.copy(pause = Some(pause.copy(refusals = 2))),
+          stored.copy(pausedFor = java.time.Duration.ofNanos(1000))
         )
         for
           _ <- backend.swap(notify, from = None, Some(stored))

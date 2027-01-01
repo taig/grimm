@@ -4,7 +4,8 @@ Amends ADR 0009: signals report that a runner pauses and that its port answered 
 pauses, and settling answers that it met a pause. Amends ADR 0029: an automation that is switched off keeps its pause.
 Amends ADR 0031: a registration holds its runner's pause as well, and a swap compares all of a registration, not its
 checkpoint alone. Amends ADR 0033: an unanswered port is no failure of the event if it asked to be left alone. Amends ADR
-0065: an entry without a failure is also one whose event was met with that answer.
+0065: an entry without a failure is also one whose event was met with that answer, and a pause takes nothing of the time
+for which an automation tries an event.
 
 A provider has limits. Once one is reached, it refuses every request for a while, and often says for how long. To an
 automation, each refusal was a failure like any other (ADR 0065). So every event ran into the limit by itself, was set
@@ -44,10 +45,17 @@ was fine as long as the runner was the only one to write. Now a call that is ref
 moves the checkpoint for the next event, and either could undo what the other one wrote. So whoever finds that the
 registration changed reads it again and decides anew.
 
-**The event was taken, so its entry stays,** without a failure, and is due again once the pause is over. An event that
-had failed before keeps its failures, and its next pause goes on from there. An event whose first call was refused wasn't
-tried yet: its first try is the one after the pause. So a provider that is busy for a day doesn't use up the time of an
-event it never looked at.
+**The event was taken, so its entry stays as it was,** and the event is tried again once the pause is over. Nothing is
+written to it. An event that had failed before keeps its failures, and its next pause goes on from there. An event whose
+first call was refused wasn't tried yet: its first try is the one after the pause.
+
+**A pause takes nothing of the time for which an automation tries an event** (ADR 0065). Otherwise a provider that asks
+to be left alone for a day would have every event given up that had failed once before, at its first failure after that.
+So that time is counted by a clock that stands still while the automation pauses. The registration holds how long its
+runner paused in all, and an entry when its event was first tried by that clock. That holds for every event, whether it
+was refused itself, waited beside the refused one or was still being handled as the pause began. The time does go on
+while nothing runs or the automation is switched off, as before: that is the application's doing, and no answer of a
+provider.
 
 **Settling ends at a pause** instead of waiting for it, and answers with it beside what failed, as `Settled.paused`. What
 the automation had to do from then on stays undone. It doesn't go on even if the pause is over by the time it looks
@@ -71,6 +79,10 @@ news: its end was reported when it began, and the port may say "not now" again a
   kind of request. Each of them finds out with one call.
 - **Keep the pause in a table of its own.** It would be read beside the registration at every step, and would have to go
   when the registration does.
+- **Let the time of an event go on during a pause,** as what nobody needs after a day isn't needed after a day of pauses
+  either. But the event would be lost because its provider was busy, after fewer tries than without the limit.
+- **Move the first try of each event that is set aside as a pause begins.** That needs no second clock, but writes every
+  entry of the automation at each pause, and misses those that are being handled just then.
 - **Report the end of a pause when its time has come.** A runner would have to wake up for it, also if it has nothing to
   do, and a node that just started would report the end of a pause that another one began.
 
@@ -83,9 +95,10 @@ news: its end was reported when it began, and the port may say "not now" again a
   0030).
 - **If the store fails before a pause is written,** nobody knows of it. The runner backs off, and then asks the port once
   more.
-- **The time since an event's first try goes on during a pause.** An automation that tries an event for a day (#172) gives
-  it up if it still fails after that, whether or not it paused meanwhile, as what nobody needs after a day isn't needed
-  after a day of pauses either. But it is given up by a failure, never by a refusal, so it always gets a try after the
-  pause.
+- **An event may be given up later than its automation declares,** by as long as the automation paused since its first
+  try. What must not happen after a certain time is for the automation to skip, by the time it finds in the event.
+- **A time an entry is due at may be over while its automation pauses,** and the status shows it like that. The event is
+  tried at that time or at the end of the pause, whichever comes later.
 - **`store.react` knows no pause,** as it has no registration. "Not now" is an unanswered port there, like any other.
-- **Migrating adds two columns** to the table of the checkpoints, both empty for a runner that doesn't pause.
+- **Migrating adds three columns** to the table of the checkpoints: until when a runner pauses, how often in a row its port
+  asked for it, and how long it paused in all.

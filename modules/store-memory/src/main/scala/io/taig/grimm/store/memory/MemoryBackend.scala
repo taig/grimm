@@ -358,8 +358,11 @@ object MemoryBackend:
             Decision(true, _.entered(runner)(_.updated(entry.key, entry)))
           else Decision.unchanged(false)
 
-    override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key): F[Unit] =
-      decide(_ => Right(Decision.changing(_.entered(runner)(_.removed(key)))))
+    override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key): F[Boolean] =
+      decide: state =>
+        Right:
+          if state.entries.get(runner).exists(_.contains(key)) then Decision(true, _.entered(runner)(_.removed(key)))
+          else Decision.unchanged(false)
 
     override def deleteEntries(runner: RunnerId): F[Unit] =
       decide(_ => Right(Decision.changing(_.entered(runner)(_ => Map.empty))))

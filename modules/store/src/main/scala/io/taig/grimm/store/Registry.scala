@@ -96,7 +96,9 @@ private[store] object Registry:
       case over                           =>
         val refusals = over.fold(1)(pause => if since.contains(pause) then pause.refusals + 1 else pause.refusals)
         Backend.Pause(named.getOrElse(at.plusNanos(pauses.after(refusals).toNanos)), refusals)
-    registration.copy(pause = Some(pause))
+    val began = registration.pause.filter(_.lasts(at)).fold(at)(_.until)
+    val longer = java.time.Duration.between(began, pause.until)
+    registration.copy(pause = Some(pause), pausedFor = registration.pausedFor.plus(longer))
 
   /** `registration` once the runner's port answered a call that began while `since` was the runner's pause. It ends
     * that pause, and no other one: one that began since was asked for after this call was made.

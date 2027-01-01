@@ -277,6 +277,19 @@ object Takeovers:
         .metadata(_ => "automaton")
     )
 
+    /** Thanks a member a day late at most. */
+    val patience = EventModel("Library")(
+      events,
+      EmptyTuple,
+      (lend, thank),
+      (Popularity, Guestbook),
+      automation("ThankBorrowers")
+        .triggeredBy(lent)
+        .issues(thank)((event, _, _) => Some(Thanked(event.data.member)))
+        .givesUp(after = 1.day)
+        .metadata(_ => "automaton")
+    )
+
   /** The tenure that holds the store that `factory` opens. */
   def tenure(factory: Backend.Factory[Task]): Task[Option[Backend.Tenure]] =
     factory.backend.use(_.transaction(_.tenure))
@@ -591,7 +604,8 @@ object Takeovers:
         sharing("the order of an event type's tags")(Loans.model, Loans.reordered),
         sharing("a command")(model, Kept.commands),
         sharing("a constraint")(model, Kept.constraints),
-        sharing("what an automation does")(model, Kept.automations)
+        sharing("what an automation does")(model, Kept.automations),
+        sharing("for how long an automation tries an event")(model, Kept.patience)
       ),
       suite("Once another version took the store over, the one before is refused")(
         refused("an append")()(_.seed("ada")(borrowed)),

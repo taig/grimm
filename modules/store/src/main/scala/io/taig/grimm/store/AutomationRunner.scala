@@ -14,13 +14,15 @@ import io.taig.grimm.Reaction
 import io.taig.grimm.Unreactable
 
 import java.time.Instant
+import scala.concurrent.duration.*
 
 /** The runner of `automation`: it takes the events that trigger it, in their order, and has each one handled.
   *
   * Taking an event moves the checkpoint past it and writes an entry that it was started, in one transaction. Once it is
   * handled, its entry goes. So the checkpoint says which events were taken, and the entries which of those are still
   * open: what runs, what was cut off as the process died, and what failed. An event that failed is set aside. Its entry
-  * says how often it failed and when it is due again, and the automation goes on with the next one (ADR 0065).
+  * says how often it failed and when it is due again, and the automation goes on with the next one (ADR 0065). Once it
+  * fails after the time for which the automation tries an event, it is given up, and its entry goes.
   *
   * Only an event that failed is set aside. If the store failed, nothing is known of the event, so its entry stays as it
   * was, and whoever runs the automation hears of it.
@@ -132,7 +134,12 @@ final private[store] class AutomationRunner[F[_], R](
                 .flatMap: next =>
                   val started = next.headOption.map: event =>
                     Started(
-                      Backend.Entry(Backend.Entry.Key.Event(event.position), tried = at, due = at, failure = None),
+                      Backend.Entry(
+                        Backend.Entry.Key.Event(event.position),
+                        tried = registration.active(at),
+                        due = at,
+                        failure = None
+                      ),
                       F.pure(event),
                       registration.pause
                     )
@@ -149,8 +156,8 @@ final private[store] class AutomationRunner[F[_], R](
 
   /** The event that is due for longest, unless it is one of those `besides`. None if none is due.
     *
-    * If it never failed, whatever it was started for before was cut off or held back by a pause, which is no try, so
-    * this is its first one.
+    * If it never failed, whatever it was started for before was cut off or refused as the runner paused. That was no
+    * try, so this is its first one.
     */
   private def again(registration: Backend.Registration, besides: Set[Backend.Entry.Key]): OptionT[F, Started[F]] =
     OptionT:
@@ -159,7 +166,7 @@ final private[store] class AutomationRunner[F[_], R](
           .find(entry => !besides(entry.key))
           .filterNot(_.due.isAfter(at))
           .map: entry =>
-            val begun = if entry.failure.isEmpty then entry.copy(tried = at) else entry
+            val begun = if entry.failure.isEmpty then entry.copy(tried = registration.active(at)) else entry
             Started(begun, read(entry.key), registration.pause)
 
   /** The event whose entry has the key `key`, as it is stored. */
@@ -171,9 +178,9 @@ final private[store] class AutomationRunner[F[_], R](
         .last
         .flatMap(_.liftTo[F](IllegalStateException(s"There is no event at position ${position.value}")))
 
-  /** Handles the event that was `started`, and then deletes its entry or sets the event aside. If its port asked to be
-    * left alone, the runner pauses and the event is due again after that. Raises what failed neither the event nor its
-    * reaction, and leaves the entry as it was.
+  /** Handles the event that was `started`, and then deletes its entry, or has the event [[fail]]. If its port asked to
+    * be left alone, the runner pauses, and the entry stays as it was, so the event is due once the pause is over.
+    * Raises what failed neither the event nor its reaction, and leaves the entry as it was then, too.
     */
   private def attempt(pausing: Pausing[F], started: Started[F]): F[Attempted[R]] =
     val position = started.entry.key match
@@ -186,11 +193,11 @@ final private[store] class AutomationRunner[F[_], R](
           case Right(Reaction.Unanswered(_, cause)) => pausing.refused(started.since, cause)
           case _                                    => F.pure(None)
         refused.flatMap:
-          case Some(until) => holdBack(started.entry, until).as(Attempted(outcome, Some(Settled.Paused(id, until))))
+          case Some(until) => F.pure(Attempted(outcome, Some(Settled.Paused(id, until))))
           case None        =>
             outcome.fold(Option(_).filter(blamesEvent), failure(position, _)) match
               case Some(cause) =>
-                setAside(started.entry, position, cause).map(failed => Attempted(outcome, Some(failed)))
+                fail(started.entry, position, cause).map(failed => Attempted(outcome, Some(failed)))
               case None => outcome.liftTo[F] *> done(started.entry, position).as(Attempted(outcome, left = None))
 
   /** What failed the event at `position`, if `reaction` to it says that it failed. */
@@ -202,31 +209,44 @@ final private[store] class AutomationRunner[F[_], R](
     case Reaction.Idle | Reaction.Skipped(_) | Reaction.Called(_) | Reaction.Issued(_, _) | Reaction.Dropped(_, _) =>
       None
 
-  /** Writes to the `entry` of an event that it is due again once the runner's pause is over, which lasts `until` then.
-    * It didn't fail, so it keeps the failures it had.
+  /** Counts one more failure, by `cause`, of the event at `position`, whose entry is `entry`. That sets the event
+    * aside, which its entry then says, or gives it up, which deletes its entry. Either is reported, unless another node
+    * was done with the event meanwhile.
     */
-  private def holdBack(entry: Backend.Entry, until: Instant): F[Unit] =
-    backend.transaction(_.updateEntry(id, entry.copy(due = until))).void
-
-  /** Writes to the `entry` of the event at `position` that it failed with `cause` once more, and when it is due again,
-    * and then reports it, unless another node was done with the event meanwhile.
-    */
-  private def setAside(entry: Backend.Entry, position: Position, cause: Throwable): F[Settled.Failed] =
+  private def fail(entry: Backend.Entry, position: Position, cause: Throwable): F[Settled.Failed] =
     val failures = entry.failure.fold(1)(_.times + 1)
-    val retryIn = settings.pauses.after(failures)
     val exception = Runners.exceptionOf(cause)
-    now.flatMap: at =>
-      val failed = entry.copy(
-        due = DateTime.truncated(at.plusNanos(retryIn.toNanos)),
-        failure = Some(Backend.Entry.Failure(failures, exception))
-      )
-      // Once it is written, nothing keeps the runner from saying so
-      F.uncancelable: poll =>
-        poll(backend.transaction(_.updateEntry(id, failed)))
-          .flatMap(
-            signal(Signal.Automation.SetAside(automation.name, position, failures, exception, retryIn)).whenA(_)
-          )
+    (registration, now)
+      .flatMapN: (registration, at) =>
+        // Once it is written, nothing keeps the runner from saying so
+        F.uncancelable: poll =>
+          retryIn(entry.tried, failures, registration.active(at)) match
+            case Some(retryIn) =>
+              val failed = entry.copy(
+                due = DateTime.truncated(at.plusNanos(retryIn.toNanos)),
+                failure = Some(Backend.Entry.Failure(failures, exception))
+              )
+              poll(backend.transaction(_.updateEntry(id, failed))).flatMap(
+                signal(Signal.Automation.SetAside(automation.name, position, failures, exception, retryIn)).whenA(_)
+              )
+            case None =>
+              poll(backend.transaction(_.deleteEntry(id, entry.key)))
+                .flatMap(signal(Signal.Automation.GivenUp(automation.name, position, failures, exception)).whenA(_))
       .as(Settled.Failed(automation.name, position, failures)(cause))
+
+  /** How long an event that was first tried at `tried`, and failed for the `failures`th time at `at`, waits for its
+    * next try: for its pause, or for as long as the automation still tries it, whichever is shorter. None if the
+    * automation's time is over, so the event is given up. Both times are [[Backend.Registration.active]] ones, so the
+    * runner's pauses take nothing of that time.
+    */
+  private def retryIn(tried: Instant, failures: Int, at: Instant): Option[FiniteDuration] =
+    val pause = settings.pauses.after(failures)
+    automation.givesUpAfter match
+      case None        => Some(pause)
+      case Some(after) =>
+        // Qualified, as `scala.concurrent.duration.Duration` is imported
+        val left = after - java.time.Duration.between(tried, at).toNanos.max(0).nanoseconds
+        Option.when(left > Duration.Zero)(pause.min(left))
 
   /** Deletes the `entry` of the event at `position`, and then reports the event if it had failed before. */
   private def done(entry: Backend.Entry, position: Position): F[Unit] =

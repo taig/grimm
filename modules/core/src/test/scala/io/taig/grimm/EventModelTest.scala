@@ -7,6 +7,8 @@ import io.taig.otter.component.JsonComponent.to
 import io.taig.validation.std
 import zio.test.*
 
+import scala.concurrent.duration.*
+
 object EventModelTest extends ZIOSpecDefault:
   final case class Signed(shelf: ShelfId, by: Personal[MemberId, String])
   final case class Placed(shelf: ShelfId)
@@ -384,6 +386,33 @@ object EventModelTest extends ZIOSpecDefault:
       assertTrue(
         model.validate == List(Violation.UnreturnedRejection("automation:NoticeLoans", List("Notice"), "ShelfFull")),
         dropping.dropped == List("AlreadyNoticed", "ShelfFull")
+      )
+    ,
+    test(
+      "an automation declares for how long it tries an event, whether it issues a command or not, or never gives up"
+    ):
+      import Noticing.*
+      val rings = automation("RingLoans").triggeredBy(borrowed).calls(Bell)((event, _) => Some(event.data.book))
+      val notices = rings.issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+      assertTrue(
+        rings.givesUpAfter.isEmpty,
+        rings.givesUp(after = 1.day).givesUpAfter == Some(1.day),
+        notices.metadata(_ => automaton).givesUpAfter.isEmpty,
+        notices.givesUp(after = 1.day).drops(AlreadyNoticed).metadata(_ => automaton).givesUpAfter == Some(1.day),
+        rings
+          .givesUp(after = 1.day)
+          .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+          .metadata(_ => automaton)
+          .givesUpAfter == Some(1.day)
+      )
+    ,
+    test("the time an automation tries an event for isn't negative"):
+      import Noticing.*
+      def validated(after: FiniteDuration) =
+        EventModel("Noticing")(events, EmptyTuple, EmptyTuple, EmptyTuple, ringLoans.givesUp(after)).validate
+      assertTrue(
+        validated(after = Duration.Zero).isEmpty,
+        validated(after = (-1).second) == List(Violation.NegativeTime("automation:RingLoans", (-1).second))
       )
     ,
     test("an automation's inline model is named after it, so it can't share a name with another decision model"):

@@ -225,7 +225,7 @@ The one transaction in which an application version other than the one that hold
 _Avoid_: Failover, promotion, migration, switch, cutover, handover (that comes before it)
 
 **Automation**:
-A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, or one it set aside that is due again, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops the rejection the command ended in, if it lists it. Each step leads to a reaction. An event whose command ends in anything it doesn't drop, or whose port fails to answer, is set aside, and the automation goes on. The command's fresh identifiers are derived from the event's id, so an event handled again mints the same ones. It can be switched off, which keeps its checkpoint, what it set aside and its pause.
+A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, or one it set aside that is due again, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops the rejection the command ended in, if it lists it. Each step leads to a reaction. An event whose command ends in anything it doesn't drop, or whose port fails to answer, is set aside, and the automation goes on. It never gives up such an event, unless it declares for how long it tries one. The command's fresh identifiers are derived from the event's id, so an event handled again mints the same ones. It can be switched off, which keeps its checkpoint, what it set aside and its pause.
 _Avoid_: Process step, processor, policy, saga, process manager
 
 **Job**:
@@ -241,8 +241,12 @@ How many of the events that trigger an automation it handles at once, those it t
 _Avoid_: Parallelism, batch, prefetch
 
 **Set Aside**:
-What an automation does with an event that fails: it tries the event again after a pause that grows with each failure, for good, and handles the events after it meanwhile, so a later event may be handled before it. An event fails if the port doesn't answer, other than by asking to be left alone, if the command ends in a rejection that isn't dropped, or if a declared function throws, and never because the store failed. What is set aside stays so across restarts and deploys, until it succeeds, is skipped or dropped, or its automation isn't declared anymore.
+What an automation does with an event that fails: it tries the event again after a pause that grows with each failure, for good or until it gives up, and handles the events after it meanwhile, so a later event may be handled before it. An event fails if the port doesn't answer, other than by asking to be left alone, if the command ends in a rejection that isn't dropped, or if a declared function throws, and never because the store failed. What is set aside stays so across restarts and deploys, until it succeeds, is skipped, dropped or given up, or its automation isn't declared anymore.
 _Avoid_: Dead letter, parked, skipped (an event that needs nothing done), retry queue
+
+**Give Up**:
+What an automation does with an event that still fails once the time is over for which it declares that it tries one: the event is no longer set aside and never tried again, and only a signal says so. The time counts from the event's first attempt, not from when it was appended, and stands still while the automation pauses, and only a failure gives an event up, so each has one attempt at least. An automation that declares no time never gives up.
+_Avoid_: Expire, time out, discard, drop (a rejection), dead letter
 
 **Pause**:
 The time in which a runner starts nothing, neither a new event nor one it set aside, because its port asked to be left alone. It lasts until the time the port named, or otherwise a minute, and twice as long each time the port asks again after one, up to half an hour. An answer starts that over. Calls that are refused at once count as one. It is kept with the checkpoint, so it outlasts a restart or a deploy, and every node sees it. The time that an event which is set aside waits before it is tried again is a pause as well, of that event alone.
@@ -275,7 +279,7 @@ _Avoid_: Page token, offset, checkpoint
 ### Operation
 
 **Signal**:
-A typed report of something that happened while the store started, served or ran, such as a runner stopping or pausing, or an automation dropping an event or setting it aside. It belongs to operation, not to the event model.
+A typed report of something that happened while the store started, served or ran, such as a runner stopping or pausing, or an automation dropping an event, setting it aside or giving it up. It belongs to operation, not to the event model.
 _Avoid_: Log event, notification, hook, alert
 
 **Status**:

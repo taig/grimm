@@ -8,7 +8,7 @@ import java.time.Instant
   *
   * @param failed
   *   every event that failed, those of one automation by their positions. Each of them is set aside, and tried again
-  *   once its pause is over
+  *   once its pause is over, or given up, if the time is over for which its automation tries an event
   * @param paused
   *   every runner that pauses, as its port asked to be left alone. What it had to do from then on is left for after the
   *   pause

@@ -260,6 +260,56 @@ object Pauses:
             refused.map(_.failures) == List(1),
             failed.failed.map(_.failures) == List(2, 1)
           ),
+      on("a pause takes nothing of the time for which an event is tried, whether it was refused or only waited"):
+        factory =>
+          Store[Task](GivingUp.patient, factory, SettingAside.pausing()).use: store =>
+            // Whatever is lent later is rung for
+            val failing = books("1", "2")
+            val breaking = (book: BookId) => ZIO.fail(Broken()).when(failing.contains(book)).unit
+            for
+              desk <- staffed
+              _ <- desk.answering(breaking)
+              _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
+              _ <- store.settle((Bell = desk.ring))
+              _ <- advance(1.second) *> desk.refusing(Some(after(1.hour)))
+              _ <- store.seed(automaton)(lend(alice, "3"))
+              _ <- store.settle((Bell = desk.ring))
+              _ <- desk.lately *> desk.answering(breaking) *> advance(1.hour - 1.second)
+              tries <- List
+                .range(0, 30)
+                .traverse: second =>
+                  store.settle((Bell = desk.ring)) *> desk.lately.map(_.map(_ -> second)) <* advance(1.second)
+              open <- store.status.map(setAside)
+            yield assertTrue(
+              // One second was over as the pause began, so they fail as they would have without it until ten are
+              failing.map(book => tries.flatten.collect { case (`book`, second) => second }) ==
+                List.fill(2)(List(0, 2, 6, 9)),
+              open.isEmpty
+            )
+      ,
+      on("an event that fails while the runner pauses isn't given up for it, however long its call took since"):
+        factory =>
+          val settings = SettingAside.pausing(concurrency = 2)
+          Store[Task](GivingUp.patient, factory, settings).use: store =>
+            for
+              desk <- staffed
+              _ <- desk.answering(_ => ZIO.fail(Broken()))
+              _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
+              _ <- store.settle((Bell = desk.ring))
+              _ <- advance(1.second)
+              together <- gathering(2)
+              until = after(1.hour)
+              _ <- desk.answering:
+                case BookId("1") => together *> ZIO.fail(Port.NotNow(Some(until)))
+                case _           =>
+                  together *> store.status.map(state).repeatUntil(_.contains(Status.State.Paused(until))) *> advance(
+                    1.minute
+                  ) *>
+                    ZIO.fail(Broken())
+              settled <- store.settle((Bell = desk.ring))
+              open <- store.status.map(setAside)
+            yield assertTrue(settled.failed.map(_.failures) == List(2), open.map(_.failures).toSet == Set(1, 2))
+      ,
       on("a pause goes on after the store is reopened, by another version as well, and grows from there"): factory =>
         for
           desk <- staffed
