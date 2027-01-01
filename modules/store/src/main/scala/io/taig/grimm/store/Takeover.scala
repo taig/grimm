@@ -319,17 +319,19 @@ final private[store] class Takeover[F[_]] private (
           transaction.index(readModel) *> transaction.replace(readModel)
         _ <- transaction.maintain(declared)
         automations = model.automations.map(_.name)
-        swaps = Registry.erasure(registry, erasure, erasingAgain(due, build)).toList ++
-          Registry.undeclared(registry, erasure, automations) ++
+        undeclared = Registry.undeclared(registry, erasure, automations)
+        swaps = Registry.erasure(registry, erasure, erasingAgain(due, build)).toList ++ undeclared ++
           Registry.missing(registry, automations, head)
         _ <- swaps.traverse_(_.in(transaction))
+        // What an undeclared runner isn't done with goes with it, as nobody is left to handle it
+        _ <- undeclared.traverse_(swap => transaction.deleteEntries(swap.id))
         _ <- transaction.record(Tagging.of(model))
         tenure <- transaction.begin(version)
-        undeclared = versions.map(_.id).filterNot(id => declared.exists(_.id.name == id.name))
+        unknown = versions.map(_.id).filterNot(id => declared.exists(_.id.name == id.name))
       yield (
         tenure,
         Signal.Startup.TakenOver(tenure.number, vacated) ::
-          undeclared.map(Signal.Startup.Undeclared(_)) ++ due.lacking.map(_.id).map(Signal.Startup.Built(_))
+          unknown.map(Signal.Startup.Undeclared(_)) ++ due.lacking.map(_.id).map(Signal.Startup.Built(_))
       )
     // Once it took over, nothing keeps it from saying so
     F.uncancelable: poll =>

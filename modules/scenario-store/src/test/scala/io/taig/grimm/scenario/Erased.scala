@@ -126,7 +126,7 @@ object Erased:
             for
               _ <- store.seed(author)(introduce(ada, "Ada"), memberErased(MemberErased(ada)))
               // The command has its key already when the erasure runner destroys it, right before the append
-              _ <- racing.set(store.settle)
+              _ <- racing.set(store.settle.unit)
               accepted <- store.execute(reintroduce)(Fixture.Profile(Revealed(ada, "Ada L."), None), author)
               profile <- store.get(Directory, ada)
             yield (accepted.isRight, profile)

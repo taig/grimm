@@ -28,6 +28,7 @@ final private[grimm] class Tenured[F[_]] private (
     backlog,
     count,
     countPer,
+    entries,
     eventTypes,
     format,
     head,

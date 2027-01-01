@@ -198,16 +198,16 @@ object Outcome:
   /** The automation issued its command, which was rejected with `rejection`, which the automation drops. */
   final case class Dropped(request: Option[Json], rejection: String, data: Option[Json]) extends Reacted
 
-  /** The automation issued its command, which was rejected with `rejection`, which the automation doesn't drop, so it
-    * stops at the event.
+  /** The automation issued its command, which was rejected with `rejection`, which the automation doesn't drop, so the
+    * event fails.
     */
   final case class Undropped(request: Option[Json], rejection: String, data: Option[Json]) extends Reacted
 
   /** The automation called its port with `request`, and issues no command. */
   final case class Called(request: Json) extends Reacted
 
-  /** The automation called its port with `request`, which the port table doesn't answer, so it stops at the event, as
-    * it does when a port's handler raises an error.
+  /** The automation called its port with `request`, which the port table doesn't answer, so the event fails, as it does
+    * when a port's handler raises an error.
     */
   final case class Unanswered(request: Json) extends Reacted
 

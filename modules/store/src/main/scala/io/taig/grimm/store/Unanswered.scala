@@ -3,9 +3,8 @@ package io.taig.grimm.store
 import io.taig.grimm.Position
 
 /** The handler of the port named `port` raised `cause` when the automation named `automation` called it for the event
-  * at `position`. The automation stops at the event, keeping its checkpoint, and calls the port for it again after its
-  * backoff. A runner records the class of `cause`, never its message. A failure the domain should record belongs in the
-  * port's response instead.
+  * at `position`. The automation sets the event aside and calls the port for it again after a pause. Its entry holds
+  * the class of `cause`, never its message. A failure the domain should record belongs in the port's response instead.
   */
 final case class Unanswered(automation: String, port: String, position: Position)(val cause: Throwable)
     extends RuntimeException(

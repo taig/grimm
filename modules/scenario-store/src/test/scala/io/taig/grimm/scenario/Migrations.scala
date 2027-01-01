@@ -10,6 +10,7 @@ import io.taig.grimm.scenario.Conformance.accepted
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.TenureNumber
@@ -62,6 +63,7 @@ object Migrations:
     override val head: Task[Position] = afterwards(backend.head)
     override val versions: Task[List[Backend.Version]] = afterwards(backend.versions)
     override val registry = afterwards(backend.registry)
+    override def entries(runner: RunnerId, limit: Option[Int]) = afterwards(backend.entries(runner, limit))
     override val eventTypes: Task[List[Backend.EventType]] = afterwards(backend.eventTypes)
     override def read(query: Query, after: Position, upTo: Position) =
       Stream.exec(afterwards(ZIO.unit)) ++ backend.read(query, after, upTo)
@@ -94,6 +96,7 @@ object Migrations:
       afterwards(transaction.events(query, after, upTo, limit))
     override def register(readModel: Backend.ReadModel) = afterwards(transaction.register(readModel))
     override def discard(id: ReadModel.Id) = afterwards(transaction.discard(id))
+    override def deleteEntries(runner: RunnerId) = afterwards(transaction.deleteEntries(runner))
     override def begin(version: Fingerprint) = afterwards(transaction.begin(version))
 
   /** The database that `factory` opens, as nodes of a release open it whose Grimm brings `migration`. */

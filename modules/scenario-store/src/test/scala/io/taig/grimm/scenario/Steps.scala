@@ -32,8 +32,10 @@ import zio.FiberRef
 import zio.Ref
 import zio.Task
 import zio.ZIO
+import zio.durationInt
 import zio.interop.catz.*
 import zio.test.Spec
+import zio.test.TestClock
 import zio.test.TestResult
 import zio.test.assertTrue
 import zio.test.suite
@@ -219,18 +221,21 @@ object Steps:
           .run(AnnouncingScenarios.unreactable)
           .map(result => assertTrue(result == Result.Unreactable("AnnounceSmudged", "java.lang.IllegalStateException")))
       ,
-      test("what a later step throws stops the automation at the event, again and again"):
+      test("what a later step throws sets the event aside, again and again"):
         store(database, Announcing.broken).use: store =>
           for
             _ <- store.seed(librarian)((reachable :+ cardFor(alice, chess))*)
             card <- store.status.map(_.head)
             first <- store.step(announceSmudged, (Telephone = telephone)).either
+            paused <- store.step(announceSmudged, (Telephone = telephone))
+            _ <- TestClock.adjust(1.second)
             second <- store.step(announceSmudged, (Telephone = telephone)).either
           yield assertTrue(
             first match
               case Left(Unreactable(automation, position)) => automation == "AnnounceSmudged" && position == card
               case _                                       => false
             ,
+            paused == Reaction.Idle,
             second == first
           )
       ,

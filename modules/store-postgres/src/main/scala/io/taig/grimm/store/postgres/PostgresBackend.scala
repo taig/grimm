@@ -40,17 +40,20 @@ import skunk.data.Completion
 import skunk.implicits.*
 
 import java.nio.charset.Charset
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events in one Postgres schema, in `event`, each read model version in a `<name>_v<n>`
   * table, the current one behind a `view_<name>` view, what those versions are in `read_model`, the registry of every
-  * checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031), the tagging of each event
-  * type in `event_type` (ADR 0048), and the tenure of the application version that holds it in `tenure` (ADR 0056). A
-  * version's table has a column per path its lookups use, named after the path and written with the row: of the scalar
-  * its schema writes, a `cube` of a point's unit vector, a `tstzrange` of a span, a `tsvector` of the beginnings of
-  * texts, or `jsonb`. It has an index per lookup and index method, created before the version is made current, which
-  * holds a text by its first characters and `jsonb` by its hash, so a value of any length fits it (ADR 0039).
+  * checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031), what the runners started and
+  * aren't done with in `entry` (ADR 0065), the tagging of each event type in `event_type` (ADR 0048), and the tenure of
+  * the application version that holds it in `tenure` (ADR 0056). A version's table has a column per path its lookups
+  * use, named after the path and written with the row: of the scalar its schema writes, a `cube` of a point's unit
+  * vector, a `tstzrange` of a span, a `tsvector` of the beginnings of texts, or `jsonb`. It has an index per lookup and
+  * index method, created before the version is made current, which holds a text by its first characters and `jsonb` by
+  * its hash, so a value of any length fits it (ADR 0039).
   *
   * Acquiring it creates its own tables in a schema that has none, and never changes those that are there: a takeover
   * migrates them (ADR 0059). It never creates an extension either: acquiring it refuses, as a
@@ -77,6 +80,9 @@ final private class PostgresBackend[F[_]](
 
   /** The registry of the runners' checkpoints. */
   private val checkpoints: String = s"${quote(config.schema)}.checkpoint"
+
+  /** What the runners started and aren't done with. */
+  private val entryTable: String = s"${quote(config.schema)}.entry"
 
   /** The tagging of every event type. */
   private val eventTypeTable: String = s"${quote(config.schema)}.event_type"
@@ -352,6 +358,39 @@ final private class PostgresBackend[F[_]](
               session.unique(
                 sql"SELECT NOT EXISTS (SELECT FROM #$checkpoints WHERE (kind, name, version) = ($runner))".query(bool)
               )(id)
+
+    override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Unit] =
+      session
+        .execute(
+          sql"""INSERT INTO #$entryTable (kind, name, version, key, tried, due, failures, failure)
+                VALUES (${PostgresBackend.runner}, $entryKey, $attempts)
+                ON CONFLICT (kind, name, version, key) DO UPDATE SET (tried, due, failures, failure) =
+                  (excluded.tried, excluded.due, excluded.failures, excluded.failure)""".command
+        )((runner, entry.key, entry))
+        .void
+
+    override def updateEntry(runner: RunnerId, entry: Backend.Entry): F[Boolean] =
+      session
+        .execute(
+          sql"""UPDATE #$entryTable SET (tried, due, failures, failure) = ($attempts)
+                WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey""".command
+        )((entry, runner, entry.key))
+        .map(_ == Completion.Update(1))
+
+    override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key): F[Unit] =
+      session
+        .execute(
+          sql"""DELETE FROM #$entryTable
+                WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey""".command
+        )((runner, key))
+        .void
+
+    override def deleteEntries(runner: RunnerId): F[Unit] =
+      session
+        .execute(
+          sql"DELETE FROM #$entryTable WHERE (kind, name, version) = (${PostgresBackend.runner})".command
+        )(runner)
+        .void
 
     /** Takes no DDL lock, which a node that starts would wait for as long as this takes: only the one that builds the
       * version creates its indexes.
@@ -664,6 +703,15 @@ final private class PostgresBackend[F[_]](
     session
       .execute(sql"SELECT kind, name, version, position, failed_position, failure FROM #$checkpoints".query(registered))
       .map(_.toMap)
+
+  override def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]] =
+    sessions.use(
+      _.execute(
+        sql"""SELECT key, tried, due, failures, failure FROM #$entryTable
+              WHERE (kind, name, version) = (${PostgresBackend.runner})
+              ORDER BY due, key LIMIT ${int8.opt}""".query(entry)
+      )((runner, limit.map(_.toLong)))
+    )
 
   override val eventTypes: F[List[Backend.EventType]] = sessions.use(recorded)
 
@@ -981,6 +1029,9 @@ object PostgresBackend:
     case failure: StatementFailure if failure.code.contains(SqlState.LockNotAvailable.code) =>
       Defect.LockTimeout(timeout)
 
+  /** A time, as the `timestamptz` that holds it to the microsecond. */
+  private val instant: Encoder[Instant] = timestamptz.contramap(_.atOffset(ZoneOffset.UTC))
+
   /** How many rows there are and when the first of them is due. */
   private val backlogged: Decoder[Backlog.Rows] =
     (int8 *: timestamptz).map((count, first) => Backlog.Rows(count, first.toInstant))
@@ -1033,6 +1084,23 @@ object PostgresBackend:
           Position(position),
           (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
         )
+
+  /** The key of an entry, as its `key` column: an event by its position. */
+  private val entryKey: Codec[Backend.Entry.Key] =
+    jsonb[Long].imap(position => Backend.Entry.Key.Event(Position(position))) {
+      case Backend.Entry.Key.Event(position) =>
+        position.value
+    }
+
+  /** What an entry says of its key, as the `tried`, `due`, `failures` and `failure` columns of `entry`. */
+  private val attempts: Encoder[Backend.Entry] =
+    (instant *: instant *: int4 *: text.opt).contramap: entry =>
+      (entry.tried, entry.due, entry.failure.fold(0)(_.times), entry.failure.map(_.exception))
+
+  /** A row of `entry`, but for the runner it is of. */
+  private val entry: Decoder[Backend.Entry] =
+    (entryKey *: timestamptz *: timestamptz *: int4 *: text.opt).map: (key, tried, due, failures, exception) =>
+      Backend.Entry(key, tried.toInstant, due.toInstant, exception.map(Backend.Entry.Failure(failures, _)))
 
   /** What depends on the table or view the first argument names, or on its row type, other than the view itself and the
     * one the second argument names: views by their names, anything else, such as a function returning its rows, as

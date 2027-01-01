@@ -7,8 +7,8 @@ import cats.syntax.all.*
 import scala.NamedTuple.AnyNamedTuple
 
 /** What one step of an automation led to for one event, with the request `Q` it made of its port and what the runner's
-  * `execute` accepted its command with, `R`. Every reaction after the port was called holds the request. [[Unanswered]]
-  * and [[Undropped]] stop the automation at the event.
+  * `execute` accepted its command with, `R`. Every reaction after the port was called holds the request. An event whose
+  * reaction is [[Unanswered]] or [[Undropped]] failed, and is tried again later.
   */
 enum Reaction[+Q, +R]:
   /** Nothing triggers the automation. */
@@ -29,13 +29,8 @@ enum Reaction[+Q, +R]:
   /** Its command was `rejected` for a reason it drops, so it moves on past the event. */
   case Dropped(request: Option[Q], rejected: Rejected[String])
 
-  /** Its command was `rejected` for a reason it doesn't drop, so it stops at the event. */
+  /** Its command was `rejected` for a reason it doesn't drop, so the event failed. */
   case Undropped(request: Option[Q], rejected: Rejected[String])
-
-  /** Whether this reaction stops the automation at the event, until the event succeeds. */
-  def stops: Boolean = this match
-    case Reaction.Unanswered(_, _) | Reaction.Undropped(_, _) => true
-    case _                                                    => false
 
   /** This reaction at the level of names, with `emitted` naming the event types of the events its command was accepted
     * with.
@@ -115,7 +110,7 @@ object Reaction:
           _ <- Either.cond(
             !automation.dropped.contains(rejection),
             (),
-            s"$name drops $rejection, so it never stops at it"
+            s"$name drops $rejection, so no event fails on it"
           )
         yield ()
       case Ending.Called =>

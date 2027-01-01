@@ -14,7 +14,10 @@ private[store] object Registry:
     */
   final case class Swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]):
     /** Makes this swap on `backend`, in a transaction of its own: true if it wrote. */
-    def on[F[_]](backend: Backend[F]): F[Boolean] = backend.transaction(_.swap(id, from, next))
+    def on[F[_]](backend: Backend[F]): F[Boolean] = backend.transaction(within)
+
+    /** Makes this swap in `transaction`, beside whatever else that does: true if it wrote. */
+    def within[F[_]](transaction: Backend.Transaction[F]): F[Boolean] = transaction.swap(id, from, next)
 
     /** Makes this swap in `transaction`, which nothing else that swaps runs beside, so it finds what it expects. */
     def in[F[_]](transaction: Backend.TakingOver[F])(using F: MonadThrow[F]): F[Unit] =

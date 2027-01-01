@@ -203,8 +203,7 @@ object ReactionTest extends ZIOSpecDefault:
       val recording = Recording(stored(lend(alice, "1")), answering = _ => Left(boom))
       assertTrue(
         recording.step(ringing(recording.log)) == Right(Reaction.Unanswered(BookId("1"), boom)),
-        recording.log.toList == List("read", "request", "answer"),
-        Reaction.Unanswered(BookId("1"), boom).stops
+        recording.log.toList == List("read", "request", "answer")
       )
     ,
     test("a port that throws before it gets to raise is unanswered as well, and nothing is executed"):
@@ -222,9 +221,7 @@ object ReactionTest extends ZIOSpecDefault:
       val undropped = undropping.step(ringing(undropping.log))
       assertTrue(
         dropped == Right(Reaction.Dropped(Some(BookId("1")), AlreadyNoticed)),
-        undropped == Right(Reaction.Undropped(Some(BookId("1")), NoMember(alice))),
-        dropped.exists(!_.stops),
-        undropped.exists(_.stops)
+        undropped == Right(Reaction.Undropped(Some(BookId("1")), NoMember(alice)))
       )
     ,
     test("what the request, the input or the metadata throws is unreactable at the event's position"):
@@ -399,7 +396,9 @@ object ReactionTest extends ZIOSpecDefault:
           Right(())
       )
     ,
-    test("an automation drops only what it drops, and stops only at its command's rejections it doesn't drop"):
+    test(
+      "an automation drops only what it drops, and its events fail only on its command's rejections it doesn't drop"
+    ):
       assertTrue(
         Reaction.reaches(model, noticeLoans)(Reaction.Ending.Dropped(requested = false, rejection = "NoMember")) ==
           Left("NoticeLoans doesn't drop NoMember"),
@@ -410,14 +409,14 @@ object ReactionTest extends ZIOSpecDefault:
         Reaction.reaches(model, noticeLoans)(
           Reaction.Ending.Undropped(requested = false, rejection = "AlreadyNoticed")
         ) ==
-          Left("NoticeLoans drops AlreadyNoticed, so it never stops at it"),
+          Left("NoticeLoans drops AlreadyNoticed, so no event fails on it"),
         Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, rejection = "Lost")) ==
           Left("Notice has no rejection Lost"),
         Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, rejection = "NoMember")) ==
           Right(())
       )
     ,
-    test("an automation stops at the rejection of a constraint guarding its command only in a model that registers it"):
+    test("an event fails on the rejection of a constraint guarding its command only in a model that registers it"):
       // Takes a freed locker back for the member who freed it, which the locker's occupancy may refuse
       val retaking = automation("Retaking")
         .triggeredBy(Lockers.lockerFreed)

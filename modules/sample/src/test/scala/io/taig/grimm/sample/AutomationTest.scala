@@ -3,6 +3,7 @@ package io.taig.grimm.sample
 import cats.effect.Resource
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Reaction
+import io.taig.grimm.store.Settled
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.memory.*
 import io.taig.grimm.store.postgres.*
@@ -51,10 +52,14 @@ object AutomationTest extends ZIOSpecDefault:
               sessionScheduled(SessionScheduled(keynote, devconf, morning, capacity = 10))
             )
             _ <- store.execute(registerForSession)(register, byAda)
-            _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
-            _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
+            first <- store.settle(
+              (Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator"))
+            )
+            second <- store.settle(
+              (Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator"))
+            )
             sent <- mails.get
-          yield assertTrue(sent.map(_.to) == List("ada@example.com"))
+          yield assertTrue(sent.map(_.to) == List("ada@example.com"), List(first, second).forall(_ == Settled(Nil)))
       ,
       test("a user erased before the mail goes out is sent nothing, as their address reads shredded"):
         acquire.use: store =>
@@ -67,9 +72,11 @@ object AutomationTest extends ZIOSpecDefault:
             )
             _ <- store.execute(registerForSession)(register, byAda)
             _ <- store.execute(eraseUser)(UserErased(ada), byAda)
-            _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
+            settled <- store.settle(
+              (Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator"))
+            )
             sent <- mails.get
-          yield assertTrue(sent.isEmpty)
+          yield assertTrue(sent.isEmpty, settled == Settled(Nil))
       ,
       test("cancelling a session mails everyone who holds a seat in it once, by the conference that the session names"):
         acquire.use: store =>
@@ -86,12 +93,17 @@ object AutomationTest extends ZIOSpecDefault:
             _ <- store.execute(registerForSession)(register, byAda)
             _ <- store.execute(registerForSession)(RegisterForSession(grace, keynote, devconf), byAda)
             _ <- store.execute(cancelSession)(CancelSession(keynote), byAda)
-            _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
-            _ <- store.settle((Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator")))
+            first <- store.settle(
+              (Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator"))
+            )
+            second <- store.settle(
+              (Mailer = mail, Translator = unexpected[TranslationRequest, Translation]("Translator"))
+            )
             sent <- mails.get
           yield assertTrue(
             sent.filter(_.subject == CancellationScenarios.apology.subject) ==
-              List(CancellationScenarios.apology, CancellationScenarios.apology.copy(to = "grace@example.com"))
+              List(CancellationScenarios.apology, CancellationScenarios.apology.copy(to = "grace@example.com")),
+            List(first, second).forall(_ == Settled(Nil))
           )
       ,
       test("an abstract that changed before the paid call is skipped, so only the current one is translated"):

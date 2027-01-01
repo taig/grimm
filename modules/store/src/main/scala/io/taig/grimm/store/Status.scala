@@ -2,6 +2,7 @@ package io.taig.grimm.store
 
 import io.taig.grimm.Position
 
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
@@ -12,15 +13,22 @@ final case class Status(head: Position, runnerLock: Option[UUID], runners: List[
 
 object Status:
   /** The runner `runner`, of an async read model version, the erasure runner or an automation: its `checkpoint`, how
-    * long the oldest event after its checkpoint has waited, none at the head, and whether it runs, backs off or is
-    * switched off.
+    * long the oldest event after its checkpoint has waited, none at the head, whether it runs, backs off or is switched
+    * off, and the events before its checkpoint that it set aside, those it tries again first at the front. Only an
+    * automation sets any aside (ADR 0065).
     */
   final case class Runner(
       runner: RunnerId,
       checkpoint: Position,
       oldestPending: Option[FiniteDuration],
-      state: State
+      state: State,
+      setAside: List[SetAside]
   )
+
+  /** The event at `position` failed `failures` times, last with an exception of the class `exception`, and is tried
+    * again at `due` at the earliest, by the clock of the node that runs the runners.
+    */
+  final case class SetAside(position: Position, failures: Int, exception: String, due: Instant)
 
   enum State:
     /** The runner catches up, or would if a node held the runner lock. */
@@ -28,6 +36,7 @@ object Status:
 
     /** The runner failed at `position`, the event it failed at or its checkpoint if no event is to blame, with an
       * exception of the class `exception`, and waits for its backoff before it tries again. It never skips the event.
+      * An automation sets an event aside instead that is to blame, so it only backs off if the store fails.
       */
     case BackingOff(position: Position, exception: String)
 

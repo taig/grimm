@@ -58,6 +58,7 @@ object MemoryDatabase:
           Set.empty,
           Map.empty,
           registry = Map.empty,
+          entries = Map.empty,
           taggings = Map.empty,
           tenure = None
         )
@@ -107,14 +108,15 @@ object MemoryDatabase:
       copy(rows = rows.foldLeft(this.rows)((table, folded) => table.updated(folded.row.key, folded)))
 
   /** Everything the database holds: the events in position order, their ids, the read model versions, the registry of
-    * every checkpoint, each read model version's among them, the tagging recorded for each event type, and the tenure
-    * of the application version that holds the store.
+    * every checkpoint, each read model version's among them, the entries of each runner by their keys, the tagging
+    * recorded for each event type, and the tenure of the application version that holds the store.
     */
   final private[memory] case class State(
       events: Vector[StoredEvent],
       ids: Set[UUID],
       versions: Map[ReadModel.Id, Version],
       registry: Map[RunnerId, Backend.Registration],
+      entries: Map[RunnerId, Map[Backend.Entry.Key, Backend.Entry]],
       taggings: Map[String, Tagging],
       tenure: Option[Backend.Tenure]
   ):
@@ -141,6 +143,19 @@ object MemoryDatabase:
     /** The rows of the read model version `id` at `keys`, those that exist, each once. */
     def rows(id: ReadModel.Id, keys: List[List[String]]): List[Backend.Row] =
       versions.get(id).toList.flatMap(version => keys.distinct.flatMap(version.rows.get).map(_.row))
+
+    /** The entries of `runner`, as a backend answers them. */
+    def entries(runner: RunnerId, limit: Option[Int]): List[Backend.Entry] =
+      val due = entries.get(runner).toList.flatMap(_.values).sortBy(entry => (entry.due, entry.key))
+      limit.fold(due)(due.take)
+
+    /** This state with the entries of `runner` changed by `change`. */
+    def entered(runner: RunnerId)(
+        change: Map[Backend.Entry.Key, Backend.Entry] => Map[Backend.Entry.Key, Backend.Entry]
+    ): State =
+      copy(entries =
+        entries.updatedWith(runner)(stored => Some(change(stored.getOrElse(Map.empty))).filter(_.nonEmpty))
+      )
 
     /** This state with the version `id` changed by `change`, if it is stored. */
     def version(id: ReadModel.Id)(change: Version => Version): State =

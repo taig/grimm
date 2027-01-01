@@ -381,14 +381,14 @@ object ReactionScenario:
     def thenDropped(request: Request[P], rejection: Rejected[String]): Scenario.Reaction =
       outcome(Encode.dropped(Some(asked(request)), rejection))
 
-    /** The automation issues its command, which is rejected with `rejection`, which the automation doesn't drop, so it
-      * stops at the event. Compiles only for an automation that calls no port.
+    /** The automation issues its command, which is rejected with `rejection`, which the automation doesn't drop, so the
+      * event fails. Compiles only for an automation that calls no port.
       */
     def thenUndropped(rejection: Rejected[String])(using EmptyTuple =:= P): Scenario.Reaction =
       outcome(Encode.undropped(request = None, rejection))
 
     /** The automation calls its port with `request`, then issues its command, which is rejected with `rejection`, which
-      * the automation doesn't drop, so it stops at the event.
+      * the automation doesn't drop, so the event fails.
       */
     def thenUndropped(request: Request[P], rejection: Rejected[String]): Scenario.Reaction =
       outcome(Encode.undropped(Some(asked(request)), rejection))
@@ -397,7 +397,7 @@ object ReactionScenario:
     def thenCalled(request: Request[P])(using Nothing =:= I): Scenario.Reaction =
       outcome(Outcome.Called(asked(request)))
 
-    /** The automation calls its port with `request`, which the port table doesn't answer, so it stops at the event. */
+    /** The automation calls its port with `request`, which the port table doesn't answer, so the event fails. */
     def thenUnanswered(request: Request[P]): Scenario.Reaction = outcome(Outcome.Unanswered(asked(request)))
 
     /** The automation builds no request for its port, or no input for the command it issues if it calls none, from the

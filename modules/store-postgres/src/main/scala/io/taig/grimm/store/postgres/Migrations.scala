@@ -95,6 +95,25 @@ private[postgres] object Migrations:
       // ones the last one before this column declared isn't known, so none of them is taken to be
       schema => s"ALTER TABLE $schema.read_model ADD COLUMN maintained boolean NOT NULL DEFAULT false"
     ),
+    List(
+      // What each runner started and isn't done with, by the key of it: the position of an event, as a number. It says
+      // when that was first tried, when it may be tried again, how often it failed, and the class of the error it failed
+      // with last, if it did (ADR 0065). The runner is named as in `checkpoint`
+      schema => s"""CREATE TABLE $schema.entry (
+                   |  kind text NOT NULL,
+                   |  name text NOT NULL,
+                   |  version integer NOT NULL,
+                   |  key jsonb NOT NULL,
+                   |  tried timestamptz NOT NULL,
+                   |  due timestamptz NOT NULL,
+                   |  failures integer NOT NULL,
+                   |  failure text,
+                   |  PRIMARY KEY (kind, name, version, key),
+                   |  CHECK ((failures > 0) = (failure IS NOT NULL))
+                   |)""".stripMargin,
+      // A runner asks for the one due first, however many there are
+      schema => s"CREATE INDEX entry_due ON $schema.entry (kind, name, version, due, key)"
+    ),
     // The runner lock is an advisory lock (ADR 0066)
     List(schema => s"DROP TABLE $schema.runner_lock")
   )

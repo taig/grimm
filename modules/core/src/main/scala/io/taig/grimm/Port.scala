@@ -6,8 +6,8 @@ import io.taig.otter.Json
   * of its responses `R`. The application supplies what answers it, a [[Port.Handler]], when it runs the store's
   * runners.
   *
-  * A failure the domain should record, such as a mail that bounced, belongs in `R`. Anything the handler raises stops
-  * the automation at the event, which it calls the port for again after its backoff.
+  * A failure the domain should record, such as a mail that bounced, belongs in `R`. Anything the handler raises fails
+  * the event, which the automation calls the port for again later.
   */
 final class Port[N <: String, Q, R] private[grimm] (val name: N, val request: Json[Q], val response: Json[R]):
   /** What answers this port in `F`: each request with its response. */

@@ -347,16 +347,17 @@ object RunnerTimingTest extends ZIOSpecDefault:
               Position.start,
               runnerLock = None,
               runners = List(
-                Status.Runner(mentions, Position.start, oldestPending = None, Status.State.Running),
-                Status.Runner(fragile, Position.start, oldestPending = None, Status.State.Running),
-                Status.Runner(erasure, Position.start, oldestPending = None, Status.State.Running)
+                Status.Runner(mentions, Position.start, oldestPending = None, Status.State.Running, setAside = Nil),
+                Status.Runner(fragile, Position.start, oldestPending = None, Status.State.Running, setAside = Nil),
+                Status.Runner(erasure, Position.start, oldestPending = None, Status.State.Running, setAside = Nil)
               )
             ),
             status.head == moved,
             node.isDefined,
             status.runnerLock == node,
             status.runners.map(_.runner) == List(mentions, fragile, erasure),
-            byId(mentions) == Status.Runner(mentions, moved, oldestPending = None, Status.State.Running),
+            byId(mentions) == Status
+              .Runner(mentions, moved, oldestPending = None, Status.State.Running, setAside = Nil),
             byId(fragile).checkpoint == Position.start,
             waited >= settings.backoff.initial,
             byId(fragile).oldestPending == Some(waited),
@@ -506,85 +507,79 @@ object RunnerTimingTest extends ZIOSpecDefault:
     import io.taig.grimm.scenario.NoticingScenarios.*
 
     suite("Automations")(
-      test("a stopped automation backs off and shows so in status, then resumes once the event succeeds"):
+      test("an automation goes on past an event whose notice is refused, and notices it once that is accepted"):
         val runner = RunnerId.Automation("NoticeLoans")
-        def state(status: Status) = status.runners.find(_.runner == runner).map(_.state)
+        def aside(status: Status) = status.runners.filter(_.runner == runner).flatMap(_.setAside)
         for
           (record, recorded) <- Conformance.recording
           database <- MemoryDatabase.empty[Task]
           factory = database.factory
-          (registered, stopped, notices, resumed) <- Store[Task](Noticing.model, factory, signals = record).use:
-            store =>
-              for
-                registered <- store.status
-                _ <- store.seed(automaton)(lend(bob, "1"), lend(bob, "2"))
-                (stopped, notices) <- store.runners.surround:
-                  for
-                    _ <- until("NoticeLoans backing off")(store.status.map(state(_).exists(_ != Status.State.Running)))
-                    stopped <- store.status
-                    // Bob joins, so the notice the automation stopped at is accepted when it tries again
-                    _ <- store.seed(automaton)(joined(Joined(bob)))
-                    _ <- until("NoticeLoans resuming")(recorded.map(_.contains(Signal.Runner.Resumed(runner))))
-                    // Both loans, the one it stopped at and the one after it
-                    _ <- until("Both loans noticed")(noticesIn(factory).map(_ == 2))
-                    notices <- noticesIn(factory)
-                  yield (stopped, notices)
-                resumed <- store.status
-              yield (registered, stopped, notices, resumed)
+          (registered, refused, resumed) <- Store[Task](Noticing.model, factory, signals = record).use: store =>
+            for
+              registered <- store.status
+              _ <- store.seed(automaton)(lend(bob, "1"), lend(bob, "2"))
+              refused <- store.runners.surround:
+                for
+                  _ <- until("Both loans set aside")(store.status.map(aside(_).size == 2))
+                  refused <- store.status
+                  // Bob joins, so the notices that were refused are accepted when they are tried again
+                  _ <- store.seed(automaton)(joined(Joined(bob)))
+                  _ <- until("Both loans noticed")(noticesIn(factory).map(_ == 2))
+                  _ <- until("Nothing set aside")(store.status.map(aside(_).isEmpty))
+                yield refused
+              resumed <- store.status
+            yield (registered, refused, resumed)
           signals <- recorded
         yield assertTrue(
           registered.runners.filterNot(_.runner == ErasureRunner.id(Noticing.model.erasing)) == List(
-            Status.Runner(runner, Position.start, oldestPending = None, Status.State.Running),
-            Status.Runner(RunnerId.Automation("NoticeRareGifts"), Position.start, None, Status.State.Running)
+            Status.Runner(runner, Position.start, oldestPending = None, Status.State.Running, setAside = Nil),
+            Status.Runner(
+              RunnerId.Automation("NoticeRareGifts"),
+              Position.start,
+              oldestPending = None,
+              Status.State.Running,
+              setAside = Nil
+            )
           ),
-          state(stopped) match
-            case Some(Status.State.BackingOff(position, exception)) =>
-              // The first loan, past the checkpoint at which the automation was registered
-              position > Position.start && exception == classOf[Defect.Undropped].getName
-            case _ => false
-          ,
-          signals.exists:
-            case Signal.Runner.BackingOff(`runner`, Some(_), exception, _) =>
-              exception == classOf[Defect.Undropped].getName
-            case _ => false
-          ,
-          resumed.runners.forall(_.state == Status.State.Running),
-          notices == 2
+          aside(refused).forall(_.exception == classOf[Defect.Undropped].getName),
+          refused.runners.find(_.runner == runner).exists(_.checkpoint == refused.head),
+          (refused.runners ++ resumed.runners).forall(_.state == Status.State.Running),
+          signals.collect { case signal: Signal.Runner.BackingOff => signal }.isEmpty,
+          signals.collect { case Signal.Automation.Recovered("NoticeLoans", position, _) => position }.sorted ==
+            aside(refused).map(_.position).sorted
         )
       ,
-      test("an automation whose command throws as it decides backs off, and every other runner goes on"):
-        def state(status: Status, automation: String) =
-          status.runners.find(_.runner == RunnerId.Automation(automation)).map(_.state)
-        def backingOff(status: Status, automation: String) = state(status, automation).exists(_ != Status.State.Running)
-        def erasure(status: Status) =
-          status.runners.find(_.runner == ErasureRunner.id(Noticing.broken.erasing))
+      test("an automation or a command that throws has the event set aside, and every runner goes on"):
+        def aside(status: Status, automation: String) =
+          status.runners.filter(_.runner == RunnerId.Automation(automation)).flatMap(_.setAside)
         for
           database <- MemoryDatabase.empty[Task]
-          (loan, stopped) <- database
+          (loan, status) <- database
             .store(Noticing.broken)
             .use: store =>
               for
                 _ <- store.seed(automaton)(lend(alice, "1"))
                 loan <- store.status.map(_.head)
-                stopped <- store
+                status <- store
                   .runners((Bell = (_: BookId) => ZIO.unit))
                   .surround:
                     for
-                      _ <- until("Both automations backing off")(
-                        store.status.map(status => List("NoticeSnapped", "RingBroken").forall(backingOff(status, _)))
+                      _ <- until("The loan set aside by both automations")(
+                        store.status
+                          .map(status => List("NoticeSnapped", "RingBroken").forall(aside(status, _).nonEmpty))
                       )
                       _ <- store.seed(automaton)(joined(Joined(alice)))
-                      _ <- until("The erasure runner reaching the new head")(
-                        store.status.map(status => erasure(status).exists(_.checkpoint == status.head))
+                      _ <- until("Every runner reaching the new head")(
+                        store.status.map(status => status.runners.forall(_.checkpoint == status.head))
                       )
-                      stopped <- store.status
-                    yield stopped
-              yield (loan, stopped)
-          exception = classOf[IllegalStateException].getName
+                      status <- store.status
+                    yield status
+              yield (loan, status)
         yield assertTrue(
-          // What a command throws names no event, so the automation is shown at the checkpoint it stays at
-          state(stopped, "NoticeSnapped") == Some(Status.State.BackingOff(Position.start, exception)),
-          state(stopped, "RingBroken") == Some(Status.State.BackingOff(loan, exception))
+          List("NoticeSnapped", "RingBroken").forall: automation =>
+            aside(status, automation)
+              .map(aside => aside.position -> aside.exception) == List(loan -> classOf[IllegalStateException].getName),
+          status.runners.forall(_.state == Status.State.Running)
         )
     )
 
@@ -594,50 +589,100 @@ object RunnerTimingTest extends ZIOSpecDefault:
     import io.taig.grimm.scenario.NoticingScenarios.*
     import Ports.*
 
+    /** Lets `span` pass, one poll interval at a time. */
+    def passing(span: FiniteDuration): Task[Unit] = within(span)(ZIO.succeed(false)).unit
+
+    /** The bell's pauses, which grow up to ten seconds. */
+    val pausing = Store.Settings(automations =
+      Map(
+        "RingLoans" -> Store.Settings.Automation(pauses =
+          Store.Settings.Backoff(initial = 1.second, limit = 10.seconds)
+        )
+      )
+    )
+
     suite("Ports")(
-      test(
-        "a port whose handler raises makes its runner back off at the event, with the error's class, until it answers"
-      ):
+      test("an event whose port doesn't answer is tried again after pauses that grow up to their limit"):
         for
           (record, recorded) <- Conformance.recording
+          started <- Clock.instant
+          rung <- Ref.make(List.empty[Long])
           broken <- Ref.make(true)
-          ring = (_: BookId) => ZIO.whenZIO(broken.get)(ZIO.fail(Broken())).unit
+          ring = (_: BookId) =>
+            Clock.instant.flatMap(at => rung.update(_ :+ java.time.Duration.between(started, at).toSeconds)) *>
+              ZIO.whenZIO(broken.get)(ZIO.fail(Broken())).unit
           database <- MemoryDatabase.empty[Task]
-          (loan, stopped, resumed) <- database
-            .store(ringing, signals = record)
+          (loan, failing, after) <- database
+            .store(ringing, pausing, record)
             .use: store =>
               for
                 _ <- store.seed(automaton)(lend(alice, "1"))
                 loan <- store.status.map(_.head)
-                (stopped, resumed) <- store
+                (failing, after) <- store
                   .runners((Bell = ring))
                   .surround:
                     for
-                      _ <- until("The bell backing off")(store.status.map(state(_).exists(_ != Status.State.Running)))
-                      stopped <- store.status
+                      _ <- passing(50.seconds)
+                      failing <- rung.get
                       _ <- broken.set(false)
-                      _ <- until("The bell catching up")(
-                        store.status
-                          .map(status => status.runners.find(_.runner == runner).exists(_.checkpoint == status.head))
-                      )
-                      resumed <- store.status
-                    yield (stopped, resumed)
-              yield (loan, stopped, resumed)
+                      _ <- passing(30.seconds)
+                      after <- rung.get
+                    yield (failing, after.drop(failing.size))
+              yield (loan, failing, after)
           signals <- recorded
         yield assertTrue(
-          state(stopped) == Some(Status.State.BackingOff(loan, classOf[Broken].getName)),
-          signals.exists:
-            case Signal.Runner.BackingOff(`runner`, Some(at), exception, _) =>
-              at == loan && exception == classOf[Broken].getName
-            case _ => false
-          ,
-          signals.contains(Signal.Runner.Resumed(runner)),
-          state(resumed) == Some(Status.State.Running)
+          // One, two, four and eight seconds after the failures before, and then always ten
+          failing == List(0L, 1L, 3L, 7L, 15L, 25L, 35L, 45L),
+          after == List(55L),
+          signals.collect { case Signal.Automation.SetAside("RingLoans", `loan`, failures, exception, _) =>
+            failures -> exception
+          } == List.range(1, failing.size + 1).map(_ -> classOf[Broken].getName),
+          signals.contains(Signal.Automation.Recovered("RingLoans", loan, failures = failing.size))
         )
       ,
-      test(
-        "a slow event holds the checkpoint while later ones in the window finish, so a crash redoes only those after it"
-      ):
+      test("a store that fails once the port answered makes the runner back off ever longer, and sets nothing aside"):
+        for
+          (record, recorded) <- Conformance.recording
+          rung <- Ref.make(0)
+          down <- Ref.make(true)
+          database <- MemoryDatabase.empty[Task]
+          failing = database.factory.map: backend =>
+            new Forwarding(backend):
+              override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+                backend.transaction: transaction =>
+                  body:
+                    new Forwarding.Transaction(transaction):
+                      override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key) =
+                        ZIO.whenZIO(down.get)(ZIO.fail(IllegalStateException("The disk is full"))) *>
+                          transaction.deleteEntry(runner, key)
+          (calls, status, after) <- Store[Task](ringing, failing, signals = record).use: store =>
+            store.seed(automaton)(lend(alice, "1")) *> store
+              .runners((Bell = (_: BookId) => rung.update(_ + 1)))
+              .surround:
+                for
+                  // At the start, and one, three, seven, 15 and 31 seconds later
+                  _ <- passing(60.seconds)
+                  calls <- rung.get
+                  status <- store.status
+                  _ <- down.set(false)
+                  _ <- passing(60.seconds)
+                  after <- store.status
+                yield (calls, status, after)
+          signals <- recorded
+        yield assertTrue(
+          calls == 6,
+          state(status).exists:
+            case Status.State.BackingOff(_, exception) => exception == classOf[IllegalStateException].getName
+            case _                                     => false
+          ,
+          status.runners.forall(_.setAside.isEmpty),
+          signals.collect { case Signal.Runner.BackingOff(`runner`, _, _, retryIn) => retryIn } ==
+            List(1, 2, 4, 8, 16, 32).map(_.seconds),
+          signals.count(_ == Signal.Runner.Resumed(runner)) == 1,
+          state(after) == Some(Status.State.Running)
+        )
+      ,
+      test("a slow event holds neither the checkpoint nor later ones, and a crash repeats nothing but it"):
         for
           database <- MemoryDatabase.empty[Task]
           factory = database.factory
@@ -645,28 +690,24 @@ object RunnerTimingTest extends ZIOSpecDefault:
           // An answer that never comes, until the runners stop
           stuck <- Promise.make[Nothing, Unit]
           slow = (book: BookId) => rung.update(_ :+ book) *> stuck.await.when(book == BookId("1")).unit
-          (first, held) <- Store[Task](ringing, factory, bell(concurrency = 3)).use: store =>
-            for
-              _ <- store.seed(automaton)(lend(alice, "0"), lend(alice, "1"), lend(alice, "2"), lend(alice, "3"))
-              first <- loans(factory).map(_.head)
-              held <- store
-                .runners((Bell = slow))
-                .surround:
-                  for
-                    _ <- until("The bell rung for every loan but the slow one")(
-                      rung.get.map(books => List("0", "2", "3").forall(book => books.contains(BookId(book))))
-                    )
-                    _ <- until("The bell's checkpoint past the first loan")(checkpoint(factory).map(_ == Some(first)))
-                    // Long enough for the window to move past the slow event, if it did
-                    _ <- advance(settings.timeout)
-                    held <- checkpoint(factory)
-                  yield held
-            yield (first, held)
+          (head, reached) <- Store[Task](ringing, factory, bell(concurrency = 2)).use: store =>
+            store.seed(automaton)(lend(alice, "0"), lend(alice, "1"), lend(alice, "2")) *> store
+              .runners((Bell = slow))
+              .surround:
+                for
+                  _ <- until("The bell rung for every loan")(rung.get.map(_.size == 3))
+                  // One that comes later isn't held up either
+                  _ <- store.seed(automaton)(lend(alice, "3"))
+                  _ <- until("The bell rung for the new loan")(rung.get.map(_.contains(BookId("3"))))
+                  _ <- advance(settings.poll)
+                  head <- store.status.map(_.head)
+                  reached <- checkpoint(factory)
+                yield (head, reached)
           // The runners stopped while the slow event was still being handled, as a crash stops them
           _ <- rung.set(Nil)
-          _ <- Store[Task](ringing, factory, bell(concurrency = 3)).use(_.settle((Bell = recording(rung))))
+          _ <- Store[Task](ringing, factory, bell(concurrency = 2)).use(_.settle((Bell = recording(rung))))
           again <- rung.get
-        yield assertTrue(held == Some(first), again.sortBy(_.value) == List(BookId("1"), BookId("2"), BookId("3")))
+        yield assertTrue(reached == Some(head), again == List(BookId("1")))
       ,
       test("the runners never run an automation switched off, while they run every other runner"):
         for
