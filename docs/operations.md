@@ -406,6 +406,26 @@ val notServedBy = lookup(stop => ContainsNone(stop.lines, string)).list
   most of the rows anyway. As a `paged` lookup, it reads and sorts all of them for each page, and so does counting them,
   so give a large read model a filter or an ordering beside it.
 
+## Finding what is due
+
+A lookup declared with `due` finds the rows that wait to be worked on, the most urgent first (ADR 0075):
+
+```scala
+val byUrgency = lookup(open => Descending(open.priority, int)).due(open => open.due)
+```
+
+Its B-tree is over the columns of the other filters, then the orderings, the instant and the key, here
+`(priority, due, …)`. Postgres reads a page from it in order, and skips from one priority to the next past the rows that
+are due later. So a page costs about the same however many rows wait.
+
+- **Order by values of which there are few,** such as a priority of 1 to 5. Every distinct value is a place in the B-tree
+  that Postgres has to look at, as some of its rows may be due. With a value that is nearly unique, it reads the whole
+  index for a page while hardly any row is due.
+- **Don't ask for the backlog more often than someone looks at it.** `store.backlog` goes through every row that the
+  filters match, whether it is due or not.
+- **What is said of filters that are left out holds here as well.** Without an `Equal` filter that its B-tree begins with,
+  Postgres sorts all that is due for each page.
+
 ## Finding out why a statement failed
 
 A statement that fails on Postgres raises a `StatementFailure`. It names Postgres's error code, the constraint, column

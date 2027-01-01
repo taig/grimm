@@ -90,6 +90,7 @@ object Conformance:
       lookups(database),
       Omissions(database),
       Orderings(database),
+      Dues(database),
       Counts(database),
       Elements(database),
       Memberships(database),
