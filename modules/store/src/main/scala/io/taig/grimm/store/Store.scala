@@ -1201,8 +1201,8 @@ object Store:
       *   once it is switched on again it handles every event that triggered it meanwhile
       * @param pauses
       *   how long it waits at least before it tries an event again that failed: a second after the first failure, and
-      *   twice as long after each next one, up to an hour. An automation that gives up after a time tries an event once
-      *   more as that is over, even if the pause would last longer. For how long that is, is no setting, but declared
+      *   twice as long after each next one, up to an hour. An automation that declares a time after which it gives up
+      *   tries an event once more right as that is over, even if the pause would last longer
       */
     final case class Automation(
         concurrency: Int = 1,
