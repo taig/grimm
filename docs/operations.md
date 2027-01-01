@@ -142,11 +142,12 @@ is deployed by the same steps, but nothing is built before the old nodes stopped
    - It makes each declared version current: its view now shows the new version, and the version it replaces is
      dropped.
    - It registers every automation that is new at the head, so it handles only events appended from now on, and
-     forgets every automation the new code no longer declares.
+     forgets every automation the new code no longer declares, with the events it set aside.
    - It ends the old version's hold on the store, and frees the runner lock.
 
 Automations are at least once (ADR 0004). An event an automation was handling at the takeover, or when its node stopped,
-is handled again after the deploy, so it may call its port again.
+is handled again after the deploy, so it may call its port again. What it set aside before stays so, and is tried again
+when it is due.
 
 If someone was erased while the new version was built, its read models may show them until the erasure runner has erased
 them again. It does so right after the takeover, and `store.status` shows how far it is.
@@ -280,7 +281,7 @@ A rollback can't undo what the new code wrote:
   is refused as `Defect.Retagged`, and a rollback needs a release of the old code that declares the new tags.
 - **Automations.** An automation the new code added is forgotten by the old code, and starts at the head again when it
   is deployed once more: it never handles what was appended in between. An automation the new code removed starts at
-  the head when the old code declares it again.
+  the head when the old code declares it again. Either way, the events it had set aside are forgotten for good.
 - **Grimm's own tables.** Once a release of Grimm migrated them, an older one refuses to start
   (`Defect.UnknownSchemaVersion`), and a rollback needs a release of the old code that is built with the new Grimm.
 - **Everything outside the store.** Mails sent, requests made of ports, and anything your own code did are not undone.
@@ -309,6 +310,48 @@ There is no way to add the tag to events that are stored already.
 An event type can change its tags freely until the first event of it is appended. The order they are declared in never
 matters. A field that a tag is derived from can be renamed or nested in a new version, as long as every event stored
 keeps the tag it has. To make sure of that, the first start with it reads every event of that type.
+
+## When an event keeps failing
+
+An automation doesn't stop at an event that fails. It sets the event aside, goes on with the next one, and tries it again
+after a pause that doubles with each failure, from a second up to an hour by default (ADR 0065). It never gives up, so
+what fails for good stays where you find it.
+
+- **`store.status` lists what is set aside** for each automation: the event's position, how often it failed, the class of
+  the last error and when it is tried next.
+- **`Signal.Automation.SetAside` reports each failure** as it happens, and `Signal.Automation.Recovered` the event that
+  succeeded after one. A single failure is normal. Raise an alert for an event with many `failures`, or for many events
+  set aside at once.
+
+Neither holds the error's message, which could quote personal data. If the class doesn't tell you enough, log the error in
+the port's handler, where you know what may be logged.
+
+1. **Many events of one automation fail with the same error:** what its port calls is down, or refuses your credentials.
+   There is nothing to do in the store. Once the cause is gone, each event succeeds at its next try. New ones are handled
+   right away, as they take turns with those set aside.
+2. **One event fails again and again with an error of its port:** the provider doesn't accept this one request. If it
+   never will, have the handler answer with a response that says so instead of raising an error, and the automation record
+   it or do nothing.
+3. **It fails with `Defect.Undropped`:** its command is rejected. If the event needs nothing done in that case, add the
+   rejection to the automation's `.drops(…)`. Otherwise, do what the command misses. The next try decides anew by what
+   is so by then.
+4. **It fails with any other exception:** something you declared threw. Fix it and deploy. The event is tried again when
+   it is due, as it was before the deploy.
+
+An event that became pointless needs no help: if the automation skips it by what is so by then, it is no longer set
+aside. So you can also get rid of one by executing a command that makes it pointless.
+
+- **How long the pauses are** is set per automation, in `Store.Settings.automations`. Its `pauses` begin at `initial`
+  and grow up to `limit`. With a shorter limit, events succeed sooner after an outage, and a provider that is down gets
+  more requests.
+- **While an automation is switched off,** nothing it set aside is tried. Once it is on again, whatever is due is.
+- **The order isn't kept.** A later event may be handled before one that failed, even with a `concurrency` of one. If the
+  receiver depends on the order, send something with each request that it can compare, such as a version.
+- **If the store itself fails,** nothing is set aside. The automation backs off like any other runner, which the status
+  shows as `BackingOff`, and goes on where it was.
+
+An async read model and the erasure runner still stop at an event they fail at, and try it again for good, as they can't
+leave one out. `BackingOff` names the position and the error's class.
 
 ## Sizing the database's connection limit
 

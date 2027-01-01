@@ -283,7 +283,7 @@ The [sample](modules/sample/src/main/scala/io/taig/grimm/sample) models a confer
 | Decision models | Name what several commands read, and read in steps that depend on each other | [registration.scala](modules/sample/src/main/scala/io/taig/grimm/sample/registration.scala) |
 | Read models | Are updated inline or asynchronously, read as a command left them, and rebuilt from the events for a new version | [agenda.scala](modules/sample/src/main/scala/io/taig/grimm/sample/agenda.scala) |
 | Lookups | Find rows by equality, range, text beginnings, nearness or overlap, or by what they don't hold, with ordering, paging and counts. Each is a `val` of its read model's object | [conferences.scala](modules/sample/src/main/scala/io/taig/grimm/sample/conferences.scala) |
-| Automations | React to events at least once, by calling a port, issuing a command, or both | [abstracts.scala](modules/sample/src/main/scala/io/taig/grimm/sample/abstracts.scala) |
+| Automations | React to events at least once, by calling a port, issuing a command, or both. An event that fails is tried again and holds up no other | [abstracts.scala](modules/sample/src/main/scala/io/taig/grimm/sample/abstracts.scala) |
 | Event versions | Read events of an older shape through upcasters | [registration.scala](modules/sample/src/main/scala/io/taig/grimm/sample/registration.scala) |
 | Erasure | Makes a person's data unreadable, in events and read models | [users.scala](modules/sample/src/main/scala/io/taig/grimm/sample/users.scala) |
 
