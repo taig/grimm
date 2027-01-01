@@ -97,7 +97,7 @@ object Crashes:
               for
                 settled <- store.settle((Bell = bell.ring))
                 first <- bell.lately
-                failing <- store.status.map(setAside(_).map(event => event.failures -> event.due))
+                failing <- store.status.map(setAside(_).map(event => event.failure.times -> event.due))
                 later <- tries(bell, 1 to 3)(store.settle((Bell = bell.ring)))
               yield (settled, first, failing, later)
             open <- store.status.map(setAside)
@@ -138,7 +138,7 @@ object Crashes:
             bell <- ringer()
             _ <- dead.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
             reaction <- dying(ring => dead.step(ringLoans, (Bell = ring)))(store.step(ringLoans, (Bell = bell.ring)))
-            failures <- store.status.map(setAside(_).map(_.failures))
+            failures <- store.status.map(setAside(_).map(_.failure.times))
           yield assertTrue(reaction == Reaction.Called(BookId("2")), failures == List(1)),
       on("an event that keeps crashing is given up once the time is over for which its automation tries it"): factory =>
         for
@@ -274,10 +274,10 @@ object Crashes:
             _ <- bell.lately
             (open, rung, failures) <- Store[Task](ringing, factory, pausing()).use: store =>
               for
-                open <- store.status.map(setAside(_).map(event => event.failures -> event.due))
+                open <- store.status.map(setAside(_).map(event => event.failure.times -> event.due))
                 _ <- store.settle((Bell = bell.ring))
                 rung <- bell.lately
-                failures <- store.status.map(setAside(_).map(_.failures))
+                failures <- store.status.map(setAside(_).map(_.failure.times))
               yield (open, rung, failures)
           yield assertTrue(
             open == List(1 -> Instant.EPOCH.plusSeconds(1)),
@@ -355,11 +355,11 @@ object Crashes:
                   _ <- eventually(recorded.map(_.exists { case Signal.Startup.Waiting(_, _) => true; case _ => false }))
                   _ <- running.close
                   next <- opening.join
-                  open <- next.status.map(setAside(_).map(event => event.failures -> event.due))
+                  open <- next.status.map(setAside(_).map(event => event.failure.times -> event.due))
                   settled <- next.settle((Bell = bell.ring))
                   rung <- bell.lately
                   later <- tries(bell, 1 to 2)(next.settle((Bell = bell.ring)))
-                  failures <- next.status.map(setAside(_).map(_.failures))
+                  failures <- next.status.map(setAside(_).map(_.failure.times))
                 yield (open, settled, rung, later, failures)
             signals <- recorded
           yield assertTrue(

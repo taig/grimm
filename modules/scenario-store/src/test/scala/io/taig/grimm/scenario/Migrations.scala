@@ -64,6 +64,7 @@ object Migrations:
     override val versions: Task[List[Backend.Version]] = afterwards(backend.versions)
     override val registry = afterwards(backend.registry)
     override def entries(runner: RunnerId, limit: Option[Int]) = afterwards(backend.entries(runner, limit))
+    override def attempts(runner: RunnerId, limit: Int) = afterwards(backend.attempts(runner, limit))
     override def startable(
         id: io.taig.grimm.ReadModel.Id,
         lookup: String,

@@ -209,6 +209,30 @@ trait Backend[F[_]]:
     */
   def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]]
 
+  /** The entries of `runner`, as its status shows them: every one but those that failed and wait, of which it is at
+    * most `limit`, which is one at least, as [[Backend.Attempts]] says. All of it is as of one moment.
+    */
+  def attempts(runner: RunnerId, limit: Int): F[Backend.Attempts]
+
+  /** What the job `runner` has to do `at` a time of the rows that the lookup named `lookup` of the read model `id`,
+    * which is one of what is due, matches with every one of `arguments` but the time in them, which is `at` as well.
+    *
+    * An entry counts as long as its row is one of those and at the position that the entry says, and is as good as not
+    * there otherwise. The entries that count are told as [[attempts]] tells those of a runner, at most `limit` of those
+    * that failed and wait. The backlog is what [[backlog]] says, but for each row that has an entry with a start, or
+    * one that isn't due by `at`. So it has as many rows due as [[startable]] finds, but for those with a start.
+    *
+    * All of it is as of one moment.
+    */
+  def workload(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Option[Json]],
+      runner: RunnerId,
+      at: Instant,
+      limit: Int
+  ): F[Backend.Workload]
+
   /** Every event type whose tagging was [[Backend.Transaction.record]]ed, declared or not, in no particular order, and
     * whether the store holds an event of it. All of it is as of one moment, so where it finds an event, it finds the
     * tagging that was recorded before that event was appended, too.
@@ -538,6 +562,9 @@ object Backend:
     /** What the runner has one entry of at most. */
     val key: Entry.Key = Entry.Key.of(taken)
 
+    /** Whether it failed and nothing tries it, be it due or not. */
+    val waits: Boolean = failure.isDefined && start.isEmpty
+
   object Entry:
     /** What a runner took. */
     enum Taken:
@@ -580,6 +607,32 @@ object Backend:
 
     /** That the node `node` began to try it `at` a time, by the runner's [[Registration.active]] clock. */
     final case class Start(node: UUID, at: Instant)
+
+  /** What a runner took and isn't done with, however much of it failed.
+    *
+    * @param entries
+    *   every entry of something that a node tries, or tried as it crashed, or that never failed, in no particular
+    *   order. Those are no more than fit a concurrency window. Of the entries that failed and [[Entry.waits wait]],
+    *   only as many as were asked for: those that failed most often, and of those that failed as often, those due first
+    * @param others
+    *   how many more entries there are that failed and wait
+    */
+  final case class Attempts(entries: List[Entry], others: Long):
+    /** The position of the earliest event that was taken, but that it is as if nobody had ever tried it, if there is
+      * one: its port asked to be left alone, or it was cut off in good order.
+      */
+    val untried: Option[Position] =
+      entries.filter(entry => entry.failure.isEmpty && entry.start.isEmpty).map(_.taken.position).minOption
+
+  object Attempts:
+    /** What a runner's `entries` say, if `waiting` of all it has failed and wait, be they among those or not. */
+    private[store] def of(entries: List[Entry], waiting: Long): Attempts =
+      Attempts(entries, others = waiting - entries.count(_.waits))
+
+  /** What a job has to do: the `backlog` of rows that it may take, and its `attempts` at rows that are still as it took
+    * them.
+    */
+  final case class Workload(backlog: Backlog, attempts: Attempts)
 
   /** Why a swap on the runner `id` from `from` to `next` is refused, if it is: on a read model version's id, one that
     * would insert or delete its registration, or move its checkpoint, which moves only together with its rows.

@@ -135,7 +135,7 @@ object Ports:
             notices <- noticesIn(factory)
             books <- rung.get
           yield assertTrue(
-            status.runners.forall(runner => runner.checkpoint == status.head && runner.oldestPending.isEmpty),
+            progress(status).values.forall(_ == Status.Progress(status.head, oldestPending = None)),
             notices == 2,
             books == List(BookId("1"), BookId("2"))
           ),
@@ -193,6 +193,19 @@ object Ports:
 
   /** The state of the bell's runner in `status`. */
   def state(status: Status): Option[Status.State] = status.runners.find(_.runner == runner).map(_.state)
+
+  /** How far each runner of `status` came that goes through the events. */
+  def progress(status: Status): Map[RunnerId, Status.Progress] = status.runners
+    .collect:
+      case Status.Runner.ReadModel(runner, progress, _)     => runner -> progress
+      case Status.Runner.Automation(runner, progress, _, _) => runner -> progress
+      case Status.Runner.Erasure(runner, progress, _)       => runner -> progress
+    .toMap
+
+  /** What `automation` began with and isn't done with, as `status` shows it. */
+  def attempts(status: Status, automation: String): Status.Attempts[Position] = status.runners
+    .collectFirst { case Status.Runner.Automation(RunnerId.Automation(`automation`), _, _, attempts) => attempts }
+    .getOrElse(Status.Attempts.none)
 
   /** The checkpoint of the bell in the database `factory` opens, if it is registered. */
   def checkpoint(factory: Backend.Factory[Task]): Task[Option[Position]] =

@@ -86,23 +86,23 @@ object StatusTest extends ZIOSpecDefault:
           .surround:
             // The checkpoint moves past the registration as it is taken, so that alone doesn't say that the mail went out
             until(mails.get)(_.nonEmpty) *> until(store.status): status =>
-              status.runners.exists(runner =>
-                runner.runner == schedule && (runner.state match
-                  case _: Status.State.BackingOff => true
-                  case _                          => false)
-              ) && status.runners.forall(runner => runner.runner == schedule || runner.checkpoint == status.head)
+              status.runners.forall:
+                case Status.Runner.ReadModel(`schedule`, _, state) => state != Status.State.Running
+                case Status.Runner.ReadModel(_, progress, _)       => progress.checkpoint == status.head
+                case Status.Runner.Erasure(_, progress, _)         => progress.checkpoint == status.head
+                case Status.Runner.Automation(_, progress, _, _)   => progress.checkpoint == status.head
+                case Status.Runner.Job(_, _, _, _)                 => true
         sent <- mails.get
-      yield
-        val byId = status.runners.map(runner => runner.runner -> runner).toMap
-        assertTrue(
-          byId(schedule).state == Status.State.BackingOff(scheduled, classOf[IllegalStateException].getName),
-          byId(schedule).checkpoint.value < scheduled.value,
-          byId(confirmations).state == Status.State.Running,
-          status.runners.forall(_.setAside.isEmpty),
-          status.runners.collect { case Status.Runner(RunnerId.Erasure(_), _, _, state, _) => state } ==
-            List(Status.State.Running),
-          sent.map(_.to) == List("ada@example.com")
-        )
+      yield assertTrue(
+        status.runners.collect { case Status.Runner.ReadModel(`schedule`, progress, state) =>
+          (state, progress.checkpoint.value < scheduled.value)
+        } == List((Status.State.BackingOffAt(scheduled, classOf[IllegalStateException].getName), true)),
+        status.runners.collect { case Status.Runner.Automation(`confirmations`, _, state, attempts) =>
+          (state, attempts.setAside)
+        } == List((Status.State.Running, Status.SetAside.nothing)),
+        status.runners.collect { case Status.Runner.Erasure(_, _, state) => state } == List(Status.State.Running),
+        sent.map(_.to) == List("ada@example.com")
+      )
 
   override val spec: Spec[TestEnvironment, Any] = suite("StatusTest")(
     test("a broken async read model version backs off at the event it fails on, on the memory store"):

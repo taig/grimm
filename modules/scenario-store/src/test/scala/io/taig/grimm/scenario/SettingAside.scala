@@ -126,8 +126,10 @@ object SettingAside:
 
   def books(names: String*): List[BookId] = names.toList.map(BookId(_))
 
-  /** What the automation of `status` set aside. The models of this suite have one. */
-  def setAside(status: Status): List[Status.SetAside] = status.runners.flatMap(_.setAside)
+  /** What the automation of `status` set aside, those that failed most first. The models of this suite have one. */
+  def setAside(status: Status): List[Status.Failed[Position]] = status.runners.flatMap:
+    case Status.Runner.Automation(_, _, _, attempts) => attempts.setAside.most
+    case _                                           => Nil
 
   def advance(duration: FiniteDuration): Task[Unit] = TestClock.adjust(zio.Duration.fromScala(duration))
 
@@ -203,7 +205,7 @@ object SettingAside:
                 .traverse: second =>
                   advance(1.second) *> store.settle((Bell = bell.ring)) *> bell.lately.map(_.as(second))
                 .map(_.flatten)
-              failing <- store.status.map(setAside(_).map(_.failures))
+              failing <- store.status.map(setAside(_).map(_.failure.times))
               _ <- bell.broken.set(Set.empty)
               _ <- advance(4.seconds)
               settled <- store.settle((Bell = bell.ring))
@@ -356,9 +358,9 @@ object SettingAside:
               _ <- advance(1.second)
               _ <- store.settle((Bell = bell.ring))
               due <- bell.lately
-              failures <- store.status.map(setAside(_).map(_.failures))
+              failures <- store.status.map(setAside(_).map(_.failure.times))
             yield (after, early, due, failures)
-        yield assertTrue(before.map(_.failures) == List(2), outcome == (before, Nil, List(cursed), List(3))),
+        yield assertTrue(before.map(_.failure.times) == List(2), outcome == (before, Nil, List(cursed), List(3))),
       on("the status shows what is set aside, how often it failed, the class of the last error, and the next try"):
         factory =>
           Store[Task](ringing, factory, pausing()).use: store =>
@@ -374,12 +376,12 @@ object SettingAside:
               broken = classOf[Broken].getName
             yield assertTrue(
               setAside(status) == List(
-                // The third loan failed once, a second in, and the first one at the start and a second in
-                Status.SetAside(loans(2), failures = 1, broken, due = Instant.EPOCH.plusSeconds(2)),
-                Status.SetAside(loans(0), failures = 2, broken, due = Instant.EPOCH.plusSeconds(3))
+                // The first loan failed at the start and a second in, and the third one once, a second in
+                Status.Failed(loans(0), Status.Failure(times = 2, broken), due = Instant.EPOCH.plusSeconds(3)),
+                Status.Failed(loans(2), Status.Failure(times = 1, broken), due = Instant.EPOCH.plusSeconds(2))
               ),
               state(status) == Some(Status.State.Running),
-              status.runners.forall(_.checkpoint == status.head)
+              progress(status).values.forall(_.checkpoint == status.head)
             )
       ,
       on("a signal reports each failure, and the event that succeeded after one"): factory =>
@@ -489,7 +491,7 @@ object SettingAside:
           on <- Store[Task](ringing, factory, pausing()).use(_.settle((Bell = bell.ring)) *> bell.lately)
         yield assertTrue(
           state(status) == Some(Status.State.Disabled),
-          setAside(status).map(_.failures) == List(1),
+          setAside(status).map(_.failure.times) == List(1),
           off.isEmpty,
           on == List(cursed)
         )

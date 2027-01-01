@@ -101,11 +101,26 @@ object WorkingOff:
   val idle =
     EventModel("Wishing")(events, EmptyTuple, commands = (placing, refusing), readModels = OpenWishes, EmptyTuple)
 
+  /** The job as another version declares it, which takes the wishes that aren't open anymore. */
+  val reopening = EventModel("Wishing")(
+    events,
+    constraints = EmptyTuple,
+    commands = (placing, refusing),
+    readModels = OpenWishes,
+    automations = EmptyTuple,
+    jobs = job("PlaceOrders")
+      .takes(OpenWishes.byUrgency)(false)
+      .calls(Supplier)((row, _) => Some(row.state.book))
+      .issues(placing)((_, _, _) => None)
+      .givesUp(attempts = 3)(refusing)((row, _) => Denial(row.key, row.state.member, row.state.book))
+      .metadata(_ => automaton)
+  )
+
   /** The fixture's job that orders books alone, which skips the wish for one that is out of print. */
   val ordering =
     EventModel("Wishing")(events, EmptyTuple, (Wishing.ordering, denying), OpenWishes, EmptyTuple, orderBooks)
 
-  val runner: RunnerId = RunnerId.Job("PlaceOrders")
+  val runner: RunnerId.Job = RunnerId.Job("PlaceOrders")
 
   /** Settings that run the job with a window of `concurrency` rows, and pause from a second up to four. */
   def pausing(concurrency: Int = 1, enabled: Boolean = true): Store.Settings =

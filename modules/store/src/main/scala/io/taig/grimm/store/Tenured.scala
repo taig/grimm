@@ -25,6 +25,7 @@ final private[grimm] class Tenured[F[_]] private (
 )(using F: Concurrent[F])
     extends Backend[F]:
   export backend.{
+    attempts,
     backlog,
     count,
     countPer,
@@ -45,7 +46,8 @@ final private[grimm] class Tenured[F[_]] private (
     startable,
     tenure,
     vacated,
-    versions
+    versions,
+    workload
   }
 
   override def transaction[A](body: Backend.Transaction[F] => F[A]): F[A] =

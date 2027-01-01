@@ -257,7 +257,7 @@ object Pauses:
             failed <- store.settle((Bell = desk.ring))
           yield assertTrue(
             List(first, second).flatMap(_.failed).isEmpty,
-            refused.map(_.failures) == List(1),
+            refused.map(_.failure.times) == List(1),
             failed.failed.map(_.failures) == List(2, 1)
           ),
       on("a pause takes nothing of the time for which an event is tried, whether it was refused or only waited"):
@@ -308,7 +308,7 @@ object Pauses:
                     ZIO.fail(Broken())
               settled <- store.settle((Bell = desk.ring))
               open <- store.status.map(setAside)
-            yield assertTrue(settled.failed.map(_.failures) == List(2), open.map(_.failures).toSet == Set(1, 2))
+            yield assertTrue(settled.failed.map(_.failures) == List(2), open.map(_.failure.times).toSet == Set(1, 2))
       ,
       on("a pause goes on after the store is reopened, by another version as well, and grows from there"): factory =>
         for

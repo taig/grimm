@@ -363,30 +363,34 @@ object RunnerTimingTest extends ZIOSpecDefault:
           node <- recorded.map(_.collectFirst { case Signal.Runner.LockTaken(node) => node })
         yield
           val (moved, waited, status) = failed
-          val (mentions, fragile) = (RunnerId.ReadModel(Deliveries.Mentions.id), RunnerId.ReadModel(Fragile.id))
+          val mentions: RunnerId.ReadModel = RunnerId.ReadModel(Deliveries.Mentions.id)
+          val fragile: RunnerId.ReadModel = RunnerId.ReadModel(Fragile.id)
           val erasure = ErasureRunner.id(fragility.model.erasing)
-          val byId = status.runners.map(runner => runner.runner -> runner).toMap
+          val started = Status.Progress(Position.start, oldestPending = None)
+          val atHead = Status.Progress(moved, oldestPending = None)
           assertTrue(
             idle == Status(
               Position.start,
               runnerLock = None,
               runners = List(
-                Status.Runner(mentions, Position.start, oldestPending = None, Status.State.Running, setAside = Nil),
-                Status.Runner(fragile, Position.start, oldestPending = None, Status.State.Running, setAside = Nil),
-                Status.Runner(erasure, Position.start, oldestPending = None, Status.State.Running, setAside = Nil)
+                Status.Runner.ReadModel(mentions, started, Status.State.Running),
+                Status.Runner.ReadModel(fragile, started, Status.State.Running),
+                Status.Runner.Erasure(erasure, started, Status.State.Running)
               )
             ),
             status.head == moved,
             node.isDefined,
             status.runnerLock == node,
-            status.runners.map(_.runner) == List(mentions, fragile, erasure),
-            byId(mentions) == Status
-              .Runner(mentions, moved, oldestPending = None, Status.State.Running, setAside = Nil),
-            byId(fragile).checkpoint == Position.start,
             waited >= settings.backoff.initial,
-            byId(fragile).oldestPending == Some(waited),
-            byId(fragile).state == Status.State.BackingOff(moved, classOf[IllegalStateException].getName),
-            byId(erasure).state == Status.State.Running
+            status.runners == List(
+              Status.Runner.ReadModel(mentions, atHead, Status.State.Running),
+              Status.Runner.ReadModel(
+                fragile,
+                started.copy(oldestPending = Some(waited)),
+                Status.State.BackingOffAt(moved, classOf[IllegalStateException].getName)
+              ),
+              Status.Runner.Erasure(erasure, atHead, Status.State.Running)
+            )
           )
       ,
       test("a runner that can't reach the store reports that it backs off, and runs again once it resumed"):
@@ -535,8 +539,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
 
     suite("Automations")(
       test("an automation goes on past an event whose notice is refused, and notices it once that is accepted"):
-        val runner = RunnerId.Automation("NoticeLoans")
-        def aside(status: Status) = status.runners.filter(_.runner == runner).flatMap(_.setAside)
+        def aside(status: Status) = Ports.attempts(status, "NoticeLoans").setAside.most
         for
           (record, recorded) <- Conformance.recording
           database <- MemoryDatabase.empty[Task]
@@ -558,27 +561,24 @@ object RunnerTimingTest extends ZIOSpecDefault:
             yield (registered, refused, resumed)
           signals <- recorded
         yield assertTrue(
-          registered.runners.filterNot(_.runner == ErasureRunner.id(Noticing.model.erasing)) == List(
-            Status.Runner(runner, Position.start, oldestPending = None, Status.State.Running, setAside = Nil),
-            Status.Runner(
-              RunnerId.Automation("NoticeRareGifts"),
-              Position.start,
-              oldestPending = None,
-              Status.State.Running,
-              setAside = Nil
-            )
-          ),
-          aside(refused).forall(_.exception == classOf[Defect.Undropped].getName),
-          refused.runners.find(_.runner == runner).exists(_.checkpoint == refused.head),
+          registered.runners.filterNot(_.runner == ErasureRunner.id(Noticing.model.erasing)) ==
+            List("NoticeLoans", "NoticeRareGifts").map: automation =>
+              Status.Runner.Automation(
+                RunnerId.Automation(automation),
+                Status.Progress(Position.start, oldestPending = None),
+                Status.State.Running,
+                Status.Attempts.none
+              ),
+          aside(refused).forall(_.failure.exception == classOf[Defect.Undropped].getName),
+          Ports.progress(refused).get(RunnerId.Automation("NoticeLoans")).exists(_.checkpoint == refused.head),
           (refused.runners ++ resumed.runners).forall(_.state == Status.State.Running),
           signals.collect { case signal: Signal.Runner.BackingOff => signal }.isEmpty,
           signals.collect { case Signal.Automation.Recovered("NoticeLoans", position, _) => position }.sorted ==
-            aside(refused).map(_.position).sorted
+            aside(refused).map(_.attempted).sorted
         )
       ,
       test("an automation or a command that throws has the event set aside, and every runner goes on"):
-        def aside(status: Status, automation: String) =
-          status.runners.filter(_.runner == RunnerId.Automation(automation)).flatMap(_.setAside)
+        def aside(status: Status, automation: String) = Ports.attempts(status, automation).setAside.most
         for
           database <- MemoryDatabase.empty[Task]
           (loan, status) <- database
@@ -597,7 +597,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
                       )
                       _ <- store.seed(automaton)(joined(Joined(alice)))
                       _ <- until("Every runner reaching the new head")(
-                        store.status.map(status => status.runners.forall(_.checkpoint == status.head))
+                        store.status.map(status => Ports.progress(status).values.forall(_.checkpoint == status.head))
                       )
                       status <- store.status
                     yield status
@@ -605,7 +605,9 @@ object RunnerTimingTest extends ZIOSpecDefault:
         yield assertTrue(
           List("NoticeSnapped", "RingBroken").forall: automation =>
             aside(status, automation)
-              .map(aside => aside.position -> aside.exception) == List(loan -> classOf[IllegalStateException].getName),
+              .map(aside => aside.attempted -> aside.failure.exception) == List(
+              loan -> classOf[IllegalStateException].getName
+            ),
           status.runners.forall(_.state == Status.State.Running)
         )
     )
@@ -797,7 +799,8 @@ object RunnerTimingTest extends ZIOSpecDefault:
           givenUp == Some(10L),
           signals.collect { case signal: Signal.Automation.GivenUp => signal } ==
             List(Signal.Automation.GivenUp("RingLoans", loan, failures = 5, classOf[Broken].getName)),
-          status.runners.forall(runner => runner.setAside.isEmpty && runner.state == Status.State.Running)
+          Ports.attempts(status, "RingLoans") == Status.Attempts.none,
+          status.runners.forall(_.state == Status.State.Running)
         )
       ,
       test("a store that fails once the port answered makes the runner back off ever longer, and sets nothing aside"):
@@ -832,10 +835,10 @@ object RunnerTimingTest extends ZIOSpecDefault:
         yield assertTrue(
           calls == 6,
           state(status).exists:
-            case Status.State.BackingOff(_, exception) => exception == classOf[IllegalStateException].getName
-            case _                                     => false
+            case Status.State.BackingOff(exception) => exception == classOf[IllegalStateException].getName
+            case _                                  => false
           ,
-          status.runners.forall(_.setAside.isEmpty),
+          Ports.attempts(status, "RingLoans").setAside == Status.SetAside.nothing,
           signals.collect { case Signal.Runner.BackingOff(`runner`, _, _, retryIn) => retryIn } ==
             List(1, 2, 4, 8, 16, 32).map(_.seconds),
           signals.count(_ == Signal.Runner.Resumed(runner)) == 1,
@@ -937,8 +940,9 @@ object RunnerTimingTest extends ZIOSpecDefault:
                 .runners((Bell = recording(rung)))
                 .surround:
                   until("The erasure runner reaching the head")(store.status.map: status =>
-                    status.runners
-                      .find(_.runner == ErasureRunner.id(ringing.erasing))
+                    Ports
+                      .progress(status)
+                      .get(ErasureRunner.id(ringing.erasing))
                       .exists(_.checkpoint == status.head)) *>
                     advance(settings.timeout) *> store.status
               books <- rung.get
@@ -946,7 +950,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
         yield assertTrue(
           books.isEmpty,
           state(status) == Some(Status.State.Disabled),
-          status.runners.find(_.runner == runner).map(_.checkpoint) == Some(Position.start)
+          Ports.progress(status).get(runner).map(_.checkpoint) == Some(Position.start)
         )
     )
 
@@ -988,7 +992,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
           (factory, hint) <- Deploys.hinting(looking)
           (others, after) <- Store[Task](Deliveries.model, factory).use: store =>
             /** How many runners are at the head. */
-            val atHead = store.status.map(status => status.runners.count(_.checkpoint == status.head))
+            val atHead = store.status.map(status => Ports.progress(status).values.count(_.checkpoint == status.head))
             store.runners.surround:
               for
                 _ <- settled

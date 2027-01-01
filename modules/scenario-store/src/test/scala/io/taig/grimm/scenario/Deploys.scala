@@ -24,7 +24,6 @@ import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Import
 import io.taig.grimm.store.Imported
-import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
@@ -416,9 +415,8 @@ object Deploys:
         factory =>
           /** Up to where `store` erased whoever its erasure events name. */
           def erased(store: Store[Task, ?]) =
-            store.status.map(_.runners.collectFirst { case Status.Runner(_: RunnerId.Erasure, checkpoint, _, _, _) =>
-              checkpoint
-            })
+            store.status.map(_.runners.collectFirst:
+              case Status.Runner.Erasure(_, progress, _) => progress.checkpoint)
           for
             before <- Store[Task](model, factory).use: store =>
               store.seed("ada")(borrowed, forgotten(Forgotten("ada"))) *> store.settle *> erased(store)

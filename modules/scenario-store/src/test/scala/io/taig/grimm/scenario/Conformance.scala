@@ -122,7 +122,8 @@ object Conformance:
       GivingUp(database),
       Pauses(database),
       Crashes(database),
-      WorkingOff(database)
+      WorkingOff(database),
+      Statuses(database)
     )
 
   /** The registration of a runner at `position`, which failed last as `failure` says, if it did, and never paused. */

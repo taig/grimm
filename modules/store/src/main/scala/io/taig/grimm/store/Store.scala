@@ -536,68 +536,97 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     round(attempts(handlers).tupleRight(AttemptRunner.Settling.nothing))
 
   /** What the store's runners are doing, read from the backend, so every node answers alike, whichever runs them: the
-    * head, the node that holds the runner lock, the runner of each async read model, then of each automation, in the
-    * order the event model declares them, and the erasure runner last. An automation is [[Status.State.Disabled]] if
-    * this node's settings switch it off, the one thing status reads from them, and keeps what it set aside. A runner's
-    * oldest pending event is the first one after its checkpoint, and how long that one has waited since it was recorded
-    * is judged by this node's clock.
+    * head, the node that holds the runner lock, the runner of each async read model, then of each automation and of
+    * each job, in the order the event model declares them, and the erasure runner last. An automation or a job is
+    * [[Status.State.Disabled]] if this node's settings switch it off, the one thing status reads from them, and keeps
+    * what it set aside. Whether anything is due or pauses, and how long a runner's oldest pending event has waited
+    * since it was recorded, is judged by this node's clock.
+    *
+    * It is read piece by piece, which holds nothing up: every checkpoint and pause as of one moment, then the head,
+    * then the holder of the runner lock, and then what each runner attempts, one after the other. So an event that is
+    * taken meanwhile may be shown as pending and as running, and what a node attempts that took the runner lock
+    * meanwhile as crashed.
     */
   val status: F[Status] =
-    val ids = asynchronous.map(readModel => RunnerId.ReadModel(readModel.id)) ++
-      model.automations.map(automation => RunnerId.Automation(automation.name)) :+ erasure.id
     for
       // The registry once, before the head, so that every runner is read at the same moment and none is past the head
       registry <- backend.registry
       head <- backend.head
       asked <- now
+      // A node that stops takes back what it attempts, and then gives the lock up at once. So the lock comes first
       runnerLock <- backend.runnerLockHolder
-      runners <- ids.traverse: id =>
-        registry
-          .get(id)
-          .liftTo[F](IllegalStateException(s"The runner $id isn't registered"))
-          .flatMap(registration => runner(id, registration, head, asked))
-          .map: status =>
-            id match
-              case RunnerId.Automation(name) if !settings.automation(name).enabled =>
-                status.copy(state = Status.State.Disabled)
-              case _ => status
-    yield Status(head, runnerLock, runners)
+      registered = (id: RunnerId) =>
+        registry.get(id).liftTo[F](IllegalStateException(s"The runner $id isn't registered"))
+      readModels <- asynchronous.traverse: readModel =>
+        val id: RunnerId.ReadModel = RunnerId.ReadModel(readModel.id)
+        registered(id).flatMap: registration =>
+          progress(registration.checkpoint, untried = None, head, asked)
+            .map(Status.Runner.ReadModel(id, _, Status.State.following(registration)))
+      automations <- model.automations.traverse: automation =>
+        val id: RunnerId.Automation = RunnerId.Automation(automation.name)
+        val enabled = settings.automation(automation.name).enabled
+        for
+          registration <- registered(id)
+          attempts <- backend.attempts(id, limit = Status.SetAside.listed)
+          progress <- progress(registration.checkpoint, attempts.untried, head, asked)
+        yield Status.Runner.Automation(
+          id,
+          progress,
+          Status.State.attempting(registration, enabled, asked),
+          Status.Attempts.of(attempts, runnerLock) { case Backend.Entry.Taken.Event(position) => position }
+        )
+      jobs <- model.jobs.traverse(job => registered(RunnerId.Job(job.name)).flatMap(shown(job, _, runnerLock, asked)))
+      erasing <- registered(erasure.id).flatMap: registration =>
+        progress(registration.checkpoint, untried = None, head, asked)
+          .map(Status.Runner.Erasure(erasure.id, _, Status.State.following(registration)))
+    yield Status(head, runnerLock, readModels ++ automations ++ jobs :+ erasing)
 
-  /** The status of the runner `id`, whose registration is `registration`, with the store at `head`, its oldest pending
-    * event's wait measured up to `asked`, and its pause judged then. A runner that backs off is shown to, whether or
-    * not it pauses as well, as it does nothing until the store answers it again.
+  /** What the status shows of `job`, with its runner registered as `registration` and the runner lock held by
+    * `runnerLock`, as of `asked`.
     */
-  private def runner(
-      id: RunnerId,
+  private def shown[K, S](
+      job: Job[?, K, S, ?, ?, ?, ?, ?, ?],
       registration: Backend.Registration,
-      head: Position,
+      runnerLock: Option[UUID],
       asked: Instant
   ): F[Status.Runner] =
-    (oldestPending(registration.checkpoint, head), setAside(id)).mapN: (recorded, setAside) =>
-      Status.Runner(
-        id,
-        registration.checkpoint,
-        // Qualified, as `scala.concurrent.duration.Duration` is imported
-        recorded.map(recorded => java.time.Duration.between(recorded, asked).toNanos.max(0).nanoseconds),
-        registration.failure
-          .map(failure => Status.State.BackingOff(failure.position, failure.exception))
-          .orElse(registration.pause.filter(_.lasts(asked)).map(pause => Status.State.Paused(pause.until)))
-          .getOrElse(Status.State.Running),
-        setAside
+    for
+      arguments <- comparable(job.lookup, job.taking.arguments(asked))
+      workload <- backend.workload(
+        job.lookup.readModel.id,
+        job.lookup.name,
+        arguments,
+        RunnerId.Job(job.name),
+        at = asked,
+        limit = Status.SetAside.listed
       )
+    yield Status.Runner.Job(
+      RunnerId.Job(job.name),
+      workload.backlog,
+      Status.State.attempting(registration, settings.job(job.name).enabled, asked),
+      Status.Attempts.of(workload.attempts, runnerLock) { case Backend.Entry.Taken.Row(key, position) =>
+        Status.Row(key, position)
+      }
+    )
 
-  /** What the runner `id` set aside: each event it started that failed, those due first at the front. */
-  private def setAside(id: RunnerId): F[List[Status.SetAside]] =
-    backend
-      .entries(id, limit = None)
-      .map(_.collect { case Backend.Entry(Backend.Entry.Taken.Event(position), due, Some(failure), _) =>
-        Status.SetAside(position, failure.times, failure.exception, due)
-      })
-
-  /** The time the first event after `checkpoint` and up to `head` was recorded, if there is one. */
-  private def oldestPending(checkpoint: Position, head: Position): F[Option[Instant]] =
-    if checkpoint >= head then F.pure(None)
-    else backend.read(Query.All, checkpoint, head).head.map(_.recorded).compile.last
+  /** How far a runner came that is at `checkpoint`, with the store at `head` and its oldest pending event's wait
+    * measured up to `asked`. That is the first one after the checkpoint, or the one at `untried`, if the runner took it
+    * already, but it is as if it had never tried it.
+    */
+  private def progress(
+      checkpoint: Position,
+      untried: Option[Position],
+      head: Position,
+      asked: Instant
+  ): F[Status.Progress] =
+    val after = (checkpoint :: untried.toList.map(position => Position(position.value - 1))).min
+    val recorded =
+      if after >= head then F.pure(None)
+      else backend.read(Query.All, after, upTo = head).head.map(_.recorded).compile.last
+    // Qualified, as `scala.concurrent.duration.Duration` is imported
+    recorded
+      .map(_.map(recorded => java.time.Duration.between(recorded, asked).toNanos.max(0).nanoseconds))
+      .map(Status.Progress(checkpoint, _))
 
   /** The runner of `automation`, which calls its port through `handlers`. */
   private def runner[A, S, I, E <: String, Sup <: AnyNamedTuple, M](

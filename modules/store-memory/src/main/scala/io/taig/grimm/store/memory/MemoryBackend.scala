@@ -161,16 +161,30 @@ final class MemoryBackend[F[_]] private (
     F.fromEither(Backend.timed(readModels, id, lookup))
       .flatMap: (_, lookup, timed) =>
         state.get.flatMap: current =>
-          val (due, later) = MemoryBackend
-            .matching(current, id, lookup, arguments.updated(timed, None))
-            .partition(MemoryBackend.matches(lookup, arguments))
-          def rows(rows: List[Backend.Folded]): F[Option[Backlog.Rows]] = rows
-            .flatMap(_.columns.get(lookup.filters(timed).column))
-            .minOption(using Comparison.values)
-            .flatMap(_.asString)
-            .traverse(first => F.fromEither(DateTime.parse(first).leftMap(IllegalStateException(_))))
-            .map(_.map(Backlog.Rows(rows.size.toLong, _)))
-          (rows(due), rows(later)).mapN(Backlog(_, _))
+          val rows = MemoryBackend.matching(current, id, lookup, arguments.updated(timed, None))
+          F.fromEither(MemoryBackend.backlog(rows, lookup, arguments, timed))
+
+  override def workload(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Option[Json]],
+      runner: RunnerId,
+      at: Instant,
+      limit: Int
+  ): F[Backend.Workload] =
+    F.fromEither(Backend.timed(readModels, id, lookup))
+      .flatMap: (_, lookup, timed) =>
+        state.get.flatMap: current =>
+          val rows = MemoryBackend.matching(current, id, lookup, arguments.updated(timed, None))
+          val entries = current.entries.getOrElse(runner, Map.empty)
+          val entered = rows.map: folded =>
+            folded -> entries
+              .get(Backend.Entry.Key.Row(folded.row.key))
+              .filter(_.taken.position == folded.row.position)
+          val open = entered.collect:
+            case (row, entry) if entry.forall(entry => entry.start.isEmpty && !entry.due.isAfter(at)) => row
+          F.fromEither(MemoryBackend.backlog(open, lookup, arguments, timed))
+            .map(Backend.Workload(_, MemoryBackend.attempts(entered.flatMap(_._2), limit)))
 
   override val versions: F[List[Backend.Version]] = state.get.map(_.stored)
 
@@ -178,6 +192,9 @@ final class MemoryBackend[F[_]] private (
 
   override def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]] =
     state.get.map(_.entries(runner, limit))
+
+  override def attempts(runner: RunnerId, limit: Int): F[Backend.Attempts] =
+    state.get.map(current => MemoryBackend.attempts(current.entries(runner, limit = None), limit))
 
   override val eventTypes: F[List[Backend.EventType]] = state.get.map(_.eventTypes)
 
@@ -492,6 +509,30 @@ object MemoryBackend:
       decide: state =>
         val tenure = Backend.Tenure(state.tenure.fold(TenureNumber.first)(_.number.next), version)
         Right(Decision(tenure, _.copy(tenure = Some(tenure))))
+
+  /** What `entries` say of a runner's attempts, naming at most `limit` of those that failed and wait. */
+  private def attempts(entries: List[Backend.Entry], limit: Int): Backend.Attempts =
+    val (waiting, rest) = entries.partition(_.waits)
+    val most = waiting.sortBy(entry => (entry.failure.fold(0)(-_.times), entry.due)).take(limit)
+    Backend.Attempts.of(rest ++ most, waiting = waiting.size)
+
+  /** What `rows`, which `lookup` finds with `arguments` at some time, leave to do at the one that is the argument with
+    * the index `timed`.
+    */
+  private def backlog(
+      rows: List[Backend.Folded],
+      lookup: Backend.Lookup,
+      arguments: List[Option[Json]],
+      timed: Int
+  ): Either[Throwable, Backlog] =
+    def first(rows: List[Backend.Folded]): Either[Throwable, Option[Backlog.Rows]] = rows
+      .flatMap(_.columns.get(lookup.filters(timed).column))
+      .minOption(using Comparison.values)
+      .flatMap(_.asString)
+      .traverse(DateTime.parse(_).leftMap(IllegalStateException(_)))
+      .map(_.map(Backlog.Rows(rows.size.toLong, _)))
+    val (due, later) = rows.partition(matches(lookup, arguments))
+    (first(due), first(later)).mapN(Backlog(_, _))
 
   /** Whether `lookup` finds `row` with `arguments`. */
   private def matches(lookup: Backend.Lookup, arguments: List[Option[Json]])(row: Backend.Folded): Boolean =

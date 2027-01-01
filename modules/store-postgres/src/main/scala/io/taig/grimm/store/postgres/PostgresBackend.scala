@@ -380,7 +380,7 @@ final private class PostgresBackend[F[_]](
         .execute(
           sql"""INSERT INTO #$entryTable
                   (kind, name, version, key, position, tried, due, failures, failure, node, started)
-                VALUES (${PostgresBackend.runner}, $entryKey, $attempts)
+                VALUES (${PostgresBackend.runner}, $entryKey, ${PostgresBackend.attempts})
                 ON CONFLICT (kind, name, version, key) DO NOTHING""".command
         )((runner, entry.key, entry))
         .map(_ == Completion.Insert(1))
@@ -392,9 +392,9 @@ final private class PostgresBackend[F[_]](
         case Some(next) =>
           session
             .execute(
-              sql"""UPDATE #$entryTable SET (position, tried, due, failures, failure, node, started) = ($attempts)
+              sql"""UPDATE #$entryTable SET (position, tried, due, failures, failure, node, started) = (${PostgresBackend.attempts})
                     WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
-                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM ($attempts)""".command
+                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM (${PostgresBackend.attempts})""".command
             )((next, runner, from.key, from))
             .map(_ == Completion.Update(1))
         case None =>
@@ -402,7 +402,7 @@ final private class PostgresBackend[F[_]](
             .execute(
               sql"""DELETE FROM #$entryTable
                     WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
-                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM ($attempts)""".command
+                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM (${PostgresBackend.attempts})""".command
             )((runner, from.key, from))
             .map(_ == Completion.Delete(1))
 
@@ -749,6 +749,64 @@ final private class PostgresBackend[F[_]](
           .map(_.toMap)
           .map(rows => Backlog(due = rows.get(true), later = rows.get(false)))
 
+  /** One statement, whose answer holds the backlog, how many entries failed and wait, and an entry in each of its rows.
+    * It has one row without an entry if there is none. It reads the entries first, and finds the row of each by its
+    * key, so that the rows are read only once otherwise, as by [[backlog]], however many of them have an entry.
+    */
+  override def workload(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Option[Json]],
+      runner: RunnerId,
+      at: Instant,
+      limit: Int
+  ): F[Backend.Workload] =
+    F.fromEither(Backend.timed(readModels, id, lookup))
+      .flatMap: (readModel, lookup, timed) =>
+        val (name, holds) = derived(readModel, lookup.filters(timed).column)
+        val time = PostgresBackend.cast(holds, s"(request.arguments -> $timed)")
+        val rows = matches(readModel, lookup, arguments.updated(timed, None))
+        val statement =
+          sql"""WITH request AS (SELECT $jsonb AS arguments),
+                entered AS (
+                  SELECT #$entryColumns
+                  FROM #$entryTable entry
+                    JOIN #${table(readModel)} stored ON #${enters(readModel)} AND entry.position = stored.position
+                    CROSS JOIN request
+                  WHERE (entry.kind, entry.name, entry.version) = (${PostgresBackend.runner}) AND #$rows
+                ),
+                backlog AS (
+                  SELECT
+                    count(*) FILTER (WHERE stored.#$name <= given.at) AS due,
+                    min(stored.#$name) FILTER (WHERE stored.#$name <= given.at) AS first_due,
+                    count(*) FILTER (WHERE stored.#$name > given.at) AS later,
+                    min(stored.#$name) FILTER (WHERE stored.#$name > given.at) AS first_later
+                  FROM #${table(readModel)} stored, request, LATERAL (SELECT #$time AS at OFFSET 0) given
+                  WHERE #$rows
+                    AND NOT EXISTS (
+                      SELECT FROM entered entry
+                      WHERE #${enters(readModel)} AND (entry.node IS NOT NULL OR entry.due > ${PostgresBackend.instant})
+                    )
+                )
+                SELECT backlog.due, backlog.first_due, backlog.later, backlog.first_later, waiting.count, #$entryColumns
+                FROM backlog
+                  CROSS JOIN (SELECT count(*) FROM entered WHERE #$waits) waiting
+                  LEFT JOIN ($named) entry ON TRUE"""
+            .query(PostgresBackend.backlog *: int8 *: PostgresBackend.entry.opt)
+        sessions
+          .use(_.execute(statement)((PostgresBackend.encoded(lookup, arguments), runner, at, limit)))
+          .flatMap: rows =>
+            rows.headOption
+              .map: (backlog, waiting, _) =>
+                Backend.Workload(backlog, Backend.Attempts.of(rows.flatMap(_._3), waiting))
+              .liftTo[F](IllegalStateException("The workload of a job has no row"))
+
+  /** The condition under which an entry of `readModel`, aliased `entry`, is of the row aliased `stored`, by its key. */
+  private def enters(readModel: Backend.ReadModel): String =
+    val conditions = readModel.keys.zipWithIndex.map: (key, index) =>
+      s"(entry.key ->> $index) = stored.${quote(snake(key))}"
+    ("TRUE" :: conditions).mkString("(", " AND ", ")")
+
   /** The events `query` selects after `after` and up to `upTo`, in position order, at most `limit` of them: one
     * statement on `session`.
     */
@@ -787,6 +845,23 @@ final private class PostgresBackend[F[_]](
               ORDER BY due, key LIMIT ${int8.opt}""".query(entry)
       )((runner, limit.map(_.toLong)))
     )
+
+  /** One statement, whose answer holds how many entries failed and wait, and an entry in each of its rows. It has one
+    * row without an entry if there is none.
+    */
+  override def attempts(runner: RunnerId, limit: Int): F[Backend.Attempts] =
+    sessions
+      .use:
+        _.execute(
+          sql"""WITH entered AS (
+                  SELECT #$entryColumns FROM #$entryTable entry
+                  WHERE (kind, name, version) = (${PostgresBackend.runner})
+                )
+                SELECT waiting.count, #$entryColumns
+                FROM (SELECT count(*) FROM entered WHERE #$waits) waiting
+                  LEFT JOIN ($named) entry ON TRUE""".query(int8 *: PostgresBackend.entry.opt)
+        )((runner, limit))
+      .map(rows => Backend.Attempts.of(rows.flatMap(_._2), waiting = rows.headOption.fold(0L)(_._1)))
 
   override val eventTypes: F[List[Backend.EventType]] = sessions.use(recorded)
 
@@ -1115,6 +1190,14 @@ object PostgresBackend:
   private val backlogged: Decoder[Backlog.Rows] =
     (int8 *: timestamptz).map((count, first) => Backlog.Rows(count, first.toInstant))
 
+  /** How many rows are due and when the first of them is, and how many are due later and when the first of those is. */
+  private val backlog: Decoder[Backlog] =
+    (int8 *: timestamptz.opt *: int8 *: timestamptz.opt).map: (due, firstDue, later, firstLater) =>
+      Backlog(
+        firstDue.map(first => Backlog.Rows(due, first.toInstant)),
+        firstLater.map(first => Backlog.Rows(later, first.toInstant))
+      )
+
   /** A read model version's identity, as the `name` and `version` columns of `read_model`. */
   private val versionId: Codec[ReadModel.Id] =
     (text *: int4).imap((name, version) => ReadModel.Id(name, version))(id => (id.name, id.version))
@@ -1219,6 +1302,17 @@ object PostgresBackend:
           (tried, exception).mapN((tried, exception) => Backend.Entry.Failure(tried.toInstant, failures, exception)),
           (node, started).mapN((node, started) => Backend.Entry.Start(node, started.toInstant))
         )
+
+  /** Whether a row of `entry` is of something that failed and that nothing tries, as [[Backend.Entry.waits]] says. */
+  private val waits: String = "(failures > 0 AND node IS NULL)"
+
+  /** The query for those of the entries in `entered` that [[Backend.Attempts]] holds, given how many of those that
+    * failed and wait it may name.
+    */
+  private val named: Fragment[Int] =
+    sql"""SELECT * FROM entered WHERE NOT #$waits
+          UNION ALL
+          (SELECT * FROM entered WHERE #$waits ORDER BY failures DESC, due LIMIT $int4)"""
 
   /** What depends on the table or view the first argument names, or on its row type, other than the view itself and the
     * one the second argument names: views by their names, anything else, such as a function returning its rows, as

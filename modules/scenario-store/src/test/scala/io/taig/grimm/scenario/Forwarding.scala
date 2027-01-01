@@ -40,6 +40,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
       after: Option[Backend.After],
       limit: Option[Int]
   ) = backend.lookup(id, lookup, arguments, after, limit)
+  override def attempts(runner: RunnerId, limit: Int) = backend.attempts(runner, limit)
   override def startable(
       id: ReadModel.Id,
       lookup: String,
@@ -56,6 +57,14 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
     backend.countPer(id, lookup, arguments)
   override def backlog(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
     backend.backlog(id, lookup, arguments)
+  override def workload(
+      id: ReadModel.Id,
+      lookup: String,
+      arguments: List[Option[io.circe.Json]],
+      runner: RunnerId,
+      at: Instant,
+      limit: Int
+  ) = backend.workload(id, lookup, arguments, runner, at, limit)
   override def versions = backend.versions
   override def registry = backend.registry
   override def entries(runner: RunnerId, limit: Option[Int]) = backend.entries(runner, limit)

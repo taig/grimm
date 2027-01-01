@@ -76,7 +76,7 @@ object GivingUp:
               _ <- store.settle((Bell = bell.ring))
               first <- bell.lately
               before <- tries(bell, 1 to 9)(store.settle((Bell = bell.ring)))
-              failing <- store.status.map(setAside(_).map(event => event.failures -> event.due))
+              failing <- store.status.map(setAside(_).map(event => event.failure.times -> event.due))
               after <- tries(bell, 10 to 30)(store.settle((Bell = bell.ring)))
               open <- store.status.map(setAside)
             yield assertTrue(
@@ -137,7 +137,7 @@ object GivingUp:
         for
           bell <- ringer(cursed)
           settled = Store[Task](patient, factory, pausing()).use: store =>
-            store.settle((Bell = bell.ring)) *> store.status.map(setAside(_).map(_.failures))
+            store.settle((Bell = bell.ring)) *> store.status.map(setAside(_).map(_.failure.times))
           _ <- Store[Task](patient, factory).use(_.seed(automaton)(lend(alice, "1")))
           first <- settled
           within <- advance(6.seconds) *> settled
@@ -182,7 +182,7 @@ object GivingUp:
             _ <- store.seed(automaton)(lend(alice, "1"))
             _ <- List.range(0, 50).traverse(_ => store.settle((Bell = bell.ring)) *> advance(365.days))
             rung <- bell.lately
-            failures <- store.status.map(setAside(_).map(_.failures))
+            failures <- store.status.map(setAside(_).map(_.failure.times))
           yield assertTrue(rung.size == 50, failures == List(50)),
       on(
         "whichever time a node declares applies to what is set aside already, and nodes that differ in it share a store"
@@ -195,7 +195,7 @@ object GivingUp:
               _ <- patient.seed(automaton)(lend(alice, "1"))
               _ <- patient.settle((Bell = bell.ring))
               _ <- advance(1.hour) *> tireless.settle((Bell = bell.ring))
-              kept <- tireless.status.map(setAside(_).map(_.failures))
+              kept <- tireless.status.map(setAside(_).map(_.failure.times))
               _ <- advance(1.hour) *> patient.settle((Bell = bell.ring))
               open <- tireless.status.map(setAside)
               // Neither took the store over from the other, so both still write to it
@@ -239,7 +239,7 @@ object GivingUp:
             // Bob never joined, so every notice of his loan is refused
             _ <- store.seed(automaton)(lend(bob, "1"))
             first <- store.settle
-            failing <- store.status.map(setAside(_).map(_.failures))
+            failing <- store.status.map(setAside(_).map(_.failure.times))
             last <- advance(10.seconds) *> store.settle
             open <- store.status.map(setAside)
             after <- advance(1.hour) *> store.settle
