@@ -296,16 +296,15 @@ object SettingAside:
             List.range(0, 3).forall(book => rung.indexOf(BookId(s"new $book")) <= 2 * book + 1)
           )
       ,
-      on("an event whose process ended while it was handled is handled again, and those handled before it are not"):
+      on("an event that was cut off while it was handled is handled again, and those handled before it are not"):
         factory =>
           Store[Task](ringing, factory).use: store =>
             for
               reached <- Promise.make[Nothing, Unit]
               _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"), lend(alice, "3"))
               stuck = (book: BookId) => (reached.succeed(()) *> ZIO.never).when(book == BookId("2")).unit
-              // It never comes back, as a process that died doesn't, so nothing it holds is given back
-              died <- store.settle((Bell = stuck)).fork
-              _ <- reached.await
+              handling <- store.settle((Bell = stuck)).fork
+              _ <- reached.await *> handling.interrupt
               bell <- ringer()
               (failures, settled, rung) <- Store[Task](ringing, factory).use: next =>
                 for
@@ -313,8 +312,7 @@ object SettingAside:
                   settled <- next.settle((Bell = bell.ring))
                   rung <- bell.lately
                 yield (failures, settled, rung)
-              _ <- died.interrupt
-            // The second one comes first, as it is due since it was started, and it costs no attempt
+            // The second one comes first, as it is due since it was taken
             yield assertTrue(failures.isEmpty, settled == Settled(Nil), rung == books("2", "3"))
       ,
       suite("A store that fails sets nothing aside, and no event is left out once it is back, if it fails")(
@@ -443,7 +441,7 @@ object SettingAside:
               rung <- bell.lately
             yield (open, rung)
         yield assertTrue(open.isEmpty, rung.isEmpty),
-      suite("An event that another version cuts off as it takes the store over is handled again and costs no attempt")(
+      suite("An event that a version still handles as another one takes the store over by force failed once")(
         List("answers" -> ZIO.unit, "raises an error" -> ZIO.fail(Broken())).map: (name, answer) =>
           on(s"if its port $name afterwards"): factory =>
             Store[Task](ringing, factory).use: store =>
@@ -462,6 +460,7 @@ object SettingAside:
                     refused <- handling.join
                     open <- next.status.map(setAside)
                     settled <- next.settle((Bell = bell.ring))
+                    _ <- advance(1.second) *> next.settle((Bell = bell.ring))
                     rung <- bell.lately
                   yield (refused, open, settled, rung)
               yield assertTrue(
@@ -471,8 +470,10 @@ object SettingAside:
                     case _: Defect.Replaced => true
                     case _                  => false
                 ,
+                // It wrote nothing anymore, neither that the event ended nor how
                 open.isEmpty,
-                settled == Settled(Nil),
+                settled.failed.map(_.failures) == List(1),
+                classes(settled) == List("Crashed"),
                 rung == List(cursed)
               )
       ),
@@ -504,6 +505,13 @@ object SettingAside:
 
     def unless[A](down: Task[Boolean], error: Throwable = lost)(task: Task[A]): Task[A] =
       ZIO.whenZIO(down)(ZIO.fail(error)) *> task
+
+    /** `factory`, whose stores can't write anything while they are `down`. */
+    def lasting(factory: Backend.Factory[Task], down: Task[Boolean]): Backend.Factory[Task] =
+      factory.map: backend =>
+        new Forwarding(backend):
+          override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+            unless(down)(backend.transaction(body))
 
     val all: List[(String, Outage)] = List(
       "as the head is read" -> ((backend, down) =>

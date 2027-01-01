@@ -126,7 +126,8 @@ object GivingUp:
                 slow = (_: BookId) => reached.succeed(()) *> handled.await *> ZIO.fail(Broken())
                 failing <- store.settle((Bell = slow)).fork
                 _ <- reached.await *> advance(10.seconds)
-                _ <- other.settle((Bell = bell.ring))
+                // To the other node it crashed, which that counts at first
+                _ <- other.settle((Bell = bell.ring)) *> other.settle((Bell = bell.ring))
                 rung <- bell.lately
                 _ <- handled.succeed(()) *> failing.join
               yield rung
@@ -214,8 +215,8 @@ object GivingUp:
                 backend.transaction: transaction =>
                   body:
                     new Forwarding.Transaction(transaction):
-                      override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key) =
-                        Outages.unless(down.get)(transaction.deleteEntry(runner, key))
+                      override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]) =
+                        Outages.unless(down.get)(transaction.swapEntry(runner, from, next))
           outcome <- Store[Task](hasty, failing, pausing(), record).use: store =>
             for
               _ <- store.seed(automaton)(lend(alice, "1"))
