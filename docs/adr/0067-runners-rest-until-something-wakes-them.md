@@ -1,6 +1,6 @@
 # Runners rest until something wakes them
 
-Implements #176, part of #170. Amends ADR 0012, which cut `LISTEN` and `NOTIFY`, and ADR 0005, which has `LISTEN` on an endpoint of its own: Postgres tells of every append again, on the connection that a node holds anyway. Amends ADR 0030: what runners do once they are at the head is no longer polling. Amends ADR 0058 and ADR 0066: that connection also tells a node of appends.
+Implements #176, part of #170. Amends ADR 0012, which cut `LISTEN` and `NOTIFY`, and ADR 0005, which has `LISTEN` on an endpoint of its own: Postgres tells of every append again, on the connection that a node holds anyway. Amends ADR 0030: what runners do once they are at the head is no longer polling. Amends ADR 0058 and ADR 0066: that connection also tells a node of appends. Amended by ADR 0071: a job rests until its next row is due.
 
 Every runner looked at the store four times a second once it was at the head, for as long as a node ran them. Each look read the head and a checkpoint, and an automation's what it had set aside as well. So a store where nothing happened was asked many times a second, and a database that could have been suspended never was.
 

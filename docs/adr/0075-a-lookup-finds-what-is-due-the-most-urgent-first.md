@@ -2,7 +2,8 @@
 
 Extends ADR 0011: `Due` joins the closed set of lookup kinds. Extends ADR 0020 and ADR 0051: it is an ordering that
 always comes last, and a filter as well. Beside ADR 0053, which counts the rows a lookup matches. Amended by ADR 0068: a
-job works off the rows of such a lookup, whose type `Lookup.Due` also says how its read model is delivered.
+job works off the rows of such a lookup, whose type `Lookup.Due` also says how its read model is delivered. Amended by
+ADR 0071: a store leaves out the rows that a job can't start yet as it reads them, as thousands may have failed.
 
 Some rows wait to be worked on: a reminder that goes out at a certain time, a text that has to be translated. Whoever
 works on them wants the most urgent one that is due, and to know how long to rest if none is. A lookup could order by a

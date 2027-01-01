@@ -76,12 +76,13 @@ it, so correct the history with new events instead.
 
 ## Deploying
 
-A release that only changes commands, constraints or what automations do shares the store with the nodes of the release
-before, so replace them one by one, without downtime. Grimm can't see that the handlers of a projection compute
+A release that only changes commands, constraints or what automations and jobs do shares the store with the nodes of the
+release before, so replace them one by one, without downtime. Grimm can't see that the handlers of a projection compute
 something else: give its read model a new version, or old and new nodes write different rows to the same one.
 
 One that changes anything else about the event model is another **application version**: an event type, its schema or
-tags, the metadata, a read model, the name of an automation or what is erased. Its nodes open the store in two steps:
+tags, the metadata, a read model, the name of an automation or of a job, or what is erased. Its nodes open the store in
+two steps:
 
 - **`Store.prepare` builds** the new read models while the old nodes go on, however long that takes.
 - **`open` waits until every old node closed its store,** and then takes the store over in one transaction. From then on
@@ -143,12 +144,14 @@ is deployed by the same steps, but nothing is built before the old nodes stopped
      dropped.
    - It registers every automation that is new at the head, so it handles only events appended from now on, and
      forgets every automation the new code no longer declares, with the events it set aside.
+   - It registers every new job, which [starts with what is open](#when-a-job-is-new), and forgets every job the new code
+     no longer declares, with what it knows of the rows that failed.
    - It ends the old version's hold on the store.
 
-Automations are at least once (ADR 0004). An event that an automation was handling when its node stopped is handled
-again right after the deploy, so it may call its port again. What it set aside before stays so, and is tried again when
-it is due. Neither costs an event an attempt, as long as the old nodes stop in good order, so
-[give them the time for it](#when-a-process-crashes).
+Automations and jobs are at least once (ADR 0004). An event that an automation was handling when its node stopped is
+handled again right after the deploy, and so is a row that a job was working on, so either may call its port again. What
+was set aside before stays so, and is tried again when it is due. Neither costs an attempt, as long as the old nodes
+stop in good order, so [give them the time for it](#when-a-process-crashes).
 
 If someone was erased while the new version was built, its read models may show them until the erasure runner has erased
 them again. It does so right after the takeover, and `store.status` shows how far it is.
@@ -285,6 +288,8 @@ A rollback can't undo what the new code wrote:
 - **Automations.** An automation the new code added is forgotten by the old code, and starts at the head again when it
   is deployed once more: it never handles what was appended in between. An automation the new code removed starts at
   the head when the old code declares it again. Either way, the events it had set aside are forgotten for good.
+- **Jobs.** A job the new code added is forgotten by the old code, but the rows it didn't get to stay open, as the events
+  say so. Once it is deployed again, it goes on with them. What is forgotten is how often a row had failed.
 - **Grimm's own tables.** Once a release of Grimm migrated them, an older one refuses to start
   (`Defect.UnknownSchemaVersion`), and a rollback needs a release of the old code that is built with the new Grimm.
 - **Everything outside the store.** Mails sent, requests made of ports, and anything your own code did are not undone.
@@ -388,6 +393,38 @@ node was handling as it crashed has failed once (ADR 0070). The next node that r
 - **A new version that doesn't wait for the old nodes** takes the store from them while they still handle events (see
   [How long a new node waits for the old ones](#how-long-a-new-node-waits-for-the-old-ones)). Those events fail once as
   well.
+
+## When a job is new
+
+**A job starts with everything that is open,** however long ago it was asked for (ADR 0071). An automation starts at the
+head and never looks back, but a job takes whatever its lookup finds. So with the first node that runs it, a new job may
+call its port for thousands of rows that were there before anybody thought of the job, and the same goes for one that
+was switched off for a month.
+
+- **Look at what is open before you deploy it.** `store.backlog` with the job's lookup says how many rows are due and
+  since when, and how many are due later. If the read model is new as well, prepare it and ask then.
+- **Close what nobody needs anymore,** with a command that takes the row off the list, such as the one that the job issues
+  once it gives a row up. Nothing else does: a row doesn't get too old by itself.
+- **Start it slowly** if its provider can't take that many requests at once. Its `concurrency` in `Store.Settings.jobs`
+  is one by default. Or deploy it switched off, and switch it on later.
+
+It works from the most urgent row that is due down to the least urgent one, and looks at the whole list again after each.
+So what is asked for meanwhile doesn't wait for the old rows to be done, if it is more urgent.
+
+## When a row of a job keeps failing
+
+A job doesn't stop at a row that fails either. The row waits for a pause that doubles with each failure, from a second up
+to an hour by default, and the job goes on with the next one. Once the pause is over, the row is taken by its urgency. What
+makes it fail, and what helps, is the same as [for an event](#when-an-event-keeps-failing).
+
+- **An event in the row starts it over.** Whatever changes the row makes it another piece of work, which is tried at once
+  and hasn't failed yet. So if a row fails because of what it says, correct that, and there is no need to wait.
+- **How long the pauses are** is set per job, in `Store.Settings.jobs`, as for an automation.
+- **While a job is switched off,** it takes no row, and keeps how often each one failed.
+- **A crash counts for a row** as it does [for an event](#when-a-process-crashes). Stopping a process in good order spares
+  the rows it works on an attempt as well.
+- **If its provider asks to be left alone,** the whole job pauses, as
+  [an automation does](#when-a-provider-asks-to-be-left-alone).
 
 ## When a provider asks to be left alone
 
@@ -535,7 +572,8 @@ are due later. So a page costs about the same however many rows wait.
   that Postgres has to look at, as some of its rows may be due. With a value that is nearly unique, it reads the whole
   index for a page while hardly any row is due.
 - **Don't ask for the backlog more often than someone looks at it.** `store.backlog` goes through every row that the
-  filters match, whether it is due or not.
+  filters match, whether it is due or not. A job does so each time it has nothing left to take, to find out how long it
+  can rest.
 - **What is said of filters that are left out holds here as well.** Without an `Equal` filter that its B-tree begins with,
   Postgres sorts all that is due for each page.
 

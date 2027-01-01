@@ -4,7 +4,7 @@ Extends ADR 0015: an event model declares its jobs beside its automations. Exten
 step of an automation, with a row in the place of the event. Amends ADR 0064: a job refers to a read model as well, and
 takes its lookup by name for the reason an event model takes its read models by name. Amends ADR 0075: what delivers the
 read model of a lookup of what is due is part of the lookup's type. Beside ADR 0004 and ADR 0065, which are about
-automations.
+automations. Extended by ADR 0071: how a store takes the rows, and what it keeps of them.
 
 An automation is a poor fit for work that waits. It takes events in the order they were recorded, so what somebody asked
 for just now comes after a thousand requests that were made at once. It can't begin later, such as in 30 days. And
@@ -96,4 +96,4 @@ compares, and how, moved from the stores to `core`, and the in-memory store asks
 - **Renaming a job derives other values** for the rows it was working on, as renaming an automation does.
 - **A scenario can't give a row that no event leads to.** Its history has to.
 - **`core` depends on circe,** as what a lookup compares is the JSON that a store keeps of a row's state.
-- No store runs jobs yet (#179). It finds the rows, attempts one and gives one up, as the Store runner asks it to.
+- **No store gives a row up yet** (#180), other than as the Store runner asks it to.

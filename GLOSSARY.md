@@ -165,11 +165,11 @@ How a read model is kept up to date: **inline**, in the same commit as the appen
 _Avoid_: Lifecycle, mode, consistency level
 
 **Checkpoint**:
-The sequence position up to which a read model version, whatever its delivery, or the erasure runner has processed the event store, and up to which an automation has taken its events. What an automation took and isn't done with is kept beside its checkpoint. Each has one, kept with why its runner last failed, and a changed declaration that makes a new version or erasure runner starts a new one. It moves only from where its writer expects it, so of two writers advancing it from the same checkpoint, one advances it and the other writes nothing. A runner's pause is kept with it as well.
+The sequence position up to which a read model version, whatever its delivery, or the erasure runner has processed the event store, and up to which an automation has taken its events. What an automation took and isn't done with is kept beside its checkpoint. A job has none that means anything, as what it has to do is a list of rows. Each of the others has one, kept with why its runner last failed, and a changed declaration that makes a new version or erasure runner starts a new one. It moves only from where its writer expects it, so of two writers advancing it from the same checkpoint, one advances it and the other writes nothing. A runner's pause is kept with it as well.
 _Avoid_: Offset, cursor (where a page ended), bookmark, subscription position
 
 **Runner**:
-A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock. A runner that finds nothing to do rests until an append wakes it, or something is due that it waits for. A failing runner records why, backs off and tries again for good, never skipping the event it fails at. An automation fails only if the store does, and sets aside an event that fails. One whose port asks to be left alone pauses. The runners of a replaced application version stop.
+Something that a store keeps going on its own: an asynchronous read model, the erasure runner and an automation, each of which processes the event store from its own checkpoint, and a job, which works off rows. All runners of a store run on the one node that holds its runner lock. A runner that finds nothing to do rests until an append wakes it, or something is due that it waits for. A failing runner records why, backs off and tries again for good, never skipping the event it fails at. An automation or a job fails only if the store does, and sets aside an event or a row that fails. One whose port asks to be left alone pauses. The runners of a replaced application version stop.
 _Avoid_: Worker, processor, subscription, consumer group
 
 **Runner Lock**:
@@ -189,7 +189,7 @@ A hash by which a store notices that a declaration changed. A read model's cover
 _Avoid_: Checksum, signature, schema hash
 
 **Application Version**:
-What the nodes that share a store have to agree on: the event types with their versions, schemas and taggings, the metadata, the read models with their fingerprints and deliveries, the names of the automations, what is erased, and the version of Grimm's own tables. A store tells two of them apart by a fingerprint, so nobody names a release. Two releases that only differ in commands, constraints or what automations do are one application version. What a projection's handlers compute can't be compared, so a change of it needs a new version of the read model, which makes another application version.
+What the nodes that share a store have to agree on: the event types with their versions, schemas and taggings, the metadata, the read models with their fingerprints and deliveries, the names of the automations and of the jobs, what is erased, and the version of Grimm's own tables. A store tells two of them apart by a fingerprint, so nobody names a release. Two releases that only differ in commands, constraints or what automations and jobs do are one application version. What a projection's handlers compute can't be compared, so a change of it needs a new version of the read model, which makes another application version.
 _Avoid_: Release (it may leave the application version as it is), code version, deployment, build
 
 **Tenure**:
@@ -229,7 +229,7 @@ A declared reaction to the events that trigger it, as they occur, which calls a 
 _Avoid_: Process step, processor, policy, saga, process manager
 
 **Job**:
-Declared work on the rows that a lookup of what is due finds in an inline read model, the most urgent first. Like an automation, it reads its decision model for a row without guarding it, may call a port, and issues a command, but it always issues one, as only an event can take the row off the list. It gives the lookup's filters their arguments, and the time is the runner's. It also declares how many attempts a row has, and the last command, which follows once all of them failed, without a call, and gives the row up. It has no checkpoint and no queue: what is open is what the lookup finds. Each command's fresh identifiers are derived from the job, which of the two commands it is, the row's key and the position of the last event in the row, so an attempt made again mints the same ones, and a row that changed mints others. An automation is for what follows from an event at once, and a job for what has a priority or a due date, or what somebody wants to see waiting.
+Declared work on the rows that a lookup of what is due finds in an inline read model, the most urgent first. Like an automation, it reads its decision model for a row without guarding it, may call a port, and issues a command, but it always issues one, as only an event can take the row off the list. It gives the lookup's filters their arguments, and the time is the runner's. It also declares how many attempts a row has, and the last command, which follows once all of them failed, without a call, and gives the row up. It has no checkpoint and no queue: what is open is what the lookup finds, also when the job is new, and each time, it takes the most urgent row that is due. A store only keeps what it knows of the rows that run or failed. It can be switched off like an automation. Each command's fresh identifiers are derived from the job, which of the two commands it is, the row's key and the position of the last event in the row, so an attempt made again mints the same ones, and a row that changed mints others. An automation is for what follows from an event at once, and a job for what has a priority or a due date, or what somebody wants to see waiting.
 _Avoid_: Task, worker, queue, scheduled event, cron
 
 **Reaction**:
@@ -237,11 +237,11 @@ What one step of an automation led to for one event, or one attempt of a job for
 _Avoid_: Step result, outcome (what a scenario expects), result
 
 **Concurrency Window**:
-How many of the events that trigger an automation it handles at once, those it tries again included, which take turns with new ones. A slow event holds up nothing but its own place in the window, and after a crash only what was in the window is handled again, each of it as an event that failed. A window of one handles one event at a time, in their order as long as none fails.
+How many of the events that trigger an automation it handles at once, those it tries again included, which take turns with new ones, or how many rows a job works on at once, from the most urgent one on, and never on one row twice. A slow event or row holds up nothing but its own place in the window, and after a crash only what was in the window is handled again, each of it as one that failed. A window of one handles one event at a time, in their order as long as none fails.
 _Avoid_: Parallelism, batch, prefetch
 
 **Set Aside**:
-What an automation does with an event that fails: it tries the event again after a pause that grows with each failure, for good or until it gives up, and handles the events after it meanwhile, so a later event may be handled before it. An event fails if the port doesn't answer, other than by asking to be left alone, if the command ends in a rejection that isn't dropped, if a declared function throws, or if it met a crash, and never because the store failed. What is set aside stays so across restarts and deploys, until it succeeds, is skipped, dropped or given up, or its automation isn't declared anymore.
+What an automation does with an event that fails, and a job with a row: it tries it again after a pause that grows with each failure, for good or until it gives up, and goes on with the others meanwhile, so a later event or a less urgent row may be handled before it. Either fails if the port doesn't answer, other than by asking to be left alone, if the command ends in a rejection that isn't dropped, if a declared function throws, or if it met a crash, and never because the store failed. What is set aside stays so across restarts and deploys, until it succeeds, is skipped, dropped or given up, or its automation or job isn't declared anymore. A row that an event changed isn't set aside anymore: it is another piece of work, and may be taken at once.
 _Avoid_: Dead letter, parked, skipped (an event that needs nothing done), retry queue
 
 **Give Up**:
@@ -249,7 +249,7 @@ What an automation does with an event that still fails once the time is over for
 _Avoid_: Expire, time out, discard, drop (a rejection), dead letter
 
 **Pause**:
-The time in which a runner starts nothing, neither a new event nor one it set aside, because its port asked to be left alone. It lasts until the time the port named, or otherwise a minute, and twice as long each time the port asks again after one, up to half an hour. An answer starts that over. Calls that are refused at once count as one. It is kept with the checkpoint, so it outlasts a restart or a deploy, and every node sees it. The time that an event which is set aside waits before it is tried again is a pause as well, of that event alone.
+The time in which a runner starts nothing, neither an event nor a row, whether new or set aside, because its port asked to be left alone. It lasts until the time the port named, or otherwise a minute, and twice as long each time the port asks again after one, up to half an hour. An answer starts that over. Calls that are refused at once count as one. It is kept with the checkpoint, so it outlasts a restart or a deploy, and every node sees it. The time that an event or a row which is set aside waits before it is tried again is a pause as well, of that one alone.
 _Avoid_: Rate limit (the provider's, which may be why), throttle, circuit breaker, backoff (of a runner that failed)
 
 **Attempt**:
@@ -257,7 +257,7 @@ One time that an automation handles an event, or a job a row, to its end, which 
 _Avoid_: Delivery, execution, run
 
 **Crash**:
-The end of a node that leaves an attempt without an end: its process died or was killed, or it lost the store for good while it handled an event. Whichever node comes next finds that the attempt began and never ended, and counts it as a failed one, as the event may be what brought the process down. A node that stops in good order takes back what it cut off, so a deploy is no crash. Work that an application version still does as another one takes the store over by force counts as crashed.
+The end of a node that leaves an attempt without an end: its process died or was killed, or it lost the store for good while it handled an event or worked on a row. Whichever node comes next finds that the attempt began and never ended, and counts it as a failed one, as that event or row may be what brought the process down. A node that stops in good order takes back what it cut off, so a deploy is no crash. Work that an application version still does as another one takes the store over by force counts as crashed.
 _Avoid_: Cut off (in good order, which counts nothing), stop, shutdown, replaced (an application version)
 
 **Port**:
