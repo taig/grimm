@@ -1,8 +1,9 @@
 # A read model's lookups are the vals of its object
 
-Amends ADR 0019: a lookup is declared as a `val` of its read model's object and named after it,
-`val bySlug = lookup(state => Equal(state.slug, Slug.schema)).single`, instead of `.lookup("bySlug")(…)` on a read
-model value. Amends ADR 0015: Scala itself keeps a read model's lookup names distinct and apart from its members.
+Amends ADR 0019: a lookup is declared as a `val` of its read model's object and named after it, `val bySlug =
+lookup(state => Equal(state.slug, Slug.schema)).single`, instead of `.lookup("bySlug")(…)` on a read model value. Amends
+ADR 0015: Scala itself keeps a read model's lookup names distinct and apart from its members. Amended by ADR 0068: a job
+refers to a read model too, through its lookup, which it takes by name.
 
 Each `.lookup(…)` returned a read model whose type held every lookup declared before it, and a lookup was selected from
 that type through `Selectable`. The compiler worked through these types again at every use of a lookup: proving that
