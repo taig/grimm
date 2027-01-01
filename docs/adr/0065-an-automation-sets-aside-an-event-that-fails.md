@@ -6,7 +6,8 @@ report each event that failed and the one that succeeded after that, the status 
 answers with what failed. Amends ADR 0012: an automation that only calls a port, with a concurrency of one, is no longer
 an ordered outbox. Amends ADR 0029: an automation that is switched off keeps what it set aside. Amends ADR 0031: what of
 the events before a checkpoint is still open is kept beside the registry. Amends ADR 0033: an unanswered port and an
-undropped rejection neither stop a runner nor are raised by `settle`.
+undropped rejection neither stop a runner nor are raised by `settle`. Amended by ADR 0069: a port that asks to be left
+alone fails no event, the automation pauses, and the event's entry stays without a failure.
 
 An automation goes on past an event that fails (#171, part of #170). Before, it stopped there until the event succeeded,
 so one mail that no provider accepts held up every other mail. Now the event is **set aside**: the automation tries it

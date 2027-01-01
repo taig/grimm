@@ -355,6 +355,34 @@ aside. So you can also get rid of one by executing a command that makes it point
 An async read model and the erasure runner still stop at an event they fail at, and try it again for good, as they can't
 leave one out. `BackingOff` names the position and the error's class.
 
+## When a provider asks to be left alone
+
+A provider that reached a limit refuses every request for a while. That isn't an event's failure, so have the port's
+handler say so, and the whole automation pauses (ADR 0069):
+
+```scala
+val mail: Mailer.Handler[IO] = request =>
+  client.send(request).flatMap:
+    case Sent(id)                 => IO.pure(MailResponse.Accepted(id))
+    case LimitReached(Some(wait)) => IO.realTimeInstant.flatMap(now => IO.raiseError(Port.NotNow(Some(now.plus(wait)))))
+    case LimitReached(None)       => IO.raiseError(Port.NotNow())
+```
+
+- **With a time,** the automation starts nothing before it, neither a new event nor one that is set aside.
+- **Without one,** it pauses for a minute, then two, four and so on up to half an hour, as long as the provider refuses.
+  The first answer starts that over.
+- **No event counts a failure for it.** What was refused is handled after the pause.
+
+`store.status` shows `Paused` with the time the automation goes on at. `Signal.Runner.Paused` reports when a pause begins
+or gets longer, and `Signal.Runner.Unpaused` when the provider answered again. Raise an alert if an automation pauses again
+and again without an `Unpaused` in between: its provider may have blocked you.
+
+- **A restart doesn't end a pause,** and neither does a deploy. If you know that the provider is back, wait for the end
+  that the status shows. It is half an hour at most, unless the provider named a later one.
+- **If an automation runs into the limit all the time,** lower its `concurrency` in `Store.Settings.automations`.
+- **Only raise it for the provider as a whole.** If it refuses a single request, raise another error, and only that event
+  waits.
+
 ## Sizing the database's connection limit
 
 Every node opens two pools of its own (ADR 0005), set in `PostgresConfig`:

@@ -18,8 +18,9 @@ import scala.compiletime.summonAll
   * port's request from the event and the state, or skips the event, and calls the port. It builds the command's input
   * from the event, the state and the port's response, or skips the event, and issues the command, which guards again,
   * as every command does. The rejections it lists are dropped. An event fails on any other, and on a port that raises
-  * an error: it is set aside and tried again later, while the automation goes on with the events after it (ADR 0065).
-  * It reads every event with the metadata `metadata`.
+  * an error: it is set aside and tried again later, while the automation goes on with the events after it (ADR 0065). A
+  * port that raises a [[Port.NotNow]] fails no event, and the automation pauses instead (ADR 0069). It reads every
+  * event with the metadata `metadata`.
   *
   * It is at least once (ADR 0004): a port may be called again for an event, and the command's `fresh` values are
   * derived from the triggering event's id, so an event handled again issues the command with the same ids.

@@ -438,12 +438,17 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * again after a pause that grows with each failure, for good (ADR 0065). So a later event may be handled before an
     * earlier one. An event whose process died while it was handled is handled again, too.
     *
+    * If a port's handler raises a [[io.taig.grimm.Port.NotNow]], the automation pauses until the time that names, or
+    * for a minute and twice as long each next time, up to half an hour. It starts nothing until then, and no event
+    * failed. Every node sees the pause, and a restart doesn't end it (ADR 0069).
+    *
     * Any other runner that fails, such as on a fold that throws, and an automation if the store fails, records the
     * failure where every node sees it and tries again after its backoff, for good, never skipping the event it fails
     * at. The other runners go on.
     *
-    * Reports taking and losing the runner lock, a runner backing off and resuming to the store's signal handler, as
-    * [[Signal.Runner]]s, and what the automations drop, skip and set aside, as [[Signal.Automation]]s.
+    * Reports taking and losing the runner lock, a runner backing off and resuming, and one that pauses and whose port
+    * answers again to the store's signal handler, as [[Signal.Runner]]s, and what the automations drop, skip and set
+    * aside, as [[Signal.Automation]]s.
     *
     * Once another application version took the store over, the runners stop for good, although the resource stays in
     * use, and the store reports a [[Signal.Tenure.Replaced]] (ADR 0056).
@@ -479,6 +484,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * that ignores it may miss a port that raises an error. An event that was set aside before is tried once more if it
     * is due by this node's clock, but none that failed while this settles. What fails any other runner, such as a fold
     * that throws, is raised, and so is what the store fails with.
+    *
+    * An automation whose port asks to be left alone, or that pauses already as it did, is settled no further, and the
+    * answer says until when it pauses (ADR 0069). The other ones go on.
     */
   inline def settle[P <: AnyNamedTuple](ports: P): F[Settled] =
     Store.Bound.check[EventModel.Ports[X], P, F]
@@ -529,8 +537,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     yield Status(head, runnerLock, runners)
 
   /** The status of the runner `id`, whose registration is `registration`, with the store at `head`, its oldest pending
-    * event's wait measured up to `asked`, and its pause judged then. A runner that backs off can't even tell whether it
-    * pauses.
+    * event's wait measured up to `asked`, and its pause judged then. A runner that backs off is shown to, whether or
+    * not it pauses as well, as it does nothing until the store answers it again.
     */
   private def runner(
       id: RunnerId,
@@ -618,14 +626,16 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   /** Takes one step of `automation`: handles the event that is due for longest, one that it set aside or that a process
     * died with, and if there is none, the next event after its checkpoint that triggers it, as
     * [[io.taig.grimm.Reaction.step]] does. If there is neither, it is [[io.taig.grimm.Reaction.Idle]], with the
-    * checkpoint at the head. It reads the automation's decision model at the head, unguarded, and calls its port
-    * through the handler `ports` names it by. The command it issues has its `fresh` values derived from the event's id,
-    * and what it accepted holds the envelopes of the events it appended.
+    * checkpoint at the head, and so it is while the automation pauses, wherever its checkpoint is. It reads the
+    * automation's decision model at the head, unguarded, and calls its port through the handler `ports` names it by.
+    * The command it issues has its `fresh` values derived from the event's id, and what it accepted holds the envelopes
+    * of the events it appended.
     *
     * Taking the event, which moves the checkpoint past it, handling it, and saying that it is handled are steps of
     * their own (ADR 0065): if this fails between them, a later one handles the same event again. If the event fails, it
-    * is set aside. A rejection that the automation doesn't drop, and a port whose handler raised, are returned as they
-    * are. What the automation or its command declares throwing is raised as [[io.taig.grimm.Unreactable]].
+    * is set aside. If its port asks to be left alone, the automation pauses (ADR 0069). A rejection that the automation
+    * doesn't drop, and a port whose handler raised, are returned as they are. What the automation or its command
+    * declares throwing is raised as [[io.taig.grimm.Unreactable]].
     *
     * Compiles only for an automation of this store's event model, and only if `ports` binds the port it calls, if any.
     * The runners handle these events on their own, several at once if the settings say so; a test takes them one at a

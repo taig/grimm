@@ -1,6 +1,6 @@
 # An automation is switched off in the settings of the nodes
 
-Implements the enable flag of the v0 spec (#54, user stories 94 and 95) and the `Disabled` runner state carried over from #69 (#73). Amends ADR 0009 and ADR 0025, under which `store.status` is read from the backend alone, so that every node answers alike. Amended by ADR 0065: a switched-off automation keeps what it set aside as well, and `store.status` shows it.
+Implements the enable flag of the v0 spec (#54, user stories 94 and 95) and the `Disabled` runner state carried over from #69 (#73). Amends ADR 0009 and ADR 0025, under which `store.status` is read from the backend alone, so that every node answers alike. Amended by ADR 0065: a switched-off automation keeps what it set aside as well, and `store.status` shows it. Amended by ADR 0069: it keeps its pause as well, and `store.status` shows `Disabled` over it.
 
 An automation is switched off and on through `Store.Settings.automations`, an `enabled` flag per automation beside its `concurrency`, and nowhere else. A switched-off automation stays registered, so its checkpoint stays where it is, and once a node starts with it switched on again, it handles every event that triggered it meanwhile. No node that shares those settings runs it, `store.settle` doesn't run it either, and `store.status` reports it as `Disabled`, a state it reads from the settings of the node it is asked on, not from the backend.
 
