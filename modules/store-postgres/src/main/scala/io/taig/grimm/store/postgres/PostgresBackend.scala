@@ -375,20 +375,34 @@ final private class PostgresBackend[F[_]](
     override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Unit] =
       session
         .execute(
-          sql"""INSERT INTO #$entryTable (kind, name, version, key, tried, due, failures, failure)
+          sql"""INSERT INTO #$entryTable (kind, name, version, key, tried, due, failures, failure, node, started)
                 VALUES (${PostgresBackend.runner}, $entryKey, $attempts)
-                ON CONFLICT (kind, name, version, key) DO UPDATE SET (tried, due, failures, failure) =
-                  (excluded.tried, excluded.due, excluded.failures, excluded.failure)""".command
+                ON CONFLICT (kind, name, version, key) DO UPDATE
+                  SET (tried, due, failures, failure, node, started) =
+                    (excluded.tried, excluded.due, excluded.failures, excluded.failure, excluded.node, excluded.started)
+             """.command
         )((runner, entry.key, entry))
         .void
 
-    override def updateEntry(runner: RunnerId, entry: Backend.Entry): F[Boolean] =
-      session
-        .execute(
-          sql"""UPDATE #$entryTable SET (tried, due, failures, failure) = ($attempts)
-                WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey""".command
-        )((entry, runner, entry.key))
-        .map(_ == Completion.Update(1))
+    /** One statement, which waits for another one on the same entry to commit, and then compares what that one wrote. */
+    override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]): F[Boolean] =
+      next match
+        case Some(next) =>
+          session
+            .execute(
+              sql"""UPDATE #$entryTable SET (tried, due, failures, failure, node, started) = ($attempts)
+                    WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
+                      AND (tried, due, failures, failure, node, started) IS NOT DISTINCT FROM ($attempts)""".command
+            )((next, runner, from.key, from))
+            .map(_ == Completion.Update(1))
+        case None =>
+          session
+            .execute(
+              sql"""DELETE FROM #$entryTable
+                    WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
+                      AND (tried, due, failures, failure, node, started) IS NOT DISTINCT FROM ($attempts)""".command
+            )((runner, from.key, from))
+            .map(_ == Completion.Delete(1))
 
     override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key): F[Boolean] =
       session
@@ -723,7 +737,7 @@ final private class PostgresBackend[F[_]](
   override def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]] =
     sessions.use(
       _.execute(
-        sql"""SELECT key, tried, due, failures, failure FROM #$entryTable
+        sql"""SELECT key, tried, due, failures, failure, node, started FROM #$entryTable
               WHERE (kind, name, version) = (${PostgresBackend.runner})
               ORDER BY due, key LIMIT ${int8.opt}""".query(entry)
       )((runner, limit.map(_.toLong)))
@@ -1116,15 +1130,32 @@ object PostgresBackend:
         position.value
     }
 
-  /** What an entry says of its key, as the `tried`, `due`, `failures` and `failure` columns of `entry`. */
+  /** What an entry says of its key, as the `tried`, `due`, `failures`, `failure`, `node` and `started` columns of
+    * `entry`.
+    */
   private val attempts: Encoder[Backend.Entry] =
-    (instant *: instant *: int4 *: text.opt).contramap: entry =>
-      (entry.tried, entry.due, entry.failure.fold(0)(_.times), entry.failure.map(_.exception))
+    (instant.opt *: instant *: int4 *: text.opt *: uuid.opt *: instant.opt).contramap: entry =>
+      (
+        entry.failure.map(_.since),
+        entry.due,
+        entry.failure.fold(0)(_.times),
+        entry.failure.map(_.exception),
+        entry.start.map(_.node),
+        entry.start.map(_.at)
+      )
 
   /** A row of `entry`, but for the runner it is of. */
   private val entry: Decoder[Backend.Entry] =
-    (entryKey *: timestamptz *: timestamptz *: int4 *: text.opt).map: (key, tried, due, failures, exception) =>
-      Backend.Entry(key, tried.toInstant, due.toInstant, exception.map(Backend.Entry.Failure(failures, _)))
+    (entryKey *: timestamptz.opt *: timestamptz *: int4 *: text.opt *: uuid.opt *: timestamptz.opt).map:
+      (key, tried, due, failures, exception, node, started) =>
+        Backend.Entry(
+          key,
+          due.toInstant,
+          (tried, exception).mapN((tried, exception) =>
+            Backend.Entry.Failure(tried.toInstant, failures, exception)
+          ),
+          (node, started).mapN((node, started) => Backend.Entry.Start(node, started.toInstant))
+        )
 
   /** What depends on the table or view the first argument names, or on its row type, other than the view itself and the
     * one the second argument names: views by their names, anything else, such as a function returning its rows, as

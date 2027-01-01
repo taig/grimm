@@ -351,11 +351,11 @@ object MemoryBackend:
     override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Unit] =
       decide(_ => Right(Decision.changing(_.entered(runner)(_.updated(entry.key, entry)))))
 
-    override def updateEntry(runner: RunnerId, entry: Backend.Entry): F[Boolean] =
+    override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]): F[Boolean] =
       decide: state =>
         Right:
-          if state.entries.get(runner).exists(_.contains(entry.key)) then
-            Decision(true, _.entered(runner)(_.updated(entry.key, entry)))
+          if state.entries.get(runner).flatMap(_.get(from.key)).contains(from) then
+            Decision(true, _.entered(runner)(_.updatedWith(from.key)(_ => next)))
           else Decision.unchanged(false)
 
     override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key): F[Boolean] =

@@ -96,20 +96,25 @@ private[postgres] object Migrations:
       schema => s"ALTER TABLE $schema.read_model ADD COLUMN maintained boolean NOT NULL DEFAULT false"
     ),
     List(
-      // What each runner started and isn't done with, by the key of it: the position of an event, as a number. It says
-      // when that was first tried, when it may be tried again, how often it failed, and the class of the error it failed
-      // with last, if it did (ADR 0065). The runner is named as in `checkpoint`
+      // What each runner took and isn't done with, by the key of it: the position of an event, as a number. If it
+      // failed, it says when the first try that did was started, how often it failed, and the class of the last error
+      // (ADR 0065). If a try of it began and hasn't ended, it says on which node and when (ADR 0070). The runner is named
+      // as in `checkpoint`
       schema => s"""CREATE TABLE $schema.entry (
                    |  kind text NOT NULL,
                    |  name text NOT NULL,
                    |  version integer NOT NULL,
                    |  key jsonb NOT NULL,
-                   |  tried timestamptz NOT NULL,
+                   |  tried timestamptz,
                    |  due timestamptz NOT NULL,
                    |  failures integer NOT NULL,
                    |  failure text,
+                   |  node uuid,
+                   |  started timestamptz,
                    |  PRIMARY KEY (kind, name, version, key),
-                   |  CHECK ((failures > 0) = (failure IS NOT NULL))
+                   |  CHECK ((failures > 0) = (failure IS NOT NULL)),
+                   |  CHECK ((tried IS NULL) = (failure IS NULL)),
+                   |  CHECK ((node IS NULL) = (started IS NULL))
                    |)""".stripMargin,
       // A runner asks for the one due first, however many there are
       schema => s"CREATE INDEX entry_due ON $schema.entry (kind, name, version, due, key)"

@@ -81,7 +81,8 @@ object Forwarding:
     override def swap(id: RunnerId, from: Option[Backend.Registration], next: Option[Backend.Registration]) =
       transaction.swap(id, from, next)
     override def writeEntry(runner: RunnerId, entry: Backend.Entry) = transaction.writeEntry(runner, entry)
-    override def updateEntry(runner: RunnerId, entry: Backend.Entry) = transaction.updateEntry(runner, entry)
+    override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]) =
+      transaction.swapEntry(runner, from, next)
     override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key) = transaction.deleteEntry(runner, key)
     override def deleteEntries(runner: RunnerId) = transaction.deleteEntries(runner)
     override def index(readModel: Backend.ReadModel) = transaction.index(readModel)

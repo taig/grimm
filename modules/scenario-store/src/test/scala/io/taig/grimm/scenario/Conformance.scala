@@ -119,7 +119,8 @@ object Conformance:
       Ports(database),
       SettingAside(database),
       GivingUp(database),
-      Pauses(database)
+      Pauses(database),
+      Crashes(database)
     )
 
   /** The registration of a runner at `position`, which failed last as `failure` says, if it did, and never paused. */

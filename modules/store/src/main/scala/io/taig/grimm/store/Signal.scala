@@ -75,6 +75,13 @@ object Signal:
       */
     case Skipped(automation: String, position: Position)
 
+    /** The node `node` began to handle the event at `position` for the automation named `automation` and crashed: it is
+      * gone, or doesn't run the runners anymore, and never said how that ended. This node found that out and counts it
+      * as a failure of the event, so a [[SetAside]] or a [[GivenUp]] with a [[io.taig.grimm.store.Crashed]] follows at
+      * once. If the same event crashes again and again, it may be what brings the process down (ADR 0070).
+      */
+    case Crashed(automation: String, position: Position, node: UUID)
+
     /** The automation named `automation` failed at the event at `position` for the `failures`th time, with an exception
       * of the class `exception`: its port didn't answer, its command ended in a rejection that it doesn't drop, or
       * something it declares threw. It set the event aside, tries it again in `retryIn` at the earliest, and goes on

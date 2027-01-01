@@ -335,13 +335,14 @@ object Backend:
     /** Writes `entry` of `runner`, in place of its entry of that key, if it has one. */
     def writeEntry(runner: RunnerId, entry: Entry): F[Unit]
 
-    /** Writes `entry` in place of `runner`'s entry of that key: true if it has one. Otherwise another node is done with
-      * it already, and this writes nothing.
+    /** Writes `next`, an entry of the same key, in place of `runner`'s entry `from`, or deletes that one if `next` is
+      * none, only if the stored entry is `from`: true if it wrote. Otherwise another node changed the entry or is done
+      * with it, and this writes nothing. It compares all of an entry, as [[swap]] does all of a registration.
       */
-    def updateEntry(runner: RunnerId, entry: Entry): F[Boolean]
+    def swapEntry(runner: RunnerId, from: Entry, next: Option[Entry]): F[Boolean]
 
-    /** Deletes the entry of `runner` that has the key `key`: true if there was one. Otherwise another node is done with
-      * it already.
+    /** Deletes the entry of `runner` that has the key `key`, whatever else it says: true if there was one. Otherwise
+      * another node is done with it already.
       */
     def deleteEntry(runner: RunnerId, key: Entry.Key): F[Boolean]
 
@@ -489,18 +490,17 @@ object Backend:
     /** Whether it isn't over yet `at` a time. */
     def lasts(at: Instant): scala.Boolean = until.isAfter(at)
 
-  /** Something a runner started and isn't done with (ADR 0065): it is being handled, whatever handled it was cut off,
-    * or it failed and waits. It holds identifiers and times only, never data.
+  /** Something a runner took and isn't done with (ADR 0065): it is being handled, whatever handled it was cut off or
+    * crashed, or it failed and waits. It holds identifiers and times only, never data.
     *
-    * @param tried
-    *   when it was first tried, by the runner's [[Registration.active]] clock. As long as it never failed, nothing
-    *   tried it to the end, so its next try is its first
     * @param due
-    *   when it may be tried again. Something that never failed is due since it was started
+    *   when it may be tried again. Something that never failed is due since it was taken
     * @param failure
     *   how it failed so far, if it did
+    * @param start
+    *   the try that began last, if nobody noted yet how it ended. It runs, or its node died with it (ADR 0070)
     */
-  final case class Entry(key: Entry.Key, tried: Instant, due: Instant, failure: Option[Entry.Failure])
+  final case class Entry(key: Entry.Key, due: Instant, failure: Option[Entry.Failure], start: Option[Entry.Start])
 
   object Entry:
     /** What a runner started, which it has one entry of at most. */
@@ -511,10 +511,14 @@ object Backend:
     object Key:
       given Ordering[Key] = Ordering.by { case Event(position) => position }
 
-    /** That it failed `times` times, once at least, and the class of the `exception` it failed with last, never its
-      * message, which may hold personal data.
+    /** That it failed `times` times, once at least, `since` the first try that failed began, by the runner's
+      * [[Registration.active]] clock, and the class of the `exception` it failed with last, never its message, which
+      * may hold personal data.
       */
-    final case class Failure(times: Int, exception: String)
+    final case class Failure(since: Instant, times: Int, exception: String)
+
+    /** That the node `node` began to try it `at` a time, by the runner's [[Registration.active]] clock. */
+    final case class Start(node: UUID, at: Instant)
 
   /** Why a swap on the runner `id` from `from` to `next` is refused, if it is: on a read model version's id, one that
     * would insert or delete its registration, or move its checkpoint, which moves only together with its rows.

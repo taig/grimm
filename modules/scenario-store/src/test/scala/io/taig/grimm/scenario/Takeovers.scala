@@ -453,9 +453,9 @@ object Takeovers:
     /** What `notify` started and isn't done with. */
     val started = Backend.Entry(
       Backend.Entry.Key.Event(Position(1)),
-      tried = Instant.EPOCH,
       due = Instant.EPOCH,
-      failure = None
+      failure = None,
+      Some(Backend.Entry.Start(UUID(1, 1), at = Instant.EPOCH))
     )
 
     /** How long a test waits for what has to happen, only so that one that hangs fails. What takes runners milliseconds
@@ -630,8 +630,8 @@ object Takeovers:
           "setting an event aside",
           prepared = _.transaction(_.writeEntry(notify, started))
         ): (backend, _) =>
-          val failure = Backend.Entry.Failure(times = 1, "java.lang.IllegalStateException")
-          backend.transaction(_.updateEntry(notify, started.copy(failure = Some(failure))))
+          val failure = Backend.Entry.Failure(since = Instant.EPOCH, times = 1, "java.lang.IllegalStateException")
+          backend.transaction(_.swapEntry(notify, started, Some(started.copy(failure = Some(failure), start = None))))
         ,
         uncommitted(
           "being done with an event",

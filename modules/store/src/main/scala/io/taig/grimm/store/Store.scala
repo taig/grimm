@@ -568,7 +568,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   private def setAside(id: RunnerId): F[List[Status.SetAside]] =
     backend
       .entries(id, limit = None)
-      .map(_.collect { case Backend.Entry(Backend.Entry.Key.Event(position), _, due, Some(failure)) =>
+      .map(_.collect { case Backend.Entry(Backend.Entry.Key.Event(position), due, Some(failure), _) =>
         Status.SetAside(position, failure.times, failure.exception, due)
       })
 
@@ -584,6 +584,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   ): AutomationRunner[F, List[Event[Any, M]]] =
     AutomationRunner(
       backend,
+      node.id,
       automation,
       settings.automation(automation.name),
       (stored, calling) =>
@@ -1039,10 +1040,15 @@ object Store:
 
   /** `answer`, a port's, which raises an error however it fails to answer. An effect may also die of what it didn't
     * expect, as ZIO's do, or cancel itself, which only shows in a fiber of its own.
+    *
+    * Canceling this cancels the answer, but doesn't wait until that ended, as it may take as long as it likes (ADR
+    * 0070).
     */
   private def contained[F[_], A](answer: F[A])(using F: Async[F]): F[A] =
-    F.background(answer)
-      .use(_.flatMap(_.embed(F.raiseError(CancellationException("The port's handler canceled itself")))))
+    F.uncancelable: poll =>
+      F.start(answer)
+        .flatMap(answering => F.onCancel(poll(answering.join), F.start(answering.cancel).void))
+        .flatMap(_.embed(F.raiseError(CancellationException("The port's handler canceled itself"))))
 
   /** Refuses `event` if it holds what no store does, in its data, its metadata, its tags or the time it was recorded.
     */
