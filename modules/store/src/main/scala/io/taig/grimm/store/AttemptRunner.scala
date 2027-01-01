@@ -17,11 +17,12 @@ import scala.concurrent.duration.*
   * as its `source` finds them, and up to `concurrency` of them at once.
   *
   * What it tries has an entry from the moment the try begins. Once it is handled, its entry goes. So the entries say
-  * what of it is still open: what runs, what was cut off as the process died, and what failed. Something that failed
-  * waits for a pause, which its entry says, and the runner goes on with the rest (ADR 0065).
+  * what of it is still open: what runs, what was cut off or crashed, and what failed. Something that failed waits for a
+  * pause, which its entry says, and the runner goes on with the rest (ADR 0065).
   *
-  * Only what is tried fails an attempt. If the store failed, nothing is known of what was tried, so its entry stays as
-  * it was, and whoever runs the runner hears of it.
+  * What its node crashed with failed as well, which the next node to run this finds out. What is cut off as this stops
+  * did not, so its entry is made what it was before (ADR 0070). If the store failed, nothing is known of what was
+  * tried, so its entry stays as it is, and whoever runs the runner hears of it.
   *
   * If the port asks to be left alone, the attempt didn't fail either. The runner pauses, and starts nothing before that
   * is over. Then what was tried is due again (ADR 0069).

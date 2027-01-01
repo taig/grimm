@@ -629,9 +629,7 @@ object Takeovers:
         uncommitted(
           "writing that a runner started an event again",
           prepared = _.transaction(_.writeEntry(notify, started.copy(start = None)))
-        )((backend, _) =>
-          backend.transaction(_.swapEntry(notify, started.copy(start = None), Some(started)))
-        ),
+        )((backend, _) => backend.transaction(_.swapEntry(notify, started.copy(start = None), Some(started)))),
         uncommitted(
           "setting an event aside",
           prepared = _.transaction(_.writeEntry(notify, started))

@@ -102,8 +102,7 @@ private[store] object JobRunner:
         from(besides = running, limit = running.size + 1)
 
     /** Begins to try the row that was `found`. None if another node may still work on it. If the last try of the row as
-      * it is crashed, this finds that, and doesn't begin another one. What failed the row as it was before doesn't count
-      * anymore.
+      * it is crashed, this finds that, and doesn't begin another one.
       */
     private def begin(
         readModel: Backend.ReadModel,
@@ -112,24 +111,16 @@ private[store] object JobRunner:
         at: Instant,
         found: Backend.Startable
     ): F[Option[Looked[F, R]]] =
-      val taken = takenOf(found.row)
-      val counting = found.entry.filter(_.taken == taken)
-      found.entry
-        .traverse(starts.last)
-        .flatMap:
-          case Some(Starts.Last.Running)                                => F.pure(None)
-          case Some(Starts.Last.Crashed(started)) if counting.isDefined => F.pure(Some(Crash(started, Open(found.row))))
-          case _                                                        =>
-            val entry = counting.getOrElse(Backend.Entry(taken, due = at, failure = None, start = None))
-            backend
-              .transaction: transaction =>
-                starts.begin(transaction, found.entry, entry, registration.active(at)):
-                  transaction
-                    .rows(NonEmptyList.one(readModel -> List(found.row.key)))
-                    .map(_.get(readModel.id).flatMap(_.find(_.position == found.row.position)))
-              .map: begun =>
-                Some:
-                  begun.fold(Changed())((started, row) => Begun(started, Open(row), registration.pause))
+      val entry = Backend.Entry(takenOf(found.row), due = at, failure = None, start = None)
+      starts
+        .begin(found.entry, entry, registration.active(at)):
+          _.rows(NonEmptyList.one(readModel -> List(found.row.key)))
+            .map(_.get(readModel.id).flatMap(_.find(_.position == found.row.position)))
+        .map:
+          case Starts.Beginning.Begun(started, row) => Some(Begun(started, Open(row), registration.pause))
+          case Starts.Beginning.Crashed(started)    => Some(Crash(started, Open(found.row)))
+          case Starts.Beginning.Running             => None
+          case Starts.Beginning.Changed             => Some(Changed())
 
     /** There is nothing to take, now that every row that is open at the time `at` is one of those `besides`. So this is
       * to rest until the next row is due, or the first one that failed may be taken again. An entry that is due without
@@ -148,10 +139,11 @@ private[store] object JobRunner:
           entries.find(entry => !besides(entry.key)) match
             case Some(entry) if !entry.due.isAfter(at) =>
               starts
-                .last(entry)
-                .flatMap:
-                  case Starts.Last.Running => idle(readModel, starts, arguments, at, besides + entry.key)
-                  case _                   => backend.transaction(_.swapEntry(id, entry, next = None)).as(Changed())
+                .running(entry)
+                .ifM(
+                  idle(readModel, starts, arguments, at, besides + entry.key),
+                  backend.transaction(_.swapEntry(id, entry, next = None)).as(Changed())
+                )
             case first =>
               backend
                 .backlog(readModel.id, job.lookup.name, arguments)

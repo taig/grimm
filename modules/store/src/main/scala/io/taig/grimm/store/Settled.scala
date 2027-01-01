@@ -16,8 +16,9 @@ final case class Settled(failed: List[Settled.Failed], paused: List[Settled.Paus
 
 object Settled:
   /** What was `tried` failed with `cause`, for the `failures`th time: the port didn't answer, which is an
-    * [[Unanswered]], the command ended in a rejection that isn't dropped, which is a [[Defect.Undropped]], or something
-    * that the automation or the job declares threw, which is an [[io.taig.grimm.Unreactable]].
+    * [[Unanswered]], the command ended in a rejection that isn't dropped, which is a [[Defect.Undropped]], something
+    * that the automation or the job declares threw, which is an [[io.taig.grimm.Unreactable]], or the node that tried it
+    * before crashed, which is a [[Crashed]].
     */
   final case class Failed(tried: Tried, failures: Int)(val cause: Throwable)
 

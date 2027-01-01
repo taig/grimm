@@ -89,9 +89,8 @@ private[store] object AutomationRunner:
                 val entry =
                   Backend.Entry(Backend.Entry.Taken.Event(event.position), due = at, failure = None, start = None)
                 starts
-                  .begin(transaction, found = None, entry, registration.active(at))(there = F.pure(Some(event)))
-                  // It has an entry already, so it is one of those that are tried again
-                  .map(_.fold(Changed()): (started, event) =>
+                  .take(transaction, entry, registration.active(at))
+                  .map(_.fold(Changed()): started =>
                     Begun(started, Triggered(event.position, F.pure(event)), registration.pause))
               transaction
                 .events(trigger, after = registration.checkpoint, upTo = head, limit = Some(1))
@@ -122,16 +121,12 @@ private[store] object AutomationRunner:
             val position = entry.taken.position
             val work = Triggered(position, read(position))
             starts
-              .last(entry)
+              .retry(entry, registration.active(at))
               .flatMap:
-                case Starts.Last.Running          => again(starts, registration, besides + entry.key)
-                case Starts.Last.Crashed(started) => F.pure(Crash(started, work))
-                case Starts.Last.Over             =>
-                  backend
-                    .transaction(
-                      starts.begin(_, Some(entry), entry, registration.active(at))(there = F.pure(Some(())))
-                    )
-                    .map(_.fold(Changed())((started, _) => Begun(started, work, registration.pause)))
+                case Starts.Beginning.Begun(started, _) => F.pure(Begun(started, work, registration.pause))
+                case Starts.Beginning.Crashed(started)  => F.pure(Crash(started, work))
+                case Starts.Beginning.Running           => again(starts, registration, besides + entry.key)
+                case Starts.Beginning.Changed           => F.pure(Changed())
 
     /** The event at `position`, as it is stored. */
     private def read(position: Position): F[StoredEvent] =

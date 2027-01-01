@@ -906,21 +906,23 @@ object RunnerTimingTest extends ZIOSpecDefault:
       test("the runners stop after three seconds if the store doesn't answer as they take back what they cut off"):
         for
           hanging <- Ref.make(false)
-          reached <- Promise.make[Nothing, Unit]
+          rung <- Ref.make(0)
           database <- MemoryDatabase.empty[Task]
           silent = database.factory.map: backend =>
             new Forwarding(backend):
               override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
                 ZIO.never.whenZIO(hanging.get) *> backend.transaction(body)
-          (before, after) <- Store[Task](ringing, silent).use: store =>
+          (before, after) <- Store[Task](Noticing.bells, silent).use: store =>
             for
               _ <- store.seed(automaton)(lend(alice, "1"))
-              running <- Handovers.opened(store.runners((Bell = (_: BookId) => reached.succeed(()) *> ZIO.never)))
-              closing <- reached.await *> hanging.set(true) *> running.close.fork
+              running <- Handovers.opened(store.runners((Bell = (_: BookId) => rung.update(_ + 1) *> ZIO.never)))
+              // Both automations ring for the loan, and they take back at the same time
+              _ <- Handovers.eventually(rung.get.map(_ == 2))
+              closing <- hanging.set(true) *> running.close.fork
               stopped = closing.poll.map(_.isDefined)
               before <- settled *> advance(2900.milliseconds) *> stopped
               after <- advance(100.milliseconds) *> settled *> stopped
-              _ <- closing.join
+              _ <- closing.join.when(after)
             yield (before, after)
         yield assertTrue(!before, after)
       ,

@@ -20,6 +20,7 @@ import io.taig.grimm.store.Crashed
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Settled
 import io.taig.grimm.store.Signal
+import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.Tried
 import io.taig.grimm.store.TenureNumber
@@ -56,7 +57,8 @@ object Crashes:
       _ <- handling.interrupt
     yield result
 
-  /** The next node on the database that `factory` opens finds no failure of the cursed book's loan, and rings for it. */
+  /** The next node on the database that `factory` opens finds no failure of the cursed book's loan, and rings for it.
+    */
   def handledAtOnce(factory: Backend.Factory[Task]): Task[TestResult] =
     for
       (record, recorded) <- Conformance.recording
@@ -105,8 +107,7 @@ object Crashes:
             failing == List(1 -> Instant.EPOCH.plusSeconds(1)),
             later == List(1),
             open.isEmpty
-          )
-      ,
+          ),
       on("a signal reports the crash, and which node it was, before the one that says what comes of it"): factory =>
         for
           (record, recorded) <- Conformance.recording
@@ -161,7 +162,9 @@ object Crashes:
           seconds == List(1, 1, 1, 1, 1),
           open.isEmpty,
           rung.isEmpty,
-          signals.collect { case Signal.Automation.SetAside(_, `loan`, failures, `crashed`, pause) => failures -> pause } ==
+          signals.collect { case Signal.Automation.SetAside(_, `loan`, failures, `crashed`, pause) =>
+            failures -> pause
+          } ==
             List(1 -> 1.second, 2 -> 2.seconds, 3 -> 4.seconds, 4 -> 3.seconds),
           signals.lastOption == Some(Signal.Automation.GivenUp("RingLoans", loan, failures = 5, crashed))
         ),
@@ -208,10 +211,20 @@ object Crashes:
               for
                 bell <- ringer()
                 _ <- dead.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
+                called <- Promise.make[Nothing, Unit]
+                // The second one is refused once the first one is called, which it wouldn't be during a pause
                 refusing = (ring: BookId => Task[Unit]) =>
-                  (book: BookId) => ring(book) *> ZIO.fail(Port.NotNow()).when(book != cursed).unit
+                  (book: BookId) =>
+                    if book == cursed then called.succeed(()) *> ring(book)
+                    else called.await *> ZIO.fail(Port.NotNow())
                 settled <- dying(ring => dead.settle((Bell = refusing(ring)))):
-                  eventually(tried(factory).map(_ == 1)) *> advance(1.minute) *> store.settle((Bell = bell.ring))
+                  for
+                    _ <- eventually(
+                      store.status.map(state).map(_.contains(Status.State.Paused(Pauses.after(1.minute))))
+                    )
+                    _ <- eventually(tried(factory).map(_ == 1))
+                    settled <- advance(1.minute) *> store.settle((Bell = bell.ring))
+                  yield settled
                 rung <- bell.lately
                 loans <- loans(factory)
               yield assertTrue(settled.failed.map(_.tried.position) == loans.take(1), rung == books("2"))
@@ -231,8 +244,7 @@ object Crashes:
               _ <- store.seed(automaton)(lend(alice, "1"))
               _ <- dying(ring => store.settle((Bell = ring)))(ZIO.unit)
               result <- handledAtOnce(factory)
-            yield result
-        ,
+            yield result,
         on("as the runners stop although its port can't be cut off, which they don't wait for"): factory =>
           for
             reached <- Promise.make[Nothing, Unit]
@@ -273,53 +285,55 @@ object Crashes:
             failures == List(2)
           )
       ,
-      on("an event that is cut off as the store can't be written to counts a failure, as nothing tells it from a crash"):
-        factory =>
-          for
-            down <- Ref.make(false)
-            bell <- ringer()
-            _ <- Store[Task](ringing, Outages.lasting(factory, down.get)).use: store =>
-              store.seed(automaton)(lend(alice, "1")) *>
-                dying(ring => store.settle((Bell = ring)))(down.set(true))
-            settled <- Store[Task](ringing, factory).use(_.settle((Bell = bell.ring)))
-          yield assertTrue(settled.failed.map(_.failures) == List(1))
-      ,
-      on("a node that loses the runner lock and takes it again counts nothing that it cut off, even if it can't say so"):
-        factory =>
-          for
-            (record, recorded) <- Conformance.recording
-            down <- Ref.make(false)
-            asks <- Ref.make(0)
-            reached <- Promise.make[Nothing, Unit]
-            lost <- Promise.make[Nothing, Unit]
-            free <- Promise.make[Nothing, Unit]
-            rung <- Ref.make(0)
-            losing = Deploys.withNodes(Outages.lasting(factory, down.get)): node =>
-              new Forwarding.Node(node):
-                // It loses the lock that it gets first, and gets the second one only once that is free
-                override def runnerLock(tenure: TenureNumber) =
-                  Resource
-                    .eval(asks.getAndUpdate(_ + 1).tap(ask => free.await.when(ask == 1)))
-                    .flatMap: ask =>
-                      node.runnerLock(tenure).map(_.map(lock => if ask == 0 then Backend.RunnerLock(lost.await) else lock))
-            // Only the first call is never answered
-            ring = (_: BookId) => rung.update(_ + 1) *> reached.succeed(()).flatMap(ZIO.never.when(_)).unit
-            (cut, after) <- Store[Task](ringing, losing, signals = record).use: store =>
-              store.seed(automaton)(lend(alice, "1")) *> store
-                .runners((Bell = ring))
-                .surround:
-                  for
-                    _ <- reached.await *> down.set(true) *> lost.succeed(())
-                    _ <- eventually(recorded.map(_.exists { case Signal.Runner.LockLost(_) => true; case _ => false }))
-                    cut <- tried(factory)
-                    _ <- down.set(false) *> free.succeed(())
-                    _ <- eventually(tried(factory).map(_ == 0))
-                    after <- store.status.map(setAside)
-                  yield (cut, after)
-            signals <- recorded.map(automations)
-            rung <- rung.get
-          yield assertTrue(cut == 1, after.isEmpty, rung == 2, signals.isEmpty)
-      ,
+      on(
+        "an event that is cut off as the store can't be written to counts a failure, as nothing tells it from a crash"
+      ): factory =>
+        for
+          down <- Ref.make(false)
+          bell <- ringer()
+          _ <- Store[Task](ringing, Outages.lasting(factory, down.get)).use: store =>
+            store.seed(automaton)(lend(alice, "1")) *>
+              dying(ring => store.settle((Bell = ring)))(down.set(true))
+          settled <- Store[Task](ringing, factory).use(_.settle((Bell = bell.ring)))
+        yield assertTrue(settled.failed.map(_.failures) == List(1)),
+      on(
+        "a node that loses the runner lock and takes it again counts nothing that it cut off, even if it can't say so"
+      ): factory =>
+        for
+          (record, recorded) <- Conformance.recording
+          down <- Ref.make(false)
+          asks <- Ref.make(0)
+          reached <- Promise.make[Nothing, Unit]
+          lost <- Promise.make[Nothing, Unit]
+          free <- Promise.make[Nothing, Unit]
+          rung <- Ref.make(0)
+          losing = Deploys.withNodes(Outages.lasting(factory, down.get)): node =>
+            new Forwarding.Node(node):
+              // It loses the lock that it gets first, and gets the second one only once that is free
+              override def runnerLock(tenure: TenureNumber) =
+                Resource
+                  .eval(asks.getAndUpdate(_ + 1).tap(ask => free.await.when(ask == 1)))
+                  .flatMap: ask =>
+                    node
+                      .runnerLock(tenure)
+                      .map(_.map(lock => if ask == 0 then Backend.RunnerLock(lost.await) else lock))
+          // Only the first call is never answered
+          ring = (_: BookId) => rung.update(_ + 1) *> reached.succeed(()).flatMap(ZIO.never.when(_)).unit
+          (cut, after) <- Store[Task](ringing, losing, signals = record).use: store =>
+            store.seed(automaton)(lend(alice, "1")) *> store
+              .runners((Bell = ring))
+              .surround:
+                for
+                  _ <- reached.await *> down.set(true) *> lost.succeed(())
+                  _ <- eventually(recorded.map(_.exists { case Signal.Runner.LockLost(_) => true; case _ => false }))
+                  cut <- tried(factory)
+                  _ <- down.set(false) *> free.succeed(())
+                  _ <- eventually(tried(factory).map(_ == 0))
+                  after <- store.status.map(setAside)
+                yield (cut, after)
+          signals <- recorded.map(automations)
+          rung <- rung.get
+        yield assertTrue(cut == 1, after.isEmpty, rung == 2, signals.isEmpty),
       on("a takeover after a handover in good order costs no attempt, and failures and their pauses carry over"):
         factory =>
           for

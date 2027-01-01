@@ -145,9 +145,10 @@ is deployed by the same steps, but nothing is built before the old nodes stopped
      forgets every automation the new code no longer declares, with the events it set aside.
    - It ends the old version's hold on the store.
 
-Automations are at least once (ADR 0004). An event an automation was handling at the takeover, or when its node stopped,
-is handled again after the deploy, so it may call its port again. What it set aside before stays so, and is tried again
-when it is due.
+Automations are at least once (ADR 0004). An event that an automation was handling when its node stopped is handled
+again right after the deploy, so it may call its port again. What it set aside before stays so, and is tried again when
+it is due. Neither costs an event an attempt, as long as the old nodes stop in good order, so
+[give them the time for it](#when-a-process-crashes).
 
 If someone was erased while the new version was built, its read models may show them until the erasure runner has erased
 them again. It does so right after the takeover, and `store.status` shows how far it is.
@@ -324,6 +325,8 @@ it declares a time for that, so what fails for good stays where you find it.
 - **`Signal.Automation.SetAside` reports each failure** as it happens, and `Signal.Automation.Recovered` the event that
   succeeded after one. A single failure is normal. Raise an alert for an event with many `failures`, or for many events
   set aside at once.
+- **`Signal.Automation.Crashed` reports an event whose process died** while it was handled, right before the signal that
+  says what comes of it. See [When a process crashes](#when-a-process-crashes).
 - **`Signal.Automation.GivenUp` reports an event that an automation gave up.** Log it, as the status doesn't list the
   event anymore and nothing else tells of it. Nothing tries it again either. If what it should have led to still matters,
   do that yourself, such as with a command.
@@ -341,7 +344,9 @@ error in the port's handler, where you know what may be logged.
 3. **It fails with `Defect.Undropped`:** its command is rejected. If the event needs nothing done in that case, add the
    rejection to the automation's `.drops(…)`. Otherwise, do what the command misses. The next try decides anew by what
    is so by then.
-4. **It fails with any other exception:** something you declared threw. Fix it and deploy. The event is tried again when
+4. **It fails with `io.taig.grimm.store.Crashed`:** the process died while it handled the event. If that happens to the
+   same event again, it is most likely the cause. See [When a process crashes](#when-a-process-crashes).
+5. **It fails with any other exception:** something you declared threw. Fix it and deploy. The event is tried again when
    it is due, as it was before the deploy.
 
 An event that became pointless needs no help: if the automation skips it by what is so by then, it is no longer set
@@ -364,6 +369,25 @@ aside. So you can also get rid of one by executing a command that makes it point
 
 An async read model and the erasure runner still stop at an event they fail at, and try it again for good, as they can't
 leave one out. `BackingOff` names the position and the error's class.
+
+## When a process crashes
+
+An event may be what brings the process down, such as one whose request needs more memory than there is. So whatever a
+node was handling as it crashed has failed once (ADR 0070). The next node that runs the runners reports
+`Signal.Automation.Crashed`, sets the event aside, and tries it again after its pause. The status shows
+`io.taig.grimm.store.Crashed` as the class of its last error.
+
+- **One crash says little.** It hits everything that was being handled, and most of that succeeds on its next try. Raise an
+  alert if the same position crashes again: that event is most likely the cause. Switch its automation off, or give it a
+  `concurrency` of one to find out which event it is, and then fix what handles it.
+- **Stop a process in good order,** or each deploy looks like a crash. On the signal to stop, which is `SIGTERM` on most
+  platforms, have the application release its store. That cancels what the automations handle, without waiting for their
+  ports, and takes it back, so it costs no attempt and the next node handles it at once. Grimm needs three seconds at most
+  for it, and a moment if the store answers. If the platform kills the process before that, give it a longer grace period.
+- **A process that can't reach the store as it stops** can't take anything back, so what it was handling failed as well.
+- **A new version that doesn't wait for the old nodes** takes the store from them while they still handle events (see
+  [How long a new node waits for the old ones](#how-long-a-new-node-waits-for-the-old-ones)). Those events fail once as
+  well.
 
 ## When a provider asks to be left alone
 

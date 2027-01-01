@@ -237,11 +237,11 @@ What one step of an automation led to for one event, or one attempt of a job for
 _Avoid_: Step result, outcome (what a scenario expects), result
 
 **Concurrency Window**:
-How many of the events that trigger an automation it handles at once, those it tries again included, which take turns with new ones. A slow event holds up nothing but its own place in the window, and after a crash only what was in the window is handled again. A window of one handles one event at a time, in their order as long as none fails.
+How many of the events that trigger an automation it handles at once, those it tries again included, which take turns with new ones. A slow event holds up nothing but its own place in the window, and after a crash only what was in the window is handled again, each of it as an event that failed. A window of one handles one event at a time, in their order as long as none fails.
 _Avoid_: Parallelism, batch, prefetch
 
 **Set Aside**:
-What an automation does with an event that fails: it tries the event again after a pause that grows with each failure, for good or until it gives up, and handles the events after it meanwhile, so a later event may be handled before it. An event fails if the port doesn't answer, other than by asking to be left alone, if the command ends in a rejection that isn't dropped, or if a declared function throws, and never because the store failed. What is set aside stays so across restarts and deploys, until it succeeds, is skipped, dropped or given up, or its automation isn't declared anymore.
+What an automation does with an event that fails: it tries the event again after a pause that grows with each failure, for good or until it gives up, and handles the events after it meanwhile, so a later event may be handled before it. An event fails if the port doesn't answer, other than by asking to be left alone, if the command ends in a rejection that isn't dropped, if a declared function throws, or if it met a crash, and never because the store failed. What is set aside stays so across restarts and deploys, until it succeeds, is skipped, dropped or given up, or its automation isn't declared anymore.
 _Avoid_: Dead letter, parked, skipped (an event that needs nothing done), retry queue
 
 **Give Up**:
@@ -253,8 +253,12 @@ The time in which a runner starts nothing, neither a new event nor one it set as
 _Avoid_: Rate limit (the provider's, which may be why), throttle, circuit breaker, backoff (of a runner that failed)
 
 **Attempt**:
-One time that an automation handles an event, or a job a row, to its end, which either succeeds or fails, and decides anew what to do by what is so by then. One that a crash, a deploy or a failing store cut off says nothing about the event or the row, so it isn't counted, and neither is one whose port asked to be left alone. A command has attempts as well, each of which reads and decides anew after a conflict.
+One time that an automation handles an event, or a job a row, to its end, which either succeeds or fails, and decides anew what to do by what is so by then. A crash ends it as a failure. One that a deploy, a runner that stops or a failing store cut off says nothing about the event or the row, so it isn't counted, and neither is one whose port asked to be left alone. A command has attempts as well, each of which reads and decides anew after a conflict.
 _Avoid_: Delivery, execution, run
+
+**Crash**:
+The end of a node that leaves an attempt without an end: its process died or was killed, or it lost the store for good while it handled an event. Whichever node comes next finds that the attempt began and never ended, and counts it as a failed one, as the event may be what brought the process down. A node that stops in good order takes back what it cut off, so a deploy is no crash. Work that an application version still does as another one takes the store over by force counts as crashed.
+_Avoid_: Cut off (in good order, which counts nothing), stop, shutdown, replaced (an application version)
 
 **Port**:
 A declared external system that an automation or a job calls, given by the shape of its requests and its responses. The application supplies what answers it. Instead of answering, a port can ask to be left alone, until a time or for a while, and whatever calls it pauses.

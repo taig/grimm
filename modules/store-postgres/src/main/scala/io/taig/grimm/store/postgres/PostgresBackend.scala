@@ -385,7 +385,8 @@ final private class PostgresBackend[F[_]](
         )((runner, entry.key, entry))
         .map(_ == Completion.Insert(1))
 
-    /** One statement, which waits for another one on the same entry to commit, and then compares what that one wrote. */
+    /** One statement, which waits for another one on the same entry to commit, and then compares what that one wrote.
+      */
     override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]): F[Boolean] =
       next match
         case Some(next) =>
@@ -1202,9 +1203,7 @@ object PostgresBackend:
         Backend.Entry(
           taken,
           due.toInstant,
-          (tried, exception).mapN((tried, exception) =>
-            Backend.Entry.Failure(tried.toInstant, failures, exception)
-          ),
+          (tried, exception).mapN((tried, exception) => Backend.Entry.Failure(tried.toInstant, failures, exception)),
           (node, started).mapN((node, started) => Backend.Entry.Start(node, started.toInstant))
         )
 

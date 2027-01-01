@@ -3,9 +3,10 @@
 Amends ADR 0009: signals report that a runner pauses and that its port answered again, the status shows until when it
 pauses, and settling answers that it met a pause. Amends ADR 0029: an automation that is switched off keeps its pause.
 Amends ADR 0031: a registration holds its runner's pause as well, and a swap compares all of a registration, not its
-checkpoint alone. Amends ADR 0033: an unanswered port is no failure of the event if it asked to be left alone. Amends ADR
-0065: an entry without a failure is also one whose event was met with that answer, and a pause takes nothing of the time
-for which an automation tries an event.
+checkpoint alone. Amends ADR 0033: an unanswered port is no failure of the event if it asked to be left alone. Amends
+ADR 0065: an entry without a failure is also one whose event was met with that answer, and a pause takes nothing of the
+time for which an automation tries an event. Amended by ADR 0070: the entry of an event that is refused is written once
+more, as it says that a try of it runs.
 
 A provider has limits. Once one is reached, it refuses every request for a while, and often says for how long. To an
 automation, each refusal was a failure like any other (ADR 0065). So every event ran into the limit by itself, was set
@@ -45,17 +46,18 @@ was fine as long as the runner was the only one to write. Now a call that is ref
 moves the checkpoint for the next event, and either could undo what the other one wrote. So whoever finds that the
 registration changed reads it again and decides anew.
 
-**The event was taken, so its entry stays as it was,** and the event is tried again once the pause is over. Nothing is
-written to it. An event that had failed before keeps its failures, and its next pause goes on from there. An event whose
-first call was refused wasn't tried yet: its first try is the one after the pause.
+**The event was taken, so its entry stays,** and the event is tried again once the pause is over. All that is written to
+the entry is that no try of the event runs anymore (ADR 0070). An event that had failed before keeps its failures, and
+its next pause goes on from there. An event whose first call was refused wasn't tried yet: its first try is the one
+after the pause.
 
 **A pause takes nothing of the time for which an automation tries an event** (ADR 0065). Otherwise a provider that asks
 to be left alone for a day would have every event given up that had failed once before, at its first failure after that.
 So that time is counted by a clock that stands still while the automation pauses. The registration holds how long its
-runner paused in all, and an entry when its event was first tried by that clock. That holds for every event, whether it
-was refused itself, waited beside the refused one or was still being handled as the pause began. The time does go on
-while nothing runs or the automation is switched off, as before: that is the application's doing, and no answer of a
-provider.
+runner paused in all, and an entry when its event was first tried by that clock, once it failed. That holds for every
+event, whether it was refused itself, waited beside the refused one or was still being handled as the pause began. The
+time does go on while nothing runs or the automation is switched off, as before: that is the application's doing, and no
+answer of a provider.
 
 **Settling ends at a pause** instead of waiting for it, and answers with it beside what failed, as `Settled.paused`. What
 the automation had to do from then on stays undone. It doesn't go on even if the pause is over by the time it looks
