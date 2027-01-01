@@ -83,7 +83,7 @@ private[store] object Columns:
   private def compares(derived: Lookup.Derived[?]): Boolean = derived match
     case part: Lookup.Part[?] =>
       part.kind match
-        case Lookup.Kind.Range | Lookup.Kind.Ascending | Lookup.Kind.Descending => true
+        case Lookup.Kind.Range | Lookup.Kind.Ascending | Lookup.Kind.Descending | Lookup.Kind.Due => true
         case Lookup.Kind.Equal | Lookup.Kind.Contains | Lookup.Kind.ContainsNone | Lookup.Kind.StartsWith |
             Lookup.Kind.Near | Lookup.Kind.Overlaps =>
           false

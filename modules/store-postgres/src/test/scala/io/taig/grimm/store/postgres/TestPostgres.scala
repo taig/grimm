@@ -24,7 +24,7 @@ object TestPostgres:
   private lazy val started: PostgreSQLContainer =
     val container = new PostgreSQLContainer(image)
     // Commit timestamps show the order appends committed in, which the load test compares with their positions.
-    // Statements are only counted in a `counting` database
+    // Statements are only counted in a `counting` database, and plans only logged in an `explaining` one
     container.withCommand(
       "postgres",
       "-c",
@@ -34,7 +34,7 @@ object TestPostgres:
       "-c",
       "track_commit_timestamp=on",
       "-c",
-      "shared_preload_libraries=pg_stat_statements",
+      "shared_preload_libraries=pg_stat_statements,auto_explain",
       "-c",
       "pg_stat_statements.track=none"
     )
@@ -83,6 +83,35 @@ object TestPostgres:
               ALTER DATABASE ${config.database} SET pg_stat_statements.track = 'top'"""
         )
     yield config
+
+  /** Settings for a database of its own, as [[bare]] ones are, in which Postgres logs the plan of every statement that
+    * it executes.
+    */
+  val explaining: Task[PostgresConfig] =
+    for
+      config <- bare
+      container <- container
+      _ <- ZIO.attemptBlocking:
+        psql(
+          container,
+          config.database,
+          s"ALTER DATABASE ${config.database} SET auto_explain.log_min_duration = 0"
+        )
+    yield config
+
+  /** The plans of the statements that hold `text` among those on the tables of `config`'s schema that Postgres executed
+    * in an [[explaining]] database, in their order, as far as they reached its log.
+    */
+  def plans(config: PostgresConfig, text: String): Task[List[String]] =
+    container.flatMap: container =>
+      ZIO.attemptBlocking:
+        container.getLogs
+          .split("duration: [0-9.]+ ms  plan:")
+          .toList
+          .drop(1)
+          // A plan's lines are indented, and the next entry of the log isn't
+          .map(_.linesIterator.takeWhile(line => line.isEmpty || line.head.isWhitespace).mkString("\n"))
+          .filter(logged => logged.contains(s"\"${config.schema}\".") && logged.contains(text))
 
   /** How many statements on the tables of `config`'s schema Postgres executed so far, in a [[counting]] database. */
   def executed(config: PostgresConfig): Task[Int] = summarized(config, "coalesce(sum(calls), 0)").map(_.toInt)

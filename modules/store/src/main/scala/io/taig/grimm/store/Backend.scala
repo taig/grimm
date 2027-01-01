@@ -128,13 +128,15 @@ trait Backend[F[_]]:
     *     ends, overlaps the argument's bounds, `{"lower": {"value": …, "inclusive": …} | null, "upper": … | null}`: it
     *     starts before the upper bound, or at it if that is inclusive, and ends after the lower bound. Bounds that hold
     *     no instant are always written with two equal, exclusive values, and overlap nothing
+    *   - [[io.taig.grimm.Lookup.Kind.Due]]: the column's date-time isn't later than the argument, by [[Backend.values]]
     *
     * Rows come in the order of the first ordering's column by [[Backend.values]], ascending or descending, rows without
     * a value last. Those that tie in it, as rows without a value do, come in the order of the next ordering, and those
     * that tie in every ordering by their keys by [[Backend.keys]], in the direction of the last ordering. A nearness
     * part, which is a filter and the one ordering at once, orders by the [[Sphere.chord]] between each row's point and
-    * its argument's center, nearest first, then by the keys ascending. Without an ordering, rows come in the ascending
-    * order of their keys.
+    * its argument's center, nearest first, then by the keys ascending. A part for what is due, which is a filter as
+    * well, is the last ordering, and an ascending one. Without an ordering, rows come in the ascending order of their
+    * keys.
     *
     * A row comes past `after` if it comes after a row whose value in every ordering is `after`'s and whose key is
     * `after`'s: for a nearness ordering, `after`'s value is a point, `[x, y, z]`, whose chord from the center the row's
@@ -167,6 +169,12 @@ trait Backend[F[_]]:
     * an element that its array repeats.
     */
   def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[Backend.Counted]]
+
+  /** The rows that the lookup named `lookup` of the read model `id`, which is one of what is due, matches with every
+    * one of `arguments` but the time in them: how many are due by that time, which are those [[count]] counts, how many
+    * later, and when the first of either is due. All of it is as of one moment.
+    */
+  def backlog(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Backlog]
 
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
@@ -471,6 +479,20 @@ object Backend:
         .toRight(IllegalStateException(s"The lookup $lookup of the read model ${id.show} doesn't count by an element"))
         .map((readModel, declared, _))
 
+  /** The one of `readModels` whose id is `id`, with its lookup named `lookup` and the index of the argument that says
+    * by when rows are due, as [[declared]].
+    */
+  def timed(
+      readModels: List[ReadModel],
+      id: io.taig.grimm.ReadModel.Id,
+      lookup: String
+  ): Either[IllegalStateException, (ReadModel, Lookup, Int)] =
+    declared(readModels, id, lookup).flatMap: (readModel, declared) =>
+      Some(declared.filters.indexWhere(_.kind == io.taig.grimm.Lookup.Kind.Due))
+        .filter(_ >= 0)
+        .toRight(IllegalStateException(s"The lookup $lookup of the read model ${id.show} isn't one of what is due"))
+        .map((readModel, declared, _))
+
   /** Why a runner failed, as the registry records it: the `position` of the event it failed at, or its checkpoint if no
     * event is to blame, and the class of the `exception`, never its message, which may hold personal data.
     */
@@ -488,16 +510,16 @@ object Backend:
 
   /** A lookup as a backend answers it: its `name`, its filters, in the order their arguments come, its orderings, in
     * the order they apply, and what it counts its rows by, if it answers with counts. A nearness part is among both the
-    * filters and the orderings, and then the only ordering. A lookup that counts has no other ordering.
+    * filters and the orderings, and then the only ordering. So is a part for what is due, and then the last filter and
+    * the last ordering. A lookup that counts has no ordering but a nearness.
     */
   final case class Lookup(name: String, filters: List[Part], orderings: List[Part], counting: Option[Counting]):
     /** The filters and then the orderings, but for one that is a filter as well. */
     val parts: List[Part] = filters ++ orderings.filterNot(filters.contains)
 
-    /** The index of the argument that `ordering` measures distances from, if it is a filter as well, as a nearness part
-      * is.
-      */
-    def measuredFrom(ordering: Part): Option[Int] = Some(filters.indexOf(ordering)).filter(_ >= 0)
+    /** The index of the argument that `ordering` measures distances from, if it is a nearness part. */
+    def measuredFrom(ordering: Part): Option[Int] =
+      Option.when(ordering.kind == io.taig.grimm.Lookup.Kind.Near)(filters.indexOf(ordering))
 
   /** A part of the lookup kind `kind` over the derived column at `column`, the path into the state it is named after.
     */

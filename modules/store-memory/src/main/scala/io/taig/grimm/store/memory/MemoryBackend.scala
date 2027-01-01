@@ -17,6 +17,8 @@ import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
+import io.taig.grimm.store.Backlog
+import io.taig.grimm.store.DateTime
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.NewEvent
@@ -145,6 +147,21 @@ final class MemoryBackend[F[_]] private (
                 holding.flatMap((_, highest) => highest).maxOption(using Backend.values)
               )
             .toList
+
+  override def backlog(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Backlog] =
+    F.fromEither(Backend.timed(readModels, id, lookup))
+      .flatMap: (_, lookup, timed) =>
+        state.get.flatMap: current =>
+          val (due, later) = MemoryBackend
+            .matching(current, id, lookup, arguments.updated(timed, None))
+            .partition(MemoryBackend.matches(lookup, arguments))
+          def rows(rows: List[Backend.Folded]): F[Option[Backlog.Rows]] = rows
+            .flatMap(_.columns.get(lookup.filters(timed).column))
+            .minOption(using Backend.values)
+            .flatMap(_.asString)
+            .traverse(first => F.fromEither(DateTime.parse(first).leftMap(IllegalStateException(_))))
+            .map(_.map(Backlog.Rows(rows.size.toLong, _)))
+          (rows(due), rows(later)).mapN(Backlog(_, _))
 
   override val versions: F[List[Backend.Version]] = state.get.map(_.stored)
 
@@ -423,6 +440,7 @@ object MemoryBackend:
           case Lookup.Kind.StartsWith   => value.exists(startsWith(_, argument))
           case Lookup.Kind.Near         => value.exists(near(_, argument))
           case Lookup.Kind.Overlaps     => value.exists(overlaps(_, argument))
+          case Lookup.Kind.Due          => value.exists(Backend.values.lteq(_, argument))
           // An ordering is never among the filters
           case Lookup.Kind.Ascending | Lookup.Kind.Descending => true
 

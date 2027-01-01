@@ -20,6 +20,7 @@ import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
+import io.taig.grimm.store.Backlog
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Limits
@@ -617,6 +618,26 @@ final private class PostgresBackend[F[_]](
           .use(_.execute(statement)(PostgresBackend.encoded(lookup, arguments)))
           .map(_.map(Backend.Counted(_, _, _)))
 
+  /** One statement, over the rows that [[lookup]] would find at any time with the same arguments, in up to two groups:
+    * those that are due and those that are due later. `OFFSET 0` keeps Postgres from reading the time out of the
+    * arguments again for each row, which took most of the statement's time.
+    */
+  override def backlog(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Backlog] =
+    F.fromEither(Backend.timed(readModels, id, lookup))
+      .flatMap: (readModel, lookup, timed) =>
+        val (name, holds) = derived(readModel, lookup.filters(timed).column)
+        val at = PostgresBackend.cast(holds, s"(request.arguments -> $timed)")
+        val statement =
+          sql"""SELECT stored.#$name <= given.at, count(*), min(stored.#$name)
+                FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request,
+                  LATERAL (SELECT #$at AS at OFFSET 0) given
+                WHERE #${matches(readModel, lookup, arguments.updated(timed, None))}
+                GROUP BY 1""".query(bool *: PostgresBackend.backlogged)
+        sessions
+          .use(_.execute(statement)(PostgresBackend.encoded(lookup, arguments)))
+          .map(_.toMap)
+          .map(rows => Backlog(due = rows.get(true), later = rows.get(false)))
+
   /** The events `query` selects after `after` and up to `upTo`, in position order, at most `limit` of them: one
     * statement on `session`.
     */
@@ -818,6 +839,7 @@ final private class PostgresBackend[F[_]](
           s"(CASE WHEN ($argument -> '$side' ->> 'inclusive')::boolean THEN '$inclusive' ELSE '$exclusive' END)"
         s"stored.$name && tstzrange(${bound("lower")}, ${bound("upper")}, " +
           s"${inclusive("lower", "[", "(")} || ${inclusive("upper", "]", ")")})"
+      case io.taig.grimm.Lookup.Kind.Due => compares(holds, s"stored.$name", "<=", cast(holds, argument))
       // An ordering is never among the filters
       case io.taig.grimm.Lookup.Kind.Ascending | io.taig.grimm.Lookup.Kind.Descending => "TRUE"
 
@@ -958,6 +980,10 @@ object PostgresBackend:
   private def timedOut(timeout: FiniteDuration): PartialFunction[Throwable, Throwable] =
     case failure: StatementFailure if failure.code.contains(SqlState.LockNotAvailable.code) =>
       Defect.LockTimeout(timeout)
+
+  /** How many rows there are and when the first of them is due. */
+  private val backlogged: Decoder[Backlog.Rows] =
+    (int8 *: timestamptz).map((count, first) => Backlog.Rows(count, first.toInstant))
 
   /** A read model version's identity, as the `name` and `version` columns of `read_model`. */
   private val versionId: Codec[ReadModel.Id] =
@@ -1503,8 +1529,8 @@ object PostgresBackend:
     *   - a B-tree over its equality columns, its range columns, the columns of its scalar orderings, each in its
     *     direction with nulls last, but for those that equality or an ordering before leaves nothing to decide, and
     *     then the key columns in the `C` collation its rows are ordered in, in the direction of the last ordering: as
-    *     many of them as fit an entry, each as an index holds it. One that counts its rows orders none, so it does
-    *     without the key columns
+    *     many of them as fit an entry, each as an index holds it. When rows are due is the last ordering. One that
+    *     counts its rows orders none, so it does without the key columns
     *   - a GIN over its scalar equality columns, through `btree_gin`, and its membership and beginnings columns
     *   - a GiST over its scalar equality columns, through `btree_gist`, and its nearness and overlap columns
     *
@@ -1516,7 +1542,9 @@ object PostgresBackend:
     readModel.lookups.flatMap: lookup =>
       val names = Names.indexes(readModel, lookup)
       val (equal, others) =
+        // What orders the rows as well, as when they are due does, has its place among the orderings
         lookup.filters
+          .filterNot(lookup.orderings.contains)
           .filter(method(_).contains(Names.Method.Btree))
           .partition(_.kind == io.taig.grimm.Lookup.Kind.Equal)
       def held(part: Backend.Part): (String, Int) =

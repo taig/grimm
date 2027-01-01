@@ -29,6 +29,7 @@ import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.metadata
 import io.taig.grimm.projection
+import io.taig.grimm.store.Backlog
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Store
 import io.taig.grimm.tagType
@@ -84,6 +85,9 @@ object Agreement:
       place: Option[Point] = None,
       slot: Option[Slot] = None
   )
+
+  /** What of a label is due at its start, or at the first time a store holds if it has none. */
+  final case class Chore(due: Instant, label: Option[String], size: Int, tags: List[String])
 
   /** A span of time, from `from` up to, but excluding, `until`. */
   final case class Slot(from: Instant, until: Instant)
@@ -195,6 +199,25 @@ object Agreement:
     val untaggedSized =
       lookup(state => (Equal(state.size, int), ContainsNone(state.tags, string), Descending(state.label, string))).paged
 
+  val chore: Json.Record[Chore] =
+    (field("due", new JavaTimeComponent[Json.Primitive.Text.Schema] {}.instant) :*
+      field("label", string).nullable :*
+      field("size", int) :*
+      field("tags", collection.list(string))).to[Chore]
+
+  /** What of `label` is due. */
+  def choreOf(label: Label): Chore = Chore(label.start.getOrElse(instants.head), label.label, label.size, label.tags)
+
+  val Waiting = projection("Waiting", by = Item)(Chore(Instant.EPOCH, None, 0, Nil))
+    .on(labelled)((_, event) => choreOf(event.data))
+
+  object Awaited extends ReadModel(Waiting, chore, version = 1, Inline):
+    val byTime = lookup(_ => EmptyTuple).due(state => state.due)
+    val byLabel = lookup(state => Descending(state.label, string)).due(state => state.due)
+    val sized = lookup(state =>
+      (Range(state.size, int), Ascending(state.label, string), Contains(state.tags, string).optional)
+    ).due(state => state.due)
+
   val label = command[Label]("Label")
     .emits(labelled)
     .decide((input, _, _, _) => Right(Accept(List(labelled(input)), ())))
@@ -204,7 +227,7 @@ object Agreement:
       Events(labelled),
       constraints = EmptyTuple,
       commands = label,
-      readModels = (Labelled, Placed, Sorted, Found, Remaining)
+      readModels = (Labelled, Placed, Sorted, Found, Remaining, Awaited)
     )
 
   type Of = Store[Task, model.type]
@@ -289,8 +312,8 @@ object Agreement:
     (sides, sides).mapN(Bounds(_, _))
 
   /** Every page of `lookup`'s answer, `size` rows at a time, following each page's cursor. */
-  private def pages(lookup: Page => Task[Paged[Row]], size: Int): Task[List[Paged[Row]]] =
-    def from(page: Page): Task[List[Paged[Row]]] = lookup(page).flatMap: paged =>
+  private def pages[R](lookup: Page => Task[Paged[R]], size: Int): Task[List[Paged[R]]] =
+    def from(page: Page): Task[List[Paged[R]]] = lookup(page).flatMap: paged =>
       paged.next.fold(ZIO.succeed(List(paged)))(next => from(Page(size, Some(next))).map(paged :: _))
     from(Page(size))
 
@@ -361,6 +384,22 @@ object Agreement:
         withouts.map(texts => paged(store.lookup(Remaining.untaggedNearby)((circles.last, texts), _)))
     ZIO.foreach(lookups)(_.either)
 
+  /** Every lookup of `Awaited` at every time, those that no store holds as well: each page size's pages one after
+    * another, and how much is due and due later.
+    */
+  private def dues(
+      store: Of
+  ): Task[List[Either[Throwable, (List[List[Paged[Lookup.Row[String, Chore]]]], Backlog)]]] =
+    val lookups = (instants ++ incomparable).flatMap: at =>
+      val sized = (List(Bounds(), Bounds.atLeast(1)), None :: List("a", "absent").map(Some(_))).mapN((_, _, at))
+      List(
+        ZIO.foreach(sizesOfPages)(pages(store.lookup(Awaited.byTime)(at, _), _)) <*> store.backlog(Awaited.byTime)(at),
+        ZIO.foreach(sizesOfPages)(pages(store.lookup(Awaited.byLabel)(at, _), _)) <*> store.backlog(Awaited.byLabel)(at)
+      ) ++ sized.map: arguments =>
+        ZIO.foreach(sizesOfPages)(pages(store.lookup(Awaited.sized)(arguments, _), _)) <*>
+          store.backlog(Awaited.sized)(arguments)
+    ZIO.foreach(lookups)(_.either)
+
   /** Cursors no page ever ended at, as an application may be handed them, printed: with no ordering's value, one and
     * two, of every kind, at the edges of what a store holds and past them, and with keys of the wrong size or that no
     * row has.
@@ -394,7 +433,7 @@ object Agreement:
     (orderings, keys).mapN(Cursor(_, _).print)
 
   /** The page past `after` of every paged lookup, by its name. */
-  private def past(store: Of, after: Cursor): List[(String, Task[Paged[Row]])] =
+  private def past(store: Of, after: Cursor): List[(String, Task[Paged[?]])] =
     val page = Page(size = 2, Some(after))
     val around = Circle(Point(0, 0), meters = 30_000_000)
     List(
@@ -407,7 +446,9 @@ object Agreement:
       "startDescending" -> store.lookup(Labelled.startDescending)((), page),
       "nearbySized" -> store.lookup(Placed.nearbySized)((1, around), page),
       "duringByStart" -> store.lookup(Placed.duringByStart)((1, Bounds()), page),
-      "labelByStart" -> store.lookup(Sorted.labelByStart)((), page)
+      "labelByStart" -> store.lookup(Sorted.labelByStart)((), page),
+      "due" -> store.lookup(Awaited.byTime)(instants.last, page),
+      "dueByLabel" -> store.lookup(Awaited.byLabel)(instants.last, page)
     )
 
   /** The cases that hold `left` and `right`, a fresh store each, to the same answers. */
@@ -472,6 +513,9 @@ object Agreement:
       test("Ascending, Descending, Near and none, page by page with ties and nulls, cursors included"):
         check(Gen.listOfBounded(0, 12)(labelling))(agree(pagedAnswers))
       ,
+      test("what is due, page by page with ties and nulls, and how much is due and due later, at every time"):
+        check(Gen.listOfBounded(0, 12)(labelling))(agree(dues))
+      ,
       test("the pages of a paged lookup, one after another, hold the same rows whatever their size"):
         check(Gen.listOfBounded(0, 12)(labelling))(concatenated)
       ,
@@ -488,7 +532,7 @@ object Agreement:
           Label("c", Some("b"), 1, List("a"), flagged = false, Nil, Some(instants.last), Some(Point(0, 1e-200)))
         )
         val cursors = tampered.mapFilter(printed => Cursor.parse(printed).tupleLeft(printed))
-        def answer(store: Of): Task[List[((String, String), Either[Throwable, Paged[Row]])]] =
+        def answer(store: Of): Task[List[((String, String), Either[Throwable, Paged[?]])]] =
           ZIO
             .foreach(cursors)((printed, cursor) =>
               ZIO.foreach(past(store, cursor))((name, answer) => answer.either.map((name, printed) -> _))
