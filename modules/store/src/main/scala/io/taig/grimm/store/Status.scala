@@ -38,13 +38,24 @@ object Status:
       *
       * @param backlog
       *   the rows that the job would take by now if it had room for all of them, and those that are due later. What it
-      *   works on isn't among them, and neither is a row that waits for its next attempt. Once that is due, the row is
-      *   in the backlog again, and among the `attempts` as well, as it failed
+      *   works on isn't among them, and neither is a row that waits for its next attempt, or for its last command. Once
+      *   that is due, the row is in the backlog again, and still among those that failed as well
       * @param attempts
-      *   the rows that it began with, as long as they are as it took them. A row that an event changed since is another
-      *   piece of work (ADR 0071), and so is only in the `backlog`, if it is still on the list
+      *   the rows that it began with and has attempts left for, as long as they are as it took them. A row that an
+      *   event changed since is another piece of work (ADR 0071), and so is only in the `backlog`, if it is still on
+      *   the list
+      * @param givingUp
+      *   the rows that used up their attempts, so that the job issues its last command for them and doesn't call its
+      *   port anymore (ADR 0072). Most often that is done in a moment. What is set aside here for longer needs
+      *   somebody, as that command fails: the job can neither do its work for the row nor give it up
       */
-    case Job(runner: RunnerId.Job, backlog: Backlog, state: State.Attempting, attempts: Attempts[Row])
+    case Job(
+        runner: RunnerId.Job,
+        backlog: Backlog,
+        state: State.Attempting,
+        attempts: Attempts[Row],
+        givingUp: Attempts[Row]
+    )
 
   /** How far a runner came that goes through the events.
     *

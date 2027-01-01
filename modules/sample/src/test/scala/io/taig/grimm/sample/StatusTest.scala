@@ -91,7 +91,7 @@ object StatusTest extends ZIOSpecDefault:
                 case Status.Runner.ReadModel(_, progress, _)       => progress.checkpoint == status.head
                 case Status.Runner.Erasure(_, progress, _)         => progress.checkpoint == status.head
                 case Status.Runner.Automation(_, progress, _, _)   => progress.checkpoint == status.head
-                case Status.Runner.Job(_, _, _, _)                 => true
+                case _: Status.Runner.Job                          => true
         sent <- mails.get
       yield assertTrue(
         status.runners.collect { case Status.Runner.ReadModel(`schedule`, progress, state) =>

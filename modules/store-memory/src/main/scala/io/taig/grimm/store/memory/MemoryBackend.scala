@@ -169,6 +169,7 @@ final class MemoryBackend[F[_]] private (
       lookup: String,
       arguments: List[Option[Json]],
       runner: RunnerId,
+      attempts: Int,
       at: Instant,
       limit: Int
   ): F[Backend.Workload] =
@@ -183,8 +184,14 @@ final class MemoryBackend[F[_]] private (
               .filter(_.taken.position == folded.row.position)
           val open = entered.collect:
             case (row, entry) if entry.forall(entry => entry.start.isEmpty && !entry.due.isAfter(at)) => row
+          val (exhausted, others) = entered.flatMap(_._2).partition(_.exhausted(attempts))
           F.fromEither(MemoryBackend.backlog(open, lookup, arguments, timed))
-            .map(Backend.Workload(_, MemoryBackend.attempts(entered.flatMap(_._2), limit)))
+            .map: backlog =>
+              Backend.Workload(
+                backlog,
+                attempts = MemoryBackend.attempts(others, limit),
+                givingUp = MemoryBackend.attempts(exhausted, limit)
+              )
 
   override val versions: F[List[Backend.Version]] = state.get.map(_.stored)
 

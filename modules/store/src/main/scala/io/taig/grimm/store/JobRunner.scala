@@ -175,7 +175,7 @@ private[store] object JobRunner:
     final private class Open(row: Backend.Row, entry: Option[Backend.Entry]) extends Work[F, R]:
       /** Whether all of its attempts failed, so that it is to be given up. */
       private val exhausted: Boolean =
-        entry.filter(_.taken == takenOf(row)).flatMap(_.failure).exists(_.times >= job.attempts)
+        entry.filter(_.taken == takenOf(row)).exists(_.exhausted(job.attempts))
 
       override val tried: Tried =
         if exhausted then Tried.GivingUp(job.name, row.key, row.position)

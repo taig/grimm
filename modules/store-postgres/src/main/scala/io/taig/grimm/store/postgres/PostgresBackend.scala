@@ -758,6 +758,7 @@ final private class PostgresBackend[F[_]](
       lookup: String,
       arguments: List[Option[Json]],
       runner: RunnerId,
+      attempts: Int,
       at: Instant,
       limit: Int
   ): F[Backend.Workload] =
@@ -769,7 +770,7 @@ final private class PostgresBackend[F[_]](
         val statement =
           sql"""WITH request AS (SELECT $jsonb AS arguments),
                 entered AS (
-                  SELECT #$entryColumns
+                  SELECT #$entryColumns, entry.failures >= $int4 AS exhausted
                   FROM #$entryTable entry
                     JOIN #${table(readModel)} stored ON #${enters(readModel)} AND entry.position = stored.position
                     CROSS JOIN request
@@ -788,17 +789,32 @@ final private class PostgresBackend[F[_]](
                       WHERE #${enters(readModel)} AND (entry.node IS NOT NULL OR entry.due > ${PostgresBackend.instant})
                     )
                 )
-                SELECT backlog.due, backlog.first_due, backlog.later, backlog.first_later, waiting.count, #$entryColumns
+                SELECT backlog.due, backlog.first_due, backlog.later, backlog.first_later,
+                  waiting.others, waiting.exhausted, #$entryColumns
                 FROM backlog
-                  CROSS JOIN (SELECT count(*) FROM entered WHERE #$waits) waiting
-                  LEFT JOIN ($named) entry ON TRUE"""
-            .query(PostgresBackend.backlog *: int8 *: PostgresBackend.entry.opt)
+                  CROSS JOIN (
+                    SELECT count(*) FILTER (WHERE NOT exhausted) AS others, count(*) FILTER (WHERE exhausted) AS exhausted
+                    FROM entered WHERE #$waits
+                  ) waiting
+                  LEFT JOIN (
+                    SELECT * FROM entered WHERE NOT #$waits
+                    UNION ALL (${most("NOT exhausted")})
+                    UNION ALL (${most("exhausted")})
+                  ) entry ON TRUE"""
+            .query(PostgresBackend.backlog *: int8 *: int8 *: PostgresBackend.entry.opt)
         sessions
-          .use(_.execute(statement)((PostgresBackend.encoded(lookup, arguments), runner, at, limit)))
+          .use(
+            _.execute(statement)((PostgresBackend.encoded(lookup, arguments), attempts, runner, at, limit, limit))
+          )
           .flatMap: rows =>
+            val (givingUp, others) = rows.flatMap(_._4).partition(_.exhausted(attempts))
             rows.headOption
-              .map: (backlog, waiting, _) =>
-                Backend.Workload(backlog, Backend.Attempts.of(rows.flatMap(_._3), waiting))
+              .map: (backlog, waiting, exhausted, _) =>
+                Backend.Workload(
+                  backlog,
+                  attempts = Backend.Attempts.of(others, waiting),
+                  givingUp = Backend.Attempts.of(givingUp, waiting = exhausted)
+                )
               .liftTo[F](IllegalStateException("The workload of a job has no row"))
 
   /** The condition under which an entry of `readModel`, aliased `entry`, is of the row aliased `stored`, by its key. */
@@ -859,7 +875,10 @@ final private class PostgresBackend[F[_]](
                 )
                 SELECT waiting.count, #$entryColumns
                 FROM (SELECT count(*) FROM entered WHERE #$waits) waiting
-                  LEFT JOIN ($named) entry ON TRUE""".query(int8 *: PostgresBackend.entry.opt)
+                  LEFT JOIN (
+                    SELECT * FROM entered WHERE NOT #$waits
+                    UNION ALL (${most("TRUE")})
+                  ) entry ON TRUE""".query(int8 *: PostgresBackend.entry.opt)
         )((runner, limit))
       .map(rows => Backend.Attempts.of(rows.flatMap(_._2), waiting = rows.headOption.fold(0L)(_._1)))
 
@@ -1306,13 +1325,11 @@ object PostgresBackend:
   /** Whether a row of `entry` is of something that failed and that nothing tries, as [[Backend.Entry.waits]] says. */
   private val waits: String = "(failures > 0 AND node IS NULL)"
 
-  /** The query for those of the entries in `entered` that [[Backend.Attempts]] holds, given how many of those that
-    * failed and wait it may name.
+  /** The query for those rows of `entered` that failed most, of those that failed and wait and meet the `condition`: as
+    * many as it is given, and of those that failed as often, those due first.
     */
-  private val named: Fragment[Int] =
-    sql"""SELECT * FROM entered WHERE NOT #$waits
-          UNION ALL
-          (SELECT * FROM entered WHERE #$waits ORDER BY failures DESC, due LIMIT $int4)"""
+  private def most(condition: String): Fragment[Int] =
+    sql"SELECT * FROM entered WHERE #$waits AND #$condition ORDER BY failures DESC, due LIMIT $int4"
 
   /** What depends on the table or view the first argument names, or on its row type, other than the view itself and the
     * one the second argument names: views by their names, anything else, such as a function returning its rows, as

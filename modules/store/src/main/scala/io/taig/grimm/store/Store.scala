@@ -596,6 +596,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       runnerLock: Option[UUID],
       asked: Instant
   ): F[Status.Runner] =
+    def rows(attempts: Backend.Attempts): Status.Attempts[Status.Row] =
+      Status.Attempts.of(attempts, runnerLock):
+        case Backend.Entry.Taken.Row(key, position) => Status.Row(key, position)
     for
       arguments <- comparable(job.lookup, job.taking.arguments(asked))
       workload <- backend.workload(
@@ -603,6 +606,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
         job.lookup.name,
         arguments,
         RunnerId.Job(job.name),
+        job.attempts,
         at = asked,
         limit = Status.SetAside.listed
       )
@@ -610,9 +614,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       RunnerId.Job(job.name),
       workload.backlog,
       Status.State.attempting(registration, settings.job(job.name).enabled, asked),
-      Status.Attempts.of(workload.attempts, runnerLock) { case Backend.Entry.Taken.Row(key, position) =>
-        Status.Row(key, position)
-      }
+      attempts = rows(workload.attempts),
+      givingUp = rows(workload.givingUp)
     )
 
   /** How far a runner came that is at `checkpoint`, with the store at `head` and its oldest pending event's wait

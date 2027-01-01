@@ -218,7 +218,8 @@ trait Backend[F[_]]:
     * which is one of what is due, matches with every one of `arguments` but the time in them, which is `at` as well.
     *
     * An entry counts as long as its row is one of those and at the position that the entry says, and is as good as not
-    * there otherwise. The entries that count are told as [[attempts]] tells those of a runner, at most `limit` of those
+    * there otherwise. Those of rows that are [[Backend.Entry.exhausted]] after `attempts` are told apart from the
+    * others. Either are told as [[Backend.attempts]] tells the entries of a runner, with at most `limit` each of those
     * that failed and wait. The backlog is what [[backlog]] says, but for each row that has an entry with a start, or
     * one that isn't due by `at`. So it has as many rows due as [[startable]] finds, but for those with a start.
     *
@@ -229,6 +230,7 @@ trait Backend[F[_]]:
       lookup: String,
       arguments: List[Option[Json]],
       runner: RunnerId,
+      attempts: Int,
       at: Instant,
       limit: Int
   ): F[Backend.Workload]
@@ -565,6 +567,9 @@ object Backend:
     /** Whether it failed and nothing tries it, be it due or not. */
     val waits: Boolean = failure.isDefined && start.isEmpty
 
+    /** Whether it failed as often as a job that makes so many `attempts` tries a row, and so is to be given up. */
+    def exhausted(attempts: Int): Boolean = failure.exists(_.times >= attempts)
+
   object Entry:
     /** What a runner took. */
     enum Taken:
@@ -629,10 +634,10 @@ object Backend:
     private[store] def of(entries: List[Entry], waiting: Long): Attempts =
       Attempts(entries, others = waiting - entries.count(_.waits))
 
-  /** What a job has to do: the `backlog` of rows that it may take, and its `attempts` at rows that are still as it took
-    * them.
+  /** What a job has to do: the `backlog` of rows that it may take, its `attempts` at rows that are still as it took
+    * them, and `givingUp`, which says the same of those that used all of their attempts up.
     */
-  final case class Workload(backlog: Backlog, attempts: Attempts)
+  final case class Workload(backlog: Backlog, attempts: Attempts, givingUp: Attempts)
 
   /** Why a swap on the runner `id` from `from` to `next` is refused, if it is: on a read model version's id, one that
     * would insert or delete its registration, or move its checkpoint, which moves only together with its rows.

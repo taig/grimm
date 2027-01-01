@@ -26,6 +26,7 @@ import io.taig.grimm.scenario.WorkingOff.*
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Backlog
 import io.taig.grimm.store.Crashed
+import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Settled
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
@@ -248,11 +249,12 @@ object Statuses:
               _ <- advance(1.minute)
               over <- (store.status, other.status).tupled
               backlog = Backlog(due = rows(2, first = Instant.EPOCH), later = None)
+              none = Status.Attempts.none
             yield assertTrue(
               jobOf(during._1) ==
-                Some(Status.Runner.Job(runner, backlog, Status.State.Paused(after(1.minute)), Status.Attempts.none)),
+                Some(Status.Runner.Job(runner, backlog, Status.State.Paused(after(1.minute)), none, none)),
               during._1 == during._2,
-              jobOf(over._1) == Some(Status.Runner.Job(runner, backlog, Status.State.Running, Status.Attempts.none)),
+              jobOf(over._1) == Some(Status.Runner.Job(runner, backlog, Status.State.Running, none, none)),
               over._1 == over._2
             )
       ,
@@ -294,6 +296,78 @@ object Statuses:
               names.drop(18).contains(keys.last)
             )
       ,
+      on("a job lists the rows that it gives up apart from those that it tries again, and as many of them"): factory =>
+        // Alice never joined, so the last command is refused
+        Store[Task](WorkingOff.ordering, factory, pausing(job = "OrderBooks")).use: store =>
+          val supply = (_: BookId) => ZIO.fail(Closed())
+          for
+            _ <- store.seed(automaton)(List.range(0, 25).map(wish => wishes(wish.toString))*)
+            _ <- List(1.second, 2.seconds).traverse(store.settle((Supplier = supply)) *> advance(_))
+            _ <- store.settle((Supplier = supply))
+            _ <- store.seed(automaton)(wishes("new"))
+            position <- head(factory)
+            _ <- store.settle((Supplier = supply))
+            shown <- store.status.map(jobOf)
+            _ <- advance(4.seconds)
+            over <- store.status.map(jobOf)
+            givingUp = shown.fold(Status.SetAside.nothing)(_.givingUp.setAside)
+          yield assertTrue(
+            shown.map(_.attempts) == Some(
+              aside(
+                Status.Failed(
+                  Status.Row(List("new"), position),
+                  Status.Failure(times = 1, unanswered),
+                  due = after(4.seconds)
+                )
+              )
+            ),
+            givingUp.most.size == Status.SetAside.listed,
+            givingUp.others == 5,
+            givingUp.most.map(failed => failed.failure -> failed.due).distinct ==
+              List(Status.Failure(times = 4, classOf[Defect.Undropped].getName) -> after(7.seconds)),
+            shown.map(_.backlog) == Some(Backlog(due = None, later = None)),
+            over.map(_.backlog) == Some(Backlog(due = rows(26, first = Instant.EPOCH), later = None))
+          )
+      ,
+      on("a row that used up its attempts is due, and given up, before its last command was ever issued"): factory =>
+        for
+          exhausted <- Attempts.exhausting(factory)
+          shown <- Store[Task](placings, factory).use(_.status.map(jobOf))
+        yield exhausted && assertTrue(
+          shown.map(_.backlog) == Some(Backlog(due = rows(1, first = Instant.EPOCH), later = None)),
+          shown.map(_.attempts) == Some(Status.Attempts.none),
+          shown.map(_.givingUp.setAside.most.map(_.failure)) ==
+            Some(List(Status.Failure(times = 3, unanswered))),
+          shown.map(_.givingUp.setAside.others) == Some(0)
+        ),
+      on("every node shows for which row a job issues its last command, and apart if its node is gone"): factory =>
+        for
+          _ <- Attempts.exhausting(factory)
+          reached <- Promise.make[Nothing, Unit]
+          dealer <- dealer()
+          stuck = Store[Task](placings, Attempts.appending(factory, reached))
+          outcome <- (stuck, Store[Task](placings, factory)).tupled.use: (stuck, other) =>
+            for
+              running <- stuck
+                .runners((Supplier = dealer.supply))
+                .surround(reached.await *> other.status.map(jobOf))
+              again <- Promise.make[Nothing, Unit]
+              crashed <- Store[Task](placings, Attempts.appending(factory, again)).use: dead =>
+                dead
+                  .settle((Supplier = dealer.supply))
+                  .fork
+                  .flatMap: settling =>
+                    again.await *> other.status.map(jobOf) <* settling.interrupt
+            yield (running, crashed)
+          (running, crashed) = outcome
+          failure = Some(Status.Failure(times = 3, unanswered))
+        yield assertTrue(
+          running.map(_.givingUp.running.map(_.failure)) == Some(List(failure)),
+          running.map(job => (job.givingUp.crashed, job.givingUp.setAside)) == Some((Nil, Status.SetAside.nothing)),
+          crashed.map(_.givingUp.crashed.map(_.failure)) == Some(List(failure)),
+          List(running, crashed).flatten.map(_.attempts) == List.fill(2)(Status.Attempts.none),
+          List(running, crashed).flatten.map(_.backlog) == List.fill(2)(Backlog(due = None, later = None))
+        ),
       on("a job shows the one row of a read model without keys by a key that holds nothing"): factory =>
         Store[Task](errands, factory).use: store =>
           for

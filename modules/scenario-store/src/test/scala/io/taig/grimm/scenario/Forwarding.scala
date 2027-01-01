@@ -62,9 +62,10 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
       lookup: String,
       arguments: List[Option[io.circe.Json]],
       runner: RunnerId,
+      attempts: Int,
       at: Instant,
       limit: Int
-  ) = backend.workload(id, lookup, arguments, runner, at, limit)
+  ) = backend.workload(id, lookup, arguments, runner, attempts, at, limit)
   override def versions = backend.versions
   override def registry = backend.registry
   override def entries(runner: RunnerId, limit: Option[Int]) = backend.entries(runner, limit)
