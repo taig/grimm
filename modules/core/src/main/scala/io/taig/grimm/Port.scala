@@ -7,7 +7,7 @@ import io.taig.otter.Json
   * runners.
   *
   * A failure the domain should record, such as a mail that bounced, belongs in `R`. Anything the handler raises fails
-  * the event, which the automation calls the port for again later.
+  * the event, which the automation calls the port for again later, until it gives up, if it ever does.
   */
 final class Port[N <: String, Q, R] private[grimm] (val name: N, val request: Json[Q], val response: Json[R]):
   /** What answers this port in `F`: each request with its response. */

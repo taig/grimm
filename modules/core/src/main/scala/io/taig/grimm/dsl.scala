@@ -105,8 +105,9 @@ inline def decisionModel[N <: String & Singleton, Ns <: Tuple, Vs <: Tuple, M](
 def command[I]: Command.Unnamed[I] = Command.Unnamed()
 
 /** An automation, a reaction to the events that trigger it, declared in order:
-  * `automation("TranslateAbstract").triggeredBy(…).reads(…).thenReads(…).calls(…)(…).issues(…)(…).drops(…).metadata(…)`.
-  * It calls a port, issues a command, or both, and may read nothing, or in any number of read steps.
+  * `automation("TranslateAbstract").triggeredBy(…).reads(…).thenReads(…).calls(…)(…).issues(…)(…).drops(…)
+  * .givesUp(after = 1.day).metadata(…)`. It calls a port, issues a command, or both, and may read nothing, or in any
+  * number of read steps. One that doesn't say when it gives up tries an event for good.
   */
 def automation[N <: String & Singleton, M](name: N)(using metadata: Metadata[M]): Automation.Named[N, M] =
   Automation.Named(name, metadata)
