@@ -298,9 +298,9 @@ final private[store] class Takeover[F[_]] private (
 
   /** Takes the store over in one transaction, which no other one runs beside, now that `build` is done: folds what was
     * appended since, makes every declared version current, registers the erasure runner, the automations and the jobs,
-    * records the taggings and begins the tenure. If any of it fails, none of it happened. It goes by what is stored when it
-    * begins, and never by what this node remembers to have built. Whether the version before had `vacated` the store is
-    * only reported.
+    * records the taggings and begins the tenure. If any of it fails, none of it happened. It goes by what is stored
+    * when it begins, and never by what this node remembers to have built. Whether the version before had `vacated` the
+    * store is only reported.
     */
   private def takeOver(build: Build, vacated: Boolean): F[Backend.Tenure] =
     val takingOver = writing.takingOver: transaction =>

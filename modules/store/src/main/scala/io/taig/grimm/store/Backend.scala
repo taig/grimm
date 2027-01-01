@@ -203,9 +203,9 @@ trait Backend[F[_]]:
       limit: Int
   ): F[List[Backend.Startable]]
 
-  /** The entries of `runner`, at most `limit` of them, those due earliest first, and those due at once in the order of
-    * their keys: events by their positions, and rows as a lookup without an ordering answers with them. Which of them are due already is up to the store, as nothing behind this port reads a clock (ADR
-    * 0030).
+  /** The entries of `runner`, at most `limit` of them, those due earliest first, and of events that are due at once the
+    * one at the earliest position. Rows that are due at once come in any order. Which of them are due already is up to
+    * the store, as nothing behind this port reads a clock (ADR 0030).
     */
   def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]]
 

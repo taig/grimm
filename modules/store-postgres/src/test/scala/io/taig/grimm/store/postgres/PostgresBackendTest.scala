@@ -492,11 +492,12 @@ object PostgresBackendTest extends ZIOSpecDefault:
               _ <- execute(config)(s"ANALYZE ${config.schema}.entry")
               found <- startable(1)
             yield found.map(_.row.key)
-        plans <- TestPostgres.plans(config, "entry.position <> stored.position").repeatUntil(_.sizeIs >= 2)
+        plans <- TestPostgres.plans(config, "IS NOT TRUE").repeatUntil(_.sizeIs >= 2)
       yield assertTrue(
         found == List(List("errand1000")),
         "Index Scan using (\\w+)".r.findAllMatchIn(plans.last).map(_.group(1)).toList ==
           List("noting_v1_lookup_by_priority", "entry_pkey"),
+        plans.last.contains("hashed SubPlan"),
         !plans.last.contains("Sort")
       )
     @@ TestAspect.timeout(1.minute),

@@ -17,8 +17,8 @@ private[store] object AutomationRunner:
   /** The runner of `automation`: it takes the events that trigger it, in their order, and has each one handled.
     *
     * Taking an event moves the checkpoint past it and writes an entry that it was started, in one transaction. So the
-    * checkpoint says which events were taken, and the entries which of those are still open. An event that failed is set
-    * aside (ADR 0065). Once it fails after the time for which the automation tries an event, it is given up.
+    * checkpoint says which events were taken, and the entries which of those are still open. An event that failed is
+    * set aside (ADR 0065). Once it fails after the time for which the automation tries an event, it is given up.
     *
     * New events and those that are due again take turns, so neither hold up the other.
     *
@@ -140,7 +140,8 @@ private[store] object AutomationRunner:
     final private class Triggered(position: Position, event: F[StoredEvent]) extends Work[F, R]:
       override val tried: Tried = Tried.Event(automation.name, position)
 
-      override def handle(calling: F[Any] => F[Any]): F[Reaction[Any, R]] = event.flatMap(Triggers.this.handle(_, calling))
+      override def handle(calling: F[Any] => F[Any]): F[Reaction[Any, R]] =
+        event.flatMap(Triggers.this.handle(_, calling))
 
       /** For its pause, or for as long as the automation still tries it, whichever is shorter. None if the automation's
         * time was over as the try ended, so the event is given up. That time stands still while the runner pauses, as

@@ -68,10 +68,10 @@ private[store] object Registry:
       case (id @ RunnerId.Job(name), registration) if !jobs.contains(name) =>
         Swap(id, Some(registration), next = None)
 
-  /** The inserts of every automation among `automations` and every job among `jobs` that `registry` lacks. An automation
-    * starts at `head`, so it reacts to what happens from now on. A job has no checkpoint, so its registration says the
-    * start, and it begins with whatever is open. What is registered stays as it is, whatever changed in its
-    * declaration.
+  /** The inserts of every automation among `automations` and every job among `jobs` that `registry` lacks. An
+    * automation starts at `head`, so it reacts to what happens from now on. A job has no checkpoint, so its
+    * registration says the start, and it begins with whatever is open. What is registered stays as it is, whatever
+    * changed in its declaration.
     */
   def missing(
       registry: Map[RunnerId, Backend.Registration],

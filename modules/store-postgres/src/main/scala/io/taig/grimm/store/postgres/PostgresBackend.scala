@@ -596,9 +596,12 @@ final private class PostgresBackend[F[_]](
           )
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
 
-  /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. Each row is joined
-    * with its entry, so Postgres reads the rows in the index's order and probes the entry of each, and it stops once it
-    * has as many as it may have.
+  /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. Postgres reads the
+    * rows in the index's order, past those that wait, and stops once it has as many as it may have. Only those are
+    * joined with their entries.
+    *
+    * `IS NOT TRUE` keeps Postgres from making a join of the `EXISTS`. It would look up the entry of each row that
+    * waits. As it is, it hashes the entries that wait once, unless they are too many to be held in memory.
     */
   override def startable(
       id: ReadModel.Id,
@@ -612,17 +615,27 @@ final private class PostgresBackend[F[_]](
       .flatMap: (readModel, lookup) =>
         val statement =
           sql"""SELECT #${key(readModel)}, stored.state, stored.position, #$entryColumns
-                FROM #${table(readModel)} stored
-                  CROSS JOIN (SELECT $jsonb AS arguments) request
+                FROM (
+                  SELECT stored.*
+                  FROM #${table(readModel)} stored
+                    CROSS JOIN (SELECT $jsonb AS arguments) request
+                  WHERE #${matches(readModel, lookup, arguments)}
+                    AND EXISTS (
+                      SELECT FROM #$entryTable entry
+                      WHERE (entry.kind, entry.name, entry.version) = (${PostgresBackend.runner})
+                        AND entry.key = to_jsonb(#${key(readModel)})
+                        AND entry.position = stored.position
+                        AND entry.due > ${PostgresBackend.instant}
+                    ) IS NOT TRUE
+                  #${ordered(readModel, lookup)}
+                  LIMIT $int4
+                ) stored
                   LEFT JOIN #$entryTable entry
                     ON (entry.kind, entry.name, entry.version) = (${PostgresBackend.runner})
                       AND entry.key = to_jsonb(#${key(readModel)})
-                WHERE #${matches(readModel, lookup, arguments)}
-                  AND (entry.key IS NULL OR entry.due <= ${PostgresBackend.instant} OR entry.position <> stored.position)
-                #${ordered(readModel, lookup)}
-                LIMIT $int4""".query(rowOf *: PostgresBackend.entry.opt)
+                #${ordered(readModel, lookup)}""".query(rowOf *: PostgresBackend.entry.opt)
         sessions
-          .use(_.execute(statement)((PostgresBackend.encoded(lookup, arguments), runner, at, limit)))
+          .use(_.execute(statement)((PostgresBackend.encoded(lookup, arguments), runner, at, limit, runner)))
           .map(_.map(Backend.Startable(_, _)))
 
   /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. It answers one row,

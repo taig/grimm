@@ -26,8 +26,8 @@ final private[store] class Starts[F[_]] private (
 )(using F: Async[F]):
   import Starts.*
 
-  /** Begins to try for the first time, `at` a time, what the runner takes in `transaction`, and writes its `entry`. None
-    * if it has an entry already, so another node took it.
+  /** Begins to try for the first time, `at` a time, what the runner takes in `transaction`, and writes its `entry`.
+    * None if it has an entry already, so another node took it.
     */
   def take(transaction: Backend.Transaction[F], entry: Backend.Entry, at: Instant): F[Option[Started]] =
     write(transaction, found = None, Started(entry, Backend.Entry.Start(node, at)))(there = F.pure(Some(())))
@@ -38,11 +38,12 @@ final private[store] class Starts[F[_]] private (
     begin(found = Some(entry), entry, at)(there = _ => F.pure(Some(())))
 
   /** Begins to try, `at` a time, what has the entry `entry` from then on, unless the last try of it still runs on
-    * another node or crashed there. One that this node began is over: it was cut off, and this node couldn't write that.
+    * another node or crashed there. One that this node began is over: it was cut off, and this node couldn't write
+    * that.
     *
-    * The entry that was `found` of it, if there was any, may be of a row as it was before, at another position. That one
-    * says nothing of the row as it is by now, but that the row may still be worked on. So nothing of it is kept, and a
-    * crash that it tells of isn't counted.
+    * The entry that was `found` of it, if there was any, may be of a row as it was before, at another position. That
+    * one says nothing of the row as it is by now, but that the row may still be worked on. So nothing of it is kept,
+    * and a crash that it tells of isn't counted.
     *
     * @param there
     *   what is tried, or none if it isn't there anymore. It is asked only once the entry is written, so nobody else who
@@ -53,15 +54,17 @@ final private[store] class Starts[F[_]] private (
   ): F[Beginning[A]] =
     val counting = found.filter(_.taken == entry.taken)
     val before = counting.getOrElse(entry).copy(start = None)
-    found.existsM(running).flatMap: running =>
-      counting.flatMap(elsewhere) match
-        case _ if running => F.pure(Beginning.Running)
-        case Some(start)  => F.pure(Beginning.Crashed(Started(before, start)))
-        case None         =>
-          backend
-            .transaction: transaction =>
-              write(transaction, found, Started(before, Backend.Entry.Start(node, at)))(there(transaction))
-            .map(_.fold(Beginning.Changed)(Beginning.Begun(_, _)))
+    found
+      .existsM(running)
+      .flatMap: running =>
+        counting.flatMap(elsewhere) match
+          case _ if running => F.pure(Beginning.Running)
+          case Some(start)  => F.pure(Beginning.Crashed(Started(before, start)))
+          case None         =>
+            backend
+              .transaction: transaction =>
+                write(transaction, found, Started(before, Backend.Entry.Start(node, at)))(there(transaction))
+              .map(_.fold(Beginning.Changed)(Beginning.Begun(_, _)))
 
   /** Whether what has the entry `entry` may still be tried on another node, which is the one that runs the runners. */
   def running(entry: Backend.Entry): F[Boolean] =

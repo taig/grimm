@@ -182,8 +182,7 @@ object WorkingOff:
             settled <- store.settle((Supplier = dealer.supply))
             asked <- dealer.lately
             open <- store.count(OpenWishes.byUrgency)((true, Instant.EPOCH))
-          yield assertTrue(settled == Settled(Nil), asked == books("2", "3", "1"), open == 0)
-      ,
+          yield assertTrue(settled == Settled(Nil), asked == books("2", "3", "1"), open == 0),
       on("what is most urgent comes next, also if it was asked for after a thousand others"): factory =>
         Store[Task](placings, factory).use: store =>
           for
@@ -197,8 +196,7 @@ object WorkingOff:
             settling <- store.settle((Supplier = dealer.supply)).fork
             _ <- reached.await *> settling.interrupt
             asked <- dealer.lately
-          yield assertTrue(asked == books("0001", "urgent", "0002"))
-      ,
+          yield assertTrue(asked == books("0001", "urgent", "0002")),
       on("a row isn't taken before it is due, however urgent, and is once it is"): factory =>
         Store[Task](placings, factory).use: store =>
           for
@@ -210,8 +208,7 @@ object WorkingOff:
             early <- dealer.lately
             _ <- advance(1.microsecond) *> store.settle((Supplier = dealer.supply))
             due <- dealer.lately
-          yield assertTrue(first == books("1"), early.isEmpty, due == books("2"))
-      ,
+          yield assertTrue(first == books("1"), early.isEmpty, due == books("2")),
       suite("Several rows at once")(
         List(1, 3, 20).map: concurrency =>
           on(s"with a window of $concurrency, no row is worked on twice at once, nor more rows than that"): factory =>
@@ -358,7 +355,8 @@ object WorkingOff:
               store.seed(automaton)(wishes("1"), wishes("3", priority = 3)) *> advance(1.second) *>
                 store.settle((Supplier = dealer.supply))
             asked <- dealer.lately
-          yield assertTrue(asked == books("3", "2", "1"), settled.failed.map(_.failures) == List(2)),
+          yield assertTrue(asked == books("3", "2", "1"), settled.failed.map(_.failures) == List(2))
+      ,
       on("a row that an event changed is tried at once, however long it was to wait, and its failures start over"):
         factory =>
           Store[Task](placings, factory, pausing()).use: store =>
@@ -451,7 +449,8 @@ object WorkingOff:
             off.isEmpty,
             asked == books("1", "2"),
             on.failed.map(_.failures) == List(2)
-          ),
+          )
+      ,
       on("a new job works off what was open before it was declared"): factory =>
         for
           dealer <- dealer()
@@ -481,11 +480,10 @@ object WorkingOff:
               store.seed(automaton)(wishes("2")).either
           yield assertTrue(refused match
             case Left(_: Defect.Replaced) => true
-            case _                        => false)
-      ,
-      on("once hundreds of rows are done, some of which failed before, nothing is left of them"): factory =>
+            case _                        => false),
+      on("once a thousand rows are done, some of which failed before, nothing is left of them"): factory =>
         Store[Task](placings, factory, pausing(concurrency = 8)).use: store =>
-          val names = List.range(0, 300).map(_.toString)
+          val names = List.range(0, 1_000).map(_.toString)
           for
             dealer <- dealer(books(names.filter(_.endsWith("7"))*)*)
             _ <- store.seed(automaton)(names.map(wishes(_))*)
@@ -494,7 +492,7 @@ object WorkingOff:
             _ <- dealer.failing() *> advance(1.second) *> store.settle((Supplier = dealer.supply))
             left <- entries(factory)
             asked <- dealer.lately
-          yield assertTrue(failed == 30, waiting == 30, left == 0, asked.size == 330)
+          yield assertTrue(failed == 100, waiting == 100, left == 0, asked.size == 1_100)
       ,
       on("nothing is left of a row that failed and that something else took off the list, once it would be due"):
         factory =>
@@ -535,7 +533,8 @@ object WorkingOff:
             early.isEmpty,
             asked == books("1", "2"),
             settled.failed.map(_.failures) == List(1)
-          ),
+          )
+      ,
       suite("A row whose process died while it was worked on")(
         on("failed once, and is tried again after its pause"): factory =>
           (Store[Task](placings, factory), Store[Task](placings, factory, pausing())).tupled.use: (dead, store) =>
@@ -599,8 +598,7 @@ object WorkingOff:
               .runners((Supplier = (_: BookId) => reached.succeed(()) *> ZIO.never))
               .surround(reached.await *> store.settle((Supplier = dealer.supply)))
             asked <- dealer.lately
-          yield assertTrue(settled == Settled(Nil), asked == books("2"))
-      ,
+          yield assertTrue(settled == Settled(Nil), asked == books("2")),
       on("a row that a stop cuts off is as if it had never been taken, and the next node takes it at once"): factory =>
         for
           dealer <- dealer(BookId("1"))

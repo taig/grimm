@@ -22,8 +22,8 @@ import io.taig.grimm.store.Settled
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
-import io.taig.grimm.store.Tried
 import io.taig.grimm.store.TenureNumber
+import io.taig.grimm.store.Tried
 import zio.Promise
 import zio.Ref
 import zio.Task

@@ -13,8 +13,8 @@ import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.*
 
-/** The runner of an automation or of a job, whatever both do alike (ADR 0071): it handles one thing after the other,
-  * as its `source` finds them, and up to `concurrency` of them at once.
+/** The runner of an automation or of a job, whatever both do alike (ADR 0071): it handles one thing after the other, as
+  * its `source` finds them, and up to `concurrency` of them at once.
   *
   * What it tries has an entry from the moment the try begins. Once it is handled, its entry goes. So the entries say
   * what of it is still open: what runs, what was cut off or crashed, and what failed. Something that failed waits for a
@@ -105,7 +105,7 @@ final private[store] class AttemptRunner[F[_], R](
           .flatMap:
             case Right(Right(crashed: Crash[F, R])) => crash(starts, crashed) *> next
             case Right(Right(begun: Begun[F, R]))   => attempt(starts, pausing, begun).map(Some(_))
-            case Right(Left(_)) | Left(_)         => F.pure(None)
+            case Right(Left(_)) | Left(_)           => F.pure(None)
       next
 
   /** What `look` finds to do, given the runner's registration, or when there may be something if there is nothing. Or
@@ -130,7 +130,7 @@ final private[store] class AttemptRunner[F[_], R](
       pausing: Pausing[F],
       found: Found[F, R]
   ): F[Option[Settled.Failed | Settled.Paused]] = found match
-    case begun: Begun[F, R] => attempt(starts, pausing, begun).map(_.left)
+    case begun: Begun[F, R]   => attempt(starts, pausing, begun).map(_.left)
     case crashed: Crash[F, R] => crash(starts, crashed).widen
 
   /** Handles what was `begun`, and then deletes its entry, or has it [[fail]]. If its port asked to be left alone, the
@@ -175,8 +175,8 @@ final private[store] class AttemptRunner[F[_], R](
     Settled.Failed(found.work.tried, found.started.failures)(cause)
 
   /** Counts that `cause` failed the try that was `found`. Its entry then says so, and when it is due again, or goes if
-    * it is given up. Either is reported, after what is to be reported `before`, unless another node changed the
-    * entry meanwhile: then this is false, and counts nothing.
+    * it is given up. Either is reported, after what is to be reported `before`, unless another node changed the entry
+    * meanwhile: then this is false, and counts nothing.
     *
     * @param ended
     *   when the try ended, given what time it is now, both by the runner's [[Backend.Registration.active]] clock

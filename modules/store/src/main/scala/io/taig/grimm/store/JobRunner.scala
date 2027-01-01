@@ -87,19 +87,21 @@ private[store] object JobRunner:
         running: Set[Backend.Entry.Key],
         tried: Set[Backend.Entry.Taken]
     ): F[Looked[F, R]] =
-      now.flatMap(at => arguments(at).tupleLeft(at)).flatMap: (at, arguments) =>
-        def from(besides: Set[Backend.Entry.Key], limit: Int): F[Looked[F, R]] =
-          backend
-            .startable(readModel.id, job.lookup.name, arguments, id, at, limit)
-            .flatMap: startable =>
-              startable.find(found => !besides(keyOf(found.row)) && !tried(takenOf(found.row))) match
-                case Some(found) =>
-                  begin(readModel, starts, registration, at, found)
-                    .flatMap(_.fold(from(besides + keyOf(found.row), limit + 1))(F.pure))
-                case None if startable.sizeIs < limit =>
-                  idle(readModel, starts, arguments, at, besides ++ startable.map(found => keyOf(found.row)))
-                case None => from(besides, limit * 2)
-        from(besides = running, limit = running.size + 1)
+      now
+        .flatMap(at => arguments(at).tupleLeft(at))
+        .flatMap: (at, arguments) =>
+          def from(besides: Set[Backend.Entry.Key], limit: Int): F[Looked[F, R]] =
+            backend
+              .startable(readModel.id, job.lookup.name, arguments, id, at, limit)
+              .flatMap: startable =>
+                startable.find(found => !besides(keyOf(found.row)) && !tried(takenOf(found.row))) match
+                  case Some(found) =>
+                    begin(readModel, starts, registration, at, found)
+                      .flatMap(_.fold(from(besides + keyOf(found.row), limit + 1))(F.pure))
+                  case None if startable.sizeIs < limit =>
+                    idle(readModel, starts, arguments, at, besides ++ startable.map(found => keyOf(found.row)))
+                  case None => from(besides, limit * 2)
+          from(besides = running, limit = running.size + 1)
 
     /** Begins to try the row that was `found`. None if another node may still work on it. If the last try of the row as
       * it is crashed, this finds that, and doesn't begin another one.

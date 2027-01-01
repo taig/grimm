@@ -433,11 +433,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     * one per automation that the settings don't switch off, which handles the events that trigger it, and one per job
     * that they don't switch off, which works off the rows that are due. Once there is nothing to do, they ask the store
     * for nothing until any process appends something, a row or an event that was set aside is due, a pause is over, or
-    * an hour passed (ADR 0067). They run on one node at a time, the one that holds the store's
-    * runner lock. Every other node that runs them stands by, and asks for the lock every [[Store.Settings.standby]]. It
-    * gets it once its holder gave it up, which it does when its resource is released, or is gone, however it ended (ADR
-    * 0066). A node that loses its connection to the store loses the lock with it, and stops its runners until it holds
-    * the lock again.
+    * an hour passed (ADR 0067). They run on one node at a time, the one that holds the store's runner lock. Every other
+    * node that runs them stands by, and asks for the lock every [[Store.Settings.standby]]. It gets it once its holder
+    * gave it up, which it does when its resource is released, or is gone, however it ended (ADR 0066). A node that
+    * loses its connection to the store loses the lock with it, and stops its runners until it holds the lock again.
     *
     * An automation or a job calls its port through the handler `ports` names it by: `(Translator = translate, Mailer =
     * mail)`, each a [[io.taig.grimm.Port.Handler]]. Compiles only if `ports` binds every port the event model's
@@ -460,8 +459,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     * event and no row failed. Every node sees the pause, and a restart doesn't end it (ADR 0069).
     *
     * Any other runner that fails, such as on a fold that throws, and an automation or a job if the store fails, records
-    * the failure where every node sees it and tries again after its backoff, for good, never skipping the event it fails
-    * at. The other runners go on.
+    * the failure where every node sees it and tries again after its backoff, for good, never skipping the event it
+    * fails at. The other runners go on.
     *
     * Reports taking and losing the runner lock, a runner backing off and resuming, and one that pauses and whose port
     * answers again to the store's signal handler, as [[Signal.Runner]]s, and what the automations drop, skip, set aside
@@ -1391,8 +1390,8 @@ object Store:
       *   how many rows it works on at once, one by default, and never on one row twice. It starts them from the most
       *   urgent one on
       * @param enabled
-      *   whether it runs at all. Switched off, it takes no row, and keeps what it knows of those that failed. Once it is
-      *   switched on again, it goes on with what is open by then
+      *   whether it runs at all. Switched off, it takes no row, and keeps what it knows of those that failed. Once it
+      *   is switched on again, it goes on with what is open by then
       * @param pauses
       *   how long it waits at least before it tries a row again that failed: a second after the first failure, and
       *   twice as long after each next one, up to an hour. A row that an event changed meanwhile doesn't wait
@@ -1493,7 +1492,9 @@ object Store:
   /** The first automation or job of `model` whose settings give it a concurrency window of less than one. */
   private def windowless(model: EventModel[?, ?, ?, ?, ?, ?, ?, ?], settings: Settings): Option[Defect.Windowless] =
     val automations =
-      model.automations.map(automation => RunnerId.Automation(automation.name) -> settings.automation(automation.name).concurrency)
+      model.automations.map(automation =>
+        RunnerId.Automation(automation.name) -> settings.automation(automation.name).concurrency
+      )
     val jobs = model.jobs.map(job => RunnerId.Job(job.name) -> settings.job(job.name).concurrency)
     (automations ++ jobs).collectFirst:
       case (runner, concurrency) if concurrency < 1 => Defect.Windowless(runner, concurrency)

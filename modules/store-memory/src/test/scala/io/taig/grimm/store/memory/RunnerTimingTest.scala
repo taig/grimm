@@ -1178,7 +1178,9 @@ object RunnerTimingTest extends ZIOSpecDefault:
     val asked: UIO[Asked] = Ref.make(List.empty[(String, FiniteDuration)]).map(Asked(_))
 
     suite("Jobs")(
-      test("a row that is due is taken as soon as it is asked for, and until the next one is, the job asks for nothing"):
+      test(
+        "a row that is due is taken as soon as it is asked for, and until the next one is, the job asks for nothing"
+      ):
         for
           database <- MemoryDatabase.empty[Task]
           (factory, operations) <- counted(database.factory)
@@ -1222,7 +1224,9 @@ object RunnerTimingTest extends ZIOSpecDefault:
           all <- asked.all
         yield assertTrue(all == List("minute" -> 1.minute, "between" -> 45.minutes, "hour" -> 1.hour, "day" -> 1.day))
       ,
-      test("a row that fails is tried when its pause is over, and until then, the job goes on and then asks for nothing"):
+      test(
+        "a row that fails is tried when its pause is over, and until then, the job goes on and then asks for nothing"
+      ):
         val pauses = Store.Settings.Backoff(initial = 30.minutes, limit = 30.minutes)
         for
           database <- MemoryDatabase.empty[Task]
@@ -1260,8 +1264,12 @@ object RunnerTimingTest extends ZIOSpecDefault:
             .store(placings, pausing(concurrency = 2))
             .use: store =>
               store.seed(automaton)(wishes("slow", priority = 2), wishes("1")) *>
-                store.runners((Supplier = supply)).surround(advance(5.minutes) *>
-                  store.seed(automaton)(wishes("2")) *> advance(5.minutes) *> advance(1.second))
+                store
+                  .runners((Supplier = supply))
+                  .surround(
+                    advance(5.minutes) *>
+                      store.seed(automaton)(wishes("2")) *> advance(5.minutes) *> advance(1.second)
+                  )
           all <- asked.all
         yield assertTrue(
           all.take(2).toSet == Set("slow" -> Duration.Zero, "1" -> Duration.Zero),
@@ -1301,7 +1309,9 @@ object RunnerTimingTest extends ZIOSpecDefault:
           all <- asked.all
         yield assertTrue(all.isEmpty, open.open)
       ,
-      test("a store that fails once the port answered makes the job back off ever longer, and its row waits for nothing"):
+      test(
+        "a store that fails once the port answered makes the job back off ever longer, and its row waits for nothing"
+      ):
         for
           database <- MemoryDatabase.empty[Task]
           asked <- asked
@@ -1314,7 +1324,9 @@ object RunnerTimingTest extends ZIOSpecDefault:
           open <- Store[Task](placings, failing, signals = record).use: store =>
             down.set(false) *> store.seed(automaton)(wishes("1")) *> down.set(true) *> store
               .runners((Supplier = asked.supply))
-              .surround(advance(7.seconds) *> down.set(false) *> advance(1.minute) *> store.get(OpenWishes, WishId("1")))
+              .surround(
+                advance(7.seconds) *> down.set(false) *> advance(1.minute) *> store.get(OpenWishes, WishId("1"))
+              )
           all <- asked.all
           signals <- recorded
         yield assertTrue(
@@ -1326,7 +1338,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
           all.map((_, at) => at).distinct == all.map((_, at) => at),
           !open.open
         )
-    )
+    ) @@ TestAspect.timeout(Handovers.limit)
 
   override val spec: Spec[TestEnvironment, Any] =
     suite("RunnerTimingTest")(runners, signals, erasure, automations, ports, resting, jobs)
