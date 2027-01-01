@@ -266,9 +266,10 @@ object Job:
 
     /** Gives a row up once `attempts` of them failed, and issues `command` instead, without calling the port again,
       * with the input `input` builds from the row and the state:
-      * `.givesUp(attempts = 3)(recordFailure)((row, state) => …)`. It can't skip the row, since this command has to
-      * move the row on or take it off the list, as any other. Nothing comes after it, so it is tried again until it
-      * does.
+      * `.givesUp(attempts = 3)(recordFailure)((row, state) => …)`. An attempt also failed if the row is as it was after
+      * it, such as one that skipped the row. This command can't skip it, since it has to move the row on or take it off
+      * the list, as any other. Nothing comes after it, so it is tried again until it does. An event in the row gives it
+      * all of its attempts again (ADR 0072).
       */
     def givesUp[V <: Int & Singleton, J, L <: String, LS <: AnyNamedTuple](attempts: V)(
         command: Command[?, J, ?, ?, L, ?, LS, M]

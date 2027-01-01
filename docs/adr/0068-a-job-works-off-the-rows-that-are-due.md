@@ -4,7 +4,8 @@ Extends ADR 0015: an event model declares its jobs beside its automations. Exten
 step of an automation, with a row in the place of the event. Amends ADR 0064: a job refers to a read model as well, and
 takes its lookup by name for the reason an event model takes its read models by name. Amends ADR 0075: what delivers the
 read model of a lookup of what is due is part of the lookup's type. Beside ADR 0004 and ADR 0065, which are about
-automations. Extended by ADR 0071: how a store takes the rows, and what it keeps of them.
+automations. Extended by ADR 0071: how a store takes the rows, and what it keeps of them. Extended by ADR 0072: what
+counts as a failure of a row, and how a store gives one up.
 
 An automation is a poor fit for work that waits. It takes events in the order they were recorded, so what somebody asked
 for just now comes after a thousand requests that were made at once. It can't begin later, such as in 30 days. And
@@ -85,7 +86,7 @@ compares, and how, moved from the stores to `core`, and the in-memory store asks
 - **A job is at least once,** like an automation. Its port may be called again for a row, and its command decides by what
   is so by then.
 - **A command has to move its row.** Nothing but its events takes the row off the list or changes when it is due. That
-  they do isn't checked by types.
+  they do isn't checked by types. A store counts it as a failure if they don't (ADR 0072).
 - **`EventModel#validate` refuses a job** whose read model or one of whose commands the event model doesn't declare, that
   drops what neither command can return, or that gives its lookup an argument no two stores compare alike, which would
   otherwise only fail once the job looks for its rows.
@@ -96,4 +97,3 @@ compares, and how, moved from the stores to `core`, and the in-memory store asks
 - **Renaming a job derives other values** for the rows it was working on, as renaming an automation does.
 - **A scenario can't give a row that no event leads to.** Its history has to.
 - **`core` depends on circe,** as what a lookup compares is the JSON that a store keeps of a row's state.
-- **No store gives a row up yet** (#180), other than as the Store runner asks it to.

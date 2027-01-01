@@ -73,7 +73,11 @@ private[store] object AutomationRunner:
       (starts, registration, running, tried) =>
         turns.next(
           take(starts, registration),
-          again(starts, registration, besides = running ++ tried.map(Backend.Entry.Key.of))
+          again(
+            starts,
+            registration,
+            besides = running ++ tried.map(tried => Backend.Entry.Key.Event(tried.position))
+          )
         )
 
     /** Takes the next event after the checkpoint of `registration` that triggers the automation. Idle if there is none
@@ -143,6 +147,9 @@ private[store] object AutomationRunner:
       override def handle(calling: F[Any] => F[Any]): F[Reaction[Any, R]] =
         event.flatMap(Triggers.this.handle(_, calling))
 
+      /** It is done with once it was handled, whatever came of that, as its checkpoint is past it. */
+      override def unmoved(reaction: Reaction[Any, R]): F[Option[Throwable]] = F.pure(None)
+
       /** For its pause, or for as long as the automation still tries it, whichever is shorter. None if the automation's
         * time was over as the try ended, so the event is given up. That time stands still while the runner pauses, as
         * all of these times are [[Backend.Registration.active]] ones.
@@ -157,14 +164,17 @@ private[store] object AutomationRunner:
           case Some(after) =>
             Option.when(until(ended) < after)(pause.min(after - until(now)).max(Duration.Zero))
 
+      /** Once an event is given up, nothing is left of it. */
+      override val followedUp: Boolean = false
+
       override def report(ended: Ended): F[Unit] = signal:
         ended match
           case Ended.Crashed(node)                        => Signal.Automation.Crashed(automation.name, position, node)
           case Ended.Failed(failures, exception, retryIn) =>
             Signal.Automation.SetAside(automation.name, position, failures, exception, retryIn)
-          case Ended.GivenUp(failures, exception) =>
+          case Ended.LastFailed(failures, exception) =>
             Signal.Automation.GivenUp(automation.name, position, failures, exception)
-          case Ended.Recovered(failures) => Signal.Automation.Recovered(automation.name, position, failures)
+          case Ended.Succeeded(before, _) => Signal.Automation.Recovered(automation.name, position, before.times)
 
   /** Whose turn it is: after an event that is due again comes a new one, and after a new one comes one that is due
     * again.

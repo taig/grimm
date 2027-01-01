@@ -90,7 +90,7 @@ final private[store] class AttemptRunner[F[_], R](
                       case Right(Right(found)) =>
                         val work = this.work(starts, pausing, found)
                         settling
-                          .update(_.trying(found.started.entry.taken))
+                          .update(_.trying(found.work.tried))
                           .as(Right(found.key -> work.flatMap(_.traverse_(left => settling.update(_.and(left))))))
               step.iterateUntil(_.isDefined) *> window.settled *> settling.get
 
@@ -149,11 +149,12 @@ final private[store] class AttemptRunner[F[_], R](
         refused.flatMap:
           case Some(until) => starts.takeBack(started).as(Attempted(outcome, Some(Settled.Paused(id, until))))
           case None        =>
-            outcome.fold(Option(_).filter(blamesAttempt), failure(begun.work.tried, _)) match
+            failure(begun.work, outcome).flatMap:
               case Some(cause) =>
                 fail(starts, begun, cause, ended = identity)(before = F.unit)
                   .as(Attempted(outcome, Some(failed(begun, cause))))
-              case None => outcome.liftTo[F] *> done(starts, begun).as(Attempted(outcome, left = None))
+              case None =>
+                outcome.liftTo[F].flatMap(done(starts, begun, _)).as(Attempted(outcome, left = None))
 
   /** Counts that a try `crashed`. None if another node got to it first. */
   private def crash(starts: Starts[F], crashed: Crash[F, R]): F[Option[Settled.Failed]] =
@@ -163,20 +164,23 @@ final private[store] class AttemptRunner[F[_], R](
     fail(starts, crashed, cause, ended = _ => start.at)(before = crashed.work.report(Ended.Crashed(start.node)))
       .map(Option.when(_)(failed(crashed, cause)))
 
-  /** What failed the attempt at what was `tried`, if `reaction` to it says that it failed. */
-  private def failure(tried: Tried, reaction: Reaction[Any, R]): Option[Throwable] = reaction match
-    case Reaction.Unanswered(_, cause)   => Some(source.port.fold(cause)(port => Unanswered(tried, port)(cause)))
-    case Reaction.Undropped(_, rejected) => Some(Defect.Undropped(tried, rejected.rejection.name))
-    case Reaction.Idle | Reaction.Skipped(_) | Reaction.Called(_) | Reaction.Issued(_, _) | Reaction.Dropped(_, _) =>
-      None
+  /** What failed the attempt at `work` that led to `outcome`, if anything did. */
+  private def failure(work: Work[F, R], outcome: Either[Throwable, Reaction[Any, R]]): F[Option[Throwable]] =
+    outcome match
+      case Left(error)                          => F.pure(Some(error).filter(blamesAttempt))
+      case Right(Reaction.Unanswered(_, cause)) =>
+        F.pure(Some(source.port.fold(cause)(port => Unanswered(work.tried, port)(cause))))
+      case Right(Reaction.Undropped(_, rejected)) =>
+        F.pure(Some(Defect.Undropped(work.tried, rejected.rejection.name)))
+      case Right(reaction) => work.unmoved(reaction)
 
   /** What settling answers if `cause` failed what was `found`. */
   private def failed(found: Found[F, R], cause: Throwable): Settled.Failed =
     Settled.Failed(found.work.tried, found.started.failures)(cause)
 
   /** Counts that `cause` failed the try that was `found`. Its entry then says so, and when it is due again, or goes if
-    * it is given up. Either is reported, after what is to be reported `before`, unless another node changed the entry
-    * meanwhile: then this is false, and counts nothing.
+    * nothing is left to do about it. Either is reported, after what is to be reported `before`, unless another node
+    * changed the entry meanwhile: then this is false, and counts nothing.
     *
     * @param ended
     *   when the try ended, given what time it is now, both by the runner's [[Backend.Registration.active]] clock
@@ -189,27 +193,24 @@ final private[store] class AttemptRunner[F[_], R](
     val exception = Runners.exceptionOf(cause)
     (registration, now).flatMapN: (registration, at) =>
       val active = registration.active(at)
+      val failure = Backend.Entry.Failure(started.since, failures, exception)
+
+      def waiting(pause: FiniteDuration): Backend.Entry =
+        started.entry.copy(due = DateTime.truncated(at.plusNanos(pause.toNanos)), failure = Some(failure))
       val (next, report) = found.work.retryIn(started, ended(active), active) match
-        case Some(retryIn) =>
-          (
-            Some(
-              started.entry.copy(
-                due = DateTime.truncated(at.plusNanos(retryIn.toNanos)),
-                failure = Some(Backend.Entry.Failure(started.since, failures, exception))
-              )
-            ),
-            Ended.Failed(failures, exception, retryIn)
-          )
-        case None => (None, Ended.GivenUp(failures, exception))
+        case Some(retryIn) => (Some(waiting(retryIn)), Ended.Failed(failures, exception, retryIn))
+        case None          =>
+          (Option.when(found.work.followedUp)(waiting(Duration.Zero)), Ended.LastFailed(failures, exception))
       // Once it is written, nothing keeps the runner from saying so
       F.uncancelable: poll =>
         poll(starts.fail(started, next)).flatTap((before *> found.work.report(report)).whenA(_))
 
-  /** Deletes the entry of what was `begun`, and then reports that it succeeded if it had failed before. */
-  private def done(starts: Starts[F], begun: Begun[F, R]): F[Unit] =
+  /** Deletes the entry of what was `begun`, and then reports that it succeeded with `reaction` if it had failed before.
+    */
+  private def done(starts: Starts[F], begun: Begun[F, R], reaction: Reaction[Any, R]): F[Unit] =
     F.uncancelable: poll =>
       poll(starts.done(begun.started)) *>
-        begun.started.entry.failure.traverse_(failure => begun.work.report(Ended.Recovered(failure.times)))
+        begun.started.entry.failure.traverse_(failure => begun.work.report(Ended.Succeeded(failure, reaction)))
 
 private[store] object AttemptRunner:
   /** Where an [[AttemptRunner]] finds what it tries. Handling that leads to a reaction with the result `R`. */
@@ -233,10 +234,19 @@ private[store] object AttemptRunner:
       */
     def handle(calling: F[Any] => F[Any]): F[Reaction[Any, R]]
 
+    /** Why handling it, which led to `reaction`, left it to be done all the same, if it did. That is for what the
+      * runner would find again otherwise, as it was before.
+      */
+    def unmoved(reaction: Reaction[Any, R]): F[Option[Throwable]]
+
     /** How long it waits until it is tried again, from `now` on, now that the try that was `started` failed, which
-      * `ended` at a time. None if it is given up. Both are [[Backend.Registration.active]] times.
+      * `ended` at a time. None if that was its last one. Both are [[Backend.Registration.active]] times.
       */
     def retryIn(started: Starts.Started, ended: Instant, now: Instant): Option[FiniteDuration]
+
+    /** Whether something is to be done about it once its last try failed, which is due at once. If not, its entry goes.
+      */
+    def followedUp: Boolean
 
     /** Reports how a try of it `ended`. */
     def report(ended: Ended): F[Unit]
@@ -249,13 +259,13 @@ private[store] object AttemptRunner:
       * @param running
       *   what this node is trying, which is left alone
       * @param tried
-      *   what was tried since the runner began to settle, which isn't tried again as it is. Empty unless it settles
+      *   what was tried since the runner began to settle, which isn't tried again. Empty unless it settles
       */
     def next(
         starts: Starts[F],
         registration: Backend.Registration,
         running: Set[Backend.Entry.Key],
-        tried: Set[Backend.Entry.Taken]
+        tried: Set[Tried]
     ): F[Looked[F, R]]
 
   /** What looking for something to try led to. */
@@ -293,10 +303,10 @@ private[store] object AttemptRunner:
     case Failed(failures: Int, exception: String, retryIn: FiniteDuration)
 
     /** It was the `failures`th one that failed, with the class `exception`, and the last one. */
-    case GivenUp(failures: Int, exception: String)
+    case LastFailed(failures: Int, exception: String)
 
-    /** It succeeded after `failures` that failed. */
-    case Recovered(failures: Int)
+    /** It succeeded with `reaction`, after others that failed as `before` says. */
+    case Succeeded(before: Backend.Entry.Failure, reaction: Reaction[Any, Any])
 
   /** What handling something once led to: its reaction, or what was thrown, and why it is `left` undone, if it is:
     * because it failed, or because the runner pauses.
@@ -310,12 +320,12 @@ private[store] object AttemptRunner:
     * did, and that the runner `paused`, if it did, which ends it.
     */
   final case class Settling(
-      tried: Set[Backend.Entry.Taken],
+      tried: Set[Tried],
       failed: List[Settled.Failed],
       paused: Option[Settled.Paused]
   ):
-    /** This, now that what was `taken` is tried. */
-    def trying(taken: Backend.Entry.Taken): Settling = copy(tried = tried + taken)
+    /** This, now that `what` is tried. */
+    def trying(what: Tried): Settling = copy(tried = tried + what)
 
     /** This and what else was `left` undone. Of several calls that are refused at once, the latest time holds. */
     def and(left: Settled.Failed | Settled.Paused): Settling = left match

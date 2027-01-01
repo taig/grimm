@@ -445,18 +445,36 @@ milliseconds. So have a dashboard ask for it every few seconds and not for each 
 ## When a row of a job keeps failing
 
 A job doesn't stop at a row that fails either. The row waits for a pause that doubles with each failure, from a second up
-to an hour by default, and the job goes on with the next one. Once the pause is over, the row is taken by its urgency. What
-makes it fail, and what helps, is the same as [for an event](#when-an-event-keeps-failing). The status
-[lists the rows that failed](#whether-a-job-keeps-up), those that failed most first.
+to an hour by default, and the job goes on with the next one. Once the pause is over, the row is taken by its urgency. Once
+the row failed as often as the job declares, the job gives it up with its last command, without calling the port again
+(ADR 0072). What makes a row fail, and what helps, is the same as [for an event](#when-an-event-keeps-failing), other than
+what follows here. The status [lists the rows that failed](#whether-a-job-keeps-up), and apart from those the ones that the
+job gives up.
 
+- **`Signal.Job.Failed` reports each failure** as it happens, and `Signal.Job.Recovered` the row that succeeded after one.
+  `Signal.Job.Crashed` comes before the failure of a row whose process died.
+- **`Signal.Job.GivenUp` reports a row that the job gave up,** once its last command was accepted. What that command
+  appended is in the store, so if that matters to somebody, show it to them.
+- **`Signal.Job.GivingUpFailed` needs you.** Raise an alert for it. The job can neither do its work for the row nor give it
+  up, and only tries the last command again, every hour by default. The class of the error says why. Most of the time, the
+  command has to change, so deploy a version in which it is accepted. An event that changes the row helps as well.
+- **`Defect.Unmoved` is a mistake in the job:** it skipped the row, or its command was accepted or dropped, and the row
+  is as it was. Nothing but an event takes a row off the list. Its message says how the attempt ended. Have the command
+  emit an event that the read model folds into the row, or have the lookup not find such rows.
+- **These signals hold the row's key.** If the keys of a read model are personal, such as an email address, don't write
+  them to your log.
+- **How often a row is tried** is declared with the job, `.givesUp(attempts = 3)(…)`, because it decides what gets lost.
+  With the default pauses, three attempts are over within three seconds and ten within nine minutes. For a provider that
+  may be down for a day, declare more, or make the pauses longer. A number that was deployed just now also applies to the
+  rows that failed already.
 - **An event in the row starts it over.** Whatever changes the row makes it another piece of work, which is tried at once
   and hasn't failed yet. So if a row fails because of what it says, correct that, and there is no need to wait.
 - **How long the pauses are** is set per job, in `Store.Settings.jobs`, as for an automation.
-- **While a job is switched off,** it takes no row, and keeps how often each one failed.
+- **While a job is switched off,** it takes no row, gives none up, and keeps how often each one failed.
 - **A crash counts for a row** as it does [for an event](#when-a-process-crashes). Stopping a process in good order spares
   the rows it works on an attempt as well.
 - **If its provider asks to be left alone,** the whole job pauses, as
-  [an automation does](#when-a-provider-asks-to-be-left-alone).
+  [an automation does](#when-a-provider-asks-to-be-left-alone). It gives no row up until it goes on.
 
 ## When a provider asks to be left alone
 

@@ -1164,9 +1164,12 @@ object RunnerTimingTest extends ZIOSpecDefault:
   /** When a job takes its rows. The supplier of each test says when it was asked, and for which book. */
   val jobs: Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.BookId
+    import io.taig.grimm.Fixture.Joined
+    import io.taig.grimm.Fixture.joined
     import Noticing.automaton
     import WorkingOff.*
-    import io.taig.grimm.Wishing.*
+    import io.taig.grimm.Wishing.{ordering as _, *}
+    import io.taig.grimm.scenario.WishingScenarios.bob
 
     /** What the supplier was asked for, and when, each time since the test began. */
     final class Asked(asked: Ref[List[(String, FiniteDuration)]]):
@@ -1298,6 +1301,69 @@ object RunnerTimingTest extends ZIOSpecDefault:
           all <- asked.all
         yield assertTrue(
           all == List("1" -> Duration.Zero, "3" -> 30.minutes, "1" -> 30.minutes, "2" -> 30.minutes)
+        )
+      ,
+      test("a row whose attempts all failed is given up at the time of the last one, after pauses that double"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          (factory, operations) <- counted(database.factory)
+          asked <- asked
+          givenUp <- Ref.make(List.empty[FiniteDuration])
+          timed = (signal: Signal) =>
+            signal match
+              case _: Signal.Job.GivenUp => since(Instant.EPOCH).flatMap(at => givenUp.update(_ :+ at))
+              case _                     => ZIO.unit
+          (before, rested, open) <- Store[Task](tireless, factory, signals = timed).use: store =>
+            store
+              .runners((Supplier = asked.supply(_ => ZIO.fail(Closed()))))
+              .surround:
+                for
+                  _ <- store.seed(automaton)(wishes("1")) *> advance(10.minutes)
+                  before <- operations
+                  _ <- advance(49.minutes)
+                  rested <- operations
+                  open <- store.get(OpenWishes, WishId("1"))
+                yield (before, rested, open)
+          all <- asked.all
+          givenUp <- givenUp.get
+        yield assertTrue(
+          all.map((_, at) => at.toSeconds) == List(0L, 1L, 3L, 7L, 15L, 31L, 63L, 127L, 255L, 511L),
+          givenUp == List(511.seconds),
+          !open.open,
+          rested == before
+        )
+      ,
+      test("a last command that fails is issued again every hour, and until then, the job asks for nothing"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          (factory, operations) <- counted(database.factory)
+          asked <- asked
+          failed <- Ref.make(List.empty[(Int, FiniteDuration)])
+          timed = (signal: Signal) =>
+            signal match
+              case Signal.Job.GivingUpFailed(_, _, _, failures, _, _) =>
+                since(Instant.EPOCH).flatMap(at => failed.update(_ :+ (failures -> at)))
+              case _ => ZIO.unit
+          // Bob never joined, so his wish can't be denied
+          (before, rested, open) <- Store[Task](ordering, factory, signals = timed).use: store =>
+            store
+              .runners((Supplier = asked.supply(_ => ZIO.fail(Closed()))))
+              .surround:
+                for
+                  _ <- store.seed(automaton)(wishes("1", member = bob)) *> advance(1.minute)
+                  before <- operations
+                  _ <- advance(58.minutes)
+                  rested <- operations
+                  _ <- advance(1.hour) *> store.seed(automaton)(joined(Joined(bob))) *> advance(1.hour)
+                  open <- store.get(OpenWishes, WishId("1"))
+                yield (before, rested, open)
+          all <- asked.all
+          failed <- failed.get
+        yield assertTrue(
+          all.map((_, at) => at) == List(0.seconds, 1.second, 3.seconds),
+          failed == List(4 -> 3.seconds, 5 -> (1.hour + 3.seconds)),
+          rested == before,
+          !open.open
         )
       ,
       test("the runners never run a job that is switched off, while they run every other runner"):

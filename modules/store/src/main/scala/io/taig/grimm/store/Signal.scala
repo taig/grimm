@@ -9,7 +9,8 @@ import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
 /** A typed report of something that happened while the store started, served or ran, handed to the `Signal => F[Unit]`
-  * the application supplies (ADR 0009). It carries identifiers only, never event data, state, input or tag values.
+  * the application supplies (ADR 0009). It carries identifiers only, never event data, state, input or tag values, but
+  * for the key of a row in a [[Signal.Job]].
   */
 sealed trait Signal
 
@@ -100,6 +101,69 @@ object Signal:
       * it isn't set aside anymore. If it had nothing left to do for it, a [[Skipped]] or [[Dropped]] came before this.
       */
     case Recovered(automation: String, position: Position, failures: Int)
+
+  /** What a job reports of a row it works on, on the node that does, beside issuing one of its commands. Each names the
+    * row by its `key`, one printed value per tag type that its read model is kept by, and the `position` of the last
+    * event in it, which tells one piece of work from the next. The key is the one value of a tag that any signal holds.
+    * Nothing else says which row it is, so a handler that writes signals down has to know whether the keys of a read
+    * model are personal.
+    */
+  enum Job extends Signal:
+    /** The job named `job` issued one of its commands for the row, which ended in the rejection named `rejection`,
+      * which the job drops. If the row is as it was nevertheless, a [[Failed]] or a [[GivingUpFailed]] follows at once.
+      */
+    case Dropped(job: String, key: List[String], position: Position, rejection: String)
+
+    /** The job named `job` built no request or no input from the row, so it issued nothing for it. If the row is as it
+      * was, a [[Failed]] follows at once.
+      */
+    case Skipped(job: String, key: List[String], position: Position)
+
+    /** The node `node` worked on the row for the job named `job` and crashed, as an automation's [[Automation.Crashed]]
+      * says of an event. This node found that out and counts it, so a [[Failed]] or a [[GivingUpFailed]] with a
+      * [[io.taig.grimm.store.Crashed]] follows at once.
+      */
+    case Crashed(job: String, key: List[String], position: Position, node: UUID)
+
+    /** An attempt of the job named `job` at the row failed, with an exception of the class `exception`, the
+      * `failures`th time that it did since an event last changed the row: its port didn't answer, its command ended in
+      * a rejection that it doesn't drop, something it declares threw, or the row is as it was, which is a
+      * [[io.taig.grimm.store.Defect.Unmoved]]. The job tries the row again in `retryIn` at the earliest. None if that
+      * was the last attempt it declares: then it issues its last command next (ADR 0072).
+      */
+    case Failed(
+        job: String,
+        key: List[String],
+        position: Position,
+        failures: Int,
+        exception: String,
+        retryIn: Option[FiniteDuration]
+    )
+
+    /** The job named `job` issued its last command for the row, and that failed with an exception of the class
+      * `exception`, for any reason that a [[Failed]] gives but the port's. So the row failed for the `failures`th time,
+      * its attempts included, and is still on the list. The job issues the command again in `retryIn` at the earliest,
+      * and so on until it is accepted, as nothing else would end this. Most often, only a new version of the
+      * application does.
+      */
+    case GivingUpFailed(
+        job: String,
+        key: List[String],
+        position: Position,
+        failures: Int,
+        exception: String,
+        retryIn: FiniteDuration
+    )
+
+    /** The job named `job` gave the row up: its last command was accepted, and the row isn't as it was. It had failed
+      * `failures` times by then, last with an exception of the class `exception`.
+      */
+    case GivenUp(job: String, key: List[String], position: Position, failures: Int, exception: String)
+
+    /** The job named `job` is done with the row, which had failed `failures` times before, as an attempt succeeded. Or
+      * something else changed the row by then, and a [[Skipped]] or a [[Dropped]] came before this.
+      */
+    case Recovered(job: String, key: List[String], position: Position, failures: Int)
 
   /** What preparing and opening a store reports, if this node takes it over from another application version, or is the
     * first to open it.

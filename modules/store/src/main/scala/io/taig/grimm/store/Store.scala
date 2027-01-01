@@ -451,8 +451,12 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     * store doesn't answer (ADR 0070).
     *
     * A job takes the most urgent of the rows that are due each time, so one that was asked for last may come first. A
-    * row that fails for one of these reasons waits like such an event, and the job goes on with the other ones. Once an
-    * event changed a row, it is another piece of work, and what failed before doesn't count anymore (ADR 0071).
+    * row that fails for one of these reasons waits like such an event, and the job goes on with the other ones. A row
+    * also fails if it is as it was after the attempt, as nothing but an event takes it off the list. Once it failed as
+    * often as the job declares, the job gives it up: it issues its last command, without calling its port, and if that
+    * fails, again after the longest pause, for good (ADR 0072). Once an event changed a row, it is another piece of
+    * work, and what failed before doesn't count anymore (ADR 0071). So a job whose command changes a row and always
+    * leaves it due never comes to an end, like an automation that triggers itself.
     *
     * If a port's handler raises a [[io.taig.grimm.Port.NotNow]], the automation or the job pauses until the time that
     * names, or for a minute and twice as long each next time, up to half an hour. It starts nothing until then, and no
@@ -464,7 +468,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     *
     * Reports taking and losing the runner lock, a runner backing off and resuming, and one that pauses and whose port
     * answers again to the store's signal handler, as [[Signal.Runner]]s, and what the automations drop, skip, set aside
-    * and give up, and which events crashed, as [[Signal.Automation]]s.
+    * and give up, and which events crashed, as [[Signal.Automation]]s. The same of the rows of the jobs are
+    * [[Signal.Job]]s.
     *
     * Once another application version took the store over, the runners stop for good, although the resource stays in
     * use, and the store reports a [[Signal.Tenure.Replaced]] (ADR 0056).
@@ -507,8 +512,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     * as a fold that throws, is raised, and so is what the store fails with.
     *
     * A job works off every row that is due by this node's clock, those that failed before included. It tries a row once
-    * as it is, whatever came of that, and once more if an event changed the row and it is still due. So a job whose
-    * command changes a row and always leaves it due never settles, like an automation that triggers itself.
+    * as it is, whatever came of that, and once more if an event changed the row and it is still due. If that was the
+    * last attempt it declares, it gives the row up as well, and the answer says if that failed. So a job whose command
+    * changes a row and always leaves it due never settles, like an automation that triggers itself.
     *
     * An automation or a job whose port asks to be left alone, or that pauses already as it did, is settled no further,
     * and the answer says until when it pauses (ADR 0069). The other ones go on.
@@ -662,8 +668,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     )
 
   /** The runner of `job`, which calls its port through `handlers`. */
-  private def runner[K, S, E <: String, Sup <: AnyNamedTuple, M](
-      job: Job[?, K, S, ?, E, Sup, ?, ?, M],
+  private def runner[K, S, E <: String, Sup <: AnyNamedTuple, L <: String, LS <: AnyNamedTuple, M](
+      job: Job[?, K, S, ?, E, Sup, L, LS, M],
       handlers: Store.Handlers[F]
   ): AttemptRunner[F, List[Event[Any, M]]] =
     JobRunner(
@@ -675,6 +681,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       at => comparable(job.lookup, job.taking.arguments(at)),
       (taken, calling) =>
         attempt(job, taken, handlers, supplied = None, Store.unreactable(job.name, taken.position), calling),
+      taken => giveUp(job, taken, supplied = None, Store.unreactable(job.name, taken.position)),
       now,
       signal
     )
@@ -844,29 +851,61 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       val derived = derivedFor(job, taken, Ids.Issued.Attempt)
       // Binding the model reads the row, which happens before `F` runs
       F.defer(
-        Reaction.step(job, taken)(
-          read,
-          request => calling(answering(job.name, job.port, handlers)(request)),
-          [I] => (command, input: I, metadata) => issuing(supplied, derived, deciding)(command, input, metadata)
-        )
+        Reaction
+          .step(job, taken)(
+            read,
+            request => calling(answering(job.name, job.port, handlers)(request)),
+            [I] => (command, input: I, metadata) => issuing(supplied, derived, deciding)(command, input, metadata)
+          )
+          .flatTap(report(job, taken, _))
       )
 
-  /** Gives up the row that `job` took, `taken`, as [[io.taig.grimm.Reaction.givingUp]] does. It reads the decision
-    * model and runs the last command as [[attempt]] does, whose derived values are others than those of an attempt.
+  /** Gives up the row that `job` took, `taken`, as a scenario does: what the last command throws fails it as it is, as
+    * in a command scenario.
     */
   private[grimm] def giveUp[K, S, E <: String, Sup <: AnyNamedTuple, M](
       job: Job[?, K, S, ?, ?, ?, E, Sup, M],
       taken: Job.Taken[K, S],
       supplied: Option[Sup]
+  ): F[Reaction[Any, List[Event[Any, M]]]] = giveUp(job, taken, supplied, Store.thrown)
+
+  /** Gives up the row that `job` took, `taken`, as [[io.taig.grimm.Reaction.givingUp]] does. It reads the decision
+    * model and runs the last command as [[attempt]] does, whose derived values are others than those of an attempt.
+    */
+  private def giveUp[K, S, E <: String, Sup <: AnyNamedTuple, M](
+      job: Job[?, K, S, ?, ?, ?, E, Sup, M],
+      taken: Job.Taken[K, S],
+      supplied: Option[Sup],
+      deciding: Interpreter.Evaluation[F]
   ): F[Reaction[Any, List[Event[Any, M]]]] =
     reading(job, taken).flatMap: read =>
       val derived = derivedFor(job, taken, Ids.Issued.GivingUp)
       F.defer(
-        Reaction.givingUp(job, taken)(
-          read,
-          [I] => (command, input: I, metadata) => issuing(supplied, derived, Store.thrown)(command, input, metadata)
-        )
+        Reaction
+          .givingUp(job, taken)(
+            read,
+            [I] => (command, input: I, metadata) => issuing(supplied, derived, deciding)(command, input, metadata)
+          )
+          .flatTap(report(job, taken, _))
       )
+
+  /** Reports that `job` skipped the row it took, `taken`, or dropped what its command ended in, if `reaction` says so.
+    */
+  private def report[K, S](
+      job: Job[?, K, S, ?, ?, ?, ?, ?, ?],
+      taken: Job.Taken[K, S],
+      reaction: Reaction[Any, Any]
+  ): F[Unit] =
+    val key = keyOf(job, taken)
+    reaction match
+      case Reaction.Skipped(_)           => signal(Signal.Job.Skipped(job.name, key, taken.position))
+      case Reaction.Dropped(_, rejected) =>
+        signal(Signal.Job.Dropped(job.name, key, taken.position, rejected.rejection.name))
+      case _ => F.unit
+
+  /** The key of the row that `job` took, `taken`, as its read model is stored with it. */
+  private def keyOf[K, S](job: Job[?, K, S, ?, ?, ?, ?, ?, ?], taken: Job.Taken[K, S]): List[String] =
+    job.lookup.readModel.projection.printed(taken.row.key)
 
   /** What reads the decision model of `job` for the row it took, `taken`, at the head as it is now. */
   private def reading[K, S, M](
@@ -883,8 +922,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       taken: Job.Taken[K, S],
       issued: Ids.Issued
   ): String => UUID =
-    val key = job.lookup.readModel.projection.printed(taken.row.key)
-    Ids.derived(job.name, issued, key, taken.position, _)
+    Ids.derived(job.name, issued, keyOf(job, taken), taken.position, _)
 
   /** Answers a request that the automation or job `name` makes of its `port` through the handler `handlers` holds for
     * it.
@@ -1423,7 +1461,9 @@ object Store:
       *   is switched on again, it goes on with what is open by then
       * @param pauses
       *   how long it waits at least before it tries a row again that failed: a second after the first failure, and
-      *   twice as long after each next one, up to an hour. A row that an event changed meanwhile doesn't wait
+      *   twice as long after each next one, up to an hour. After the last attempt that the job declares, it gives the
+      *   row up without a pause, and if that fails, again after the longest one each time. A row that an event changed
+      *   meanwhile doesn't wait
       */
     final case class Job(
         concurrency: Int = 1,
@@ -1432,7 +1472,8 @@ object Store:
     )
 
     /** What failed is tried again after `initial`, and after twice as long each next time, but never longer than
-      * `limit`. That alone never ends: only an automation that declares a time gives up.
+      * `limit`. That alone never ends: only an automation that declares a time gives up, and a job after the attempts
+      * it declares.
       */
     final case class Backoff(initial: FiniteDuration = 1.second, limit: FiniteDuration = 1.minute):
       /** How long to wait after the `failures`th failure, counting from 1. */

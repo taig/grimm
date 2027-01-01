@@ -123,6 +123,7 @@ object Conformance:
       Pauses(database),
       Crashes(database),
       WorkingOff(database),
+      Attempts(database),
       Statuses(database)
     )
 
