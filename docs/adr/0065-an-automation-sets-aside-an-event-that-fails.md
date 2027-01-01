@@ -8,7 +8,8 @@ concurrency of one, is no longer an ordered outbox. Amends ADR 0029: an automati
 set aside. Amends ADR 0031: what of the events before a checkpoint is still open is kept beside the registry. Amends ADR
 0033: an unanswered port and an undropped rejection neither stop a runner nor are raised by `settle`. Amended by ADR
 0069: a port that asks to be left alone fails no event, the automation pauses, and that takes nothing of the time for
-which it tries an event.
+which it tries an event. Amended by ADR 0070: an entry says which try of its event runs, and a try that a crash left
+behind counts as a failure.
 
 An automation goes on past an event that fails (#171, part of #170). Before, it stopped there until the event succeeded,
 so one mail that no provider accepts held up every other mail. Now the event is **set aside**: the automation tries it
@@ -16,23 +17,25 @@ again after a pause that doubles with each failure, and handles the events after
 
 **An event is taken and noted in one transaction.** It writes an **entry** that the event was started, and moves the
 checkpoint past it. Once the event is handled, its entry is deleted. So the checkpoint says what was taken, and the
-entries say what of that is open: what runs, what a crash cut off, and what failed. An event is never lost between the
-two, a slow one holds up nothing but its own place in the concurrency window, and after a crash only what was running is
-handled again.
+entries say what of that is open: what runs, what was cut off or crashed, and what failed. An event is never lost
+between the two, a slow one holds up nothing but its own place in the concurrency window, and after a crash only what
+was running is handled again, which counts as a failure of it (ADR 0070).
 
-**An entry** names its runner and holds the event's position, when it was first tried, when it may be tried again, how
-often it failed and the class of the last error. It never holds a message or data, for the reason a signal doesn't (ADR
+**An entry** names its runner and holds the event's position and when it may be tried again. Once the event failed, it
+holds when it was first tried, how often it failed and the class of the last error. While the event is being tried, it
+holds on which node and since when (ADR 0070). It never holds a message or data, for the reason a signal doesn't (ADR
 0009). Its key is a sum with one case, the position of an event, which Postgres keeps as JSON, so another kind of runner
-can key its entries by something else in the same table. The backend only keeps entries. What is tried next, and when, is
-decided in the store, and every time in an entry is the node's (ADR 0030).
+can key its entries by something else in the same table. The backend only keeps entries. What is tried next, and when,
+is decided in the store, and every time in an entry is the node's (ADR 0030).
 
 **What failed is either the event or the store.** An event fails if its port didn't answer, if its command ended in a
 rejection that the automation doesn't drop, or if something declared threw: the automation's request, input or metadata,
-its command's decision, or an inline read model that folds what the command emitted. A defect Grimm finds in what was read
-or written for the event is the event's failure as well, such as an event that doesn't decode, because trying something
-else first can't hurt and waiting for it doesn't help. Everything else is the store's: a connection that is lost, the
-store-wide lock that isn't free in time. Then nothing is known about the event, so its entry stays as it is and costs no
-attempt, and the runner backs off, as it did before. An application version that was replaced writes no entry at all.
+its command's decision, or an inline read model that folds what the command emitted. A defect Grimm finds in what was
+read or written for the event is the event's failure as well, such as an event that doesn't decode, because trying
+something else first can't hurt and waiting for it doesn't help. Everything else is the store's: a connection that is
+lost, the store-wide lock that isn't free in time. Then nothing is known about the event, so its entry stays as it is
+and this costs no attempt, and the runner backs off, as it did before. An application version that was replaced writes
+no entry at all.
 
 **Each try starts over.** It reads the decision model anew, so an event that became pointless meanwhile is skipped, and
 derives the command's fresh values from the event's id, so they are the same each time.
@@ -54,9 +57,10 @@ tells of it, so a failure that the application should record belongs in the port
 
 - **The time counts from the first try,** which the entry holds, so it goes on across restarts and deploys. Counted from
   when the event was appended, a backlog or a day without runners would use the time up before anything was tried.
-- **Only a failure gives an event up, never the time alone.** So each event is tried once at least. One whose time ran out
-  while nothing ran, or while its automation was switched off, has another try first. A try that was cut off is none, so
-  an event that never failed has its whole time yet.
+- **Only a failure gives an event up, never the time alone.** So each event is tried once at least. One whose time ran
+  out while nothing ran, or while its automation was switched off, has another try first. A try that was cut off in good
+  order is none, so an event that never failed has its whole time yet. One that crashed is one, and is judged by when it
+  began (ADR 0070).
 - **The last pause ends with the time,** so an event has its last try right as its time is over. With whole pauses, which
   double, a time of ten minutes would end after 17, or after eight without that last try.
 - **It is declared and no setting,** unlike the pauses beside it, because it decides what gets lost. That must not depend
@@ -106,11 +110,13 @@ then have to catch it to go on, and one that expects several would see one.
 - **An entry outlives the store that wrote it.** How often an event failed, since when it is tried and when it is due
   carry over a restart and a deploy. What an automation has open goes with its registration, in the takeover by a
   version that no longer declares it.
-- **A start that a crash left behind is due at once** and is tried again without being counted.
+- **What was cut off in good order is due at once** and is tried again without being counted. A crash is counted, and the
+  event waits for its pause (ADR 0070).
 - **The position an entry names is always before the checkpoint,** so nothing finds the event by going on from there. The
   runner reads the one event at that position.
-- **Every event an automation handles costs two small transactions** beside what its command appends: one that takes it,
-  and one that deletes its entry. Before, it was one, for the checkpoint.
+- **Every try of an event costs two small transactions** beside what its command appends: one that says that it began,
+  which also takes the event if it is its first one, and one that says how it ended. Before, it was one, for the
+  checkpoint.
 - **`store.step` sets an event aside as well,** and still answers with its reaction. It handles an event that is due again
   before a new one.
 - **A port's handler that dies or cancels itself didn't answer,** like one that raises an error. Otherwise, it would take
