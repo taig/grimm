@@ -113,7 +113,9 @@ private[postgres] object Migrations:
                    |)""".stripMargin,
       // A runner asks for the one due first, however many there are
       schema => s"CREATE INDEX entry_due ON $schema.entry (kind, name, version, due, key)"
-    )
+    ),
+    // The runner lock is an advisory lock (ADR 0066)
+    List(schema => s"DROP TABLE $schema.runner_lock")
   )
 
   /** The internal version a schema has once every migration is applied. */

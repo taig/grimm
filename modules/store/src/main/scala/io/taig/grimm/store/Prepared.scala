@@ -38,7 +38,7 @@ final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private[store] 
     *      the checkpoint of one that is, whatever changed in its declaration, and deletes the registration of every
     *      automation that isn't declared, with what it set aside, so one added again later starts at the head
     *   1. records the [[Tagging]] of every declared event type, which the next version is held to
-    *   1. frees the runner lock, and begins the tenure of this version
+    *   1. begins the tenure of this version, which has a runner lock of its own
     *
     * From then on, or from the migration on if there is one, every write of a store that was opened by the version
     * before is refused as a [[Defect.Replaced]], and its runners stop for good. It reports that once, as a

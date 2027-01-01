@@ -1,11 +1,12 @@
 package io.taig.grimm.store.memory
 
+import cats.effect.Resource
 import cats.syntax.all.*
 import io.taig.grimm.Position
 import io.taig.grimm.scenario.Conformance
 import io.taig.grimm.scenario.Conformance.accepted
-import io.taig.grimm.scenario.Conformance.takingAt
 import io.taig.grimm.scenario.Deliveries
+import io.taig.grimm.scenario.Deploys
 import io.taig.grimm.scenario.Erased
 import io.taig.grimm.scenario.Erasing
 import io.taig.grimm.scenario.Forwarding
@@ -14,7 +15,7 @@ import io.taig.grimm.scenario.GivingUp
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.scenario.Outage
 import io.taig.grimm.scenario.Ports
-import io.taig.grimm.scenario.takeRunnerLock
+import io.taig.grimm.scenario.RunnerLocks
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.ErasureRunner
@@ -23,6 +24,7 @@ import io.taig.grimm.store.Runners
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
+import io.taig.grimm.store.TenureNumber
 import io.taig.grimm.store.Timeout
 import zio.Clock
 import zio.Promise
@@ -38,10 +40,10 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 
-/** When a store's runners run, on the in-memory store under the test clock and with the default settings: the runner
-  * lock's lease, its renewal and its failover to a standby, polling, backing off, waits and their timeouts, and the
-  * signals and status that report them. Only the in-memory store keeps a test clock deterministic, as nothing in it
-  * waits for I/O that a test clock would move on without (ADR 0030).
+/** When a store's runners run, on the in-memory store under the test clock and with the default settings: when a
+  * standby asks for the runner lock and what a node does that lost it, polling, backing off, waits and their timeouts,
+  * and the signals and status that report them. Only the in-memory store keeps a test clock deterministic, as nothing
+  * in it waits for I/O that a test clock would move on without (ADR 0030).
   */
 object RunnerTimingTest extends ZIOSpecDefault:
   /** The settings every store here runs with: the defaults, as production runs them. */
@@ -76,6 +78,34 @@ object RunnerTimingTest extends ZIOSpecDefault:
   def waiting[A](what: String)(task: Task[A]): Task[A] =
     task.fork.flatMap: fiber =>
       until(what)(fiber.poll.map(_.isDefined)).onError(_ => fiber.interrupt) *> fiber.join
+
+  /** A database as one node opens it that `records` its signals: when it asked for the runner lock, how many
+    * transactions it ran, and the nodes that took the lock.
+    */
+  final case class Asking(
+      factory: Backend.Factory[Task],
+      record: Signal => Task[Unit],
+      asks: Task[List[Instant]],
+      transactions: Task[Int],
+      taken: Task[List[UUID]]
+  )
+
+  object Asking:
+    /** `factory`, counting what the node does that opens it. */
+    def counted(factory: Backend.Factory[Task]): Task[Asking] =
+      for
+        (record, recorded) <- Conformance.recording
+        asks <- Ref.make(List.empty[Instant])
+        transactions <- Ref.make(0)
+        counting = factory.map: backend =>
+          new Forwarding(backend):
+            override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+              transactions.update(_ + 1) *> backend.transaction(body)
+        asking = Deploys.withNodes(counting): node =>
+          new Forwarding.Node(node):
+            override def runnerLock(tenure: TenureNumber) =
+              Resource.eval(Clock.instant.flatMap(at => asks.update(_ :+ at))) *> node.runnerLock(tenure)
+      yield Asking(asking, record, asks.get, transactions.get, recorded.map(RunnerLocks.taken))
 
   val runners: Spec[Any, Throwable] =
     import io.taig.grimm.Fixture.*
@@ -153,11 +183,10 @@ object RunnerTimingTest extends ZIOSpecDefault:
       test("the runner lock passes to a standby node when its holder stops"):
         for
           database <- MemoryDatabase.empty[Task]
-          held <- Ref.make(Option.empty[(UUID, Instant)])
-          taken <- Ref.make(Option.empty[(UUID, Instant)])
-          holding = database.store(Deliveries.model, signals = takingAt(held))
-          standingBy = database.store(Deliveries.model, signals = takingAt(taken))
-          (before, after, moves) <- (holding, standingBy).tupled.use: (holder, standby) =>
+          (record, recorded) <- Conformance.recording
+          store = database.store(Deliveries.model, signals = record)
+          taken = recorded.map(RunnerLocks.taken)
+          (before, after, moves) <- (store, store).tupled.use: (holder, standby) =>
             for
               (_, stop) <- holder.runners.allocated
               first <- holder.execute(Inventory.limitedMove)(move, author).accepted
@@ -165,66 +194,50 @@ object RunnerTimingTest extends ZIOSpecDefault:
               after <- standby.runners.surround:
                 for
                   _ <- stop
-                  _ <- until("The standby taking the runner lock")(taken.get.map(_.isDefined))
+                  _ <- until("The standby taking the runner lock")(taken.map(_.sizeIs == 2))
                   second <- holder.execute(Inventory.limitedMove)(move.copy(from = back, to = front), author).accepted
                   after <- waiting("The standby catching AllMoves up")(standby.await(AllMoves, second.position))
                 yield after
               moves <- standby.get(AllMoves)
             yield (before, after, moves)
-          holder <- held.get.map(_.map(_._1))
-          standby <- taken.get.map(_.map(_._1))
-        yield assertTrue(
-          before == Right(()),
-          after == Right(()),
-          moves == 2,
-          holder.isDefined,
-          standby.isDefined,
-          holder != standby
-        )
+          nodes <- taken
+        yield assertTrue(before == Right(()), after == Right(()), moves == 2, nodes.distinct.size == 2)
       ,
-      test("a node renews the runner lock while it runs, so a standby never takes it, however long it waits"):
+      test("a node does nothing to keep the runner lock, and one that stands by asks for it every few seconds"):
         for
           database <- MemoryDatabase.empty[Task]
-          held <- Ref.make(Option.empty[(UUID, Instant)])
-          taken <- Ref.make(Option.empty[(UUID, Instant)])
-          holder = database.store(Inventory.model, signals = takingAt(held))
-          standby = database.store(Inventory.model, signals = takingAt(taken))
-          lock <- (holder, standby).tupled.use: (holder, standby) =>
+          held <- Asking.counted(database.factory)
+          stoodBy <- Asking.counted(database.factory)
+          (transactions, rested, lock, node) <- (
+            Store[Task](Inventory.model, held.factory, signals = held.record),
+            Store[Task](Inventory.model, stoodBy.factory, signals = stoodBy.record)
+          ).tupled.use: (holder, standby) =>
             holder.runners.surround:
-              until("The holder taking the runner lock")(held.get.map(_.isDefined)) *>
-                standby.runners.surround:
-                  // Three leases, any of which the standby would take over if the holder didn't renew it
-                  within(settings.lease * 3)(taken.get.map(_.isDefined)) *> standby.status.map(_.runnerLock)
-          holder <- held.get.map(_.map(_._1))
-          standby <- taken.get.map(_.map(_._1))
-        yield assertTrue(holder.isDefined, lock == holder, standby.isEmpty)
-      ,
-      test("a standby takes the runner lock once its holder's lease expired, if the holder never released it"):
-        for
-          database <- MemoryDatabase.empty[Task]
-          held <- Ref.make(Option.empty[(UUID, Instant)])
-          taken <- Ref.make(Option.empty[(UUID, Instant)])
-          // A node that crashed, which never releases the lock
-          crashing = database.factory.map: backend =>
-            new Forwarding(backend):
-              override def releaseRunnerLock(node: UUID): Task[Unit] = ZIO.unit
-          holder = Store[Task](Inventory.model, crashing, signals = takingAt(held))
-          standby = database.store(Inventory.model, signals = takingAt(taken))
-          (holder, expiring, expired) <- (holder, standby).tupled.use: (holder, standby) =>
-            for
-              _ <- holder.runners.surround(until("The holder taking the runner lock")(held.get.map(_.isDefined)))
-              (holder, at) <- held.get.someOrFail(IllegalStateException("No node took the runner lock"))
-              (expiring, expired) <- standby.runners.surround:
-                for
-                  // The lease holds up to its very expiry
-                  _ <- TestClock.setTime(at.plusNanos(settings.lease.toNanos))
-                  expiring <- standby.status.map(_.runnerLock)
-                  _ <- until("The standby taking the runner lock")(taken.get.map(_.isDefined))
-                  expired <- standby.status.map(_.runnerLock)
-                yield (expiring, expired)
-            yield (holder, expiring, expired)
-          standby <- taken.get.map(_.map(_._1))
-        yield assertTrue(expiring.contains(holder), standby.isDefined, expired == standby)
+              for
+                _ <- until("The holder taking the runner lock")(held.taken.map(_.nonEmpty))
+                _ <- waiting("The erasure runner passing")(holder.awaitErasure(Position.start))
+                transactions <- held.transactions
+                (rested, lock) <- standby.runners.surround:
+                  for
+                    _ <- within(settings.standby * 10)(ZIO.succeed(false))
+                    rested <- held.transactions
+                    lock <- standby.status.map(_.runnerLock)
+                  yield (rested, lock)
+                node <- held.taken.map(_.headOption)
+              yield (transactions, rested, lock, node)
+          asks <- held.asks
+          stoodBy <- stoodBy.asks <*> stoodBy.taken
+          (asked, taken) = stoodBy
+          waited = asked.zip(asked.drop(1)).map((ask, next) => java.time.Duration.between(ask, next).toNanos)
+        yield assertTrue(
+          transactions == rested,
+          asks.size == 1,
+          node.isDefined,
+          lock == node,
+          taken.isEmpty,
+          waited.size >= 9,
+          waited.distinct == List(settings.standby.toNanos)
+        )
       ,
       test("a follower reads every event its query selects, those appended before it started and after, in order"):
         val moved = Conformance.query(Conformance.item("BookMoved")())
@@ -383,29 +396,52 @@ object RunnerTimingTest extends ZIOSpecDefault:
               yield status
         yield assertTrue(status.runners.nonEmpty, status.runners.forall(_.state == Status.State.Running))
       ,
-      test("a node that lost the runner lock to another reports it"):
-        val thief = UUID(2, 1)
+      test("a node that loses the runner lock reports it, stops its runners, and goes on once it holds it again"):
         for
           (record, recorded) <- Conformance.recording
           database <- MemoryDatabase.empty[Task]
-          (stolen, status) <- (database.store(Inventory.model, signals = record), database.factory.backend).tupled
-            .use: (store, other) =>
-              store.runners.surround:
-                for
-                  _ <- until("The node taking the runner lock")(recorded.map(lockTaken))
-                  node <- recorded.map(_.collectFirst { case Signal.Runner.LockTaken(node) => node })
-                  // Between two of its holder's renewals
-                  stolen <- node.traverse(node =>
-                    other.releaseRunnerLock(node) *> Clock.instant.flatMap(
-                      other.takeRunnerLock(thief, _, settings.lease)
-                    )
-                  )
-                  _ <- until("The node losing the runner lock")(
-                    recorded.map(signals => node.exists(node => signals.contains(Signal.Runner.LockLost(node))))
-                  )
-                  status <- store.status
-                yield (stolen, status)
-        yield assertTrue(stolen == Some(true), status.runnerLock.contains(thief))
+          lost <- Promise.make[Nothing, Unit]
+          connected <- Ref.make(true)
+          // Its connection is cut once the lock is lost, and it can't connect again at first
+          cut = Deploys.withNodes(database.factory): node =>
+            new Forwarding.Node(node):
+              override def runnerLock(tenure: TenureNumber) =
+                Resource.eval(ZIO.fail(Deploys.broken).unlessZIO(connected.get)) *>
+                  node
+                    .runnerLock(tenure)
+                    .evalMap(lock => lost.isDone.map(if _ then lock else lock.as(Backend.RunnerLock(lost.await))))
+          runnerSignals = recorded.map(_.collect { case signal: Signal.Runner => signal })
+          (before, stopped, after) <- Store[Task](Deliveries.model, cut, signals = record).use: store =>
+            val moving = store.execute(Inventory.limitedMove)(move, author).accepted
+            store.runners.surround:
+              for
+                first <- moving
+                before <- waiting("The node catching AllMoves up")(store.await(Deliveries.AllMoves, first.position))
+                _ <- connected.set(false) *> lost.succeed(())
+                _ <- until("The node losing the runner lock")(runnerSignals.map(_.sizeIs == 2))
+                second <- store
+                  .execute(Inventory.limitedMove)(move.copy(from = move.to, to = move.from), author)
+                  .accepted
+                stopped <- waiting("The wait for stopped runners giving up")(
+                  store.await(Deliveries.AllMoves, second.position)
+                )
+                _ <- connected.set(true)
+                after <- waiting("The node catching AllMoves up again")(
+                  store.await(Deliveries.AllMoves, second.position)
+                )
+              yield (before, stopped, after)
+          signals <- runnerSignals
+          node <- recorded.map(RunnerLocks.taken(_).headOption).someOrFail(IllegalStateException("No node ran them"))
+        yield assertTrue(
+          before == Right(()),
+          stopped == Left(Timeout(settings.timeout)),
+          after == Right(()),
+          signals == List(
+            Signal.Runner.LockTaken(node),
+            Signal.Runner.LockLost(node),
+            Signal.Runner.LockTaken(node)
+          )
+        )
     )
 
   val erasure: Spec[Any, Throwable] =

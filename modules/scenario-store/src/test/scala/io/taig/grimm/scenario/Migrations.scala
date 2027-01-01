@@ -27,7 +27,6 @@ import zio.test.assertTrue
 import zio.test.suite
 import zio.test.test
 
-import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.*
 
@@ -69,8 +68,7 @@ object Migrations:
     override def read(query: Query, after: Position, upTo: Position) =
       Stream.exec(afterwards(ZIO.unit)) ++ backend.read(query, after, upTo)
     override def rows(id: ReadModel.Id, keys: List[List[String]]) = afterwards(backend.rows(id, keys))
-    override def releaseRunnerLock(node: UUID) = afterwards(backend.releaseRunnerLock(node))
-    override def runnerLockHolder(at: Instant) = afterwards(backend.runnerLockHolder(at))
+    override val runnerLockHolder: Task[Option[UUID]] = afterwards(backend.runnerLockHolder)
     override def transaction[A](body: Backend.Transaction[Task] => Task[A]) = afterwards(backend.transaction(body))
     override def appending[A](body: Backend.Appending[Task] => Task[A]) = afterwards(backend.appending(body))
 
