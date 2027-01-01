@@ -11,7 +11,7 @@ import cats.syntax.all.*
   * that read the tenure, whatever this one commits, it commits before the next version starts from it.
   *
   * The rule is written here alone, for every backend and every write. What only reads is never refused, and neither is
-  * releasing the runner lock, which holds nobody up.
+  * what a node holds beside its transactions, which is no write.
   *
   * The first refusal of a store that was opened is reported to `signal`, once it left its transaction, and no other one
   * is.
@@ -40,7 +40,6 @@ final private[grimm] class Tenured[F[_]] private (
     outdated,
     read,
     registry,
-    releaseRunnerLock,
     rows,
     runnerLockHolder,
     tenure,

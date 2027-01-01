@@ -6,7 +6,6 @@ import cats.effect.Concurrent
 import cats.effect.MonadCancelThrow
 import cats.effect.Ref
 import cats.effect.Resource
-import cats.effect.Unique
 import cats.syntax.all.*
 import fs2.Stream
 import fs2.concurrent.SignallingRef
@@ -29,9 +28,7 @@ import io.taig.grimm.store.StoredEvent
 import io.taig.grimm.store.Tagging
 import io.taig.grimm.store.TenureNumber
 
-import java.time.Instant
 import java.util.UUID
-import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events and read model versions in a [[MemoryDatabase]], as the same JSON a Postgres
   * backend stores, under the same guarantees: positions in commit order, conditions checked under the store-wide lock,
@@ -62,11 +59,11 @@ final class MemoryBackend[F[_]] private (
   override def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A] =
     transact(working => body(MemoryBackend.TakingOver(working)))
 
-  /** A node is known by a token of its own, which is gone from the database's nodes once it is released. */
-  override def node(version: Fingerprint): Resource[F, Backend.Node[F]] =
+  /** A node is gone from the database's nodes once it is released. */
+  override def node(id: UUID, version: Fingerprint): Resource[F, Backend.Node[F]] =
     Resource
-      .make(F.unique)(token => database.nodes.update(_.without(token)))
-      .map(MemoryBackend.Node(_, version, database.nodes))
+      .make(database.nodes.update(_.including(id)))(_ => database.nodes.update(_.without(id)))
+      .as(MemoryBackend.Node(id, version, database.nodes))
 
   override def occupied(tenure: TenureNumber): F[Boolean] = database.nodes.get.map(_.occupied(tenure))
 
@@ -80,8 +77,7 @@ final class MemoryBackend[F[_]] private (
   override val tenure: F[Option[Backend.Tenure]] = transaction(_.tenure)
 
   /** Runs `body` under the store-wide lock on a copy of the state, and at commit applies only the changes it made to
-    * the current state, never the copy, so a runner lock released meanwhile, which doesn't wait for the lock, stays
-    * released.
+    * the current state, never the copy.
     */
   private def transact[A](body: Ref[F, MemoryBackend.Working] => F[A]): F[A] =
     database.lock.lock.surround:
@@ -176,23 +172,18 @@ final class MemoryBackend[F[_]] private (
 
   override val eventTypes: F[List[Backend.EventType]] = state.get.map(_.eventTypes)
 
-  override def releaseRunnerLock(node: UUID): F[Unit] =
-    state.update(current => current.copy(runnerLock = current.runnerLock.filterNot((holder, _) => holder == node)))
-
-  override def runnerLockHolder(at: Instant): F[Option[UUID]] =
-    state.get.map(_.runnerLock.collect { case (holder, expires) if !expires.isBefore(at) => holder })
+  override val runnerLockHolder: F[Option[UUID]] =
+    (state.get, database.nodes.get).mapN((state, nodes) => state.tenure.flatMap(held => nodes.runners.get(held.number)))
 
 object MemoryBackend:
-  /** The node of the application version `version` that is known by `token` among all `nodes` that have the database
-    * open.
-    */
+  /** The node `id` of the application version `version` among all `nodes` that have the database open. */
   final private class Node[F[_]](
-      token: Unique.Token,
+      override val id: UUID,
       version: Fingerprint,
       nodes: SignallingRef[F, MemoryDatabase.Nodes]
   )(using F: Concurrent[F])
       extends Backend.Node[F]:
-    override val takeBuild: F[Backend.Builder] = nodes.modify(asking)
+    override val takeBuild: F[Backend.Builder] = changing(asking)
 
     override def awaitBuild(accepted: Backend.Builder => Boolean): F[Backend.Builder] =
       takeBuild.flatMap: builder =>
@@ -200,17 +191,37 @@ object MemoryBackend:
         else nodes.waitUntil(nodes => accepted(asking(nodes)._2)) *> awaitBuild(accepted)
 
     override val endBuild: F[Unit] =
-      nodes.update(nodes => nodes.copy(builder = nodes.builder.filterNot((holder, _) => holder == token)))
+      nodes.update(nodes => nodes.copy(builder = nodes.builder.filterNot((holder, _) => holder == id)))
 
     /** What becomes of `nodes` once this one asked for the right to build, and who has it then. */
     private def asking(nodes: MemoryDatabase.Nodes): (MemoryDatabase.Nodes, Backend.Builder) = nodes.builder match
-      case None                                 => (nodes.copy(builder = Some(token -> version)), Backend.Builder.Self)
-      case Some((holder, _)) if holder == token => (nodes, Backend.Builder.Self)
+      case None                              => (nodes.copy(builder = Some(id -> version)), Backend.Builder.Self)
+      case Some((holder, _)) if holder == id => (nodes, Backend.Builder.Self)
       case Some((_, building)) if building == version => (nodes, Backend.Builder.Sibling)
       case Some(_)                                    => (nodes, Backend.Builder.Other)
 
     override def occupy(tenure: TenureNumber): F[Unit] =
-      nodes.update(nodes => nodes.copy(tenures = nodes.tenures.updated(token, tenure)))
+      changing(nodes => (nodes.copy(tenures = nodes.tenures.updated(id, tenure)), ()))
+
+    /** A node that is gone was taken from `nodes`, and the lock with it. Another one may hold it by the time that this
+      * one gives it up.
+      */
+    override def runnerLock(tenure: TenureNumber): Resource[F, Option[Backend.RunnerLock[F]]] =
+      val taking = changing: nodes =>
+        if nodes.runners.contains(tenure) then (nodes, false)
+        else (nodes.copy(runners = nodes.runners.updated(tenure, id)), true)
+      val givingUp = nodes.update: nodes =>
+        if nodes.runners.get(tenure).contains(id) then nodes.copy(runners = nodes.runners.removed(tenure)) else nodes
+      val lost = nodes.waitUntil(!_.runners.get(tenure).contains(id))
+      Resource.make(taking)(givingUp.whenA(_)).map(Option.when(_)(Backend.RunnerLock(lost)))
+
+    /** Changes `nodes` by `change`, unless this node is gone: it can't hold anything anymore then. */
+    private def changing[A](change: MemoryDatabase.Nodes => (MemoryDatabase.Nodes, A)): F[A] =
+      nodes
+        .modify: nodes =>
+          if nodes.open.contains(id) then change(nodes).map(Right(_))
+          else (nodes, Left(IllegalStateException("The node is closed")))
+        .rethrow
 
   /** What a transaction sees, its own copy of the state with its changes applied, and the `changes` themselves, in the
     * order it made them. They are kept apart, never composed into one function: an import makes one per batch, and that
@@ -360,12 +371,6 @@ object MemoryBackend:
         val unfinished = state.versions.get(id).exists(!_.current)
         Right(if unfinished then Decision.changing(_.dropped(_ == id)) else Decision.unchanged(()))
 
-    override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
-      decide: state =>
-        val free = state.runnerLock.forall((holder, expires) => holder == node || expires.isBefore(at))
-        if free then Right(Decision(true, _.copy(runnerLock = Some(node -> at.plusNanos(lease.toNanos)))))
-        else Right(Decision.unchanged(false))
-
   /** A transaction on the copy in `working` that holds the store-wide lock, so it can insert events. Every insert
     * leaves a gap before its first position, as a rolled back Postgres transaction does.
     */
@@ -434,8 +439,6 @@ object MemoryBackend:
           Decision.changing: current =>
             current.copy(versions = current.versions.map: (id, version) =>
               id -> version.copy(maintained = version.current && maintained(id)))
-
-    override val freeRunnerLock: F[Unit] = decide(_ => Right(Decision.changing(_.copy(runnerLock = None))))
 
     override def begin(version: Fingerprint): F[Backend.Tenure] =
       decide: state =>

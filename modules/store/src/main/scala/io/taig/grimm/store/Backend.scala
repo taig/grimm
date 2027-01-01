@@ -13,21 +13,21 @@ import io.taig.grimm.ReadModel
 
 import java.time.Instant
 import java.util.UUID
-import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements, storage only (ADR 0032): events as JSON, in one total order, the rows of the
   * read models it is built with, every read model version stored with its fingerprint, the registry of every
   * checkpoint, each read model version's among them (ADR 0031), the entries of what runners started and haven't done
-  * yet (ADR 0065), the [[Tagging]] of every event type (ADR 0048), the runner lock, the tenure of the application
-  * version that holds the store, and transactions over them. Everything it writes, it writes in a transaction, but for
-  * a runner lock that is released, so the store can refuse a write by the tenure it reads there (ADR 0056). It folds
-  * nothing and reveals nothing: the store does both, over its transactions. It never receives text or a number that no
-  * store holds, in an event, a row, a key, a query or a lookup's argument (ADR 0037), nor a tag's value, a key or a
-  * number to compare that is longer than [[Limits]] says (ADR 0039): the store refuses those, so that every backend
-  * answers alike. A text or JSON to compare has any length. Nor does it receive a time finer than a microsecond (ADR
-  * 0038), or an event recorded before the year 1 or after the year 9999 (ADR 0044). The events and rows it receives are
-  * in their [[NormalForm]], and it gives them back in it (ADR 0040). So is each value a lookup compares, but for
-  * date-times, spans and points, which have forms of their own.
+  * yet (ADR 0065), the [[Tagging]] of every event type (ADR 0048), the tenure of the application version that holds the
+  * store, and transactions over them. Everything it writes, it writes in a transaction, so the store can refuse a write
+  * by the tenure it reads there (ADR 0056). Beside them is what its nodes hold for each other to see, the runner lock
+  * among it, which is gone with the node and never written (ADR 0058, ADR 0066). It folds nothing and reveals nothing:
+  * the store does both, over its transactions. It never receives text or a number that no store holds, in an event, a
+  * row, a key, a query or a lookup's argument (ADR 0037), nor a tag's value, a key or a number to compare that is
+  * longer than [[Limits]] says (ADR 0039): the store refuses those, so that every backend answers alike. A text or JSON
+  * to compare has any length. Nor does it receive a time finer than a microsecond (ADR 0038), or an event recorded
+  * before the year 1 or after the year 9999 (ADR 0044). The events and rows it receives are in their [[NormalForm]],
+  * and it gives them back in it (ADR 0040). So is each value a lookup compares, but for date-times, spans and points,
+  * which have forms of their own.
   *
   * Only an [[appending]] transaction can insert events, and it holds the store-wide lock, so positions are commit
   * order: once [[head]] returns `p`, no event at or below `p` ever appears.
@@ -62,9 +62,10 @@ trait Backend[F[_]]:
   def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A]
 
   /** This node, of the application version `version`, as it shows itself to the other nodes of the store, for as long
-    * as the resource is in use, or until it dies, however it does. Whatever it holds is given up then.
+    * as the resource is in use, or until it dies, however it does. Whatever it holds is given up then. They know it by
+    * `id`, which no other node has.
     */
-  def node(version: Fingerprint): Resource[F, Backend.Node[F]]
+  def node(id: UUID, version: Fingerprint): Resource[F, Backend.Node[F]]
 
   /** Whether any node [[Backend.Node.occupy]]s the tenure numbered `tenure`. It holds no node up, not even for a
     * moment.
@@ -197,13 +198,10 @@ trait Backend[F[_]]:
     */
   def eventTypes: F[List[Backend.EventType]]
 
-  /** Releases the runner lock if `node` holds it, so another node can take it right away. */
-  def releaseRunnerLock(node: UUID): F[Unit]
-
-  /** The node that holds the runner lock at `at`, unless nobody does or its lease expired before `at`, the time by the
-    * clock of the node that asks.
+  /** The [[Backend.Node.id]] of the node that holds the [[Backend.Node.runnerLock]] of the tenure that holds the store,
+    * or none if no node does. One that is gone holds it no longer.
     */
-  def runnerLockHolder(at: Instant): F[Option[UUID]]
+  def runnerLockHolder: F[Option[UUID]]
 
 object Backend:
   /** The failure of an append because its append condition matched events appended after the decision model was read:
@@ -225,11 +223,14 @@ object Backend:
     case Other
 
   /** What a node of the store holds beside its transactions, over as many of them as it takes, for the other nodes to
-    * see (ADR 0058). It is there to save work and to tell when to go on. A node that is cut off from the store may lose
-    * all of it unawares, so nothing that keeps the store's data right depends on it. Once it asks for something again,
-    * it is connected again, without what it held before.
+    * see (ADR 0058). It is there to save work and to tell when to go on. A node that is cut off from the store loses
+    * all of it, and may notice late, so nothing that keeps the store's data right depends on it. Once it asks for
+    * something again, it is connected again. It occupies its tenure then as before, and has to ask for anything else.
     */
   trait Node[F[_]]:
+    /** What the other nodes know this one by. */
+    def id: UUID
+
     /** Asks for the right to build read model versions beside the application version that holds the store, which one
       * node has at a time (ADR 0057), and answers who has it now. That is this node if no other one had it, whether it
       * took it just now or had it before.
@@ -248,6 +249,23 @@ object Backend:
       * a store open that was opened in it, and may still be writing.
       */
     def occupy(tenure: TenureNumber): F[Unit]
+
+    /** Asks for the runner lock of the tenure numbered `tenure`, and holds it while the resource is in use, if nobody
+      * else does: one node at a time runs the runners of a tenure (ADR 0066). None if anybody holds it, be it another
+      * resource of this node. It waits for nobody, and nothing has to be done to keep the lock.
+      *
+      * Another node is given it as soon as this one gives it up or is gone. The locks of two tenures have nothing to do
+      * with each other, so a new application version never waits for the lock of the one before.
+      */
+    def runnerLock(tenure: TenureNumber): Resource[F, Option[RunnerLock[F]]]
+
+  /** The runner lock of a tenure, as the node has it that holds it.
+    *
+    * @param lost
+    *   ends once the node lost the lock, which another one may hold by then, although it didn't give it up: it is cut
+    *   off from the store, or gone. To hold it again, it has to ask for it again
+    */
+  final case class RunnerLock[F[_]](lost: F[Unit])
 
   /** What a transaction offers: storage, and nothing that decides (ADR 0032). Everything it reads includes what it
     * wrote before, and nothing it does is seen by others until it commits.
@@ -333,12 +351,6 @@ object Backend:
     /** Drops the read model version `id` with its rows and its registration, if it is stored and isn't current. */
     def discard(id: io.taig.grimm.ReadModel.Id): F[Unit]
 
-    /** Takes the runner lock for `node` at `at`, or renews it if `node` holds it already, until `lease` after `at`.
-      * True if `node` holds it now: if nobody held it, its lease expired before `at`, or `node` held it already. `at`
-      * is the time by the clock of the node that takes it, as nothing behind this port reads a clock (ADR 0030).
-      */
-    def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean]
-
   /** A transaction that holds the store-wide lock, which alone can insert events. */
   trait Appending[F[_]] extends Transaction[F]:
     /** Every registration in the registry, as [[Backend.registry]] answers them, which stays as it is until this
@@ -382,9 +394,6 @@ object Backend:
 
     /** Marks the current versions of `readModels` as [[Version.maintained]], and every other version stored as not. */
     def maintain(readModels: List[Backend.ReadModel]): F[Unit]
-
-    /** Frees the runner lock, whichever node holds it, so any other one can take it right away. */
-    def freeRunnerLock: F[Unit]
 
     /** Begins the tenure of the application version `version` and returns it. Its number is one above that of the
       * tenure it ends, or 1 if there was none.

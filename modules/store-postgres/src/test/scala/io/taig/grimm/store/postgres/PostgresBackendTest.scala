@@ -20,7 +20,6 @@ import io.taig.grimm.scenario.Returns
 import io.taig.grimm.scenario.Takeovers
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
-import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Import
 import io.taig.grimm.store.Imported
 import io.taig.grimm.store.Signal
@@ -724,7 +723,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
                 waiting <- Handovers.pending(opening)
                 _ <- terminate(config)(
                   PostgresBackend.Lock.Occupancy,
-                  PostgresBackend.occupancy(config.schema, TenureNumber(1))
+                  PostgresBackend.inTenure(config.schema, TenureNumber(1))
                 )
                 _ <- opening.join
               yield waiting
@@ -798,8 +797,8 @@ object PostgresBackendTest extends ZIOSpecDefault:
         _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
         free <- Ref.make(false)
         lose = terminate(config)(PostgresBackend.Lock.Build, config.schema)
-        taking = factory.backend
-          .flatMap(_.node(Fingerprint.stored("another")))
+        taking = Deploys
+          .node(factory, "another")
           .use(_.awaitBuild(_ == Backend.Builder.Self))
           .timeout(Duration.fromSeconds(10))
           .map(_.isDefined)
@@ -826,7 +825,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
       for
         config <- TestPostgres.fresh
         factory = PostgresBackend.factory[Task](config)
-        node = factory.backend.flatMap(_.node(Fingerprint.stored("next")))
+        node = Deploys.node(factory, "next")
         (waiting, taken) <- node.use: first =>
           node.use: second =>
             for
@@ -834,7 +833,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
               asking <- second.awaitBuild(_ == Backend.Builder.Self).fork
               _ <- terminate(config)(
                 PostgresBackend.Lock.Occupancy,
-                PostgresBackend.occupancy(config.schema, TenureNumber(7))
+                PostgresBackend.inTenure(config.schema, TenureNumber(7))
               )
               waiting <- Handovers.pending(asking)
               _ <- first.endBuild *> asking.join
@@ -842,16 +841,37 @@ object PostgresBackendTest extends ZIOSpecDefault:
             yield (waiting, taken)
       yield assertTrue(waiting, taken == Backend.Builder.Sibling)
     ,
+    test("what a node asks while its connection is cut is asked again over the next one, but not what fails otherwise"):
+      val named = (PostgresBackend.Lock.Runners, "cut")
+      for
+        config <- TestPostgres.fresh
+        id <- ZIO.succeed(java.util.UUID.randomUUID)
+        cuts <- Ref.make(0)
+        failures <- Ref.make(0)
+        (taken, failed) <- NodeConnection[Task](config, id)(_ => ZIO.unit).use: connection =>
+          for
+            taken <- connection.ask: link =>
+              link.take(named) <* cuts
+                .getAndUpdate(_ + 1)
+                .flatMap(cut => terminate(config).tupled(named).when(cut < 2)) <*
+                link.session.unique(sql"SELECT true".query(bool))
+            failed <- connection
+              .ask(link => failures.update(_ + 1) *> link.session.unique(sql"SELECT 1 / 0 = 1".query(bool)))
+              .exit
+          yield (taken, failed)
+        asked <- cuts.get
+        once <- failures.get
+      yield assertTrue(taken, asked == 3, failed.isFailure, once == 1)
+    ,
     test("nodes of one version that ask at once who builds never take each other for the one that does"):
       for
         config <- TestPostgres.fresh
-        backend = PostgresBackend.factory[Task](config).backend
-        builders <- backend.use: backend =>
-          backend
-            .node(Fingerprint.stored("next"))
-            .use: building =>
-              val asking = backend.node(Fingerprint.stored("after")).use(_.takeBuild.replicateZIO(200))
-              building.takeBuild *> ZIO.foreachPar(List.range(0, 8))(_ => asking)
+        factory = PostgresBackend.factory[Task](config)
+        builders <- Deploys
+          .node(factory, "next")
+          .use: building =>
+            val asking = Deploys.node(factory, "after").use(_.takeBuild.replicateZIO(200))
+            building.takeBuild *> ZIO.foreachPar(List.range(0, 8))(_ => asking)
       yield assertTrue(builders.flatten.toSet == Set(Backend.Builder.Other))
     ,
     test("a node that built opens after the database was restarted, and builds nothing again"):
@@ -1196,11 +1216,14 @@ object PostgresBackendTest extends ZIOSpecDefault:
               store.seed("ada")(Takeovers.borrowed) *> store.get(Takeovers.Popularity, "emma")
             eventTypes <- factory.backend.use(_.eventTypes)
             after <- factory.backend.use(_.outdated)
+            // What kept the runner lock until ADR 0066
+            leased <- exists(config, "runner_lock")
           yield assertTrue(
             before,
             count == 1,
             eventTypes.map(_.name).toSet == Takeovers.events.types.map(_.name: String).toSet,
-            !after
+            !after,
+            !leased
           )
         .map(_.reduce(_ && _))
     ,

@@ -57,6 +57,8 @@ import scala.concurrent.duration.*
 final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     model: X,
     backend: Backend[F],
+    node: Backend.Node[F],
+    tenure: TenureNumber,
     readModels: List[Backend.ReadModel],
     keys: KeyStore[F],
     reveal: Encryption.Reveal[F],
@@ -422,8 +424,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * checkpoint whenever events came after it, the erasure runner, which erases the subjects that erasure events name,
     * and one per automation that the settings don't switch off, which handles the events that trigger it, each looking
     * every [[Store.Settings.poll]] once it is at the head. They run on one node at a time, the one that holds the
-    * store's runner lock. Every other node that runs them stands by, and takes the lock once its holder releases it,
-    * which it does when its resource is released, or lets its lease expire.
+    * store's runner lock. Every other node that runs them stands by, and asks for the lock every
+    * [[Store.Settings.standby]]. It gets it once its holder gave it up, which it does when its resource is released, or
+    * is gone, however it ended (ADR 0066). A node that loses its connection to the store loses the lock with it, and
+    * stops its runners until it holds the lock again.
     *
     * An automation calls its port through the handler `ports` names it by: `(Translator = translate, Mailer = mail)`,
     * each a [[io.taig.grimm.Port.Handler]]. Compiles only if `ports` binds every port the event model's automations
@@ -453,13 +457,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
   private[store] def running(handlers: Store.Handlers[F]): Resource[F, Unit] =
     val automations = enabled.map(looping(_, handlers))
     Resource
-      .eval(ids.next)
-      .flatMap: node =>
-        Resource
-          .make(
-            F.start(Runners.run(backend, commits, asynchronous, erasure, automations, settings, node, now, signal))
-          )(_.cancel)
-          .void
+      .make(
+        F.start(Runners.run(backend, commits, asynchronous, erasure, automations, settings, node, tenure, signal))
+      )(_.cancel)
+      .void
 
   /** Runs every async read model, the erasure runner and every automation that the settings don't switch off until all
     * of them are idle at the head, as [[settle(ports:P)*]] does, for an event model whose automations call no port.
@@ -503,8 +504,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * head, the node that holds the runner lock, the runner of each async read model, then of each automation, in the
     * order the event model declares them, and the erasure runner last. An automation is [[Status.State.Disabled]] if
     * this node's settings switch it off, the one thing status reads from them, and keeps what it set aside. A runner's
-    * oldest pending event is the first one after its checkpoint. Who holds the runner lock and how long that event has
-    * waited since it was recorded are both judged at one time, read from this node's clock.
+    * oldest pending event is the first one after its checkpoint, and how long that one has waited since it was recorded
+    * is judged by this node's clock.
     */
   val status: F[Status] =
     val ids = asynchronous.map(readModel => RunnerId.ReadModel(readModel.id)) ++
@@ -514,7 +515,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
       registry <- backend.registry
       head <- backend.head
       asked <- now
-      runnerLock <- backend.runnerLockHolder(asked)
+      runnerLock <- backend.runnerLockHolder
       runners <- ids.traverse: id =>
         registry
           .get(id)
@@ -1164,10 +1165,10 @@ object Store:
     * @param batch
     *   how many events one step of a catch-up folds at most, in one commit with its checkpoint
     * @param poll
-    *   how long a runner that caught up to the head, a runner waiting for the runner lock, or a wait, waits before it
-    *   looks at the store again
-    * @param lease
-    *   how long the runner lock is held without being renewed, which its holder does three times as often
+    *   how long a runner that caught up to the head, or a wait, waits before it looks at the store again
+    * @param standby
+    *   how long a node that runs the runners waits before it asks for the runner lock again while another node holds
+    *   it, and so how long nobody runs them at most once that one is gone
     * @param backoff
     *   how long a failing runner waits before it tries again: a read model's or the erasure runner at the event it
     *   fails at, and any runner while the store fails
@@ -1183,7 +1184,7 @@ object Store:
       retries: Int = 3,
       batch: Int = 1000,
       poll: FiniteDuration = 250.milliseconds,
-      lease: FiniteDuration = 30.seconds,
+      standby: FiniteDuration = 5.seconds,
       backoff: Settings.Backoff = Settings.Backoff(),
       timeout: FiniteDuration = 10.seconds,
       handover: FiniteDuration = 1.minute,
@@ -1193,8 +1194,9 @@ object Store:
     def automation(name: String): Settings.Automation = automations.getOrElse(name, Settings.Automation())
 
   object Settings:
-    /** Every setting at its default: three retries, batches of a thousand events, polling four times a second, a lease
-      * of half a minute, a backoff from a second up to a minute, waits of ten seconds, and a handover of a minute.
+    /** Every setting at its default: three retries, batches of a thousand events, polling four times a second, asking
+      * for the runner lock every five seconds, a backoff from a second up to a minute, waits of ten seconds, and a
+      * handover of a minute.
       */
     val default: Settings = Settings()
 
@@ -1326,7 +1328,8 @@ object Store:
       reveal = Encryption.reveal(keys)
       unchecked <- backend.open(declared)
       version = Fingerprint.application(model, unchecked.format)
-      node <- unchecked.node(version)
+      id <- Resource.eval(Ids(random).next)
+      node <- unchecked.node(id, version)
       takeover <- Takeover.prepare(unchecked, node, model, declared, reveal, settings, signal, version)
     yield Prepared:
       for
@@ -1335,7 +1338,19 @@ object Store:
         opened <- Tenured(unchecked, tenure, signal)
         // What the store commits to its backend, folding the read models it keeps with its reveal pass
         commits = Commits(opened, declared, reveal)
-      yield new Store(model, opened, declared, keys, reveal, commits, settings, signal, random)
+      yield new Store(
+        model,
+        opened,
+        node,
+        tenure.number,
+        declared,
+        keys,
+        reveal,
+        commits,
+        settings,
+        signal,
+        random
+      )
 
   /** Proof that a read model delivered by `D` is caught up after the append, so a caller can await it. */
   @implicitNotFound(
