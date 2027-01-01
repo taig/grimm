@@ -154,6 +154,9 @@ final class MemoryBackend[F[_]] private (
 
   override val registry: F[Map[RunnerId, Backend.Registration]] = state.get.map(_.registry)
 
+  override def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]] =
+    state.get.map(_.entries(runner, limit))
+
   override val eventTypes: F[List[Backend.EventType]] = state.get.map(_.eventTypes)
 
   override def releaseRunnerLock(node: UUID): F[Unit] =
@@ -311,6 +314,22 @@ object MemoryBackend:
           case None if state.registry.get(id).map(_.checkpoint) != from => Right(Decision.unchanged(false))
           case None                                                     =>
             Right(Decision(true, current => current.copy(registry = current.registry.updatedWith(id)(_ => next))))
+
+    override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Unit] =
+      decide(_ => Right(Decision.changing(_.entered(runner)(_.updated(entry.key, entry)))))
+
+    override def updateEntry(runner: RunnerId, entry: Backend.Entry): F[Boolean] =
+      decide: state =>
+        Right:
+          if state.entries.get(runner).exists(_.contains(entry.key)) then
+            Decision(true, _.entered(runner)(_.updated(entry.key, entry)))
+          else Decision.unchanged(false)
+
+    override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key): F[Unit] =
+      decide(_ => Right(Decision.changing(_.entered(runner)(_.removed(key)))))
+
+    override def deleteEntries(runner: RunnerId): F[Unit] =
+      decide(_ => Right(Decision.changing(_.entered(runner)(_ => Map.empty))))
 
     /** Nothing to do: a lookup scans the rows. */
     override def index(readModel: Backend.ReadModel): F[Unit] = F.unit

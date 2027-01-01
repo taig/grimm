@@ -27,6 +27,7 @@ final private[grimm] class Tenured[F[_]] private (
   export backend.{
     count,
     countPer,
+    entries,
     eventTypes,
     format,
     head,

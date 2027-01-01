@@ -17,16 +17,17 @@ import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements, storage only (ADR 0032): events as JSON, in one total order, the rows of the
   * read models it is built with, every read model version stored with its fingerprint, the registry of every
-  * checkpoint, each read model version's among them (ADR 0031), the [[Tagging]] of every event type (ADR 0048), the
-  * runner lock, the tenure of the application version that holds the store, and transactions over them. Everything it
-  * writes, it writes in a transaction, but for a runner lock that is released, so the store can refuse a write by the
-  * tenure it reads there (ADR 0056). It folds nothing and reveals nothing: the store does both, over its transactions.
-  * It never receives text or a number that no store holds, in an event, a row, a key, a query or a lookup's argument
-  * (ADR 0037), nor a tag's value, a key or a number to compare that is longer than [[Limits]] says (ADR 0039): the
-  * store refuses those, so that every backend answers alike. A text or JSON to compare has any length. Nor does it
-  * receive a time finer than a microsecond (ADR 0038), or an event recorded before the year 1 or after the year 9999
-  * (ADR 0044). The events and rows it receives are in their [[NormalForm]], and it gives them back in it (ADR 0040). So
-  * is each value a lookup compares, but for date-times, spans and points, which have forms of their own.
+  * checkpoint, each read model version's among them (ADR 0031), the entries of what runners started and haven't done
+  * yet (ADR 0065), the [[Tagging]] of every event type (ADR 0048), the runner lock, the tenure of the application
+  * version that holds the store, and transactions over them. Everything it writes, it writes in a transaction, but for
+  * a runner lock that is released, so the store can refuse a write by the tenure it reads there (ADR 0056). It folds
+  * nothing and reveals nothing: the store does both, over its transactions. It never receives text or a number that no
+  * store holds, in an event, a row, a key, a query or a lookup's argument (ADR 0037), nor a tag's value, a key or a
+  * number to compare that is longer than [[Limits]] says (ADR 0039): the store refuses those, so that every backend
+  * answers alike. A text or JSON to compare has any length. Nor does it receive a time finer than a microsecond (ADR
+  * 0038), or an event recorded before the year 1 or after the year 9999 (ADR 0044). The events and rows it receives are
+  * in their [[NormalForm]], and it gives them back in it (ADR 0040). So is each value a lookup compares, but for
+  * date-times, spans and points, which have forms of their own.
   *
   * Only an [[appending]] transaction can insert events, and it holds the store-wide lock, so positions are commit
   * order: once [[head]] returns `p`, no event at or below `p` ever appears.
@@ -176,6 +177,12 @@ trait Backend[F[_]]:
     */
   def registry: F[Map[RunnerId, Backend.Registration]]
 
+  /** The entries of `runner`, at most `limit` of them, those due earliest first, and those due at once in the order of
+    * their positions. Which of them are due already is up to the store, as nothing behind this port reads a clock (ADR
+    * 0030).
+    */
+  def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]]
+
   /** Every event type whose tagging was [[Backend.Transaction.record]]ed, declared or not, in no particular order, and
     * whether the store holds an event of it. All of it is as of one moment, so where it finds an event, it finds the
     * tagging that was recorded before that event was appended, too.
@@ -295,6 +302,20 @@ object Backend:
       * delete its registration, or move its checkpoint, is refused as [[Backend.unswappable]] says.
       */
     def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean]
+
+    /** Writes `entry` of `runner`, in place of its entry of that key, if it has one. */
+    def writeEntry(runner: RunnerId, entry: Entry): F[Unit]
+
+    /** Writes `entry` in place of `runner`'s entry of that key: true if it has one. Otherwise another node is done with
+      * it already, and this writes nothing.
+      */
+    def updateEntry(runner: RunnerId, entry: Entry): F[Boolean]
+
+    /** Deletes the entry of `runner` that has the key `key`, if there is one. */
+    def deleteEntry(runner: RunnerId, key: Entry.Key): F[Unit]
+
+    /** Deletes every entry of `runner`. */
+    def deleteEntries(runner: RunnerId): F[Unit]
 
     /** Creates the indexes that the lookups of `readModel`'s version need, unless they exist. Its version is
       * [[register]]ed, and answers its lookups without them as well.
@@ -427,6 +448,32 @@ object Backend:
     * processed the event store, and why its runner failed, if it hasn't advanced since.
     */
   final case class Registration(checkpoint: Position, failure: Option[Failure])
+
+  /** Something a runner started and isn't done with (ADR 0065): it is being handled, whatever handled it was cut off,
+    * or it failed and waits. It holds identifiers and times only, never data.
+    *
+    * @param tried
+    *   when it was first tried
+    * @param due
+    *   when it may be tried again. Something that never failed is due since it was started
+    * @param failure
+    *   how it failed so far, if it did
+    */
+  final case class Entry(key: Entry.Key, tried: Instant, due: Instant, failure: Option[Entry.Failure])
+
+  object Entry:
+    /** What a runner started, which it has one entry of at most. */
+    enum Key:
+      /** The event at `position`. */
+      case Event(position: Position)
+
+    object Key:
+      given Ordering[Key] = Ordering.by { case Event(position) => position }
+
+    /** That it failed `times` times, once at least, and the class of the `exception` it failed with last, never its
+      * message, which may hold personal data.
+      */
+    final case class Failure(times: Int, exception: String)
 
   /** Why a swap on the runner `id` from `from` to `next` is refused, if it is: on a read model version's id, one that
     * would insert or delete its registration, or move its checkpoint, which moves only together with its rows.

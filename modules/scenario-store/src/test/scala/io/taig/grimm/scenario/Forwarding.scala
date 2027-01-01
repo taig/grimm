@@ -48,6 +48,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
     backend.countPer(id, lookup, arguments)
   override def versions = backend.versions
   override def registry = backend.registry
+  override def entries(runner: RunnerId, limit: Option[Int]) = backend.entries(runner, limit)
   override def eventTypes = backend.eventTypes
   override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
   override def runnerLockHolder(at: Instant) = backend.runnerLockHolder(at)
@@ -77,6 +78,10 @@ object Forwarding:
     override def register(readModel: Backend.ReadModel) = transaction.register(readModel)
     override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
       transaction.swap(id, from, next)
+    override def writeEntry(runner: RunnerId, entry: Backend.Entry) = transaction.writeEntry(runner, entry)
+    override def updateEntry(runner: RunnerId, entry: Backend.Entry) = transaction.updateEntry(runner, entry)
+    override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key) = transaction.deleteEntry(runner, key)
+    override def deleteEntries(runner: RunnerId) = transaction.deleteEntries(runner)
     override def index(readModel: Backend.ReadModel) = transaction.index(readModel)
     override def discard(id: ReadModel.Id) = transaction.discard(id)
     override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration) =
