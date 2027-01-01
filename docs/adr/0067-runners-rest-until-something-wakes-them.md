@@ -37,24 +37,32 @@ The statement that inserts the events also sends `NOTIFY`, so it needs no round 
 
 ## What an append costs with `NOTIFY`
 
-MEASUREMENT
+Within one store, about a seventh of a millisecond, or one part in twenty. Measured with the load of `PostgresLoadTest`, appends of one to three events from 16 fibers, and from a single one. The machine was busy, and whole runs of that test differed by a factor of ten, with `NOTIFY` or without. So the two took turns in short bursts on the same store, and what counts is the difference within each pair. Four runs, two of them with a database that syncs each commit to its disk, in milliseconds per append to a store:
 
-Postgres writes notifications into one queue for all databases of a server. A transaction that sends one takes a lock on it right before it commits, and holds it until it has. So **the commits of stores that share a server wait for each other**, which they didn't before. Within one store nothing changes, as its appends already commit one after the other (ADR 0003). If many busy stores have to share a server and its disk takes long to sync, that is what to look at first. The tests' container doesn't sync at all, so the numbers above don't show it.
+| Load | Pairs per run | Without, median of each run | Difference, median of each run | Its middle half, over all runs |
+|---|---|---|---|---|
+| one fiber | 1000 | 2.8 to 11.0 | 0.05, 0.14, 0.15, 0.18 | -1.1 to 1.2 |
+| 16 fibers | 200 | 2.8 to 3.9 | 0.06, 0.12, 0.13, 0.22 | -0.2 to 0.7 |
+| 8 stores, 2 fibers each, synced | 150 | 6.1 and 6.9 | 1.19, 1.37 | 1.0 to 1.9 |
+| the same, not synced | 150 | 6.6 and 10.4 | 0.57, 0.80 | -1.4 to 3.0 |
+
+The last two show what Postgres makes of it. It writes the notifications of all databases of a server into one queue. A transaction that sends one takes a lock on that queue right before it commits, and holds it until it has. So **the commits of stores that share a server wait for each other**, which they didn't before. Within one store nothing changes, as its appends already commit one after the other. If many busy stores have to share a server whose disk takes long to sync, that is what to look at first.
 
 ## We considered
 
 - **Sending the events, or their position, along.** Then the payload, which Postgres limits to 8000 bytes, would be a second way to read the store. A runner has to read after its checkpoint anyway, as it may have missed something.
 - **Asking less often the longer nothing happens.** It needs nothing of the backend, but an event after a quiet night would wait for as long as the last pause, and a store at rest is still asked all the time.
 - **Another operation that waits for the next append,** in place of a stream. What is appended between two calls would be missed, or the call would have to name a position and ask for the head first, which is polling again.
-- **A column that says when to look again,** in the table of a runner, for what is due. An automation's entries say it already (ADR 0065), and each runner knows best what it waits for.
+- **A column that says when to look again,** in the table of a runner, for what is due. An automation's entries and its registration say it already (ADR 0065, ADR 0069), and each runner knows best what it waits for.
 - **Waking the waits as well.** They wait for a checkpoint. It would take a second notification with each step of a runner.
-- **A limit on how often appends wake the runners.** They looked four times a second at most, and under a steady stream of appends they now look after each one. But a look takes the whole batch that is there, and whatever is appended meanwhile wakes them once. So they slow down by themselves as they get busy, and a limit would only delay the first event.
+- **A limit on how often appends wake the runners.** They looked four times a second at most, and under a steady stream of appends they now look after each one. But they go on until nothing is left to do, and whatever is appended meanwhile wakes them once. So they rest and wake less often the busier they are, and a limit would only delay the first event.
 
 ## Consequences
 
 - **A read model follows an append at once,** not within a quarter of a second.
 - **A store at rest is asked for nothing** by the node that runs the runners, but for one look an hour. Nodes that stand by still ask for the lock every few seconds (ADR 0066).
 - **The hour isn't a setting.** It only matters once something is wrong, and every runner that waits for anything names it itself.
+- **Earlier releases of Grimm don't notify.** As long as a node of one still appends, runners find its events with the next append that does, or within the hour.
 - **A replaced node that holds its runner lock may rest for long** before it notices. It notices with the next append, which wakes it, and until then it does nothing.
 - **A runner says what it rests until,** `Rest`: when the next thing is due that it knows of, and what ends once something of its own changed. So another kind of runner names its own.
 - **Grimm needs a connection that is its own,** as since ADR 0058. Behind a pooler that shares connections between transactions, a node would hear of nothing, and look once an hour.
