@@ -3,6 +3,7 @@ package io.taig.grimm.store
 import cats.data.NonEmptyList
 import io.taig.grimm.EventModel
 import io.taig.grimm.Position
+import io.taig.grimm.Reaction
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 
@@ -108,6 +109,21 @@ object Defect:
     */
   final case class Undropped(tried: Tried, rejection: String)
       extends Defect(s"The command that ${tried.by} issued for ${tried.what} ended in $rejection, which isn't dropped")
+
+  /** A job's step at the row it `tried` led to `ending`, and the row is as it was: no event moved it, this step's or
+    * any other (ADR 0072). So the job would take the row again at once, and for good. `ending` names event types and
+    * rejections only.
+    */
+  final case class Unmoved(tried: Tried, ending: Reaction.Ending)
+      extends Defect(s"${Unmoved.step(ending)} by ${tried.by} left ${tried.what} as it was")
+
+  object Unmoved:
+    /** What led to `ending`, for the message of the error. */
+    private def step(ending: Reaction.Ending): String = ending match
+      case Reaction.Ending.Issued(_, Nil)        => "A command without an event"
+      case Reaction.Ending.Issued(_, emitted)    => s"A command that emitted ${emitted.mkString(", ")}"
+      case Reaction.Ending.Dropped(_, rejection) => s"A command that ended in $rejection"
+      case _                                     => "A skip"
 
   /** The settings give the automation or the job that `runner` runs a concurrency window of `concurrency`, less than
     * one, so it could never handle anything. Acquiring the store refused to start.

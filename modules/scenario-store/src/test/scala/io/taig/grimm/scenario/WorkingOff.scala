@@ -79,12 +79,14 @@ object WorkingOff:
     .supplies((id = fresh(uuid)))
     .decide((input, _, supplied, _) => Right(Accept(List(denied(Denied(supplied.id, input.wish))), ())))
 
-  /** Asks the supplier for the book of every wish, the most urgent one first. */
-  val placeOrders = job("PlaceOrders")
+  /** Asks the supplier for the book of every wish, the most urgent one first. How often is yet to be declared. */
+  private val ordersPlaced = job("PlaceOrders")
     .takes(OpenWishes.byUrgency)(true)
     .calls(Supplier)((row, _) => Some(row.state.book))
     .issues(placing)((row, _, number) => Some(Order(row.key, row.state.member, row.state.book, number)))
     .drops(Rewished)
+
+  val placeOrders = ordersPlaced
     .givesUp(attempts = 3)(refusing)((row, _) => Denial(row.key, row.state.member, row.state.book))
     .metadata(_ => automaton)
 
@@ -97,6 +99,30 @@ object WorkingOff:
     jobs = placeOrders
   )
 
+  /** The same job, which gives a row up as soon as it fails. */
+  val hasty = EventModel("Wishing")(
+    events,
+    EmptyTuple,
+    (placing, refusing),
+    OpenWishes,
+    EmptyTuple,
+    ordersPlaced
+      .givesUp(attempts = 1)(refusing)((row, _) => Denial(row.key, row.state.member, row.state.book))
+      .metadata(_ => automaton)
+  )
+
+  /** The same job, which tries a row ten times. */
+  val tireless = EventModel("Wishing")(
+    events,
+    EmptyTuple,
+    (placing, refusing),
+    OpenWishes,
+    EmptyTuple,
+    ordersPlaced
+      .givesUp(attempts = 10)(refusing)((row, _) => Denial(row.key, row.state.member, row.state.book))
+      .metadata(_ => automaton)
+  )
+
   /** The wishes without the job, as a deploy before it or after it declares them. */
   val idle =
     EventModel("Wishing")(events, EmptyTuple, commands = (placing, refusing), readModels = OpenWishes, EmptyTuple)
@@ -107,11 +133,11 @@ object WorkingOff:
 
   val runner: RunnerId = RunnerId.Job("PlaceOrders")
 
-  /** Settings that run the job with a window of `concurrency` rows, and pause from a second up to four. */
-  def pausing(concurrency: Int = 1, enabled: Boolean = true): Store.Settings =
+  /** Settings that run `job` with a window of `concurrency` rows, and pause from a second up to four. */
+  def pausing(concurrency: Int = 1, enabled: Boolean = true, job: String = "PlaceOrders"): Store.Settings =
     Store.Settings(jobs =
       Map(
-        "PlaceOrders" -> Store.Settings
+        job -> Store.Settings
           .Job(concurrency, enabled, pauses = Store.Settings.Backoff(initial = 1.second, limit = 4.seconds))
       )
     )
@@ -310,15 +336,16 @@ object WorkingOff:
             for
               _ <- store.seed(automaton)(wishes("1"), wishes("2"))
               settled <- store.settle((Supplier = (_: BookId) => ZIO.succeed(7)))
+              attempts = settled.copy(failed = settled.failed.filter(_.failures == 1))
             yield assertTrue(
-              settled.failed.map(_.tried).collect { case Tried.Row(job, key, _) => job -> key } ==
+              attempts.failed.map(_.tried).collect { case Tried.Row(job, key, _) => job -> key } ==
                 List("OrderBroken", "DenySnapped").flatMap(job => List(job -> List("1"), job -> List("2"))),
-              classes(settled).distinct == List("Unreactable")
+              classes(attempts).distinct == List("Unreactable")
             )
       ),
       on("a row that fails is tried again after pauses that grow up to their limit, and is done once it succeeds"):
         factory =>
-          Store[Task](placings, factory, pausing()).use: store =>
+          Store[Task](tireless, factory, pausing()).use: store =>
             for
               dealer <- dealer(BookId("1"))
               _ <- store.seed(automaton)(wishes("1"))
@@ -397,7 +424,7 @@ object WorkingOff:
               again <- dealer.lately
             yield assertTrue(
               asked == books("1", "2", "3", "4"),
-              settled.failed.map(_.failures) == List(1),
+              settled.failed.map(_.failures) == List(1, 1, 1),
               again == books("1", "2", "3")
             )
       ,
@@ -630,7 +657,7 @@ object WorkingOff:
             yield assertTrue(settled == Settled(Nil), asked == books("better"), left == 0)
       ),
       suite("A store that fails fails no row, and none is left out once it is back, if it fails")(
-        (Outages.all ++ List(unread, unchecked)).map: (name, failing) =>
+        (Outages.all ++ List(unread, unchecked, unanswered)).map: (name, failing) =>
           on(name): factory =>
             for
               down <- Ref.make(false)
@@ -676,6 +703,12 @@ object WorkingOff:
           limit: Int
       ) = Outages.unless(down)(backend.startable(id, lookup, arguments, runner, at, limit))
   )
+
+  private val unanswered: (String, Outages.Outage) = "as it is asked whether a row moved, once its command ended" ->
+    ((backend, down) =>
+      new Forwarding(backend):
+        override def rows(id: ReadModel.Id, keys: List[List[String]]) = Outages.unless(down)(backend.rows(id, keys))
+    )
 
   private val unchecked: (String, Outages.Outage) = "as a row is read again once its start is written" ->
     ((backend, down) =>
