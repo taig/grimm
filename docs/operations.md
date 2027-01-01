@@ -426,8 +426,11 @@ runs the runners or not.
 - **`backlog.later` says how many rows are due later,** and when the `first` of them is.
 - **`attempts.running` lists the rows that it works on,** which are as many as its `concurrency` at most. If they stay the
   same, a call of its port hangs.
-- **`attempts.setAside` lists the rows that failed,** the 20 that failed most, and how many `others` there are. They aren't
-  due before their pause is over, so they don't make the backlog longer until then.
+- **`attempts.setAside` lists the rows that failed** and are tried again, the 20 that failed most, and how many `others`
+  there are. They aren't due before their pause is over, so they don't make the backlog longer until then.
+- **`givingUp` lists the rows that used up their attempts** in the same way. A row is there only for a moment, until its
+  last command was accepted. One that is set aside there with more failures than the job declares attempts needs you, as
+  that command fails. See [When a row of a job keeps failing](#when-a-row-of-a-job-keeps-failing).
 - **`attempts.crashed` lists the rows whose node is gone,** which the job hasn't come across yet. See
   [When a process crashes](#when-a-process-crashes).
 - **`state` says why it takes nothing,** if it doesn't: it is `Paused`, `Disabled` or `BackingOff`, as the store fails it.
