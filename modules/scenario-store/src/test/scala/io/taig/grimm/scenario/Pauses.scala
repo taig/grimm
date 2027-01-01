@@ -179,26 +179,35 @@ object Pauses:
           ),
       on("an answer to a call that was made before the pause doesn't end it"): factory =>
         Store[Task](ringing, factory, bell(concurrency = 2)).use: store =>
+          val until = after(5.minutes)
           for
             desk <- staffed
             answered <- Promise.make[Nothing, Unit]
-            together <- gathering(2)
             _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
+            _ <- gathering(2).flatMap(together => desk.answering(_ => together *> ZIO.fail(Port.NotNow())))
+            _ <- store.settle((Bell = desk.ring))
+            // Both are called again once that pause is over, which the port didn't end yet
+            _ <- advance(1.minute)
+            together <- gathering(2)
             _ <- desk.answering:
-              case BookId("1") => together *> ZIO.fail(Port.NotNow(Some(after(5.minutes))))
-              case _ => together *> store.status.map(state).repeatUntil(_.exists(pauses)) *> answered.succeed(()).unit
+              case BookId("1") => together *> ZIO.fail(Port.NotNow(Some(until)))
+              case _           =>
+                together *> store.status.map(state).repeatUntil(_.contains(Status.State.Paused(until))) *> answered
+                  .succeed(())
+                  .unit
             settled <- store.settle((Bell = desk.ring))
             late <- answered.isDone
             status <- store.status
             // Nor does it start the pauses over
-            _ <- desk.refusing() *> advance(5.minutes)
+            _ <- desk.refusing() *> advance(4.minutes)
             next <- store.settle((Bell = desk.ring))
           yield assertTrue(
             late,
-            settled == paused(after(5.minutes)),
-            state(status) == Some(Status.State.Paused(after(5.minutes))),
-            next == paused(after(7.minutes))
-          ),
+            settled == paused(until),
+            state(status) == Some(Status.State.Paused(until)),
+            next == paused(after(9.minutes))
+          )
+      ,
       on("a call that an event was started for before the pause, but that wasn't made yet, isn't made"): factory =>
         for
           // Once the pause is reported, whoever waits for it goes on
@@ -362,11 +371,6 @@ object Pauses:
           on == Some(Status.State.Paused(after(1.minute)))
         )
     )
-
-  /** Whether `state` is that of a runner that pauses. */
-  def pauses(state: Status.State): Boolean = state match
-    case _: Status.State.Paused => true
-    case _                      => false
 
   /** What each of `count` calls waits for, so that they run at once: that all of them were made. */
   def gathering(count: Int): Task[Task[Unit]] =
