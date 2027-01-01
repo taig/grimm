@@ -10,6 +10,7 @@ import io.taig.grimm.scenario.Erased
 import io.taig.grimm.scenario.Erasing
 import io.taig.grimm.scenario.Forwarding
 import io.taig.grimm.scenario.Fragility
+import io.taig.grimm.scenario.GivingUp
 import io.taig.grimm.scenario.Inventory
 import io.taig.grimm.scenario.Outage
 import io.taig.grimm.scenario.Ports
@@ -602,6 +603,57 @@ object RunnerTimingTest extends ZIOSpecDefault:
             failures -> exception
           } == List.range(1, failing.size + 1).map(_ -> classOf[Broken].getName),
           signals.contains(Signal.Automation.Recovered("RingLoans", loan, failures = failing.size))
+        )
+      ,
+      test(
+        "an event that still fails once its automation's time is over is given up right then, and never tried again"
+      ):
+        for
+          (record, recorded) <- Conformance.recording
+          started <- Clock.instant
+          rung <- Ref.make(List.empty[(BookId, Long)])
+          elapsed = Clock.instant.map(at => java.time.Duration.between(started, at).toSeconds)
+          ring = (book: BookId) =>
+            elapsed.flatMap(second => rung.update(_ :+ (book -> second))) *>
+              ZIO.fail(Broken()).when(book == BookId("1")).unit
+          givenUp <- Ref.make(Option.empty[Long])
+          signal = (signal: Signal) =>
+            record(signal) *> elapsed
+              .flatMap(second => givenUp.set(Some(second)))
+              .when:
+                signal match
+                  case _: Signal.Automation.GivenUp => true
+                  case _                            => false
+              .unit
+          database <- MemoryDatabase.empty[Task]
+          (loan, status) <- database
+            .store(GivingUp.patient, pausing, signal)
+            .use: store =>
+              for
+                _ <- store.seed(automaton)(lend(alice, "1"))
+                loan <- store.status.map(_.head)
+                status <- store
+                  .runners((Bell = ring))
+                  .surround:
+                    for
+                      _ <- passing(5.seconds)
+                      // One that comes meanwhile is handled as it always is
+                      _ <- store.seed(automaton)(lend(alice, "2"))
+                      _ <- passing(60.seconds)
+                      status <- store.status
+                    yield status
+              yield (loan, status)
+          rung <- rung.get
+          givenUp <- givenUp.get
+          signals <- recorded
+        yield assertTrue(
+          // One, two and four seconds after the failures before, and then as the time is over
+          rung.collect { case (BookId("1"), second) => second } == List(0L, 1L, 3L, 7L, 10L),
+          rung.count { case (book, _) => book == BookId("2") } == 1,
+          givenUp == Some(10L),
+          signals.collect { case signal: Signal.Automation.GivenUp => signal } ==
+            List(Signal.Automation.GivenUp("RingLoans", loan, failures = 5, classOf[Broken].getName)),
+          status.runners.forall(runner => runner.setAside.isEmpty && runner.state == Status.State.Running)
         )
       ,
       test("a store that fails once the port answered makes the runner back off ever longer, and sets nothing aside"):

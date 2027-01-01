@@ -116,7 +116,8 @@ object Conformance:
       Automations(database),
       Imports(database),
       Ports(database),
-      SettingAside(database)
+      SettingAside(database),
+      GivingUp(database)
     )
 
   /** The keys of the rows of a paged `lookup`, `size` rows at a time, each page past the cursor of the one before,

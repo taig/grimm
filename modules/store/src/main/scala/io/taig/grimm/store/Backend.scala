@@ -319,8 +319,10 @@ object Backend:
       */
     def updateEntry(runner: RunnerId, entry: Entry): F[Boolean]
 
-    /** Deletes the entry of `runner` that has the key `key`, if there is one. */
-    def deleteEntry(runner: RunnerId, key: Entry.Key): F[Unit]
+    /** Deletes the entry of `runner` that has the key `key`: true if there was one. Otherwise another node is done with
+      * it already.
+      */
+    def deleteEntry(runner: RunnerId, key: Entry.Key): F[Boolean]
 
     /** Deletes every entry of `runner`. */
     def deleteEntries(runner: RunnerId): F[Unit]
@@ -461,7 +463,7 @@ object Backend:
     * or it failed and waits. It holds identifiers and times only, never data.
     *
     * @param tried
-    *   when it was first tried
+    *   when it was first tried. As long as it never failed, nothing tried it to the end, so its next try is its first
     * @param due
     *   when it may be tried again. Something that never failed is due since it was started
     * @param failure

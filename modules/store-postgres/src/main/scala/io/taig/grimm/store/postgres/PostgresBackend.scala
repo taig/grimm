@@ -372,13 +372,13 @@ final private class PostgresBackend[F[_]](
         )((entry, runner, entry.key))
         .map(_ == Completion.Update(1))
 
-    override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key): F[Unit] =
+    override def deleteEntry(runner: RunnerId, key: Backend.Entry.Key): F[Boolean] =
       session
         .execute(
           sql"""DELETE FROM #$entryTable
                 WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey""".command
         )((runner, key))
-        .void
+        .map(_ == Completion.Delete(1))
 
     override def deleteEntries(runner: RunnerId): F[Unit] =
       session

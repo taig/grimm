@@ -431,15 +431,16 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     *
     * An automation sets an event aside that fails: one that its port didn't answer, whose command ended in a rejection
     * that it doesn't drop, or at which something it declares threw. It goes on with the next one, and tries that event
-    * again after a pause that grows with each failure, for good (ADR 0065). So a later event may be handled before an
-    * earlier one. An event whose process died while it was handled is handled again, too.
+    * again after a pause that grows with each failure, for as long as it declares, or for good (ADR 0065). So a later
+    * event may be handled before an earlier one. An event whose process died while it was handled is handled again,
+    * too.
     *
     * Any other runner that fails, such as on a fold that throws, and an automation if the store fails, records the
     * failure where every node sees it and tries again after its backoff, for good, never skipping the event it fails
     * at. The other runners go on.
     *
     * Reports taking and losing the runner lock, a runner backing off and resuming to the store's signal handler, as
-    * [[Signal.Runner]]s, and what the automations drop, skip and set aside, as [[Signal.Automation]]s.
+    * [[Signal.Runner]]s, and what the automations drop, skip, set aside and give up, as [[Signal.Automation]]s.
     *
     * Once another application version took the store over, the runners stop for good, although the resource stays in
     * use, and the store reports a [[Signal.Tenure.Replaced]] (ADR 0056).
@@ -474,10 +475,10 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     * It is what a test does in place of the runners, to observe what they lead to without waiting: "one registration
     * sends exactly one mail". It takes no runner lock, so it runs beside no runners.
     *
-    * An automation sets aside what fails, as it does while the runners run, and the answer says what did, so a test
-    * that ignores it may miss a port that raises an error. An event that was set aside before is tried once more if it
-    * is due by this node's clock, but none that failed while this settles. What fails any other runner, such as a fold
-    * that throws, is raised, and so is what the store fails with.
+    * An automation sets aside or gives up what fails, as it does while the runners run, and the answer says what did,
+    * so a test that ignores it may miss a port that raises an error. An event that was set aside before is tried once
+    * more if it is due by this node's clock, but none that failed while this settles. What fails any other runner, such
+    * as a fold that throws, is raised, and so is what the store fails with.
     */
   inline def settle[P <: AnyNamedTuple](ports: P): F[Settled] =
     Store.Bound.check[EventModel.Ports[X], P, F]
@@ -612,8 +613,9 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     *
     * Taking the event, which moves the checkpoint past it, handling it, and saying that it is handled are steps of
     * their own (ADR 0065): if this fails between them, a later one handles the same event again. If the event fails, it
-    * is set aside. A rejection that the automation doesn't drop, and a port whose handler raised, are returned as they
-    * are. What the automation or its command declares throwing is raised as [[io.taig.grimm.Unreactable]].
+    * is set aside, or given up if the automation's time for it is over. A rejection that the automation doesn't drop,
+    * and a port whose handler raised, are returned as they are. What the automation or its command declares throwing is
+    * raised as [[io.taig.grimm.Unreactable]].
     *
     * Compiles only for an automation of this store's event model, and only if `ports` binds the port it calls, if any.
     * The runners handle these events on their own, several at once if the settings say so; a test takes them one at a
@@ -1197,7 +1199,8 @@ object Store:
       *   once it is switched on again it handles every event that triggered it meanwhile
       * @param pauses
       *   how long it waits at least before it tries an event again that failed: a second after the first failure, and
-      *   twice as long after each next one, up to an hour
+      *   twice as long after each next one, up to an hour. An automation that gives up after a time tries an event once
+      *   more as that is over, even if the pause would last longer. For how long that is, is no setting, but declared
       */
     final case class Automation(
         concurrency: Int = 1,
@@ -1206,7 +1209,7 @@ object Store:
     )
 
     /** What failed is tried again after `initial`, and after twice as long each next time, but never longer than
-      * `limit`. It is tried for good.
+      * `limit`. That alone never ends: only an automation that declares a time gives up.
       */
     final case class Backoff(initial: FiniteDuration = 1.second, limit: FiniteDuration = 1.minute):
       /** How long to wait after the `failures`th failure, counting from 1. */
