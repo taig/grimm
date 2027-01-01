@@ -943,7 +943,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
           s"ALTER DATABASE ${config.database} SET default_transaction_isolation TO 'repeatable read'"
         )
         factory = PostgresBackend.factory[Task](config)
-        refused <- Takeovers.refusedAfterWaiting(factory)(_.settle)
+        refused <- Takeovers.refusedAfterWaiting(factory)(_.settle.unit)
       yield refused
     ,
     test("stores that start together on one new schema all start, and share its events"):

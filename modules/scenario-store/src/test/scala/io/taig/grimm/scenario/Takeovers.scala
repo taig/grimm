@@ -1,6 +1,7 @@
 package io.taig.grimm.scenario
 
 import cats.data.NonEmptyList
+import cats.effect.Resource
 import cats.syntax.all.*
 import fs2.Stream
 import io.taig.grimm.Accept
@@ -290,6 +291,7 @@ object Takeovers:
         backend.registry,
         backend.versions.map(_.toSet),
         backend.eventTypes.map(_.toSet),
+        backend.entries(RunnerId.Automation("Notify"), limit = None),
         backend.runnerLockHolder(Instant.EPOCH),
         backend.runnerLockHolder(Instant.EPOCH.plusSeconds(70)),
         backend.rows(Popularity.id, List(List("emma"))),
@@ -432,6 +434,14 @@ object Takeovers:
     val Seq(popularity, guestbook) =
       Seq(Popularity.id, Guestbook.id).map(id => Store.readModels(model).find(_.id == id).get): @unchecked
     val notify = RunnerId.Automation("Notify")
+
+    /** What `notify` started and isn't done with. */
+    val started = Backend.Entry(
+      Backend.Entry.Key.Event(Position(1)),
+      tried = Instant.EPOCH,
+      due = Instant.EPOCH,
+      failure = None
+    )
 
     /** How long a test waits for what has to happen, only so that one that hangs fails. What takes runners milliseconds
       * alone may take them many seconds beside tests that keep every core busy.
@@ -600,6 +610,20 @@ object Takeovers:
           backend.transaction(_.record(Map("Closed" -> Tagging(lent)))),
         uncommitted("registering a runner"): (backend, _) =>
           backend.swap(notify, from = None, Some(Backend.Registration(Position.start, failure = None))),
+        uncommitted("writing that a runner started an event")((backend, _) =>
+          backend.transaction(_.writeEntry(notify, started))
+        ),
+        uncommitted(
+          "setting an event aside",
+          prepared = _.transaction(_.writeEntry(notify, started))
+        ): (backend, _) =>
+          val failure = Backend.Entry.Failure(times = 1, "java.lang.IllegalStateException")
+          backend.transaction(_.updateEntry(notify, started.copy(failure = Some(failure))))
+        ,
+        uncommitted(
+          "being done with an event",
+          prepared = _.transaction(_.writeEntry(notify, started))
+        )((backend, _) => backend.transaction(_.deleteEntry(notify, started.key))),
         uncommitted("taking the runner lock")((backend, _) => backend.takeRunnerLock(node, Instant.EPOCH, 1.minute)),
         uncommitted(
           "renewing the runner lock",
@@ -624,9 +648,9 @@ object Takeovers:
             yield assertTrue(ended.forall((_, result) => result == replaced), recounted == ended.map(_._1).sum)
         ,
         awaited("an append", ends = _.isSuccess)(_.seed("ada")(borrowed)),
-        awaited("a runner", ends = result => result.isSuccess || result == replaced)(_.settle),
+        awaited("a runner", ends = result => result.isSuccess || result == replaced)(_.settle.unit),
         waiting("an append")(_.seed("ada")(borrowed)),
-        waiting("a step of a runner")(_.settle)
+        waiting("a step of a runner")(_.settle.unit)
       ) @@ TestAspect.withLiveClock,
       on("a command that fails on what the other version appended is refused, and its store reports that"): factory =>
         for
@@ -772,7 +796,9 @@ object Takeovers:
                 (name, step) =>
                   Runners.Looped[Task](
                     RunnerId.Automation(name),
-                    ZIO.acquireReleaseWith(stepping.update(_ + 1))(_ => stepping.update(_ - 1))(_ => step),
+                    Resource.pure(
+                      ZIO.acquireReleaseWith(stepping.update(_ + 1))(_ => stepping.update(_ - 1))(_ => step)
+                    ),
                     failedAt = _ => ZIO.succeed(Position.start)
                   )
               Runners

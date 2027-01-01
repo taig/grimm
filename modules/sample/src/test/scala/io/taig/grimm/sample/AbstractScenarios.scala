@@ -55,7 +55,7 @@ object AbstractScenarios:
       .when(abstractSubmitted(submitted(draft)), byAda)
       .answering(TranslationRequest(draft, "de"), translation(draft))
       .thenIssued(TranslationRequest(draft, "de"), Nil, Author(user = None)),
-    scenario(translateAbstract, "A translator that doesn't answer stops the automation at the abstract")
+    scenario(translateAbstract, "A translator that doesn't answer fails the abstract")
       .when(abstractSubmitted(submitted(draft)), byAda)
       .thenUnanswered(TranslationRequest(draft, "de"))
   )

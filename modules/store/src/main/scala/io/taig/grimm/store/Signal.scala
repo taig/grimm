@@ -63,6 +63,18 @@ object Signal:
       */
     case Skipped(automation: String, position: Position)
 
+    /** The automation named `automation` failed at the event at `position` for the `failures`th time, with an exception
+      * of the class `exception`: its port didn't answer, its command ended in a rejection that it doesn't drop, or
+      * something it declares threw. It set the event aside, tries it again in `retryIn` at the earliest, and goes on
+      * with the next one meanwhile (ADR 0065).
+      */
+    case SetAside(automation: String, position: Position, failures: Int, exception: String, retryIn: FiniteDuration)
+
+    /** The automation named `automation` handled the event at `position`, which had failed `failures` times before, so
+      * it isn't set aside anymore. If it had nothing left to do for it, a [[Skipped]] or [[Dropped]] came before this.
+      */
+    case Recovered(automation: String, position: Position, failures: Int)
+
   /** What preparing and opening a store reports, if this node takes it over from another application version, or is the
     * first to open it.
     */

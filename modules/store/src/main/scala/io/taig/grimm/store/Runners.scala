@@ -1,6 +1,7 @@
 package io.taig.grimm.store
 
 import cats.MonadThrow
+import cats.effect.Resource
 import cats.effect.Temporal
 import cats.syntax.all.*
 import fs2.Stream
@@ -54,7 +55,10 @@ private[grimm] object Runners:
     val running: F[Unit] =
       Stream
         .emits(erasing(erasure) :: readModels.map(catchingUp(commits, _, settings.batch)) ++ automations)
-        .map(runner => Stream.eval(loop(backend, runner, settings, signal).attemptNarrow[Defect.Replaced]))
+        .map: runner =>
+          Stream.eval(
+            runner.steps.use(loop(backend, runner, _, settings, signal)).attemptNarrow[Defect.Replaced]
+          )
         .parJoinUnbounded
         .head
         .compile
@@ -72,10 +76,15 @@ private[grimm] object Runners:
       backend.releaseRunnerLock(node).voidError
     )
 
-  /** What a loop runs: the runner it reports as, whose registration records its failures, one `step` towards the head,
-    * true if it is there, and where an `error` of a step failed it.
+  /** What a loop runs: the runner it reports as, whose registration records its failures, its `steps`, each of them one
+    * towards the head, true if it found nothing to do, and where an `error` of a step failed it. The steps may start
+    * something that goes on after them, until the resource is released.
     */
-  final private[grimm] case class Looped[F[_]](runner: RunnerId, step: F[Boolean], failedAt: Throwable => F[Position])
+  final private[grimm] case class Looped[F[_]](
+      runner: RunnerId,
+      steps: Resource[F, F[Boolean]],
+      failedAt: Throwable => F[Position]
+  )
 
   /** The runner of `readModel`, which catches it up through `commits` in steps of at most `batch` events. */
   private def catchingUp[F[_]](commits: Commits[F], readModel: Backend.ReadModel, batch: Int)(using
@@ -83,12 +92,13 @@ private[grimm] object Runners:
   ): Looped[F] =
     Looped(
       RunnerId.ReadModel(readModel.id),
-      commits.stepTowardsHead(readModel, batch),
+      Resource.pure(commits.stepTowardsHead(readModel, batch)),
       failedAt(commits, readModel, _)
     )
 
   /** The erasure runner, which erases one erasure event per step. */
-  private def erasing[F[_]](erasure: ErasureRunner[F]): Looped[F] = Looped(erasure.id, erasure.step, erasure.failedAt)
+  private def erasing[F[_]](erasure: ErasureRunner[F]): Looped[F] =
+    Looped(erasure.id, Resource.pure(erasure.step), erasure.failedAt)
 
   /** Records `failure` for the runner `id` in the registry, keeping its checkpoint: lost if the checkpoint moved
     * meanwhile, as a stale failure never sticks to a checkpoint that moved on, or if recording it fails.
@@ -105,19 +115,24 @@ private[grimm] object Runners:
   private def recover[F[_]](backend: Backend[F], id: RunnerId)(using F: MonadThrow[F]): F[Unit] =
     Tenured.unlessReplaced(backend.registry.flatMap(Registry.recover(_, id).traverse_(_.on(backend))), failed = ())
 
-  /** Runs `runner`'s steps whenever events came after its checkpoint, and waits [[Store.Settings.poll]] once it is at
-    * the head. A failing step records its failure with a swap on the runner's registration in `backend`, reports that
-    * it backs off, and waits for its backoff before it tries again. The first step that succeeds after one failed
-    * clears the failure with another, even if it had nothing to do, and reports that the runner resumed.
+  /** Takes `runner`'s steps, as `step` does one, for as long as they find something to do, and waits
+    * [[Store.Settings.poll]] once one finds nothing. A failing step records its failure with a swap on the runner's
+    * registration in `backend`, reports that it backs off, and waits for its backoff before it tries again. The first
+    * step that succeeds after one failed clears the failure with another, even if it had nothing to do, and reports
+    * that the runner resumed.
     *
     * Ends as a [[Defect.Replaced]] if the store was taken over. What a step only reads isn't refused then, but may be
     * gone, so a failing step first asks with a transaction that does nothing.
     */
-  private def loop[F[_]](backend: Backend[F], runner: Looped[F], settings: Store.Settings, signal: Signal => F[Unit])(
-      using F: Temporal[F]
-  ): F[Nothing] =
+  private def loop[F[_]](
+      backend: Backend[F],
+      runner: Looped[F],
+      step: F[Boolean],
+      settings: Store.Settings,
+      signal: Signal => F[Unit]
+  )(using F: Temporal[F]): F[Nothing] =
     def from(failures: Int): F[Nothing] =
-      runner.step.attempt.flatMap:
+      step.attempt.flatMap:
         case Right(idle) =>
           (recover(backend, runner.runner) *> signal(Signal.Runner.Resumed(runner.runner)))
             .whenA(failures > 0) *>
@@ -147,11 +162,11 @@ private[grimm] object Runners:
       case Defect.Unfoldable(_, position, _) => F.pure(position)
       case _                                 => commits.checkpoint(readModel)
 
-  /** The class of what failed a runner: what a fold's handler or a column threw, if anything did, what failed erasing
-    * an erasure event, what an automation's declaration threw, what a port's handler raised, else `error`'s own. Never
-    * its message, which may hold personal data.
+  /** The class of what failed a runner or an event: what a fold's handler or a column threw, if anything did, what
+    * failed erasing an erasure event, what an automation's declaration threw, what a port's handler raised, else
+    * `error`'s own. Never its message, which may hold personal data.
     */
-  private def exceptionOf(error: Throwable): String =
+  private[store] def exceptionOf(error: Throwable): String =
     error match
       case unfoldable: Defect.Unfoldable  => unfoldable.cause.getOrElse(unfoldable).getClass.getName
       case ErasureRunner.Failed(_, cause) => cause.getClass.getName

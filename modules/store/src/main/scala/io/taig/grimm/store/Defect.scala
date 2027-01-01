@@ -103,8 +103,8 @@ object Defect:
       extends Defect(s"The checkpoint of the read model ${readModel.show} moves only together with its rows")
 
   /** The automation `automation` issued its command for the event at `position`, which ended in the rejection named
-    * `rejection` that the automation doesn't drop: it stops at that event, keeping its checkpoint, until the event
-    * succeeds. Only the rejection's name is held, never its data, which may be personal.
+    * `rejection` that the automation doesn't drop, so it sets the event aside and tries it again later. Only the
+    * rejection's name is held, never its data, which may be personal.
     */
   final case class Undropped(automation: String, position: Position, rejection: String)
       extends Defect(

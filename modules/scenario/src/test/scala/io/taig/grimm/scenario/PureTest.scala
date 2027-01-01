@@ -99,7 +99,7 @@ object PureTest extends ZIOSpecDefault:
         pure.run(dropped.copy(expected = Outcome.Dropped(None, "NoMember", None))) ==
           Result.Invalid("NoticeLoans doesn't drop NoMember"),
         pure.run(dropped.copy(expected = Outcome.Undropped(None, "AlreadyNoticed", None))) ==
-          Result.Invalid("NoticeLoans drops AlreadyNoticed, so it never stops at it")
+          Result.Invalid("NoticeLoans drops AlreadyNoticed, so no event fails on it")
       )
     ,
     test("the reaction scenarios of automations that call a port pass: called, unanswered, issued, skipped, undropped"):

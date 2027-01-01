@@ -400,7 +400,7 @@ object Deploys:
         factory =>
           /** Up to where `store` erased whoever its erasure events name. */
           def erased(store: Store[Task, ?]) =
-            store.status.map(_.runners.collectFirst { case Status.Runner(_: RunnerId.Erasure, checkpoint, _, _) =>
+            store.status.map(_.runners.collectFirst { case Status.Runner(_: RunnerId.Erasure, checkpoint, _, _, _) =>
               checkpoint
             })
           for

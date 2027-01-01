@@ -17,11 +17,12 @@ import scala.compiletime.summonAll
   * For each triggering event it reads its model, in however many read steps, at one head and unguarded. It builds the
   * port's request from the event and the state, or skips the event, and calls the port. It builds the command's input
   * from the event, the state and the port's response, or skips the event, and issues the command, which guards again,
-  * as every command does. The rejections it lists are dropped: any other stops it until the event succeeds, and so does
-  * a port that raises an error. It reads every event with the metadata `metadata`.
+  * as every command does. The rejections it lists are dropped. An event fails on any other, and on a port that raises
+  * an error: it is set aside and tried again later, while the automation goes on with the events after it (ADR 0065).
+  * It reads every event with the metadata `metadata`.
   *
   * It is at least once (ADR 0004): a port may be called again for an event, and the command's `fresh` values are
-  * derived from the triggering event's id, so an event delivered again issues the command with the same ids.
+  * derived from the triggering event's id, so an event handled again issues the command with the same ids.
   */
 final class Automation[
     N <: String,
@@ -274,7 +275,7 @@ object Automation:
       drops: List[Rejection[?]]
   ):
     /** The rejections of its command that this automation drops, moving on past the event, a single one or a tuple of
-      * them: `.drops(AbstractChanged)`. Any other stops the automation until the event succeeds.
+      * them: `.drops(AbstractChanged)`. The event fails on any other and is tried again later.
       */
     def drops[X](rejections: X)(using several: Several[X, Rejection[?]]): Issuing[N, T, A, S, P, I, E, Sup, M] =
       Issuing(name, schema, triggers, narrowedBy, model, call)(command, input, several.toList(rejections))
