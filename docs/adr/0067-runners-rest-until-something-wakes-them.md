@@ -7,7 +7,7 @@ Every runner looked at the store four times a second once it was at the head, fo
 Now a runner that finds nothing to do **rests**, and asks the store for nothing until something wakes it:
 
 - **An append,** by whichever process, an import and an erasure event included.
-- **What the runner waits for itself.** An automation rests until the first event it set aside is due, and no longer than until something ends that it still handles, as its failure may have to be tried again, or may be the runner's own.
+- **What the runner waits for itself.** An automation rests until the first event it set aside is due. If its port asked to be left alone (ADR 0069), it rests until that time instead, whatever is due. Either way, it rests no longer than until something ends that it still handles, as that may have failed, may have begun a pause, or may have failed the runner itself.
 - **An hour,** in case nobody heard of an append. A missed one is then late, but not lost.
 
 What an automation waits for is due by the node's clock, as before (ADR 0030). Someone who follows the store rests in the same way.

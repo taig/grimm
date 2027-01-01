@@ -352,8 +352,9 @@ aside. So you can also get rid of one by executing a command that makes it point
   more requests.
 - **For how long an event is tried** is declared with the automation, `.givesUp(after = 1.day)`, because it decides what
   gets lost. The time counts from the first try and goes on while nothing runs, but an event whose time is over by then
-  has another try before it is given up. Nodes that declare different times share the store, and the one that runs the
-  runners goes by its own. So a longer or a shorter time also applies to what is set aside already.
+  has another try before it is given up. It stands still while the automation pauses, as its provider asked for. Nodes
+  that declare different times share the store, and the one that runs the runners goes by its own. So a longer or a
+  shorter time also applies to what is set aside already.
 - **While an automation is switched off,** nothing it set aside is tried or given up. Once it is on again, whatever is
   due is tried.
 - **The order isn't kept.** A later event may be handled before one that failed, even with a `concurrency` of one. If the
@@ -363,6 +364,34 @@ aside. So you can also get rid of one by executing a command that makes it point
 
 An async read model and the erasure runner still stop at an event they fail at, and try it again for good, as they can't
 leave one out. `BackingOff` names the position and the error's class.
+
+## When a provider asks to be left alone
+
+A provider that reached a limit refuses every request for a while. That isn't an event's failure, so have the port's
+handler say so, and the whole automation pauses (ADR 0069):
+
+```scala
+val mail: Mailer.Handler[IO] = request =>
+  client.send(request).flatMap:
+    case Sent(id)                 => IO.pure(MailResponse.Accepted(id))
+    case LimitReached(Some(wait)) => IO.realTimeInstant.flatMap(now => IO.raiseError(Port.NotNow(Some(now.plus(wait)))))
+    case LimitReached(None)       => IO.raiseError(Port.NotNow())
+```
+
+- **With a time,** the automation starts nothing before it, neither a new event nor one that is set aside.
+- **Without one,** it pauses for a minute, then two, four and so on up to half an hour, as long as the provider refuses.
+  The first answer starts that over.
+- **No event counts a failure for it,** and none is given up because of it. What was refused is handled after the pause.
+
+`store.status` shows `Paused` with the time the automation goes on at. `Signal.Runner.Paused` reports when a pause begins
+or gets longer, and `Signal.Runner.Unpaused` when the provider answered again. Raise an alert if an automation pauses again
+and again without an `Unpaused` in between: its provider may have blocked you.
+
+- **A restart doesn't end a pause,** and neither does a deploy. If you know that the provider is back, wait for the end
+  that the status shows. It is half an hour at most, unless the provider named a later one.
+- **If an automation runs into the limit all the time,** lower its `concurrency` in `Store.Settings.automations`.
+- **Only raise it for the provider as a whole.** If it refuses a single request, raise another error, and only that event
+  waits.
 
 ## Sizing the database's connection limit
 

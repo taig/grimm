@@ -12,6 +12,7 @@ import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 
+import java.time.Duration
 import java.time.Instant
 import java.util.UUID
 
@@ -183,8 +184,8 @@ trait Backend[F[_]]:
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
 
-  /** Every registration in the registry, by the runner it registers: its checkpoint and why its runner failed, if it
-    * hasn't advanced since.
+  /** Every registration in the registry, by the runner it registers: its checkpoint, why its runner failed, if it
+    * hasn't advanced since, and its pause, if it has one.
     */
   def registry: F[Map[RunnerId, Backend.Registration]]
 
@@ -332,15 +333,15 @@ object Backend:
       */
     def register(readModel: Backend.ReadModel): F[Unit]
 
-    /** Writes `next` as the registration of the runner `id`, or deletes it if `next` is none, only if its checkpoint is
-      * `from`, or, if `from` is none, only if `id` has no registration: true if it wrote. Otherwise another writer
-      * moved the checkpoint, registered the runner or deleted it, and this writes nothing. It compares the checkpoint
-      * alone, never the failure, so of two swaps from the same checkpoint, the last one wins.
+    /** Writes `next` as the registration of the runner `id`, or deletes it if `next` is none, only if it is `from`, or,
+      * if `from` is none, only if `id` has no registration: true if it wrote. Otherwise another writer changed the
+      * registration, registered the runner or deleted it, and this writes nothing. It compares all of a registration,
+      * so of two swaps from the same one, the second writes nothing and can't undo the first.
       *
       * A read model version's checkpoint moves only together with its rows: a swap on its id that would insert or
       * delete its registration, or move its checkpoint, is refused as [[Backend.unswappable]] says.
       */
-    def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean]
+    def swap(id: RunnerId, from: Option[Backend.Registration], next: Option[Backend.Registration]): F[Boolean]
 
     /** Writes `entry` of `runner`, in place of its entry of that key, if it has one. */
     def writeEntry(runner: RunnerId, entry: Entry): F[Unit]
@@ -477,15 +478,34 @@ object Backend:
   final case class Tenure(number: TenureNumber, version: Fingerprint)
 
   /** A runner as the registry stores it, or a read model version, inline ones included: the `checkpoint` up to which it
-    * processed the event store, and why its runner failed, if it hasn't advanced since.
+    * processed the event store, why its runner failed, if it hasn't advanced since, its `pause`, if its port asked to
+    * be left alone and hasn't answered since, and how long it `pausedFor` in all, `pause` included up to its end.
     */
-  final case class Registration(checkpoint: Position, failure: Option[Failure])
+  final case class Registration(
+      checkpoint: Position,
+      failure: Option[Failure],
+      pause: Option[Pause] = None,
+      pausedFor: Duration = Duration.ZERO
+  ):
+    /** What a clock shows `at` a time that stands still whenever the runner pauses. */
+    def active(at: Instant): Instant = pause.filter(_.lasts(at)).fold(at)(_.until).minus(pausedFor)
+
+  /** That a runner's port asked to be left alone `until` a time, before which the runner starts nothing (ADR 0069). It
+    * stays once that time is over, until the port answers.
+    *
+    * @param refusals
+    *   how often in a row the port asked for it, this time included. Calls that ran at once count as one
+    */
+  final case class Pause(until: Instant, refusals: Int):
+    /** Whether it isn't over yet `at` a time. */
+    def lasts(at: Instant): scala.Boolean = until.isAfter(at)
 
   /** Something a runner started and isn't done with (ADR 0065): it is being handled, whatever handled it was cut off,
     * or it failed and waits. It holds identifiers and times only, never data.
     *
     * @param tried
-    *   when it was first tried. As long as it never failed, nothing tried it to the end, so its next try is its first
+    *   when it was first tried, by the runner's [[Registration.active]] clock. As long as it never failed, nothing
+    *   tried it to the end, so its next try is its first
     * @param due
     *   when it may be tried again. Something that never failed is due since it was started
     * @param failure
@@ -510,9 +530,9 @@ object Backend:
   /** Why a swap on the runner `id` from `from` to `next` is refused, if it is: on a read model version's id, one that
     * would insert or delete its registration, or move its checkpoint, which moves only together with its rows.
     */
-  def unswappable(id: RunnerId, from: Option[Position], next: Option[Registration]): Option[Defect.Unswappable] =
+  def unswappable(id: RunnerId, from: Option[Registration], next: Option[Registration]): Option[Defect.Unswappable] =
     id match
-      case RunnerId.ReadModel(readModel) if !from.exists(from => next.exists(_.checkpoint == from)) =>
+      case RunnerId.ReadModel(readModel) if !from.exists(from => next.exists(_.checkpoint == from.checkpoint)) =>
         Some(Defect.Unswappable(readModel))
       case _ => None
 

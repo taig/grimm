@@ -165,11 +165,11 @@ How a read model is kept up to date: **inline**, in the same commit as the appen
 _Avoid_: Lifecycle, mode, consistency level
 
 **Checkpoint**:
-The sequence position up to which a read model version, whatever its delivery, or the erasure runner has processed the event store, and up to which an automation has taken its events. What an automation took and isn't done with is kept beside its checkpoint. Each has one, kept with why its runner last failed, and a changed declaration that makes a new version or erasure runner starts a new one. It moves only from where its writer expects it, so of two writers advancing it from the same checkpoint, one advances it and the other writes nothing.
+The sequence position up to which a read model version, whatever its delivery, or the erasure runner has processed the event store, and up to which an automation has taken its events. What an automation took and isn't done with is kept beside its checkpoint. Each has one, kept with why its runner last failed, and a changed declaration that makes a new version or erasure runner starts a new one. It moves only from where its writer expects it, so of two writers advancing it from the same checkpoint, one advances it and the other writes nothing. A runner's pause is kept with it as well.
 _Avoid_: Offset, cursor (where a page ended), bookmark, subscription position
 
 **Runner**:
-A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock. A runner that finds nothing to do rests until an append wakes it, or something is due that it waits for. A failing runner records why, backs off and tries again for good, never skipping the event it fails at. An automation fails only if the store does, and sets aside an event that fails. The runners of a replaced application version stop.
+A consumer that processes the event store from its own checkpoint, such as an asynchronous read model, the erasure runner or an automation. All runners of a store run on the one node that holds its runner lock. A runner that finds nothing to do rests until an append wakes it, or something is due that it waits for. A failing runner records why, backs off and tries again for good, never skipping the event it fails at. An automation fails only if the store does, and sets aside an event that fails. One whose port asks to be left alone pauses. The runners of a replaced application version stop.
 _Avoid_: Worker, processor, subscription, consumer group
 
 **Runner Lock**:
@@ -225,7 +225,7 @@ The one transaction in which an application version other than the one that hold
 _Avoid_: Failover, promotion, migration, switch, cutover, handover (that comes before it)
 
 **Automation**:
-A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, or one it set aside that is due again, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops the rejection the command ended in, if it lists it. Each step leads to a reaction. An event whose command ends in anything it doesn't drop, or whose port fails to answer, is set aside, and the automation goes on. It never gives up such an event, unless it declares for how long it tries one. The command's fresh identifiers are derived from the event's id, so an event handled again mints the same ones. It can be switched off, which keeps its checkpoint and what it set aside.
+A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, or one it set aside that is due again, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops the rejection the command ended in, if it lists it. Each step leads to a reaction. An event whose command ends in anything it doesn't drop, or whose port fails to answer, is set aside, and the automation goes on. It never gives up such an event, unless it declares for how long it tries one. The command's fresh identifiers are derived from the event's id, so an event handled again mints the same ones. It can be switched off, which keeps its checkpoint, what it set aside and its pause.
 _Avoid_: Process step, processor, policy, saga, process manager
 
 **Job**:
@@ -241,19 +241,23 @@ How many of the events that trigger an automation it handles at once, those it t
 _Avoid_: Parallelism, batch, prefetch
 
 **Set Aside**:
-What an automation does with an event that fails: it tries the event again after a pause that grows with each failure, for good or until it gives up, and handles the events after it meanwhile, so a later event may be handled before it. An event fails if the port doesn't answer, if the command ends in a rejection that isn't dropped, or if a declared function throws, and never because the store failed. What is set aside stays so across restarts and deploys, until it succeeds, is skipped, dropped or given up, or its automation isn't declared anymore.
+What an automation does with an event that fails: it tries the event again after a pause that grows with each failure, for good or until it gives up, and handles the events after it meanwhile, so a later event may be handled before it. An event fails if the port doesn't answer, other than by asking to be left alone, if the command ends in a rejection that isn't dropped, or if a declared function throws, and never because the store failed. What is set aside stays so across restarts and deploys, until it succeeds, is skipped, dropped or given up, or its automation isn't declared anymore.
 _Avoid_: Dead letter, parked, skipped (an event that needs nothing done), retry queue
 
 **Give Up**:
-What an automation does with an event that still fails once the time is over for which it declares that it tries one: the event is no longer set aside and never tried again, and only a signal says so. The time counts from the event's first attempt, not from when it was appended, and only a failure gives an event up, so each has one attempt at least. An automation that declares no time never gives up.
+What an automation does with an event that still fails once the time is over for which it declares that it tries one: the event is no longer set aside and never tried again, and only a signal says so. The time counts from the event's first attempt, not from when it was appended, and stands still while the automation pauses. Only a failure gives an event up, so each has one attempt at least. An automation that declares no time never gives up.
 _Avoid_: Expire, time out, discard, drop (a rejection), dead letter
 
+**Pause**:
+The time in which a runner starts nothing, neither a new event nor one it set aside, because its port asked to be left alone. It lasts until the time the port named, or otherwise a minute, and twice as long each time the port asks again after one, up to half an hour. An answer starts that over. Calls that are refused at once count as one. It is kept with the checkpoint, so it outlasts a restart or a deploy, and every node sees it. The time that an event which is set aside waits before it is tried again is a pause as well, of that event alone.
+_Avoid_: Rate limit (the provider's, which may be why), throttle, circuit breaker, backoff (of a runner that failed)
+
 **Attempt**:
-One time that an automation handles an event, or a job a row, to its end, which either succeeds or fails, and decides anew what to do by what is so by then. One that a crash, a deploy or a failing store cut off says nothing about the event or the row, so it isn't counted. A command has attempts as well, each of which reads and decides anew after a conflict.
+One time that an automation handles an event, or a job a row, to its end, which either succeeds or fails, and decides anew what to do by what is so by then. One that a crash, a deploy or a failing store cut off says nothing about the event or the row, so it isn't counted, and neither is one whose port asked to be left alone. A command has attempts as well, each of which reads and decides anew after a conflict.
 _Avoid_: Delivery, execution, run
 
 **Port**:
-A declared external system that an automation or a job calls, given by the shape of its requests and its responses. The application supplies what answers it.
+A declared external system that an automation or a job calls, given by the shape of its requests and its responses. The application supplies what answers it. Instead of answering, a port can ask to be left alone, until a time or for a while, and whatever calls it pauses.
 _Avoid_: Algebra, adapter, integration, external service
 
 **Lookup**:
@@ -275,11 +279,11 @@ _Avoid_: Page token, offset, checkpoint
 ### Operation
 
 **Signal**:
-A typed report of something that happened while the store started, served or ran, such as a runner stopping or an automation dropping an event, setting it aside or giving it up. It belongs to operation, not to the event model.
+A typed report of something that happened while the store started, served or ran, such as a runner stopping or pausing, or an automation dropping an event, setting it aside or giving it up. It belongs to operation, not to the event model.
 _Avoid_: Log event, notification, hook, alert
 
 **Status**:
-What a store's runners are doing, as every node reads it from the store: the head, the node that holds the runner lock, and each runner's checkpoint, how long the oldest event after it has waited, whether it runs, backs off or is switched off, and what it set aside.
+What a store's runners are doing, as every node reads it from the store: the head, the node that holds the runner lock, and each runner's checkpoint, how long the oldest event after it has waited, whether it runs, backs off, pauses and until when, or is switched off, and what it set aside.
 _Avoid_: Health, metrics, lag report
 
 ### The whole
@@ -293,5 +297,5 @@ One example of the domain's behaviour, written as data and tied to exactly one c
 _Avoid_: Test case, specification, fixture
 
 **Port Table**:
-What answers the port that an automation or a job calls in a scenario: each request it may make, with the response to answer it with, matched as JSON. A request it doesn't answer is an unanswered reaction, as a port that raises is, which fails the event or the row.
+What answers the port that an automation or a job calls in a scenario: each request it may make, with the response to answer it with, matched as JSON. A request it doesn't answer is an unanswered reaction, as a port that raises is, whether that fails the event or the row, or asks to be left alone.
 _Avoid_: Stub, mock, fake

@@ -115,7 +115,17 @@ private[postgres] object Migrations:
       schema => s"CREATE INDEX entry_due ON $schema.entry (kind, name, version, due, key)"
     ),
     // The runner lock is an advisory lock (ADR 0066)
-    List(schema => s"DROP TABLE $schema.runner_lock")
+    List(schema => s"DROP TABLE $schema.runner_lock"),
+    List(
+      // Until when a runner pauses, as its port asked to be left alone, how often in a row that did, and how long the
+      // runner paused in all (ADR 0069)
+      schema => s"""ALTER TABLE $schema.checkpoint
+                   |  ADD COLUMN paused_until timestamptz,
+                   |  ADD COLUMN refusals integer,
+                   |  ADD COLUMN paused_for interval NOT NULL DEFAULT '0',
+                   |  ADD CHECK ((paused_until IS NULL) = (refusals IS NULL))""".stripMargin,
+      schema => s"ALTER TABLE $schema.checkpoint ALTER COLUMN paused_for DROP DEFAULT"
+    )
   )
 
   /** The internal version a schema has once every migration is applied. */

@@ -4,6 +4,7 @@ import cats.effect.Resource
 import cats.syntax.all.*
 import fs2.Stream
 import io.taig.grimm.Noticing
+import io.taig.grimm.Port
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.scenario.Conformance
@@ -606,6 +607,9 @@ object RunnerTimingTest extends ZIOSpecDefault:
     /** Lets `span` pass, one poll interval at a time. */
     def passing(span: FiniteDuration): Task[Unit] = within(span)(ZIO.succeed(false)).unit
 
+    /** Ends once whatever the clock woke is done. */
+    val settled: Task[Unit] = advance(Duration.Zero)
+
     /** The bell's pauses, which grow up to ten seconds. */
     val pausing = Store.Settings(automations =
       Map(
@@ -652,6 +656,85 @@ object RunnerTimingTest extends ZIOSpecDefault:
             failures -> exception
           } == List.range(1, failing.size + 1).map(_ -> classOf[Broken].getName),
           signals.contains(Signal.Automation.Recovered("RingLoans", loan, failures = failing.size))
+        )
+      ,
+      test("a port that names no time is left alone for ever longer, up to half an hour, until it answers"):
+        for
+          // The seconds at which it rang since this was read last
+          rung <- Ref.make(List.empty[Long])
+          lately = settled *> rung.getAndSet(Nil)
+          open <- Ref.make(false)
+          ring = (_: BookId) =>
+            Clock.instant.flatMap(at => rung.update(_ :+ at.getEpochSecond)) *>
+              ZIO.fail(Port.NotNow()).unlessZIO(open.get).unit
+          database <- MemoryDatabase.empty[Task]
+          (refused, answered, anew) <- database
+            .store(ringing)
+            .use: store =>
+              // Lends another book just before each minute is over
+              def minutes(from: Int, to: Int): Task[Unit] =
+                ZIO.foreachDiscard(List.range(from, to)): minute =>
+                  advance(59.seconds) *> store.seed(automaton)(lend(alice, s"$minute")) *> advance(1.second)
+              store.seed(automaton)(lend(alice, "0")) *> store
+                .runners((Bell = ring))
+                .surround:
+                  for
+                    _ <- minutes(1, 91)
+                    refused <- lately
+                    _ <- open.set(true)
+                    _ <- minutes(91, 94)
+                    answered <- lately
+                    _ <- open.set(false)
+                    _ <- minutes(94, 99)
+                    anew <- lately
+                  yield (refused, answered, anew)
+        yield assertTrue(
+          refused == List(0L, 1L, 3L, 7L, 15L, 31L, 61L).map(_ * 60),
+          // Every book that was lent by then, and then each one as it is lent
+          answered == List.fill(92)(91L * 60) ++ List(92L, 93L).map(_ * 60 - 1),
+          anew == List(94L, 95L, 97L).map(_ * 60 - 1)
+        )
+      ,
+      test("a port that names a time is left alone until then, whatever is appended or due, and signals say so"):
+        for
+          rung <- Ref.make(List.empty[(BookId, Long)])
+          reported <- Ref.make(List.empty[(Signal, Long)])
+          until = Instant.EPOCH.plusSeconds(600)
+          ring = (book: BookId) =>
+            Clock.instant.flatMap: at =>
+              rung.update(_ :+ (book, at.getEpochSecond)) *>
+                // The first book breaks the bell, and the second one is refused
+                ZIO.fail(Broken()).when(book == BookId("1") && at.isBefore(until)) *>
+                ZIO.fail(Port.NotNow(Some(until))).when(at.isBefore(until)).unit
+          record = (signal: Signal) =>
+            signal match
+              case _: (Signal.Runner.Paused | Signal.Runner.Unpaused) =>
+                Clock.instant.flatMap(at => reported.update(_ :+ (signal, at.getEpochSecond)))
+              case _ => ZIO.unit
+          database <- MemoryDatabase.empty[Task]
+          (during, over) <- database
+            .store(ringing, pausing, record)
+            .use: store =>
+              store.seed(automaton)(lend(alice, "1"), lend(alice, "2")) *> store
+                .runners((Bell = ring))
+                .surround:
+                  for
+                    _ <- advance(300.seconds)
+                    _ <- store.seed(automaton)(lend(alice, "3"))
+                    _ <- advance(299.seconds)
+                    during <- store.status.map(state)
+                    _ <- advance(1.second) *> settled
+                    over <- store.status.map(state)
+                  yield (during, over)
+          rung <- rung.get
+          reported <- reported.get
+        yield assertTrue(
+          rung.take(2) == List(BookId("1") -> 0L, BookId("2") -> 0L),
+          rung.drop(2).toSet == Set(BookId("1") -> 600L, BookId("2") -> 600L, BookId("3") -> 600L),
+          rung.size == 5,
+          during == Some(Status.State.Paused(until)),
+          over == Some(Status.State.Running),
+          reported == List(Signal.Runner.Paused(runner, until) -> 0L, Signal.Runner.Unpaused(runner) -> 600L)
         )
       ,
       test(
@@ -746,6 +829,40 @@ object RunnerTimingTest extends ZIOSpecDefault:
           signals.count(_ == Signal.Runner.Resumed(runner)) == 1,
           state(after) == Some(Status.State.Running)
         )
+      ,
+      test("a pause that begins just as a runner recovers is kept, and doesn't keep it from recovering"):
+        val pause = Backend.Pause(Instant.EPOCH.plusSeconds(3600), refusals = 1)
+        for
+          down <- Ref.make(true)
+          begun <- Ref.make(false)
+          database <- MemoryDatabase.empty[Task]
+          meddling = database.factory.map: backend =>
+            new Forwarding(backend):
+              override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+                backend.transaction: transaction =>
+                  body:
+                    new Forwarding.Transaction(transaction):
+                      override def deleteEntry(id: RunnerId, key: Backend.Entry.Key) =
+                        ZIO.whenZIO(down.get)(ZIO.fail(IllegalStateException("The disk is full"))) *>
+                          transaction.deleteEntry(id, key)
+
+                      // The first time that a failure is cleared, the pause begins right before
+                      override def swap(
+                          id: RunnerId,
+                          from: Option[Backend.Registration],
+                          next: Option[Backend.Registration]
+                      ) =
+                        val recovering = from.exists(_.failure.isDefined) && next.exists(_.failure.isEmpty)
+                        transaction
+                          .swap(id, from, from.map(_.copy(pause = Some(pause))))
+                          .whenZIO(if recovering then begun.getAndSet(true).map(!_) else ZIO.succeed(false)) *>
+                          transaction.swap(id, from, next)
+          after <- Store[Task](ringing, meddling).use: store =>
+            store.seed(automaton)(lend(alice, "1")) *> store
+              .runners((Bell = (_: BookId) => ZIO.unit))
+              .surround:
+                passing(2.seconds) *> down.set(false) *> passing(5.seconds) *> store.status
+        yield assertTrue(state(after) == Some(Status.State.Paused(pause.until)))
       ,
       test("a slow event holds neither the checkpoint nor later ones, and a crash repeats nothing but it"):
         for
@@ -906,6 +1023,32 @@ object RunnerTimingTest extends ZIOSpecDefault:
               store.seed(Noticing.automaton)(NoticingScenarios.lend(NoticingScenarios.alice, "1")) *>
                 store.runners((Bell = ring)).surround(advance(10.minutes + 1.second) *> rung.get)
         yield assertTrue(rung == List(Duration.Zero, 10.minutes + 1.second))
+      ,
+      test("an automation whose port asks to be left alone rests until that time, however long its event is due"):
+        import Ports.*
+        for
+          database <- MemoryDatabase.empty[Task]
+          (factory, asked) <- counted(database.factory)
+          started <- Clock.instant
+          rung <- Ref.make(List.empty[FiniteDuration])
+          // The runner rests already when the bell asks for it
+          ring = (_: BookId) =>
+            since(started).flatMap(at => rung.update(_ :+ at)) *> ZIO.sleep(zio.Duration.fromScala(10.minutes)) *>
+              ZIO.fail(Port.NotNow(Some(started.plusSeconds(30 * 60))))
+          (before, rested, once, twice) <- Store[Task](ringing, factory, bell(concurrency = 2)).use: store =>
+            store.seed(Noticing.automaton)(NoticingScenarios.lend(NoticingScenarios.alice, "1")) *> store
+              .runners((Bell = ring))
+              .surround:
+                for
+                  _ <- advance(10.minutes) *> settled
+                  before <- asked
+                  _ <- advance(20.minutes - 1.millisecond)
+                  rested <- asked
+                  once <- rung.get
+                  _ <- advance(1.millisecond)
+                  twice <- rung.get
+                yield (before, rested, once, twice)
+        yield assertTrue(rested == before, once == List(Duration.Zero), twice == List(Duration.Zero, 30.minutes))
       ,
       test("a store that fails at an event while its runner rests already makes the runner back off at once"):
         import Ports.*

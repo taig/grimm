@@ -43,11 +43,11 @@ final private[grimm] class ErasureRunner[F[_]](
   private val handled: Option[NonEmptySet[String]] =
     NonEmptySet.fromSet(readModels.flatMap(_.handles).to(scala.collection.immutable.SortedSet))
 
-  /** The runner's checkpoint, which acquiring the store registered. */
-  val checkpoint: F[Position] =
-    backend.registry.flatMap(
-      _.get(id).map(_.checkpoint).liftTo[F](IllegalStateException("The erasure runner isn't registered"))
-    )
+  /** The runner's registration, which acquiring the store made. */
+  private val registration: F[Backend.Registration] = Registry.registration(backend, id)
+
+  /** The runner's checkpoint. */
+  val checkpoint: F[Position] = registration.map(_.checkpoint)
 
   /** One step towards the head: erases the next erasure event after the checkpoint, or moves the checkpoint to the head
     * if there is none. True if the checkpoint is at the head, so there is nothing to do for now. A step that finds the
@@ -56,19 +56,19 @@ final private[grimm] class ErasureRunner[F[_]](
   val step: F[Boolean] =
     for
       head <- backend.head
-      from <- checkpoint
+      registration <- registration
       idle <-
-        if from >= head then F.pure(true)
+        if registration.checkpoint >= head then F.pure(true)
         else
-          next(from, head).flatMap:
+          next(registration.checkpoint, head).flatMap:
             case Some(event) =>
               val erased = erase(event).adaptError:
                 // The event isn't to blame
                 case replaced: Defect.Replaced => replaced
                 case error                     => ErasureRunner.Failed(event.position, error)
               erased *>
-                Registry.advance(id, from, event.position).on(backend).map(_ && event.position >= head)
-            case None => Registry.advance(id, from, head).on(backend)
+                Registry.advance(id, registration, event.position).on(backend).map(_ && event.position >= head)
+            case None => Registry.advance(id, registration, head).on(backend)
     yield idle
 
   /** Steps until the runner is at the head, as a test does before it observes what the store answers. */

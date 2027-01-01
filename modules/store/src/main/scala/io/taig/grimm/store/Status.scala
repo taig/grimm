@@ -13,9 +13,9 @@ final case class Status(head: Position, runnerLock: Option[UUID], runners: List[
 
 object Status:
   /** The runner `runner`, of an async read model version, the erasure runner or an automation: its `checkpoint`, how
-    * long the oldest event after its checkpoint has waited, none at the head, whether it runs, backs off or is switched
-    * off, and the events before its checkpoint that it set aside, those it tries again first at the front. Only an
-    * automation sets any aside (ADR 0065).
+    * long the oldest event after its checkpoint has waited, none at the head, whether it runs, backs off, pauses or is
+    * switched off, and the events before its checkpoint that it set aside, those it tries again first at the front.
+    * Only an automation sets any aside (ADR 0065).
     */
   final case class Runner(
       runner: RunnerId,
@@ -39,6 +39,11 @@ object Status:
       * An automation sets an event aside instead that is to blame, so it only backs off if the store fails.
       */
     case BackingOff(position: Position, exception: String)
+
+    /** The runner's port asked to be left alone, so it starts nothing and calls the port for nothing `until` a time, by
+      * the clock of the node that runs the runners (ADR 0069).
+      */
+    case Paused(until: Instant)
 
     /** The runner is an automation that the settings of the node asked switch off, so no node with those settings runs
       * it (ADR 0029). Its checkpoint stays where it is, and it handles every event after it once it is switched on
