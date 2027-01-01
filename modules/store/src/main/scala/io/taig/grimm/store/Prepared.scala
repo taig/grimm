@@ -8,7 +8,7 @@ import io.taig.grimm.EventModel
   * it (ADR 0058). Either open it or release it: a node that built keeps the other nodes of its version waiting, and
   * those that prepare yet another version, until it did one of them.
   */
-final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private[store] (opening: F[Store[F, X]]):
+final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private[store] (opening: F[Store[F, X]]):
   /** The store, ready to serve until this prepared one is released, once its application version holds it:
     *
     *   - If it does already, at once.

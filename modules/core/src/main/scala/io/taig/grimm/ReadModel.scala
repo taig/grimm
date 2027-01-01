@@ -58,7 +58,7 @@ abstract class ReadModel[N <: String, S, K, D <: Delivery, M](
     */
   final inline def lookup[P](parts: Path[S, S] => P)(using
       several: Several[P, Lookup.Part[S]]
-  ): ReadModel.Answerable[this.type, N, S, K, P] =
+  ): ReadModel.Answerable[this.type, N, S, K, D, P] =
     inline if constValue[Lookup.Nearness[Several.Tupled[P]]] && constValue[Lookup.Orderings[Several.Tupled[P]]] > 1
     then error("A lookup with a Near orders its rows by distance alone, so it takes no other ordering")
     else ReadModel.Answerable(this, several.toList(parts(Path.root[S])))
@@ -78,8 +78,8 @@ object ReadModel:
     case ReadModel[n, s, k, d, m] => ReadModel[n, s, k, d, m]
 
   /** A lookup of the read model `R` with its parts, one or a tuple of them, of the type `P`, before its answer. */
-  final class Answerable[R, N <: String, S, K, P] @publicInBinary private[grimm] (
-      readModel: ReadModel[N, S, K, ?, ?],
+  final class Answerable[R, N <: String, S, K, D <: Delivery, P] @publicInBinary private[grimm] (
+      readModel: ReadModel[N, S, K, D, ?],
       parts: List[Lookup.Part[S]]
   ):
     private val filters: List[Lookup.Filter[S, ?]] = parts.collect { case filter: Lookup.Filter[S, ?] => filter }
@@ -115,7 +115,7 @@ object ReadModel:
       * `lookup(open => Descending(open.priority, int)).due(open => open.due)` finds what has the highest priority
       * first, and of that what has been due the longest.
       */
-    inline def due(at: Path[S, S] => Path[S, Instant]): Lookup.Due[N, K, S, Lookup.Timed[S, P]] =
+    inline def due(at: Path[S, S] => Path[S, Instant]): Lookup.Due[N, K, S, Lookup.Timed[S, P], D] =
       inline if constValue[Lookup.Nearness[Several.Tupled[P]]] then
         error("A lookup with a Near orders its rows by distance alone, so it takes no other ordering")
       else due(LookupName.of[R], at(Path.root[S]))
@@ -123,7 +123,7 @@ object ReadModel:
     @publicInBinary private[grimm] def due(
         name: String,
         at: Path[S, Instant]
-    ): Lookup.Due[N, K, S, Lookup.Timed[S, P]] =
+    ): Lookup.Due[N, K, S, Lookup.Timed[S, P], D] =
       declared(Lookup.Due(name, readModel, filters, orderings, Lookup.DueBy(at)))
 
     @publicInBinary private[grimm] def answer[Q[_]](

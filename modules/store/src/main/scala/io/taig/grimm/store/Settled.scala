@@ -3,7 +3,8 @@ package io.taig.grimm.store
 import io.taig.grimm.Position
 
 /** What settling a store's runners led to: every event that `failed`, by the order the event model declares their
-  * automations in, and then by their positions. Each of them is set aside, and tried again once its pause is over.
+  * automations in, and then by their positions. Each of them is set aside, and tried again once its pause is over, or
+  * given up, if the time is over for which its automation tries an event.
   */
 final case class Settled(failed: List[Settled.Failed])
 

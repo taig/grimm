@@ -72,6 +72,13 @@ object Signal:
       */
     case SetAside(automation: String, position: Position, failures: Int, exception: String, retryIn: FiniteDuration)
 
+    /** The automation named `automation` failed at the event at `position` for the `failures`th time, with an exception
+      * of the class `exception`, for any reason that a [[SetAside]] gives, and gave the event up, as the time is over
+      * for which it declares that it tries one. It doesn't try the event again, and nothing else tells of it (ADR
+      * 0065).
+      */
+    case GivenUp(automation: String, position: Position, failures: Int, exception: String)
+
     /** The automation named `automation` handled the event at `position`, which had failed `failures` times before, so
       * it isn't set aside anymore. If it had nothing left to do for it, a [[Skipped]] or [[Dropped]] came before this.
       */

@@ -22,12 +22,13 @@ object HundredTest extends ZIOSpecDefault:
       val combined = events ++ Events(other)
       assertTrue(events.types.map(_.name) == names, combined.types.map(_.name) == names :+ "Other")
     ,
-    test("commands, constraints, read models and automations"):
+    test("commands, constraints, read models, automations and jobs"):
       assertTrue(
         model.constraints.map(_.name) == names,
         model.commands.map(_.name) == names,
         model.readModels.map(_.name) == names,
-        model.automations.map(_.name) == names
+        model.automations.map(_.name) == names,
+        model.jobs.map(_.name) == List.range(101, 201).map(_.toString)
       )
     ,
     test("reads of a decision model, a command and an automation, also in a further step"):
@@ -63,6 +64,9 @@ object HundredTest extends ZIOSpecDefault:
       val twoAutomations = typeCheckErrors(
         """EventModel("Hundred")(events, constraints, commands, readModels, automations ++ automations.take(1))"""
       )
+      val twoJobs = typeCheckErrors(
+        """EventModel("Hundred")(events, constraints, commands, readModels, automations, jobs ++ jobs.take(1))"""
+      )
       val twoReads = typeCheckErrors(
         """command[MemberId]("Hundred").reads(_ => reads).thenReads(_ => NamedTuple.build[Tuple1["50"]]()(Tuple1(Total)))"""
       )
@@ -73,6 +77,7 @@ object HundredTest extends ZIOSpecDefault:
         messages(twoConstraints) == "Two constraints are named 1",
         messages(twoReadModels) == "Two read models are named 1",
         messages(twoAutomations) == "Two automations are named 1",
+        messages(twoJobs) == "Two jobs are named 101",
         messages(twoReads) == "Two reads are named 50"
       )
   )

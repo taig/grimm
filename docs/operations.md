@@ -316,21 +316,25 @@ keeps the tag it has. To make sure of that, the first start with it reads every 
 ## When an event keeps failing
 
 An automation doesn't stop at an event that fails. It sets the event aside, goes on with the next one, and tries it again
-after a pause that doubles with each failure, from a second up to an hour by default (ADR 0065). It never gives up, so
-what fails for good stays where you find it.
+after a pause that doubles with each failure, from a second up to an hour by default (ADR 0065). It never gives up, unless
+it declares a time for that, so what fails for good stays where you find it.
 
 - **`store.status` lists what is set aside** for each automation: the event's position, how often it failed, the class of
   the last error and when it is tried next.
 - **`Signal.Automation.SetAside` reports each failure** as it happens, and `Signal.Automation.Recovered` the event that
   succeeded after one. A single failure is normal. Raise an alert for an event with many `failures`, or for many events
   set aside at once.
+- **`Signal.Automation.GivenUp` reports an event that an automation gave up.** Log it, as the status doesn't list the
+  event anymore and nothing else tells of it. Nothing tries it again either. If what it should have led to still matters,
+  do that yourself, such as with a command.
 
-Neither holds the error's message, which could quote personal data. If the class doesn't tell you enough, log the error in
-the port's handler, where you know what may be logged.
+None of them holds the error's message, which could quote personal data. If the class doesn't tell you enough, log the
+error in the port's handler, where you know what may be logged.
 
 1. **Many events of one automation fail with the same error:** what its port calls is down, or refuses your credentials.
    There is nothing to do in the store. Once the cause is gone, each event succeeds at its next try. New ones are handled
-   right away, as they take turns with those set aside.
+   right away, as they take turns with those set aside. If the automation gives up before that is likely, switch it off
+   or deploy a longer time, as either loses nothing.
 2. **One event fails again and again with an error of its port:** the provider doesn't accept this one request. If it
    never will, have the handler answer with a response that says so instead of raising an error, and the automation record
    it or do nothing.
@@ -346,7 +350,12 @@ aside. So you can also get rid of one by executing a command that makes it point
 - **How long the pauses are** is set per automation, in `Store.Settings.automations`. Its `pauses` begin at `initial`
   and grow up to `limit`. With a shorter limit, events succeed sooner after an outage, and a provider that is down gets
   more requests.
-- **While an automation is switched off,** nothing it set aside is tried. Once it is on again, whatever is due is.
+- **For how long an event is tried** is declared with the automation, `.givesUp(after = 1.day)`, because it decides what
+  gets lost. The time counts from the first try and goes on while nothing runs, but an event whose time is over by then
+  has another try before it is given up. Nodes that declare different times share the store, and the one that runs the
+  runners goes by its own. So a longer or a shorter time also applies to what is set aside already.
+- **While an automation is switched off,** nothing it set aside is tried or given up. Once it is on again, whatever is
+  due is tried.
 - **The order isn't kept.** A later event may be handled before one that failed, even with a `concurrency` of one. If the
   receiver depends on the order, send something with each request that it can compare, such as a version.
 - **If the store itself fails,** nothing is set aside. The automation backs off like any other runner, which the status

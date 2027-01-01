@@ -35,7 +35,7 @@ final private[store] class Waking[F[_]] private (appends: SignallingRef[F, Long]
 
   /** Rests as `rest` says, and no longer than until an append is heard of after `heard`, or for an hour. */
   def rest(rest: Rest[F], heard: Long): F[Unit] =
-    DateTime
+    Time
       .now[F]
       .flatMap: now =>
         val pause = rest.due.fold(Waking.longest): due =>

@@ -6,6 +6,7 @@ import cats.syntax.all.*
 import fs2.Stream
 import io.circe.Json
 import io.taig.grimm.CodePoints
+import io.taig.grimm.Comparison
 import io.taig.grimm.Delivery
 import io.taig.grimm.Position
 import io.taig.grimm.Query
@@ -115,7 +116,7 @@ trait Backend[F[_]]:
     *
     *   - [[io.taig.grimm.Lookup.Kind.Equal]]: the column holds a value equal to the argument as JSON
     *   - [[io.taig.grimm.Lookup.Kind.Range]]: the column's scalar lies within the argument's bounds, `{"lower":
-    *     {"value": …, "inclusive": …} | null, "upper": … | null}`, compared by [[Backend.values]]
+    *     {"value": …, "inclusive": …} | null, "upper": … | null}`, compared by [[Comparison.values]]
     *   - [[io.taig.grimm.Lookup.Kind.Contains]]: the column holds an array with an element equal to the argument
     *   - [[io.taig.grimm.Lookup.Kind.ContainsNone]]: the column holds an array without any element equal to one of the
     *     argument, an array of at least one, or it holds no value
@@ -130,15 +131,16 @@ trait Backend[F[_]]:
     *     ends, overlaps the argument's bounds, `{"lower": {"value": …, "inclusive": …} | null, "upper": … | null}`: it
     *     starts before the upper bound, or at it if that is inclusive, and ends after the lower bound. Bounds that hold
     *     no instant are always written with two equal, exclusive values, and overlap nothing
-    *   - [[io.taig.grimm.Lookup.Kind.Due]]: the column's date-time isn't later than the argument, by [[Backend.values]]
+    *   - [[io.taig.grimm.Lookup.Kind.Due]]: the column's date-time isn't later than the argument, by
+    *     [[Comparison.values]]
     *
-    * Rows come in the order of the first ordering's column by [[Backend.values]], ascending or descending, rows without
-    * a value last. Those that tie in it, as rows without a value do, come in the order of the next ordering, and those
-    * that tie in every ordering by their keys by [[Backend.keys]], in the direction of the last ordering. A nearness
-    * part, which is a filter and the one ordering at once, orders by the [[Sphere.chord]] between each row's point and
-    * its argument's center, nearest first, then by the keys ascending. A part for what is due, which is a filter as
-    * well, is the last ordering, and an ascending one. Without an ordering, rows come in the ascending order of their
-    * keys.
+    * Rows come in the order of the first ordering's column by [[Comparison.values]], ascending or descending, rows
+    * without a value last. Those that tie in it, as rows without a value do, come in the order of the next ordering,
+    * and those that tie in every ordering by their keys by [[Backend.keys]], in the direction of the last ordering. A
+    * nearness part, which is a filter and the one ordering at once, orders by the [[Sphere.chord]] between each row's
+    * point and its argument's center, nearest first, then by the keys ascending. A part for what is due, which is a
+    * filter as well, is the last ordering, and an ascending one. Without an ordering, rows come in the ascending order
+    * of their keys.
     *
     * A row comes past `after` if it comes after a row whose value in every ordering is `after`'s and whose key is
     * `after`'s: for a nearness ordering, `after`'s value is a point, `[x, y, z]`, whose chord from the center the row's
@@ -348,8 +350,10 @@ object Backend:
       */
     def updateEntry(runner: RunnerId, entry: Entry): F[Boolean]
 
-    /** Deletes the entry of `runner` that has the key `key`, if there is one. */
-    def deleteEntry(runner: RunnerId, key: Entry.Key): F[Unit]
+    /** Deletes the entry of `runner` that has the key `key`: true if there was one. Otherwise another node is done with
+      * it already.
+      */
+    def deleteEntry(runner: RunnerId, key: Entry.Key): F[Boolean]
 
     /** Deletes every entry of `runner`. */
     def deleteEntries(runner: RunnerId): F[Unit]
@@ -481,7 +485,7 @@ object Backend:
     * or it failed and waits. It holds identifiers and times only, never data.
     *
     * @param tried
-    *   when it was first tried
+    *   when it was first tried. As long as it never failed, nothing tried it to the end, so its next try is its first
     * @param due
     *   when it may be tried again. Something that never failed is due since it was started
     * @param failure
@@ -589,8 +593,8 @@ object Backend:
     */
   final case class Counting(per: List[String], highest: Option[List[String]])
 
-  /** How many rows hold `element`, and the `highest` value among them by [[values]] in the column that the lookup asks
-    * for it in, none if no row has one there.
+  /** How many rows hold `element`, and the `highest` value among them by [[Comparison.values]] in the column that the
+    * lookup asks for it in, none if no row has one there.
     *
     * Numbers that are equal may be written with more or fewer zeros at the end of their decimals. An `element` is given
     * in the one of its forms that comes first as text, code point by code point, so every backend gives the same one. A
@@ -598,80 +602,13 @@ object Backend:
     */
   final case class Counted(element: Json, count: Long, highest: Option[Json])
 
-  /** The texts in the array `beginnings`, a value of a column that holds [[Holds.Beginnings]] or the argument of a
-    * filter over one.
-    */
-  def texts(beginnings: Json): Vector[String] = beginnings.asArray.toVector.flatten.flatMap(_.asString)
-
   /** A derived column: the path into the state it is named after, and what its values are. */
-  final case class Column(path: List[String], holds: Holds)
-
-  /** What a derived column's values are: a scalar, if its schema writes one JSON type that has an order, a point, a
-    * span or the beginnings of texts, which a nearness, an overlap or a beginnings part reads, or any other JSON, which
-    * is only ever compared for equality, arrays of plain values apart from the rest.
-    */
-  enum Holds:
-    /** Text, compared code point by code point. */
-    case Text
-
-    /** A number, compared by value. */
-    case Number
-
-    /** A boolean, `false` before `true`. */
-    case Boolean
-
-    /** A date-time, compared chronologically to the microsecond. The store writes every value, argument and cursor of
-      * one as canonical text, `uuuu-MM-ddTHH:mm:ss.SSSSSSZ` in UTC between the years 1 and 9999, which has one width,
-      * so it compares chronologically as text, code point by code point, and holds no more precision than Postgres.
-      */
-    case Instant
-
-    /** A point on the Earth, which the store writes as its unit vector, `[x, y, z]`, so that every backend measures
-      * distances by the same arithmetic, [[Sphere.chord]], and never by trigonometry of its own.
-      */
-    case Point
-
-    /** A span of time from `start` up to, but excluding, `end`, `{"start": …, "end": …}`, each a date-time's canonical
-      * text. The store writes no value for a span that doesn't end after it starts.
-      */
-    case Span
-
-    /** What texts begin with, an array of texts that are only ever compared by their own beginnings. The store writes
-      * what [[Limits.beginnings]] leaves of them: each once, none empty, none longer than an index holds, and together
-      * no more than a `tsvector` and a `tsquery` hold.
-      */
-    case Beginnings
-
-    /** An array whose elements are all texts, all numbers or all booleans. No such element contains another one without
-      * being equal to it, as an object or an array may, so a backend that tests for containment needn't compare the
-      * elements as well (ADR 0054).
-      */
-    case PlainValues
-
-    /** Any other JSON. */
-    case Document
-
-    /** Whether these values are one scalar, which ranges and orderings compare. */
-    def scalar: scala.Boolean = this match
-      case Text | Number | Boolean | Instant                  => true
-      case Point | Span | Beginnings | PlainValues | Document => false
+  final case class Column(path: List[String], holds: Comparison.Holds)
 
   /** Where a page ended: at a row whose key is `key`, and whose value in each of the lookup's orderings is in
     * `orderings`, one per ordering, none where it has none.
     */
   final case class After(orderings: List[Option[Json]], key: List[String])
-
-  /** The order of a column's scalars: text code point by code point, as Postgres compares text in the `C` collation,
-    * numbers by value, and `false` before `true`. A date-time's canonical text is text that compares chronologically.
-    * Values of different JSON types are never compared.
-    */
-  val values: Ordering[Json] = (left, right) =>
-    (left.asString, right.asString) match
-      case (Some(left), Some(right)) => CodePoints.compare(left, right)
-      case _                         =>
-        (left.asNumber.flatMap(_.toBigDecimal), right.asNumber.flatMap(_.toBigDecimal)) match
-          case (Some(left), Some(right)) => left.compare(right)
-          case _ => java.lang.Boolean.compare(left.asBoolean.contains(true), right.asBoolean.contains(true))
 
   /** The order of rows by their keys: value by value, each code point by code point, as Postgres compares text in the
     * `C` collation.

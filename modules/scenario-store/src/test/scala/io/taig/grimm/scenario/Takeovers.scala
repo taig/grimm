@@ -277,6 +277,19 @@ object Takeovers:
         .metadata(_ => "automaton")
     )
 
+    /** Thanks a member a day late at most. */
+    val patience = EventModel("Library")(
+      events,
+      EmptyTuple,
+      (lend, thank),
+      (Popularity, Guestbook),
+      automation("ThankBorrowers")
+        .triggeredBy(lent)
+        .issues(thank)((event, _, _) => Some(Thanked(event.data.member)))
+        .givesUp(after = 1.day)
+        .metadata(_ => "automaton")
+    )
+
   /** The tenure that holds the store that `factory` opens. */
   def tenure(factory: Backend.Factory[Task]): Task[Option[Backend.Tenure]] =
     factory.backend.use(_.transaction(_.tenure))
@@ -346,7 +359,10 @@ object Takeovers:
     /** The numbers of the tenures in which `first` and then `second` hold a new store, the latter opened as `change`
       * says.
       */
-    def tenures[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton, Y <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
+    def tenures[
+        X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton,
+        Y <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton
+    ](
         first: X,
         second: Y,
         change: Backend.Factory[Task] => Backend.Factory[Task]
@@ -359,8 +375,8 @@ object Takeovers:
 
     /** `second` takes the store over from `first`. */
     def parting(changed: String)[
-        X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton,
-        Y <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton
+        X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton,
+        Y <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton
     ](first: X, second: Y, change: Backend.Factory[Task] => Backend.Factory[Task] = identity) =
       test(changed)(
         tenures(first, second, change).map(numbers => assertTrue(numbers == List(1, 2).map(TenureNumber(_))))
@@ -368,8 +384,8 @@ object Takeovers:
 
     /** `second` shares the store with `first`. */
     def sharing(changed: String)[
-        X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton,
-        Y <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton
+        X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton,
+        Y <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton
     ](first: X, second: Y) =
       test(changed)(
         tenures(first, second, identity).map(numbers => assertTrue(numbers == List(1, 1).map(TenureNumber(_))))
@@ -512,7 +528,7 @@ object Takeovers:
       on(s"$name that waits for a takeover is refused")(refusedAfterWaiting(_)(writes))
 
     /** `release` is refused as `refusal` says, and the first version still writes to the store it was to take over. */
-    def kept[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(release: X)(
+    def kept[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(release: X)(
         refusal: PartialFunction[Throwable, Boolean]
     ) =
       on(name): factory =>
@@ -528,7 +544,7 @@ object Takeovers:
     /** `release` gives other tags to the loan that a node of the first version appends once the release judged the
       * store, which held the loans `before`, and before it takes the store over. So it is refused all the same.
       */
-    def overtaken[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(release: X)(before: Lent*) =
+    def overtaken[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(release: X)(before: Lent*) =
       on(name): factory =>
         Store[Task](Loans.model, factory).use: store =>
           for
@@ -588,7 +604,8 @@ object Takeovers:
         sharing("the order of an event type's tags")(Loans.model, Loans.reordered),
         sharing("a command")(model, Kept.commands),
         sharing("a constraint")(model, Kept.constraints),
-        sharing("what an automation does")(model, Kept.automations)
+        sharing("what an automation does")(model, Kept.automations),
+        sharing("for how long an automation tries an event")(model, Kept.patience)
       ),
       suite("Once another version took the store over, the one before is refused")(
         refused("an append")()(_.seed("ada")(borrowed)),

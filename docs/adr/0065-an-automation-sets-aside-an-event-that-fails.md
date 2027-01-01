@@ -2,11 +2,11 @@
 
 Amends ADR 0004: an automation's checkpoint no longer waits for the contiguous prefix of the events in its window. It
 moves past an event as the event is taken, and an entry keeps the event until it is handled. Amends ADR 0009: signals
-report each event that failed and the one that succeeded after that, the status shows what is set aside, and settling
-answers with what failed. Amends ADR 0012: an automation that only calls a port, with a concurrency of one, is no longer
-an ordered outbox. Amends ADR 0029: an automation that is switched off keeps what it set aside. Amends ADR 0031: what of
-the events before a checkpoint is still open is kept beside the registry. Amends ADR 0033: an unanswered port and an
-undropped rejection neither stop a runner nor are raised by `settle`.
+report each event that failed, the one that succeeded after that and the one that was given up, the status shows what is
+set aside, and settling answers with what failed. Amends ADR 0012: an automation that only calls a port, with a
+concurrency of one, is no longer an ordered outbox. Amends ADR 0029: an automation that is switched off keeps what it
+set aside. Amends ADR 0031: what of the events before a checkpoint is still open is kept beside the registry. Amends ADR
+0033: an unanswered port and an undropped rejection neither stop a runner nor are raised by `settle`.
 
 An automation goes on past an event that fails (#171, part of #170). Before, it stopped there until the event succeeded,
 so one mail that no provider accepts held up every other mail. Now the event is **set aside**: the automation tries it
@@ -42,7 +42,26 @@ retries, but then no setting would say how many requests a provider gets at once
 
 **The pauses are a setting per automation,** `Store.Settings.Automation.pauses`, from a second up to an hour by default. A
 runner that fails as the store does keeps the store's own `backoff`, up to a minute: one probe of a database is cheap,
-while hundreds of events that fail for good would call their port all day. An event is tried for good.
+while hundreds of events that fail for good would call their port all day. An event is tried for good, unless its
+automation says for how long.
+
+**An automation gives up an event after the time it declares** (#172), `.givesUp(after = 1.day)`, and never if it
+declares none. An event that still fails once the time is over is given up: its entry is deleted, and
+`Signal.Automation.GivenUp` names the event's position, how often it failed and the class of the last error. Nothing else
+tells of it, so a failure that the application should record belongs in the port's response, as before.
+
+- **The time counts from the first try,** which the entry holds, so it goes on across restarts and deploys. Counted from
+  when the event was appended, a backlog or a day without runners would use the time up before anything was tried.
+- **Only a failure gives an event up, never the time alone.** So each event is tried once at least. One whose time ran out
+  while nothing ran, or while its automation was switched off, has another try first. A try that was cut off is none, so
+  an event that never failed has its whole time yet.
+- **The last pause ends with the time,** so an event has its last try right as its time is over. With whole pauses, which
+  double, a time of ten minutes would end after 17, or after eight without that last try.
+- **It is declared and no setting,** unlike the pauses beside it, because it decides what gets lost. That must not depend
+  on the environment, and it reads beside the command and the rejections that are dropped.
+- **It is no part of the application version** (ADR 0056), as it changes nothing about what a store holds. The node that
+  runs the runners goes by its own declaration when an event fails. So another time also applies to what was set aside
+  before it was deployed, and nodes that declare different ones share a store.
 
 **`settle` handles whatever is due** by the node's clock, sets aside what fails, and answers with a `Settled` that lists
 every event that failed, with what it failed with. It tries none of them again itself, however short their pause is, so it
@@ -54,8 +73,13 @@ then have to catch it to go on, and one that expects several would see one.
 - **Keep the checkpoint at the oldest open event,** as the window did, and note only what failed. What was handled after a
   slow event would still be handled again after a crash, and a single event that fails for months would hold the
   checkpoint for months.
-- **Give up after a few tries and move on.** An event nobody handled would only be visible in a signal. Something that is
-  tried for good shows in the status until somebody solves it.
+- **Give up by default.** An event nobody handled is only visible in a signal. Something that is tried for good shows in
+  the status until somebody solves it. So an automation has to say that it gives up.
+- **Give up after a number of tries.** What makes an event pointless is how old it is, such as a reminder nobody needs
+  after a day. How many tries fit into a day follows from the pauses, which are a setting, so changing those would change
+  what gets lost.
+- **Keep what was given up in the status.** Nobody would ever take it off that list, and nothing tries it again. An
+  automation whose failures somebody has to look at doesn't give up.
 - **Keep the order.** Every event of an automation would have to wait for the one that failed, which is what this ends.
   An option to keep the order, or to keep it among the events with the same tag, can be added once something needs it.
 - **Ask the handler whether an error is worth another try.** A provider's errors are rarely that clear, and an unneeded
@@ -77,8 +101,9 @@ then have to catch it to go on, and one that expects several would see one.
 - **After a store failed, the next step waits for what it starts.** A runner hands events to fibers of their own, and its
   steps don't wait for them. If they all fail because the store does, steps that only start something would look like
   successes and end the backoff each time. So the step after a failure ends with the event it started, until one ends well.
-- **An entry outlives the store that wrote it.** How often an event failed and when it is due carry over a restart and a
-  deploy. What an automation has open goes with its registration, in the takeover by a version that no longer declares it.
+- **An entry outlives the store that wrote it.** How often an event failed, since when it is tried and when it is due
+  carry over a restart and a deploy. What an automation has open goes with its registration, in the takeover by a
+  version that no longer declares it.
 - **A start that a crash left behind is due at once** and is tried again without being counted.
 - **The position an entry names is always before the checkpoint,** so nothing finds the event by going on from there. The
   runner reads the one event at that position.

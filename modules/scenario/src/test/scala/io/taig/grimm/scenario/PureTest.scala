@@ -99,7 +99,7 @@ object PureTest extends ZIOSpecDefault:
         pure.run(dropped.copy(expected = Outcome.Dropped(None, "NoMember", None))) ==
           Result.Invalid("NoticeLoans doesn't drop NoMember"),
         pure.run(dropped.copy(expected = Outcome.Undropped(None, "AlreadyNoticed", None))) ==
-          Result.Invalid("NoticeLoans drops AlreadyNoticed, so no event fails on it")
+          Result.Invalid("NoticeLoans drops AlreadyNoticed, so it never fails on it")
       )
     ,
     test("the reaction scenarios of automations that call a port pass: called, unanswered, issued, skipped, undropped"):
@@ -153,6 +153,66 @@ object PureTest extends ZIOSpecDefault:
       assertTrue(Pure(io.taig.grimm.Noticing.bells).run(broken) match
         case Result.Invalid(reason) => reason.startsWith("Can't decode the response of Bell")
         case _                      => false)
+    ,
+    test("the scenarios of the fixture's jobs pass, each reaction with a port and without one, and giving up"):
+      val pure = Pure(io.taig.grimm.Wishing.model)
+      assertTrue(
+        WishingScenarios.attempts.map(pure.run) == WishingScenarios.attempts.map(_ => Result.Passed),
+        WishingScenarios.givingUp.map(pure.run) == WishingScenarios.givingUp.map(_ => Result.Passed)
+      )
+    ,
+    test("a job's scenario compares the request, the events and their metadata, and shows what differs"):
+      val pure = Pure(io.taig.grimm.Wishing.model)
+      val ordered = WishingScenarios.orders.head
+      val denied = WishingScenarios.givingUp.head
+      val unanswered = ordered.copy(portTable = Nil)
+      assertTrue(
+        pure.run(unanswered) == Result.Failed(ordered.expected, Outcome.Unanswered(Json.fromString("1"))),
+        failed(pure.run(denied.copy(expected = Outcome.Issued(None, Nil)))),
+        pure.run(denied.copy(expected = Outcome.Idle)) == Result.Failed(Outcome.Idle, denied.expected)
+      )
+    ,
+    test("a job's scenario names a job of the event model, a key of its read model and what the job can reach"):
+      val pure = Pure(io.taig.grimm.Wishing.model)
+      val ordered = WishingScenarios.orders.head
+      val reminded = WishingScenarios.reminders.head
+      val denied = WishingScenarios.givingUp.head
+      val answer = Answer(Json.fromString("1"), Json.fromInt(7))
+      val supplied = ordered.when.supplied
+      assertTrue(
+        pure.run(ordered.copy(job = "Burn")) == Result.Invalid("The event model Wishing has no job Burn"),
+        pure.run(ordered.copy(when = ordered.when.copy(key = List("1", "2")))) ==
+          Result.Invalid("The key of the projection Wishes is one value of Wish, not 2"),
+        pure.run(ordered.copy(when = ordered.when.copy(supplied = supplied.updated("now", Json.Null)))) ==
+          Result.Invalid("Order is supplied no now"),
+        pure.run(denied.copy(when = denied.when.copy(supplied = supplied.updated("later", Json.Null)))) ==
+          Result.Invalid("Deny is supplied no later"),
+        pure.run(ordered.copy(when = ordered.when.copy(at = Instant.MAX))) match
+          case Result.Invalid(reason) => reason.startsWith("The date-time")
+          case _                      => false
+        ,
+        pure.run(reminded.copy(portTable = List(answer))) ==
+          Result.Invalid("RemindMembers calls no port, so nothing answers it"),
+        pure.run(ordered.copy(expected = Outcome.Called(Json.fromString("1")))) ==
+          Result.Invalid("OrderBooks issues Order after it calls its port"),
+        pure.run(ordered.copy(expected = Outcome.Issued(None, Nil))) ==
+          Result.Invalid("OrderBooks calls Supplier before it issues its command"),
+        pure.run(reminded.copy(expected = Outcome.Unanswered(Json.fromString("1")))) ==
+          Result.Invalid("RemindMembers calls no port, so it makes no request"),
+        pure.run(denied.copy(expected = Outcome.Skipped(None))) ==
+          Result.Invalid("OrderBooks gives a row up with Deny, so it never skips it"),
+        pure.run(denied.copy(expected = Outcome.Unanswered(Json.fromString("1")))) ==
+          Result.Invalid("OrderBooks gives a row up without calling a port")
+      )
+    ,
+    test("a scenario whose job throws is unreactable, and what its command throws escapes as it is"):
+      val pure = Pure(io.taig.grimm.Wishing.broken)
+      assertTrue(
+        pure.run(WishingScenarios.unreactable) == Result.Unreactable("OrderBroken", "java.lang.IllegalStateException"),
+        scala.util.Try(pure.run(WishingScenarios.snapped)) match
+          case scala.util.Failure(thrown: IllegalStateException) => thrown.getMessage == "The denial's pen snapped"
+          case _                                                 => false
+      )
     ,
     test("a constraint's rejection resolves only for a model that registers the constraint"):
       // The library registers no constraint, so the expected rejection names none of its command's

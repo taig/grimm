@@ -149,12 +149,12 @@ A fold that computes state from events, given as an initial state, a handler per
 _Avoid_: Event interpreter, reducer, event handler, evolver
 
 **Decision Model**:
-A named, reusable selection of projections, of the holders of constraints' values and of other decision models, for given parameter values, whose transient state a command is decided against, or an automation reacts with. It reads them in one or more read steps. Each projection in it is built only from the events its own query item selects, and from all of them.
+A named, reusable selection of projections, of the holders of constraints' values and of other decision models, for given parameter values, whose transient state a command is decided against, or an automation or a job reacts with. It reads them in one or more read steps. Each projection in it is built only from the events its own query item selects, and from all of them.
 _Avoid_: Aggregate, write model, state
 
 **Read Step**:
-The part of a decision model's reads that is keyed by the same thing: the first step's by the model's parameters, and each further one's by what the steps before it found. A step picks fields of that, through something optional and through each of several, and computes nothing. What it reads is optional, or kept by key, as what it is keyed by is. Every step reads the same state of the event store. A command's append condition holds what each of them read, while an automation reads all of them unguarded.
-_Avoid_: Round, stage, join, step (on its own, an automation's)
+The part of a decision model's reads that is keyed by the same thing: the first step's by the model's parameters, and each further one's by what the steps before it found. A step picks fields of that, through something optional and through each of several, and computes nothing. What it reads is optional, or kept by key, as what it is keyed by is. Every step reads the same state of the event store. A command's append condition holds what each of them read, while an automation or a job reads all of them unguarded.
+_Avoid_: Round, stage, join, step (on its own, an automation's or a job's)
 
 **Read Model**:
 Durable state kept up to date by a projection, one row per combination of values of the tag types the projection is kept by, or a single row for a global projection, so the application can answer lookups and fetches by key. A row holds its key, the state, and the position of the last event folded into it, and an event is only folded into a row whose position is below its own. Every change to what its fingerprint covers makes a new version, which is built from the event store beside the current one and replaces it at the takeover. A version is current from then on, and is kept up as long as the application version that holds the store declares it.
@@ -225,11 +225,15 @@ The one transaction in which an application version other than the one that hold
 _Avoid_: Failover, promotion, migration, switch, cutover, handover (that comes before it)
 
 **Automation**:
-A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, or one it set aside that is due again, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops the rejection the command ended in, if it lists it. Each step leads to a reaction. An event whose command ends in anything it doesn't drop, or whose port fails to answer, is set aside, and the automation goes on. The command's fresh identifiers are derived from the event's id, so an event handled again mints the same ones. It can be switched off, which keeps its checkpoint and what it set aside.
+A declared reaction to the events that trigger it, as they occur, which calls a port, issues a command, or both. It is a runner that starts at the head when first registered: each of its steps takes the next event that triggers it, or one it set aside that is due again, reads its decision model, every read step of it, at the head without guarding it, and issues the command, skips the event, or drops the rejection the command ended in, if it lists it. Each step leads to a reaction. An event whose command ends in anything it doesn't drop, or whose port fails to answer, is set aside, and the automation goes on. It never gives up such an event, unless it declares for how long it tries one. The command's fresh identifiers are derived from the event's id, so an event handled again mints the same ones. It can be switched off, which keeps its checkpoint and what it set aside.
 _Avoid_: Process step, processor, policy, saga, process manager
 
+**Job**:
+Declared work on the rows that a lookup of what is due finds in an inline read model, the most urgent first. Like an automation, it reads its decision model for a row without guarding it, may call a port, and issues a command, but it always issues one, as only an event can take the row off the list. It gives the lookup's filters their arguments, and the time is the runner's. It also declares how many attempts a row has, and the last command, which follows once all of them failed, without a call, and gives the row up. It has no checkpoint and no queue: what is open is what the lookup finds. Each command's fresh identifiers are derived from the job, which of the two commands it is, the row's key and the position of the last event in the row, so an attempt made again mints the same ones, and a row that changed mints others. An automation is for what follows from an event at once, and a job for what has a priority or a due date, or what somebody wants to see waiting.
+_Avoid_: Task, worker, queue, scheduled event, cron
+
 **Reaction**:
-What one step of an automation led to for one event: nothing triggered it, it skipped the event, it called its port, its port didn't answer, or it issued its command, which was accepted, or ended in a rejection that it drops or doesn't. Every reaction after the port was called holds the request it made. Both the scenario runners and the store take this step the same way. Which reactions an automation can reach follows from its declaration, at the level of names, and the step leads to no other. A declared function that throws is a defect, not a reaction.
+What one step of an automation led to for one event, or one attempt of a job for one row: nothing triggered the automation or the job found no such row that is due, it skipped the event or the row, it called its port, its port didn't answer, or it issued its command, which was accepted, or ended in a rejection that it drops or doesn't. Every reaction after the port was called holds the request it made. Both the scenario runners and the store take this step the same way. Which reactions an automation or a job can reach follows from its declaration, at the level of names, and the step leads to no other. A job never only calls its port, and giving a row up neither calls one nor skips the row. A declared function that throws is a defect, not a reaction.
 _Avoid_: Step result, outcome (what a scenario expects), result
 
 **Concurrency Window**:
@@ -237,15 +241,19 @@ How many of the events that trigger an automation it handles at once, those it t
 _Avoid_: Parallelism, batch, prefetch
 
 **Set Aside**:
-What an automation does with an event that fails: it tries the event again after a pause that grows with each failure, for good, and handles the events after it meanwhile, so a later event may be handled before it. An event fails if the port doesn't answer, if the command ends in a rejection that isn't dropped, or if a declared function throws, and never because the store failed. What is set aside stays so across restarts and deploys, until it succeeds, is skipped or dropped, or its automation isn't declared anymore.
+What an automation does with an event that fails: it tries the event again after a pause that grows with each failure, for good or until it gives up, and handles the events after it meanwhile, so a later event may be handled before it. An event fails if the port doesn't answer, if the command ends in a rejection that isn't dropped, or if a declared function throws, and never because the store failed. What is set aside stays so across restarts and deploys, until it succeeds, is skipped, dropped or given up, or its automation isn't declared anymore.
 _Avoid_: Dead letter, parked, skipped (an event that needs nothing done), retry queue
 
+**Give Up**:
+What an automation does with an event that still fails once the time is over for which it declares that it tries one: the event is no longer set aside and never tried again, and only a signal says so. The time counts from the event's first attempt, not from when it was appended, and only a failure gives an event up, so each has one attempt at least. An automation that declares no time never gives up.
+_Avoid_: Expire, time out, discard, drop (a rejection), dead letter
+
 **Attempt**:
-One time that an automation handles an event to its end, which either succeeds or fails, and decides anew what to do by what is so by then. One that a crash, a deploy or a failing store cut off says nothing about the event, so it isn't counted. A command has attempts as well, each of which reads and decides anew after a conflict.
+One time that an automation handles an event, or a job a row, to its end, which either succeeds or fails, and decides anew what to do by what is so by then. One that a crash, a deploy or a failing store cut off says nothing about the event or the row, so it isn't counted. A command has attempts as well, each of which reads and decides anew after a conflict.
 _Avoid_: Delivery, execution, run
 
 **Port**:
-A declared external system that an automation calls, given by the shape of its requests and its responses. The application supplies what answers it.
+A declared external system that an automation or a job calls, given by the shape of its requests and its responses. The application supplies what answers it.
 _Avoid_: Algebra, adapter, integration, external service
 
 **Lookup**:
@@ -267,7 +275,7 @@ _Avoid_: Page token, offset, checkpoint
 ### Operation
 
 **Signal**:
-A typed report of something that happened while the store started, served or ran, such as a runner stopping or an automation dropping an event or setting it aside. It belongs to operation, not to the event model.
+A typed report of something that happened while the store started, served or ran, such as a runner stopping or an automation dropping an event, setting it aside or giving it up. It belongs to operation, not to the event model.
 _Avoid_: Log event, notification, hook, alert
 
 **Status**:
@@ -277,13 +285,13 @@ _Avoid_: Health, metrics, lag report
 ### The whole
 
 **Event Model**:
-The complete declaration of one bounded context (its events, tags, commands, decision models, read models, automations and constraints, and every edge between them) as one value that every store and runner interprets. Unlike an Event Modeling blueprint, it has no screens and no timeline.
+The complete declaration of one bounded context (its events, tags, commands, decision models, read models, automations, jobs and constraints, and every edge between them) as one value that every store and runner interprets. Unlike an Event Modeling blueprint, it has no screens and no timeline.
 _Avoid_: Domain declaration, schema, blueprint
 
 **Scenario**:
-One example of the domain's behaviour, written as data and tied to exactly one command, automation, read model or event type: given these events (or stored data), when this happens, then this is the outcome. It holds a command's input and reply as JSON, so only a command that is given the schemas of both has scenarios.
+One example of the domain's behaviour, written as data and tied to exactly one command, automation, job, read model or event type: given these events (or stored data), when this happens, then this is the outcome. One of a job names a row by its key, and a time, and expects what an attempt at it leads to, or giving it up. It holds a command's input and reply as JSON, so only a command that is given the schemas of both has scenarios.
 _Avoid_: Test case, specification, fixture
 
 **Port Table**:
-What answers the port an automation calls in a reaction scenario: each request it may make, with the response to answer it with, matched as JSON. A request it doesn't answer is an unanswered reaction, as a port that raises is, which fails the event.
+What answers the port that an automation or a job calls in a scenario: each request it may make, with the response to answer it with, matched as JSON. A request it doesn't answer is an unanswered reaction, as a port that raises is, which fails the event or the row.
 _Avoid_: Stub, mock, fake

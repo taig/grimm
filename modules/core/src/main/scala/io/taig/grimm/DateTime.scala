@@ -1,7 +1,5 @@
-package io.taig.grimm.store
+package io.taig.grimm
 
-import cats.Functor
-import cats.effect.Clock
 import cats.syntax.all.*
 
 import java.time.Instant
@@ -15,7 +13,7 @@ import java.time.temporal.ChronoUnit
   * instant in UTC with exactly six fraction digits, which has one width, so it compares code point by code point in
   * chronological order, and which Postgres reads as a `timestamptz` without rounding.
   */
-private[store] object DateTime:
+private[grimm] object DateTime:
   /** The earliest instant every store holds alike: Postgres has no year 0. */
   val earliest: Instant = Instant.parse("0001-01-01T00:00:00Z")
 
@@ -24,10 +22,6 @@ private[store] object DateTime:
 
   /** `instant` as every store keeps it: truncated to the microsecond. */
   def truncated(instant: Instant): Instant = instant.truncatedTo(ChronoUnit.MICROS)
-
-  /** The clock's time, as every store keeps it. `Clock#realTimeInstant` exists on the JVM only. */
-  def now[F[_]: Functor](using clock: Clock[F]): F[Instant] =
-    clock.realTime.map(time => truncated(Instant.EPOCH.plusNanos(time.toNanos)))
 
   /** Whether every store holds `instant`, once it is [[truncated]]. */
   def held(instant: Instant): Boolean =
