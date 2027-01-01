@@ -918,6 +918,81 @@ object DeclarationTest extends ZIOSpecDefault:
       val refused = "A lookup with a Near orders its rows by distance alone, so it takes no other ordering"
       assertTrue(near.isEmpty, messages(before) == refused, messages(after) == refused, messages(twice) == refused)
     ,
+    test("a lookup of what is due takes the time after its filters' arguments, and is told apart from any other"):
+      val due = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        import java.time.Instant
+        final case class Task(priority: Int, topics: List[String], at: Instant)
+        def tasks(projection: Projection["Tasks", Task, MemberId, ?, Author], task: io.taig.otter.Json[Task]) =
+          object Tasks extends ReadModel(projection, task, version = 1, Inline):
+            val byTime = lookup(_ => EmptyTuple).due(task => task.at)
+            val byPriority = lookup(task => Descending(task.priority, int)).due(task => task.at)
+            val filtered = lookup(task =>
+              (Contains(task.topics, string).optional, Descending(task.priority, int), Equal(task.priority, int))
+            ).due(task => task.at)
+          val byTime: Lookup.Due["Tasks", MemberId, Task, Instant] = Tasks.byTime
+          val byPriority: Lookup.Due["Tasks", MemberId, Task, Instant] = Tasks.byPriority
+          val filtered: Lookup.Due["Tasks", MemberId, Task, (Option[String], Int, Instant)] = Tasks.filtered
+          val paged: Lookup["Tasks", MemberId, Task, Instant, Paged] = Tasks.byPriority
+      """)
+      val other = typeCheckErrors("""
+        import io.taig.grimm.Fixture.{*, given}
+        import io.taig.otter.component.JsonComponent.*
+        object Visited extends ReadModel(Visiting, visits, version = 1, Inline):
+          val mostLoans = lookup(state => Descending(state.loans, int)).paged
+        val due: Lookup.Due["Visiting", MemberId, Visits, Unit] = Visited.mostLoans
+      """)
+      assertTrue(messages(due) == "", messages(other).contains("Required: io.taig.grimm.Lookup.Due["))
+    ,
+    test("a lookup of what is due orders by an instant that every row has, last, and not beside a nearness"):
+      val required = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        import java.time.Instant
+        final case class Task(priority: Int, at: Instant)
+        def tasks(projection: Projection["Tasks", Task, Unit, ?, Any], task: io.taig.otter.Json[Task]) =
+          object Tasks extends ReadModel(projection, task, version = 1, Inline):
+            val open = lookup(task => Descending(task.priority, int)).due(task => task.at)
+      """)
+      val optional = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        import java.time.Instant
+        final case class Task(priority: Int, at: Option[Instant])
+        def tasks(projection: Projection["Tasks", Task, Unit, ?, Any], task: io.taig.otter.Json[Task]) =
+          object Tasks extends ReadModel(projection, task, version = 1, Inline):
+            val open = lookup(task => Descending(task.priority, int)).due(task => task.at)
+      """)
+      val within = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        import java.time.Instant
+        final case class Task(priority: Int, at: Instant)
+        def tasks(projection: Projection["Tasks", Task, Unit, ?, Any], task: io.taig.otter.Json[Task]) =
+          object Tasks extends ReadModel(projection, task, version = 1, Inline):
+            val open = lookup(_ => EmptyTuple).due(task => (task.at, Descending(task.priority, int)))
+      """)
+      val after = typeCheckErrors("""
+        import io.taig.otter.component.JsonComponent.*
+        import java.time.Instant
+        final case class Task(priority: Int, at: Instant)
+        def tasks(projection: Projection["Tasks", Task, Unit, ?, Any], task: io.taig.otter.Json[Task]) =
+          object Tasks extends ReadModel(projection, task, version = 1, Inline):
+            val open = lookup(_ => EmptyTuple).due(task => task.at).lookup(task => Descending(task.priority, int))
+      """)
+      val near = typeCheckErrors("""
+        import java.time.Instant
+        final case class Task(place: Point, at: Instant)
+        def tasks(projection: Projection["Tasks", Task, Unit, ?, Any], task: io.taig.otter.Json[Task]) =
+          object Tasks extends ReadModel(projection, task, version = 1, Inline):
+            val open = lookup(task => Near(task.place)).due(task => task.at)
+      """)
+      assertTrue(
+        messages(required) == "",
+        messages(optional).contains("Required: io.taig.grimm.Path[Task, java.time.Instant]"),
+        messages(within).contains("Required: io.taig.grimm.Path[Task, java.time.Instant]"),
+        messages(after).contains("value lookup is not a member of io.taig.grimm.Lookup.Due["),
+        messages(near) == "A lookup with a Near orders its rows by distance alone, so it takes no other ordering"
+      )
+    ,
     test("a filter that can be left out takes an option of its argument, and nearness can't be left out"):
       val omissible = typeCheckErrors("""
         import Fixture.*

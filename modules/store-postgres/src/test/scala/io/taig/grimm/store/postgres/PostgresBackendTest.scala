@@ -415,6 +415,53 @@ object PostgresBackendTest extends ZIOSpecDefault:
         )
       )
     ,
+    test("the B-tree of a lookup of what is due holds its filters, its orderings, then the instant and the key"):
+      import io.taig.grimm.scenario.Dues
+      for
+        config <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Dues.model, config).use_
+        indexes <- definitions(config, "noting_v1_lookup_%")
+      yield assertTrue(
+        indexes == List(
+          "noting_v1_lookup_asked_first" -> "btree (asked DESC NULLS LAST, priority, due, errand COLLATE \"C\")",
+          "noting_v1_lookup_by_priority" -> "btree (priority DESC NULLS LAST, due, errand COLLATE \"C\")",
+          "noting_v1_lookup_by_time" -> "btree (due, errand COLLATE \"C\")",
+          "noting_v1_lookup_filtered" -> "btree (asked, priority DESC NULLS LAST, due, errand COLLATE \"C\")",
+          "noting_v1_lookup_filtered_gin" -> "gin (asked, topics)"
+        )
+      )
+    ,
+    test("a page of what is due is read from the lookup's index in its order, past a cursor as well, without sorting"):
+      import io.taig.grimm.Page
+      import io.taig.grimm.scenario.Dues
+      import io.taig.grimm.scenario.Dues.{Errand, Open, noon, noted}
+      val errands = List.tabulate(5_000): index =>
+        Errand(s"errand$index", noon.plusSeconds(index % 200 - 100L), Some(index % 4).filter(_ > 0), index % 3 == 0)
+      for
+        config <- TestPostgres.explaining
+        _ <- ZIO.foreachDiscard(TestPostgres.extensions)(name => execute(config)(s"CREATE EXTENSION $name"))
+        found <- Store
+          .postgres[Task](Dues.model, config)
+          .use: store =>
+            for
+              _ <- store.seed(())(errands.map(noted(_))*)
+              _ <- execute(config)(s"ANALYZE ${config.schema}.noting_v1")
+              first <- store.lookup(Open.byPriority)(noon, Page(size = 20))
+              next <- store.lookup(Open.byPriority)(noon, Page(size = 20, first.next))
+              byTime <- store.lookup(Open.byTime)(noon, Page(size = 20))
+              askedFirst <- store.lookup(Open.askedFirst)(noon, Page(size = 20))
+              filtered <- store.lookup(Open.filtered)((Some(true), None, noon), Page(size = 20))
+            yield List(first, next, byTime, askedFirst, filtered).map(_.rows.size)
+        // The lookup's statement alone takes where to seek past. The log may come after the answer
+        plans <- TestPostgres.plans(config, "AS seek) request").repeatUntil(_.sizeIs >= found.size)
+      yield assertTrue(
+        found == List.fill(5)(20),
+        plans.map("Index Scan using (\\w+)".r.findFirstMatchIn(_).map(_.group(1))) ==
+          List("by_priority", "by_priority", "by_time", "asked_first", "filtered")
+            .map(name => Some(s"noting_v1_lookup_$name")),
+        plans.filter(_.contains("Sort")) == Nil
+      )
+    @@ TestAspect.timeout(1.minute),
     test("the B-tree of a lookup holds the first of its orderings, as many as fit an entry"):
       import io.taig.grimm.scenario.Lengths
       for

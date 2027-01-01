@@ -47,7 +47,7 @@ private[grimm] object Names:
 
   /** The index method that serves a part. */
   enum Method:
-    /** A B-tree, which serves equality, ranges and orderings of scalars. */
+    /** A B-tree, which serves equality, ranges, orderings of scalars and what is due. */
     case Btree
 
     /** A GIN, which serves membership and the beginnings of texts. */
@@ -64,7 +64,7 @@ private[grimm] object Names:
       case io.taig.grimm.Lookup.Kind.Contains | io.taig.grimm.Lookup.Kind.StartsWith => Some(Gin)
       case io.taig.grimm.Lookup.Kind.Near | io.taig.grimm.Lookup.Kind.Overlaps       => Some(Gist)
       case io.taig.grimm.Lookup.Kind.Equal | io.taig.grimm.Lookup.Kind.Range | io.taig.grimm.Lookup.Kind.Ascending |
-          io.taig.grimm.Lookup.Kind.Descending =>
+          io.taig.grimm.Lookup.Kind.Descending | io.taig.grimm.Lookup.Kind.Due =>
         Some(Btree)
       case io.taig.grimm.Lookup.Kind.ContainsNone => None
 

@@ -25,6 +25,7 @@ final private[grimm] class Tenured[F[_]] private (
 )(using F: Concurrent[F])
     extends Backend[F]:
   export backend.{
+    backlog,
     count,
     countPer,
     entries,

@@ -249,6 +249,22 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private (
     lookup.answer match
       case Lookup.Answer.Counts(counting) => countedPer(lookup, counting, Columns.arguments(lookup, arguments))
 
+  /** How much `lookup`, which is one of what is due, leaves to do at the time in `arguments`, its last one: how many of
+    * the rows that its filters match are due by then and since when the first of them is, and how many are due later
+    * and when the next one is. Each is none if there is no such row. All of it is as of one moment, and an inline read
+    * model reflects every command that returned before.
+    *
+    * Like [[count]], it reads no row's state, and takes longer the more rows the filters match, whenever they are due.
+    *
+    * Compiles only for a lookup of a read model of this store's event model. An argument that no two stores compare
+    * alike is a [[Defect.Incomparable]].
+    */
+  def backlog[N <: String, K, S, A](lookup: Lookup.Due[N, K, S, A])(using
+      Store.Looks[X, N, S, K]
+  )(arguments: A): F[Backlog] =
+    comparable(lookup, Columns.arguments(lookup, arguments))
+      .flatMap(backend.backlog(lookup.readModel.id, lookup.name, _))
+
   /** The rows `lookup` matches with `arguments` as JSON, as a scenario holds them, in the order it answers with them.
     */
   private[grimm] def rows[K, S](
