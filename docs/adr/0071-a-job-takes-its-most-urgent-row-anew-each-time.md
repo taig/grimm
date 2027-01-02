@@ -82,6 +82,9 @@ declare different jobs don't share a store.
   row took about four times as long.
 - **A job that has nothing left to take asks for the backlog after each append,** whatever that is about. With half a
   million open rows, that took 81 ms (ADR 0073).
+- **A row that only the store fails at holds up the others.** If, say, reading its history always takes longer than the
+  database allows, that is no failure of the row (ADR 0065). So the job backs off, and then takes the same row again. An
+  automation goes on meanwhile, as new events have their turn.
 - **A less urgent row may wait for good** as long as more urgent ones keep coming. That is what the order asks for. Whoever
   doesn't want it orders by the instant alone.
 - **Any event in a row makes it another piece of work,** also one that changes nothing the job looks at.

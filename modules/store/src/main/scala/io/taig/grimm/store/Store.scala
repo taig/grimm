@@ -481,7 +481,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     Resource
       .make(
         F.start(Runners.run(backend, commits, asynchronous, erasure, attempting, settings, node, tenure, signal))
-      )(running => Patience.last(running.cancel))
+      )(running => Patience.awaiting(running.cancel))
       .void
 
   /** Runs every async read model, the erasure runner, and every automation and job that the settings don't switch off

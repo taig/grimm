@@ -16,11 +16,11 @@ private[grimm] object Patience:
   /** The store answers within milliseconds, or is out of reach, and then the process is to end all the same. */
   val limit: FiniteDuration = 3.seconds
 
-  /** Does what is `last`, and ends with it, or after [[limit]] at the latest. */
-  def last[F[_]](last: F[Unit])(using F: Temporal[F]): F[Unit] =
+  /** Does `ending`, and waits for it for [[limit]] at most. */
+  def awaiting[F[_]](ending: F[Unit])(using F: Temporal[F]): F[Unit] =
     F.uncancelable: _ =>
-      F.start(last)
-        .flatMap(last => F.race(last.join, F.sleep(limit)))
+      F.start(ending)
+        .flatMap(ending => F.race(ending.join, F.sleep(limit)))
         .flatMap(_.fold(_.embed(onCancel = F.unit), F.pure))
 
   /** `running`. To cancel this cancels it, and waits for it to end for [[limit]] at most. */
@@ -28,8 +28,8 @@ private[grimm] object Patience:
     F.uncancelable: poll =>
       F.start(running)
         .flatMap: running =>
-          poll(running.join).onCancel(last(running.cancel)).flatMap(_.embedNever)
+          poll(running.join).onCancel(awaiting(running.cancel)).flatMap(_.embedNever)
 
   /** `resource`. To release this releases it, and waits for that for [[limit]] at most. */
   def releasing[F[_], A](resource: Resource[F, A])(using F: Temporal[F]): Resource[F, A] =
-    Resource.makeFull[F, (A, F[Unit])](poll => poll(resource.allocated))((_, release) => last(release)).map(_._1)
+    Resource.makeFull[F, (A, F[Unit])](poll => poll(resource.allocated))((_, release) => awaiting(release)).map(_._1)

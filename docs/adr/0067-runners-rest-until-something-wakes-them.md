@@ -67,6 +67,7 @@ The last two show what Postgres makes of it. It writes the notifications of all 
 
 - **A read model follows an append at once,** not within a quarter of a second.
 - **A store at rest is asked for nothing** by the node that runs the runners, but for one look an hour. Nodes that stand by still ask for the lock every few seconds (ADR 0066).
+- **The erasure runner wakes nobody.** It changes rows without an append. Should shredding a value put a row on a job's list, the job finds it with the next append, or within the hour.
 - **The hour isn't a setting.** It only matters once something is wrong, and every runner that waits for anything names it itself.
 - **Earlier releases of Grimm don't notify.** As long as a node of one still appends, runners find its events with the next append that does, or within the hour.
 - **A replaced node that holds its runner lock may rest for long** before it notices. It notices with the next append, which wakes it, and until then it does nothing.
