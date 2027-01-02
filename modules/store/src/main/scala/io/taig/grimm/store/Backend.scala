@@ -556,7 +556,7 @@ object Backend:
     * @param failure
     *   how it failed so far, if it did
     * @param start
-    *   the try that began last, if nobody noted yet how it ended. It runs, or its node died with it (ADR 0070)
+    *   the attempt that began last, if nobody noted yet how it ended. It runs, or its node died with it (ADR 0070)
     */
   final case class Entry(
       taken: Entry.Taken,
@@ -607,7 +607,7 @@ object Backend:
         case Row(key)        => (None, Some(key))
       }(using Ordering.Tuple2(using Ordering.Option, Ordering.Option(using Backend.keys)))
 
-    /** That it failed `times` times, once at least, `since` the first try that failed began, by the runner's
+    /** That it failed `times` times, once at least, `since` the first attempt that failed began, by the runner's
       * [[Registration.active]] clock, and the class of the `exception` it failed with last, never its message, which
       * may hold personal data.
       */
@@ -701,8 +701,8 @@ object Backend:
     */
   final case class Row(key: List[String], state: Json, position: Position)
 
-  /** A `row` that a runner may start, and the `entry` it has of it, if it has one: of a try that ended or not, or of
-    * the row at another position.
+  /** A `row` that a runner may start, and the `entry` it has of it, if it has one: of an attempt that ended or not, or
+    * of the row at another position.
     */
   final case class Startable(row: Row, entry: Option[Entry])
 

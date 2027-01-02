@@ -21,7 +21,6 @@ import io.taig.grimm.store.Settled
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
-import zio.Clock
 import zio.Promise
 import zio.Ref
 import zio.Task
@@ -59,9 +58,6 @@ object Pauses:
   val staffed: Task[Desk] =
     (Ref.make(List.empty[BookId]), Ref.make[BookId => Task[Unit]](_ => ZIO.unit)).mapN(Desk(_, _))
 
-  /** The time `duration` from now. */
-  def in(duration: FiniteDuration): Task[Instant] = Clock.instant.map(_.plusNanos(duration.toNanos))
-
   /** The time `duration` after the test began, as its clock starts there. */
   def after(duration: FiniteDuration): Instant = Instant.EPOCH.plusNanos(duration.toNanos)
 
@@ -93,12 +89,12 @@ object Pauses:
                   store.settle((Bell = desk.ring)) *> desk.lately
             _ <- advance(1.second)
             _ <- store.settle((Bell = desk.ring))
-            then_ <- desk.lately
+            afterwards <- desk.lately
           yield assertTrue(
             refused == books("2"),
             meanwhile.flatten.isEmpty,
-            then_.toSet == (books("1", "2", "3") ++ List.range(1, 10).map(second => BookId(s"new $second"))).toSet,
-            then_.size == 12
+            afterwards.toSet == (books("1", "2", "3") ++ List.range(1, 10).map(second => BookId(s"new $second"))).toSet,
+            afterwards.size == 12
           ),
       on("without a time, the pauses double up to half an hour, and start over after an answer"): factory =>
         Store[Task](ringing, factory).use: store =>

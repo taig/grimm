@@ -115,7 +115,7 @@ object WishingScenarios:
     ordersAWish("A wish is denied once its last attempt failed, without asking the supplier again")
       .whenGivenUp(wish, at = noon, denial)
       .thenIssued(List(denied(Denied(id, wish))), automaton),
-    ordersAWish("A wish that isn't due any more isn't denied")
+    ordersAWish("A wish that isn't due anymore isn't denied")
       .whenGivenUp(wish, at = noon.minusSeconds(1), denial)
       .thenIdle,
     ordersAWish("A wish whose book was ordered by another one is dropped instead of denied")

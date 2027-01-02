@@ -64,7 +64,7 @@ private[store] object JobRunner:
       backend: Backend[F],
       job: Job[?, K, S, ?, ?, ?, ?, ?, M],
       readModels: List[Backend.ReadModel],
-      pauses: Store.Settings.Backoff,
+      pauses: Store.Settings.Doubling,
       arguments: Instant => F[List[Option[Json]]],
       attempt: (Job.Taken[K, S], F[Any] => F[Any]) => F[Reacted[M]],
       giveUp: Job.Taken[K, S] => F[Reacted[M]],
@@ -118,8 +118,8 @@ private[store] object JobRunner:
                   case None => from(besides, limit * 2)
           from(besides = running, limit = running.size + 1)
 
-    /** Begins to try the row that was `found`. None if another node may still work on it. If the last try of the row as
-      * it is crashed, this finds that, and doesn't begin another one.
+    /** Begins to try the row that was `found`. None if another node may still work on it. If the last attempt at the
+      * row as it is crashed, this finds that, and doesn't begin another one.
       */
     private def begin(
         readModel: Backend.ReadModel,

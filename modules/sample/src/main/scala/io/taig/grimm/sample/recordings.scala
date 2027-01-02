@@ -148,7 +148,10 @@ object RecordingStatus:
     case RecordingStatus.Transcribed => "transcribed"
     case RecordingStatus.Failed      => "failed"
 
-/** A recording as the chair's list shows it. It has no status as long as nobody handed it in. */
+/** A recording as the chair's list shows it. It has no status as long as nobody handed it in, and nothing else here
+  * means anything then. All of it is there at once after that, so a case of its own would say that better. But a lookup
+  * filters and orders by paths into the state that every state has, and a projection has to start somewhere.
+  */
 final case class RecordingEntry(
     conference: Option[ConferenceId],
     session: Option[SessionId],

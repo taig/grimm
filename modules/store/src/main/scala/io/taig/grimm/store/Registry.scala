@@ -16,7 +16,7 @@ private[store] object Registry:
   /** How long a runner pauses whose port names no time: a minute the first time it asks to be left alone, and twice as
     * long each time it asks again, up to half an hour (ADR 0069).
     */
-  val pauses: Store.Settings.Backoff = Store.Settings.Backoff(initial = 1.minute, limit = 30.minutes)
+  val pauses: Store.Settings.Doubling = Store.Settings.Doubling(initial = 1.minute, limit = 30.minutes)
 
   /** The registration of the runner `id` in the registry of `backend`, which acquiring the store made. */
   def registration[F[_]](backend: Backend[F], id: RunnerId)(using F: MonadThrow[F]): F[Backend.Registration] =
@@ -25,12 +25,14 @@ private[store] object Registry:
   /** A swap on the registration of the runner `id` from `from` to `next`, as [[Backend.Transaction.swap]] makes it. */
   final case class Swap(id: RunnerId, from: Option[Backend.Registration], next: Option[Backend.Registration]):
     /** Makes this swap on `backend`, in a transaction of its own: true if it wrote. */
-    def on[F[_]](backend: Backend[F]): F[Boolean] = backend.transaction(within)
+    def on[F[_]](backend: Backend[F]): F[Boolean] = backend.transaction(tryIn)
 
     /** Makes this swap in `transaction`, beside whatever else that does: true if it wrote. */
-    def within[F[_]](transaction: Backend.Transaction[F]): F[Boolean] = transaction.swap(id, from, next)
+    def tryIn[F[_]](transaction: Backend.Transaction[F]): F[Boolean] = transaction.swap(id, from, next)
 
-    /** Makes this swap in `transaction`, which nothing else that swaps runs beside, so it finds what it expects. */
+    /** Makes this swap in `transaction`, which nothing else that swaps runs beside, so it finds what it expects, and
+      * fails if it doesn't.
+      */
     def in[F[_]](transaction: Backend.TakingOver[F])(using F: MonadThrow[F]): F[Unit] =
       transaction
         .swap(id, from, next)
@@ -88,14 +90,14 @@ private[store] object Registry:
     Swap(id, Some(registration), Some(registration.copy(checkpoint = to, failure = None)))
 
   /** `registration` once the runner's port asked `at` a time to be left alone, `until` another one if it named it. It
-    * did so for a call that began while `since` was the runner's pause.
+    * did so for a call that began while `pauseBefore` was the runner's last pause.
     *
     * While the pause lasts, that call ran beside the one that began it. So it counts as the same refusal, and the
     * latest time that any of them names is the one that holds. A time that is over is as good as none.
     */
   def refused(
       registration: Backend.Registration,
-      since: Option[Backend.Pause],
+      pauseBefore: Option[Backend.Pause],
       until: Option[Instant],
       at: Instant
   ): Backend.Registration =
@@ -103,17 +105,17 @@ private[store] object Registry:
     val pause = registration.pause match
       case Some(pause) if pause.lasts(at) => pause.copy(until = (pause.until :: named.toList).max)
       case over                           =>
-        val refusals = over.fold(1)(pause => if since.contains(pause) then pause.refusals + 1 else pause.refusals)
+        val refusals = over.fold(1)(pause => if pauseBefore.contains(pause) then pause.refusals + 1 else pause.refusals)
         Backend.Pause(named.getOrElse(at.plusNanos(pauses.after(refusals).toNanos)), refusals)
     val began = registration.pause.filter(_.lasts(at)).fold(at)(_.until)
     val longer = java.time.Duration.between(began, pause.until)
     registration.copy(pause = Some(pause), pausedFor = registration.pausedFor.plus(longer))
 
-  /** `registration` once the runner's port answered a call that began while `since` was the runner's pause. It ends
-    * that pause, and no other one: one that began since was asked for after this call was made.
+  /** `registration` once the runner's port answered a call that began while `pauseBefore` was the runner's last pause.
+    * It ends that pause, and no other one: one that began since was asked for after this call was made.
     */
-  def answered(registration: Backend.Registration, since: Option[Backend.Pause]): Backend.Registration =
-    registration.copy(pause = registration.pause.filterNot(since.contains))
+  def answered(registration: Backend.Registration, pauseBefore: Option[Backend.Pause]): Backend.Registration =
+    registration.copy(pause = registration.pause.filterNot(pauseBefore.contains))
 
   /** Records `failure` for the runner `id`, keeping its checkpoint where `registry` has it, if it is registered. */
   def fail(registry: Map[RunnerId, Backend.Registration], id: RunnerId, failure: Backend.Failure): Option[Swap] =

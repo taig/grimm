@@ -483,7 +483,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   private[store] def running(handlers: Store.Handlers[F]): Resource[F, Unit] =
     // What an automation or a job fails at doesn't fail it, so what does is the store's failure: at no event, but at
     // the checkpoint
-    val attempting = attempts(handlers).map: runner =>
+    val attempting = attemptRunners(handlers).map: runner =>
       Runners.Looped(runner.id, runner.steps, failedAt = _ => runner.checkpoint)
     Resource
       .make(
@@ -539,7 +539,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
             F.pure(Settled(settled.flatMap(_.failed.sortBy(_.tried.position)), settled.flatMap(_.paused)))
           else round(runners)
       yield settled
-    round(attempts(handlers).tupleRight(AttemptRunner.Settling.nothing))
+    round(attemptRunners(handlers).tupleRight(AttemptRunner.Settling.nothing))
 
   /** What the store's runners are doing, read from the backend, so every node answers alike, whichever runs them: the
     * head, the node that holds the runner lock, the runner of each async read model, then of each automation and of
@@ -692,7 +692,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   /** The runners of the automations and then of the jobs that the settings don't switch off, which call their ports
     * through `handlers`.
     */
-  private def attempts(handlers: Store.Handlers[F]): List[AttemptRunner[F, ?]] =
+  private def attemptRunners(handlers: Store.Handlers[F]): List[AttemptRunner[F, ?]] =
     enabled.map(runner(_, handlers)) ++ enabledJobs.map(runner(_, handlers))
 
   /** Takes one step of `automation`, which calls no port, as [[step(automation:*,ports:Ps)*]] does. */
@@ -1415,7 +1415,7 @@ object Store:
       batch: Int = 1000,
       poll: FiniteDuration = 250.milliseconds,
       standby: FiniteDuration = 5.seconds,
-      backoff: Settings.Backoff = Settings.Backoff(),
+      backoff: Settings.Doubling = Settings.Doubling(),
       timeout: FiniteDuration = 10.seconds,
       handover: FiniteDuration = 1.minute,
       automations: Map[String, Settings.Automation] = Map.empty,
@@ -1451,7 +1451,7 @@ object Store:
     final case class Automation(
         concurrency: Int = 1,
         enabled: Boolean = true,
-        pauses: Backoff = Backoff(initial = 1.second, limit = 1.hour)
+        pauses: Doubling = Doubling(initial = 1.second, limit = 1.hour)
     )
 
     /** How the runners run the job named by its key in [[Settings.jobs]].
@@ -1471,14 +1471,14 @@ object Store:
     final case class Job(
         concurrency: Int = 1,
         enabled: Boolean = true,
-        pauses: Backoff = Backoff(initial = 1.second, limit = 1.hour)
+        pauses: Doubling = Doubling(initial = 1.second, limit = 1.hour)
     )
 
     /** What failed is tried again after `initial`, and after twice as long each next time, but never longer than
-      * `limit`. That alone never ends: only an automation that declares a time gives up, and a job after the attempts
-      * it declares.
+      * `limit`: how a runner backs off, and how the pauses of an event or a row grow. That alone never ends: only an
+      * automation that declares a time gives up, and a job after the attempts it declares.
       */
-    final case class Backoff(initial: FiniteDuration = 1.second, limit: FiniteDuration = 1.minute):
+    final case class Doubling(initial: FiniteDuration = 1.second, limit: FiniteDuration = 1.minute):
       /** How long to wait after the `failures`th failure, counting from 1. */
       def after(failures: Int): FiniteDuration =
         Iterator.iterate(initial.min(limit))(wait => (wait * 2).min(limit)).drop((failures - 1).max(0).min(64)).next()

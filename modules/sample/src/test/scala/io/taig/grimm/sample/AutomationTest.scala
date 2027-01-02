@@ -15,7 +15,7 @@ import zio.interop.catz.*
 import zio.test.*
 
 /** The sample's automations end to end, where one step of a reaction scenario can't show it: a registration mails one
-  * confirmation however often the runners settle, and none once that failed for a day, a cancelled session mails
+  * confirmation however often the runners settle, and none once that failed for a day, a canceled session mails
   * everyone who held a seat in it once, and an abstract that changes before or during the paid call is translated once,
   * in its final version. The mail server and the translator are fakes that record what they were asked.
   */

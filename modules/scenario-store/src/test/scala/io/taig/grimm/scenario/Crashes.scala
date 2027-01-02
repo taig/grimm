@@ -148,7 +148,7 @@ object Crashes:
             .use: (dead, store) =>
               for
                 _ <- dead.seed(automaton)(lend(alice, "1"))
-                // Every try ends in a crash, which the other node finds at once
+                // Every attempt ends in a crash, which the other node finds at once
                 seconds <- List(0, 1, 2, 4, 3).traverse: pause =>
                   advance(pause.seconds) *>
                     dying(ring => dead.settle((Bell = ring)))(store.settle((Bell = bell.ring))).map(_.failed.size)
@@ -261,7 +261,7 @@ object Crashes:
               yield result
           yield result
       ),
-      on("an event that failed before keeps the failures it had once another try is cut off, and is due at once"):
+      on("an event that failed before keeps the failures it had once another attempt is cut off, and is due at once"):
         factory =>
           for
             bell <- ringer(cursed)

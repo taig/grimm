@@ -685,7 +685,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
     val pausing = Store.Settings(automations =
       Map(
         "RingLoans" -> Store.Settings.Automation(pauses =
-          Store.Settings.Backoff(initial = 1.second, limit = 10.seconds)
+          Store.Settings.Doubling(initial = 1.second, limit = 10.seconds)
         )
       )
     )
@@ -1103,7 +1103,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
       ,
       test("an event that was set aside is tried when it is due, and until then, its runner asks for nothing"):
         import Ports.*
-        val pauses = Store.Settings.Backoff(initial = 30.minutes, limit = 30.minutes)
+        val pauses = Store.Settings.Doubling(initial = 30.minutes, limit = 30.minutes)
         val pausing = Store.Settings(automations = Map("RingLoans" -> Store.Settings.Automation(pauses = pauses)))
         for
           database <- MemoryDatabase.empty[Task]
@@ -1324,7 +1324,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
       test(
         "a row that fails is tried when its pause is over, and until then, the job goes on and then asks for nothing"
       ):
-        val pauses = Store.Settings.Backoff(initial = 30.minutes, limit = 30.minutes)
+        val pauses = Store.Settings.Doubling(initial = 30.minutes, limit = 30.minutes)
         for
           database <- MemoryDatabase.empty[Task]
           (factory, operations) <- counted(database.factory)

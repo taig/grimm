@@ -24,6 +24,10 @@ final private[store] class Window[F[_], K] private (
     state: SignallingRef[F, Window.State[K]],
     supervisor: Supervisor[F]
 )(using F: Async[F]):
+  /** Raises what failed the runner since this was last asked for, if anything did. */
+  private val failing: F[Unit] =
+    state.modify(state => (state.copy(failed = None), state.failed)).flatMap(_.traverse_(F.raiseError[Unit]))
+
   /** Waits for a free place, and starts there what `next` finds, given the keys of what runs already, which it never
     * answers with. If it finds nothing to start, it says when the next thing it knows of falls due, and this what to
     * rest until: that, or the end of anything that runs, as there may be something to start then, or to raise.
@@ -37,15 +41,11 @@ final private[store] class Window[F[_], K] private (
       found <- next(before.running)
       _ <- found.traverse_ : (key, work) =>
         start(key, work) *>
-          (state.waitUntil(state => state.failed.isDefined || !state.running(key)) *> failing).whenA(before.doubtful)
-      _ <- state.update(_.copy(doubtful = false)).whenA(before.doubtful)
+          (state.waitUntil(state => state.failed.isDefined || !state.running(key)) *> failing).whenA(before.failedLast)
+      _ <- state.update(_.copy(failedLast = false)).whenA(before.failedLast)
     yield found.swap.toOption
       .map(Rest(_, stirred = Option.when(before.running.nonEmpty)(state.waitUntil(_.ended != before.ended))))
-    stepped.onError(_ => state.update(_.copy(doubtful = true)))
-
-  /** Raises what failed the runner since this was last asked for, if anything did. */
-  private def failing: F[Unit] =
-    state.modify(state => (state.copy(failed = None), state.failed)).flatMap(_.traverse_(F.raiseError[Unit]))
+    stepped.onError(_ => state.update(_.copy(failedLast = true)))
 
   private def start(key: K, work: F[Unit]): F[Unit] =
     val ending = F.guaranteeCase(work): outcome =>
@@ -63,9 +63,9 @@ final private[store] class Window[F[_], K] private (
 
 private[store] object Window:
   /** What is `running`, by its key, how much has `ended` so far, what `failed` the runner since it was last raised, and
-    * whether the runner failed last, so it is `doubtful` that it gets anything done.
+    * whether the runner `failedLast`, so that it is doubtful that it gets anything done.
     */
-  final private case class State[K](running: Set[K], ended: Long, failed: Option[Throwable], doubtful: Boolean):
+  final private case class State[K](running: Set[K], ended: Long, failed: Option[Throwable], failedLast: Boolean):
     def started(key: K): State[K] = copy(running = running + key)
 
     def ended(key: K, failed: Option[Throwable]): State[K] =
@@ -76,6 +76,6 @@ private[store] object Window:
     */
   def apply[F[_], K](concurrency: Int)(using F: Async[F]): Resource[F, Window[F, K]] =
     (
-      Resource.eval(SignallingRef.of[F, State[K]](State(Set.empty, ended = 0, failed = None, doubtful = false))),
+      Resource.eval(SignallingRef.of[F, State[K]](State(Set.empty, ended = 0, failed = None, failedLast = false))),
       Supervisor[F](await = false)
     ).mapN(new Window(concurrency, _, _))

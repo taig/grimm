@@ -94,7 +94,7 @@ final class EventModel[
       duplicates(once(readModels).map(_.name), "readModel") ++
       duplicates(once(automations).map(_.name), "automation") ++
       duplicates(once(jobs).map(_.name), "job") ++
-      shared ++
+      sharedNames ++
       duplicates(ports.map(_.name), "port")
     // Scala keeps the `val`s of a read model's object apart, but one of them may hold several lookups, named alike
     val lookups = readModels.flatMap: readModel =>
@@ -109,11 +109,11 @@ final class EventModel[
       personal
     ) ++
       metadata ++ readModels.flatMap(revealing) ++ constraints.flatMap(claiming) ++ unregistered ++
-      commands.flatMap(ambiguous) ++ automations.flatMap(reacting) ++ automations.flatMap(impatient) ++
+      commands.flatMap(ambiguous) ++ automations.flatMap(reacting) ++ automations.flatMap(negativeTime) ++
       jobs.flatMap(working)
 
   /** The jobs that have the name of an automation, under which both would run. */
-  private def shared: List[EventModel.Violation] =
+  private def sharedNames: List[EventModel.Violation] =
     jobs
       .map(_.name: String)
       .filter(automation(_).isDefined)
@@ -265,7 +265,7 @@ final class EventModel[
     undeclared ++ impossible
 
   /** What breaks the rule that the time for which an automation tries an event isn't negative. */
-  private def impatient(automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, M]): Option[EventModel.Violation] =
+  private def negativeTime(automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, M]): Option[EventModel.Violation] =
     automation.givesUpAfter
       .filter(_ < Duration.Zero)
       .map(EventModel.Violation.NegativeTime(s"automation:${automation.name}", _))
@@ -568,7 +568,8 @@ object EventModel:
       */
     case UnreturnedRejection(element: String, commands: List[String], rejection: String)
 
-    /** The automation `element` gives an event up once `after` has passed since its first try, which is negative. */
+    /** The automation `element` gives an event up once `after` has passed since its first attempt, which is negative.
+      */
     case NegativeTime(element: String, after: FiniteDuration)
 
     /** The violation as a reader would want it explained. */

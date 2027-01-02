@@ -109,7 +109,7 @@ object SettingAside:
     Store.Settings(automations =
       Map(
         "RingLoans" -> Store.Settings
-          .Automation(concurrency, enabled, pauses = Store.Settings.Backoff(initial = 1.second, limit = 4.seconds))
+          .Automation(concurrency, enabled, pauses = Store.Settings.Doubling(initial = 1.second, limit = 4.seconds))
       )
     )
 
@@ -224,7 +224,7 @@ object SettingAside:
               after.isEmpty
             )
       ,
-      on("a try goes by what is so by then, so an event that became pointless is skipped and no longer open"):
+      on("an attempt goes by what is so by then, so an event that became pointless is skipped and no longer open"):
         factory =>
           Store[Task](unnoticed, factory).use: store =>
             for
@@ -240,7 +240,7 @@ object SettingAside:
               open <- store.status.map(setAside)
             yield assertTrue(failing == 1, settled == Settled(Nil), rung.isEmpty, open.isEmpty)
       ,
-      on("a try mints the same values for the command as the one before, derived from the event's id"): factory =>
+      on("an attempt mints the same values for the command as the one before, derived from the event's id"): factory =>
         val trigger = UUID(7, 7)
         def issued(factory: Backend.Factory[Task], broken: BookId*): Task[Option[UUID]] =
           Store[Task](unnoticed, factory).use: store =>
@@ -361,7 +361,7 @@ object SettingAside:
               failures <- store.status.map(setAside(_).map(_.failure.times))
             yield (after, early, due, failures)
         yield assertTrue(before.map(_.failure.times) == List(2), outcome == (before, Nil, List(cursed), List(3))),
-      on("the status shows what is set aside, how often it failed, the class of the last error, and the next try"):
+      on("the status shows what is set aside, how often it failed, the class of the last error, and the next attempt"):
         factory =>
           Store[Task](ringing, factory, pausing()).use: store =>
             for
@@ -408,7 +408,7 @@ object SettingAside:
         ),
       on("settling ends, however short the pauses are, and tries nothing twice"): factory =>
         val settings = Store.Settings(automations =
-          Map("RingLoans" -> Store.Settings.Automation(pauses = Store.Settings.Backoff(Duration.Zero, Duration.Zero)))
+          Map("RingLoans" -> Store.Settings.Automation(pauses = Store.Settings.Doubling(Duration.Zero, Duration.Zero)))
         )
         Store[Task](ringing, factory, settings).use: store =>
           for
@@ -519,7 +519,7 @@ object SettingAside:
     val all: List[(String, Outage)] = List(
       "as the head is read" -> ((backend, down) =>
         new Forwarding(backend):
-          override def head = unless(down)(backend.head)
+          override val head = unless(down)(backend.head)
       ),
       "as an event is taken" -> ((backend, down) =>
         new Forwarding(backend):

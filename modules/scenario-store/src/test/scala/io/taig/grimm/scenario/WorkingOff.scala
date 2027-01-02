@@ -153,7 +153,7 @@ object WorkingOff:
     Store.Settings(jobs =
       Map(
         job -> Store.Settings
-          .Job(concurrency, enabled, pauses = Store.Settings.Backoff(initial = 1.second, limit = 4.seconds))
+          .Job(concurrency, enabled, pauses = Store.Settings.Doubling(initial = 1.second, limit = 4.seconds))
       )
     )
 
@@ -416,7 +416,7 @@ object WorkingOff:
       on("settling tries no row twice as it is, whatever its command left it as, and however short the pauses are"):
         factory =>
           val settings = Store.Settings(jobs =
-            Map("OrderBooks" -> Store.Settings.Job(pauses = Store.Settings.Backoff(Duration.Zero, Duration.Zero)))
+            Map("OrderBooks" -> Store.Settings.Job(pauses = Store.Settings.Doubling(Duration.Zero, Duration.Zero)))
           )
           Store[Task](ordering, factory, settings).use: store =>
             for

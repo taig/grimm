@@ -27,26 +27,26 @@ final private[store] class Pausing[F[_]] private (
     writing: Mutex[F],
     paused: Ref[F, Option[Instant]]
 )(using F: Concurrent[F]):
-  /** One attempt at something the runner started while `since` was its pause. `handle` is given what each call of the
-    * port has to go through: it isn't made if the runner pauses by now, and if the port answers it, that ends the pause
-    * `since`.
+  /** One attempt at something the runner started while `pauseBefore` was its last pause. `handle` is given what each
+    * call of the port has to go through: it isn't made if the runner pauses by now, and if the port answers it, that
+    * ends `pauseBefore`.
     */
-  def attempt[A](since: Option[Backend.Pause])(handle: (F[Any] => F[Any]) => F[A]): F[A] =
+  def attempt[A](pauseBefore: Option[Backend.Pause])(handle: (F[Any] => F[Any]) => F[A]): F[A] =
     F.ref(false)
       .flatMap: answered =>
-        handle(call => free *> call <* answered.set(true)).attempt
-          .flatTap(_ => answered.get.flatMap(answered => resume(since).whenA(answered && since.isDefined)))
+        handle(call => unlessPaused *> call <* answered.set(true)).attempt
+          .flatTap(_ => answered.get.flatMap(answered => resume(pauseBefore).whenA(answered && pauseBefore.isDefined)))
           .rethrow
 
   /** Until when the runner pauses, if `cause` says that its port asked for that. It is what a call was answered with
-    * that an [[attempt]] made which began while `since` was the runner's pause.
+    * that an [[attempt]] made which began while `pauseBefore` was the runner's last pause.
     */
-  def refused(since: Option[Backend.Pause], cause: Throwable): F[Option[Instant]] = cause match
+  def refused(pauseBefore: Option[Backend.Pause], cause: Throwable): F[Option[Instant]] = cause match
     case Port.NotNow(until) =>
       writing.lock.surround:
         for
           at <- now
-          registration <- change(Registry.refused(_, since, until, at)): registration =>
+          registration <- change(Registry.refused(_, pauseBefore, until, at)): registration =>
             registration.pause.traverse_(pause => signal(Signal.Runner.Paused(runner, pause.until)))
           until = registration.pause.map(_.until)
           _ <- paused.set(until)
@@ -55,14 +55,14 @@ final private[store] class Pausing[F[_]] private (
     case _                       => F.pure(None)
 
   /** Raises an [[Pausing.Uncalled]] if the runner pauses by now. */
-  private val free: F[Unit] =
+  private val unlessPaused: F[Unit] =
     writing.lock.surround:
       (paused.get, now).flatMapN: (until, at) =>
         until.filter(_.isAfter(at)).traverse_(until => F.raiseError(Pausing.Uncalled(until)))
 
-  /** Ends the pause `since`, unless it isn't the runner's anymore. */
-  private def resume(since: Option[Backend.Pause]): F[Unit] =
-    change(Registry.answered(_, since))(_ => signal(Signal.Runner.Unpaused(runner))).void
+  /** Ends `pauseBefore`, unless it isn't the runner's pause anymore. */
+  private def resume(pauseBefore: Option[Backend.Pause]): F[Unit] =
+    change(Registry.answered(_, pauseBefore))(_ => signal(Signal.Runner.Unpaused(runner))).void
 
   /** Changes the runner's registration to what `next` makes of it, and then does what comes `afterwards`, unless
     * nothing changed. If another writer changed the registration meanwhile, such as the runner, which moves its

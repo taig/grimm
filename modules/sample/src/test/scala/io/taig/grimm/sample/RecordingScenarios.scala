@@ -44,7 +44,7 @@ object RecordingScenarios:
       .givenEvents(scheduled*)
       .when(handingIn, Author(user = Some(grace)), (recording = take))
       .thenRejected(Chairing.NotChair),
-    scenario(handInRecording, "A cancelled session has no recording")
+    scenario(handInRecording, "A canceled session has no recording")
       .givenEvents((scheduled :+ sessionCancelled(SessionCancelled(keynote, devconf, morning.start)))*)
       .when(handingIn, byAda, (recording = take))
       .thenRejected(SessionNotFound),

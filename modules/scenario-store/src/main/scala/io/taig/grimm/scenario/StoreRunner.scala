@@ -113,7 +113,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]](model: X,
       )
 
   /** Takes `step` for the row that `when` names, if `job` takes it from `store` at that time, and is idle otherwise. */
-  private def stepping[K, S, R](store: Store[F, X], job: Job[?, K, S, ?, ?, ?, ?, ?, ?], when: Taking)(
+  private def stepping[K, S, R](store: Store[F, X], job: Job[?, K, S, ?, ?, ?, ?, ?, ?], when: Pick)(
       step: Job.Taken[K, S] => F[Reaction[Any, R]]
   ): F[Either[String, Reaction[Any, R]]] =
     val projection = job.lookup.readModel.projection
@@ -131,7 +131,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]](model: X,
       .traverse(port => PortTable(port, answers).map(port.name -> _))
       .map(_.toList.map((port, table) => port -> ((request: Any) => table.answer(request).liftTo[F])).toMap)
 
-  /** Seeds `history` on a fresh store and settles every async read model to the head, then compares the reaction of
+  /** Seeds `events` on a fresh store and settles every async read model to the head, then compares the reaction of
     * `step`, which calls `port`, if any, and stamps its events with the metadata `schema`, with the `expected` one.
     */
   private def reacting[M](

@@ -17,7 +17,7 @@ import io.taig.grimm.Unreactable
 private[grimm] object Runners:
   /** Runs the loops of `readModels`, which catch up through `commits`, of `erasure`, and those `attempting` what the
     * automations and the jobs handle, for as long as `node` holds the runner lock of the tenure numbered `tenure`, and
-    * stands by while another node does, asking for it every [[Store.Settings.standby]]. Cancelling it stops the loops,
+    * stands by while another node does, asking for it every [[Store.Settings.standby]]. Canceling it stops the loops,
     * and then gives the lock up.
     *
     * It ends on its own only once another application version took the store over, which every write of `backend` is

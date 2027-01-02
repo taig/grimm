@@ -8,11 +8,11 @@ import cats.syntax.all.*
 import java.time.Instant
 import java.util.UUID
 
-/** The tries that the runner `runner` began on the node `node` and that haven't ended yet, for as long as it runs there
-  * (ADR 0070). It knows what is tried by its entry alone, so it serves whatever a runner tries.
+/** The attempts that the runner `runner` began on the node `node` and that haven't ended yet, for as long as it runs
+  * there (ADR 0070). It knows what is tried by its entry alone, so it serves whatever a runner tries.
   *
-  * The entry says that a try runs, and where, from the moment it begins until it ends, whatever it ends in. So if the
-  * node is gone and the entry still says so, the try crashed, and whoever tries it next finds that out.
+  * The entry says that an attempt runs, and where, from the moment it begins until it ends, whatever it ends in. So if
+  * the node is gone and the entry still says so, the attempt crashed, and whoever tries it next finds that out.
   *
   * @param open
   *   what is being tried, by its key. It is kept here before it is written, so this misses nothing that was written
@@ -36,7 +36,7 @@ final private[store] class Starts[F[_]] private (
   def retry(entry: Backend.Entry, at: Instant): F[Beginning[Unit]] =
     begin(found = Some(entry), entry, at)(there = _ => F.pure(Some(())))
 
-  /** Begins to try, `at` a time, what has the entry `entry` from then on, unless the last try of it still runs on
+  /** Begins to try, `at` a time, what has the entry `entry` from then on, unless the last attempt at it still runs on
     * another node or crashed there. One that this node began is over: it was cut off, and this node couldn't write
     * that.
     *
@@ -69,7 +69,7 @@ final private[store] class Starts[F[_]] private (
   def running(entry: Backend.Entry): F[Boolean] =
     elsewhere(entry).existsM(start => backend.runnerLockHolder.map(_.contains(start.node)))
 
-  /** The start of the try that `entry` says runs, if that isn't on this node. */
+  /** The start of the attempt that `entry` says runs, if that isn't on this node. */
   private def elsewhere(entry: Backend.Entry): Option[Backend.Entry.Start] = entry.start.filter(_.node != node)
 
   /** Writes in `transaction` that `started` runs, in place of the entry that was `found`, if there was any. None, and
@@ -114,42 +114,42 @@ final private[store] class Starts[F[_]] private (
   private def forget(started: Started): F[Unit] = open.update(_.removed(started.entry.key))
 
 private[store] object Starts:
-  /** A try that began: its `start`, and the `entry` of what is tried without it. */
+  /** An attempt that began: its `start`, and the `entry` of what is tried without it. */
   final case class Started(entry: Backend.Entry, start: Backend.Entry.Start):
-    /** The entry for as long as the try runs. */
+    /** The entry for as long as the attempt runs. */
     val noted: Backend.Entry = entry.copy(start = Some(start))
 
-    /** The entry there is if the try never began. An event stays taken. A row that never failed is open as its read
+    /** The entry there is if the attempt never began. An event stays taken. A row that never failed is open as its read
       * model says, and needs none.
       */
     val before: Option[Backend.Entry] = entry.taken match
       case Backend.Entry.Taken.Row(_, _) if entry.failure.isEmpty => None
       case _                                                      => Some(entry)
 
-    /** When the first try began that failed, or this one, if none did before. */
+    /** When the first attempt began that failed, or this one, if none did before. */
     val since: Instant = entry.failure.fold(start.at)(_.since)
 
-    /** How often it failed if this try fails, too. */
+    /** How often it failed if this attempt fails, too. */
     val failures: Int = entry.failure.fold(1)(_.times + 1)
 
   /** What comes of beginning to try something, an `A`. */
   enum Beginning[+A]:
-    /** The try began, and this is `what` there is to try. */
+    /** The attempt began, and this is `what` there is to try. */
     case Begun(started: Started, what: A)
 
-    /** The last try was `started` on a node that died with it, and is to be ended as a failure before there is another
-      * one. Every node that doesn't run the runners counts as dead, as nothing tells it from one that is.
+    /** The last attempt was `started` on a node that died with it, and is to be ended as a failure before there is
+      * another one. Every node that doesn't run the runners counts as dead, as nothing tells it from one that is.
       */
     case Crashed(started: Started) extends Beginning[Nothing]
 
-    /** The last try may still run, on the node that runs the runners. */
+    /** The last attempt may still run, on the node that runs the runners. */
     case Running extends Beginning[Nothing]
 
     /** Another node changed the entry since it was read, or is done with it, or there is nothing to try anymore. */
     case Changed extends Beginning[Nothing]
 
-  /** The tries of `runner` on the node `node`, for as long as it runs there. Release it once nothing runs anymore:
-    * whatever hasn't ended by then was cut off, which is no try, so this takes it back.
+  /** The attempts of `runner` on the node `node`, for as long as it runs there. Release it once nothing runs anymore:
+    * whatever hasn't ended by then was cut off, which isn't counted, so this takes it back.
     */
   def apply[F[_]](backend: Backend[F], runner: RunnerId, node: UUID)(using F: Async[F]): Resource[F, Starts[F]] =
     Resource.make(

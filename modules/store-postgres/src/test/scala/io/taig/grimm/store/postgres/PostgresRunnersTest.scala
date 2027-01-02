@@ -134,7 +134,7 @@ object PostgresRunnersTest extends ZIOSpecDefault:
       ,
       test("a node stops within seconds although its database doesn't answer anymore, and leaves nothing behind"):
         // Failing over and over, it always has something to ask the database
-        val pauses = Store.Settings.Backoff(initial = 10.milliseconds, limit = 10.milliseconds)
+        val pauses = Store.Settings.Doubling(initial = 10.milliseconds, limit = 10.milliseconds)
         val restless = Store.Settings(automations = Map("RingLoans" -> Store.Settings.Automation(pauses = pauses)))
         ZIO.scoped:
           for
@@ -223,7 +223,7 @@ object PostgresRunnersTest extends ZIOSpecDefault:
           ).tupled.use: (opened, other) =>
             val (backend, node) = opened
             val cutOff = new Forwarding.Node(node):
-              override def appended =
+              override val appended =
                 Stream.exec(
                   asks.getAndUpdate(_ + 1).flatMap(ask => reconnect.await.when(ask == 1)).unit
                 ) ++ node.appended

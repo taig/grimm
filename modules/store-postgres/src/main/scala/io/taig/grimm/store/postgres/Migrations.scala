@@ -97,8 +97,9 @@ private[postgres] object Migrations:
     ),
     List(
       // What each runner took and isn't done with, by the key of it: the position of an event, as a number, or the key
-      // of a row, as an array of texts. An entry of a row says at which position it took it (ADR 0071). If it failed, it says when the first try that did was started, how often it failed, and the class of the last error
-      // (ADR 0065). If a try of it began and hasn't ended, it says on which node and when (ADR 0070). The runner is named
+      // of a row, as an array of texts. An entry of a row says at which position it took it (ADR 0071). If it failed, it
+      // says when the first attempt that did was started, how often it failed, and the class of the last error (ADR
+      // 0065). If an attempt at it began and hasn't ended, it says on which node and when (ADR 0070). The runner is named
       // as in `checkpoint`
       schema => s"""CREATE TABLE $schema.entry (
                    |  kind text NOT NULL,

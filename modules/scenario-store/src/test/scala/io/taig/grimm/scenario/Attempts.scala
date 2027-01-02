@@ -378,7 +378,7 @@ object Attempts:
       ),
       on("settling ends, however short the pauses are, also if the last command fails"): factory =>
         val settings = Store.Settings(jobs =
-          Map("OrderBooks" -> Store.Settings.Job(pauses = Store.Settings.Backoff(Duration.Zero, Duration.Zero)))
+          Map("OrderBooks" -> Store.Settings.Job(pauses = Store.Settings.Doubling(Duration.Zero, Duration.Zero)))
         )
         Store[Task](WorkingOff.ordering, factory, settings).use: store =>
           for
@@ -601,7 +601,7 @@ object Attempts:
             (store.settle((Supplier = dealer.supply)), store.get(OpenWishes, WishId("1")).map(_.open)).tupled
           asked <- dealer.lately
         yield exhausted && assertTrue(left == List(3), settled == Settled(Nil), !open, asked.isEmpty),
-      on("a deployment in the middle of a row costs no attempt, and failures and their pauses carry over"): factory =>
+      on("a deploy in the middle of a row costs no attempt, and failures and their pauses carry over"): factory =>
         for
           (record, recorded) <- Conformance.recording
           dealer <- dealer(books("1")*)

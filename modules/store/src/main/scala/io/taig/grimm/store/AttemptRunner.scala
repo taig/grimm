@@ -16,9 +16,9 @@ import scala.concurrent.duration.*
 /** The runner of an automation or of a job, whatever both do alike (ADR 0071): it handles one thing after the other, as
   * its `source` finds them, and up to `concurrency` of them at once.
   *
-  * What it tries has an entry from the moment the try begins. Once it is handled, its entry goes. So the entries say
-  * what of it is still open: what runs, what was cut off or crashed, and what failed. Something that failed waits for a
-  * pause, which its entry says, and the runner goes on with the rest (ADR 0065).
+  * What it tries has an entry from the moment the attempt begins. Once it is handled, its entry goes. So the entries
+  * say what of it is still open: what runs, what was cut off or crashed, and what failed. Something that failed waits
+  * for a pause, which its entry says, and the runner goes on with the rest (ADR 0065).
   *
   * What its node crashed with failed as well, which the next node to run this finds out. What is cut off as this stops
   * did not, so its entry is made what it was before (ADR 0070). If the store failed, nothing is known of what was
@@ -129,7 +129,7 @@ final private[store] class AttemptRunner[F[_], R](
             case Idle(due)          => F.pure(Right(Left(due)))
             case Changed()          => unlessPaused(look)
 
-  /** Handles what was `found`, or counts that its last try crashed. Answers why it is left undone, if it is. */
+  /** Handles what was `found`, or counts that its last attempt crashed. Answers why it is left undone, if it is. */
   private def work(
       starts: Starts[F],
       pausing: Pausing[F],
@@ -145,11 +145,11 @@ final private[store] class AttemptRunner[F[_], R](
   private def attempt(starts: Starts[F], pausing: Pausing[F], begun: Begun[F, R]): F[Attempted[R]] =
     val started = begun.started
     pausing
-      .attempt(begun.since)(begun.work.handle)
+      .attempt(begun.pauseBefore)(begun.work.handle)
       .attempt
       .flatMap: outcome =>
         val refused = outcome match
-          case Right(Reaction.Unanswered(_, cause)) => pausing.refused(begun.since, cause)
+          case Right(Reaction.Unanswered(_, cause)) => pausing.refused(begun.pauseBefore, cause)
           case _                                    => F.pure(None)
         refused.flatMap:
           case Some(until) => starts.takeBack(started).as(Attempted(outcome, Some(Settled.Paused(id, until))))
@@ -161,7 +161,7 @@ final private[store] class AttemptRunner[F[_], R](
               case None =>
                 outcome.liftTo[F].flatMap(done(starts, begun, _)).as(Attempted(outcome, left = None))
 
-  /** Counts that a try `crashed`. None if another node got to it first. */
+  /** Counts that an attempt `crashed`. None if another node got to it first. */
   private def crash(starts: Starts[F], crashed: Crash[F, R]): F[Option[Settled.Failed]] =
     val start = crashed.started.start
     val cause = Crashed(id, start.node)
@@ -183,12 +183,12 @@ final private[store] class AttemptRunner[F[_], R](
   private def failed(found: Found[F, R], cause: Throwable): Settled.Failed =
     Settled.Failed(found.work.tried, found.started.failures)(cause)
 
-  /** Counts that `cause` failed the try that was `found`. Its entry then says so, and when it is due again, or goes if
-    * nothing is left to do about it. Either is reported, after what is to be reported `before`, unless another node
+  /** Counts that `cause` failed the attempt that was `found`. Its entry then says so, and when it is due again, or goes
+    * if nothing is left to do about it. Either is reported, after what is to be reported `before`, unless another node
     * changed the entry meanwhile: then this is false, and counts nothing.
     *
     * @param ended
-    *   when the try ended, given what time it is now, both by the runner's [[Backend.Registration.active]] clock
+    *   when the attempt ended, given what time it is now, both by the runner's [[Backend.Registration.active]] clock
     */
   private def fail(starts: Starts[F], found: Found[F, R], cause: Throwable, ended: Instant => Instant)(
       before: F[Unit]
@@ -244,22 +244,23 @@ private[store] object AttemptRunner:
       */
     def unmoved(reaction: Reaction[Any, R]): F[Option[Throwable]]
 
-    /** How long it waits until it is tried again, from `now` on, now that the try that was `started` failed, which
+    /** How long it waits until it is tried again, from `now` on, now that the attempt that was `started` failed, which
       * `ended` at a time. None if that was its last one. Both are [[Backend.Registration.active]] times.
       */
     def retryIn(started: Starts.Started, ended: Instant, now: Instant): Option[FiniteDuration]
 
-    /** Whether something is to be done about it once its last try failed, which is due at once. If not, its entry goes.
+    /** Whether something is to be done about it once its last attempt failed, which is due at once. If not, its entry
+      * goes.
       */
     def followedUp: Boolean
 
-    /** Reports how a try of it `ended`. */
+    /** Reports how an attempt at it `ended`. */
     def report(ended: Ended): F[Unit]
 
   /** What looks for the next thing to try. */
   trait Looking[F[_], R]:
-    /** Looks for the next thing to try, and begins the try with `starts`. Given is the runner's `registration`, which
-      * isn't paused.
+    /** Looks for the next thing to try, and begins the attempt with `starts`. Given is the runner's `registration`,
+      * which isn't paused.
       *
       * @param running
       *   what this node is trying, which is left alone
@@ -282,7 +283,7 @@ private[store] object AttemptRunner:
   /** Something changed what was looked at meanwhile, such as another node, so this is to look again. */
   final case class Changed[F[_], R]() extends Looked[F, R]
 
-  /** Some `work` that a try was `started` of. */
+  /** Some `work` that an attempt was `started` at. */
   sealed trait Found[F[_], R] extends Looked[F, R]:
     def started: Starts.Started
 
@@ -290,16 +291,16 @@ private[store] object AttemptRunner:
 
     final def key: Backend.Entry.Key = started.entry.key
 
-  /** The try has just begun, so the runner is to handle it. If the port didn't answer `since` the runner last paused,
-    * that is the pause there was as the try began, over by then.
+  /** The attempt has just begun, so the runner is to handle it. `pauseBefore` is the runner's last pause, which was
+    * over as the attempt began, if the port hasn't answered since.
     */
-  final case class Begun[F[_], R](started: Starts.Started, work: Work[F, R], since: Option[Backend.Pause])
+  final case class Begun[F[_], R](started: Starts.Started, work: Work[F, R], pauseBefore: Option[Backend.Pause])
       extends Found[F, R]
 
-  /** The try crashed, which the runner is to count. */
+  /** The attempt crashed, which the runner is to count. */
   final case class Crash[F[_], R](started: Starts.Started, work: Work[F, R]) extends Found[F, R]
 
-  /** What became of a try, as far as it is reported. */
+  /** What became of an attempt, as far as it is reported. */
   enum Ended:
     /** The node `node` died with it. */
     case Crashed(node: UUID)

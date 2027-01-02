@@ -133,7 +133,7 @@ object GivingUp:
               yield rung
           signals <- recorded.map(_.collect { case signal: Signal.Automation => signal })
         yield assertTrue(rung == List(cursed), signals.isEmpty),
-      on("the time counts from the first try, however often the store was opened again since"): factory =>
+      on("the time counts from the first attempt, however often the store was opened again since"): factory =>
         for
           bell <- ringer(cursed)
           settled = Store[Task](patient, factory, pausing()).use: store =>
@@ -155,7 +155,7 @@ object GivingUp:
           after.isEmpty,
           nothing.isEmpty
         ),
-      on("an event that was appended long before its first try gets the whole time"): factory =>
+      on("an event that was appended long before its first attempt gets the whole time"): factory =>
         Store[Task](patient, factory, pausing()).use: store =>
           for
             bell <- ringer(cursed)
@@ -250,7 +250,7 @@ object GivingUp:
             open.isEmpty,
             after == Settled(Nil)
           ),
-      on("a try that was cut off is none, so the time counts from the next one"): factory =>
+      on("an attempt that was cut off isn't counted, so the time counts from the next one"): factory =>
         Store[Task](patient, factory, pausing()).use: store =>
           for
             reached <- Promise.make[Nothing, Unit]

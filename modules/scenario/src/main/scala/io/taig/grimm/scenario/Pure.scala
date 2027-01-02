@@ -130,7 +130,7 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, ?, M]):
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
   private def taken[K, S, Meta](
       job: Job[?, K, S, ?, ?, ?, ?, ?, Meta],
-      when: Taking,
+      when: Pick,
       events: List[Event[Any, Meta]]
   ): Either[String, Option[Job.Taken[K, S]]] =
     val readModel = job.lookup.readModel

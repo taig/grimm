@@ -485,7 +485,7 @@ object JobScenario:
       * attempts that is, and its command is supplied the pinned `supplied` values.
       */
     def whenAttempted(key: K, at: Instant, supplied: Sup): AttemptExpectation[P, E, M] =
-      AttemptExpectation(job, title, history, taking(key, at, Encode.supplied(job.command.supplies, supplied)), Nil)
+      AttemptExpectation(job, title, history, pick(key, at, Encode.supplied(job.command.supplies, supplied)), Nil)
 
     /** The job makes an attempt at a row, whose command is supplied nothing. */
     def whenAttempted(key: K, at: Instant)(using
@@ -500,15 +500,15 @@ object JobScenario:
         job,
         title,
         history,
-        taking(key, at, Encode.supplied(job.lastCommand.supplies, supplied))
+        pick(key, at, Encode.supplied(job.lastCommand.supplies, supplied))
       )
 
     /** The job gives a row up, whose last command is supplied nothing. */
     def whenGivenUp(key: K, at: Instant)(using empty: NamedTuple.Empty =:= LS): GivingUpExpectation[L, M] =
       whenGivenUp(key, at, empty(NamedTuple.Empty))
 
-    private def taking(key: K, at: Instant, supplied: SortedMap[String, io.circe.Json]): Taking =
-      Taking(job.lookup.readModel.projection.printed(key), at, supplied)
+    private def pick(key: K, at: Instant, supplied: SortedMap[String, io.circe.Json]): Pick =
+      Pick(job.lookup.readModel.projection.printed(key), at, supplied)
 
   /** What a scenario of an attempt expects, once its port table is complete. A job always issues a command, so none
     * ends with its call.
@@ -517,7 +517,7 @@ object JobScenario:
       job: Job[?, ?, ?, P, E, ?, ?, ?, M],
       title: String,
       history: List[Given],
-      when: Taking,
+      when: Pick,
       portTable: List[Answer]
   ) extends SkippingExpectation[P, E, M, Scenario.Attempt](job.name, job.port, job.metadata):
     /** The port the job calls answers `request` with `response`: a row of the port table, which answers every request
@@ -539,7 +539,7 @@ object JobScenario:
       job: Job[?, ?, ?, ?, ?, ?, L, ?, M],
       title: String,
       history: List[Given],
-      when: Taking
+      when: Pick
   ) extends StepExpectation[EmptyTuple, L, M, Scenario.GivingUp](job.name, calls = None, job.metadata):
     override private[scenario] def outcome(expected: Outcome.Reacted): Scenario.GivingUp =
       Scenario.GivingUp(job.name, title, history, when, expected)

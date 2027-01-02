@@ -21,8 +21,8 @@ import scala.concurrent.duration.FiniteDuration
   * as every command does. The rejections it lists are dropped. An event fails on any other, on a port that raises an
   * error, and if the process crashes meanwhile (ADR 0070): it is set aside and tried again later, while the automation
   * goes on with the events after it (ADR 0065). A port that raises a [[Port.NotNow]] fails no event, and the automation
-  * pauses instead (ADR 0069). It tries an event for `givesUpAfter`, counted from its first try and without the pauses,
-  * and gives up one that still fails then. Without such a time it never gives up. It reads every event with the
+  * pauses instead (ADR 0069). It tries an event for `givesUpAfter`, counted from its first attempt and without the
+  * pauses, and gives up one that still fails then. Without such a time it never gives up. It reads every event with the
   * metadata `metadata`.
   *
   * It is at least once (ADR 0004): a port may be called again for an event, and the command's `fresh` values are
@@ -117,7 +117,7 @@ object Automation:
         automation.givesUpAfter
       )
 
-    /** Gives an event up that still fails once `after` has passed since its first try, as [[Issuing.givesUp]] does:
+    /** Gives an event up that still fails once `after` has passed since its first attempt, as [[Issuing.givesUp]] does:
       * `.calls(Mailer)((event, state) => …).givesUp(after = 1.day)`.
       */
     def givesUp(
@@ -296,8 +296,8 @@ object Automation:
     def drops[X](rejections: X)(using several: Several[X, Rejection[?]]): Issuing[N, T, A, S, P, I, E, Sup, M] =
       Issuing(name, schema, triggers, narrowedBy, model, call)(command, input, several.toList(rejections), givesUpAfter)
 
-    /** Gives an event up that still fails once `after` has passed since its first try: `.givesUp(after = 1.day)`. Only
-      * a signal tells of it, so a failure that the application should record belongs in the port's response. An
+    /** Gives an event up that still fails once `after` has passed since its first attempt: `.givesUp(after = 1.day)`.
+      * Only a signal tells of it, so a failure that the application should record belongs in the port's response. An
       * automation that doesn't say so never gives up.
       *
       * The time doesn't count from when the event was appended, so each one is tried at least once, even if `after` is

@@ -380,7 +380,7 @@ final private class PostgresBackend[F[_]](
         .execute(
           sql"""INSERT INTO #$entryTable
                   (kind, name, version, key, position, tried, due, failures, failure, node, started)
-                VALUES (${PostgresBackend.runner}, $entryKey, ${PostgresBackend.attempts})
+                VALUES (${PostgresBackend.runner}, $entryKey, ${PostgresBackend.entryState})
                 ON CONFLICT (kind, name, version, key) DO NOTHING""".command
         )((runner, entry.key, entry))
         .map(_ == Completion.Insert(1))
@@ -392,9 +392,9 @@ final private class PostgresBackend[F[_]](
         case Some(next) =>
           session
             .execute(
-              sql"""UPDATE #$entryTable SET (position, tried, due, failures, failure, node, started) = (${PostgresBackend.attempts})
+              sql"""UPDATE #$entryTable SET (position, tried, due, failures, failure, node, started) = (${PostgresBackend.entryState})
                     WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
-                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM (${PostgresBackend.attempts})""".command
+                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM (${PostgresBackend.entryState})""".command
             )((next, runner, from.key, from))
             .map(_ == Completion.Update(1))
         case None =>
@@ -402,7 +402,7 @@ final private class PostgresBackend[F[_]](
             .execute(
               sql"""DELETE FROM #$entryTable
                     WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
-                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM (${PostgresBackend.attempts})""".command
+                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM (${PostgresBackend.entryState})""".command
             )((runner, from.key, from))
             .map(_ == Completion.Delete(1))
 
@@ -1295,7 +1295,7 @@ object PostgresBackend:
   /** What an entry says of its key, as the `position`, `tried`, `due`, `failures`, `failure`, `node` and `started`
     * columns of `entry`.
     */
-  private val attempts: Encoder[Backend.Entry] =
+  private val entryState: Encoder[Backend.Entry] =
     (int8.opt *: instant.opt *: instant *: int4 *: text.opt *: uuid.opt *: instant.opt).contramap: entry =>
       (
         rowPosition(entry.taken),

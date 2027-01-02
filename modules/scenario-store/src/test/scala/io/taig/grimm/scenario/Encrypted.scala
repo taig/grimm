@@ -92,21 +92,21 @@ object Encrypted:
             after.map(_.reply) == Right(Some(Shredded(ada))),
             other.map(_.reply) == Right(Some(Revealed(grace, "Grace Hopper")))
           ),
-      on("an event that an automation set aside reads shredded at the next try, once its subject's key is destroyed"):
-        factory =>
-          Store[Task](greeting, factory).use: store =>
-            for
-              names <- Ref.make(List.empty[Option[String]])
-              greeter = (name: Option[String]) =>
-                names.update(_ :+ name) *> ZIO.fail(IllegalStateException("Hoarse")).when(name.isDefined).unit
-              _ <- store.seed(author)(introduce(ada, "Ada"))
-              _ <- store.settle((Greeter = greeter))
-              _ <- destroy(factory, ada)
-              _ <- TestClock.adjust(1.second)
-              settled <- store.settle((Greeter = greeter))
-              names <- names.get
-            yield assertTrue(names == List(Some("Ada"), None), settled == Settled(Nil))
-      ,
+      on(
+        "an event that an automation set aside reads shredded at the next attempt, once its subject's key is destroyed"
+      ): factory =>
+        Store[Task](greeting, factory).use: store =>
+          for
+            names <- Ref.make(List.empty[Option[String]])
+            greeter = (name: Option[String]) =>
+              names.update(_ :+ name) *> ZIO.fail(IllegalStateException("Hoarse")).when(name.isDefined).unit
+            _ <- store.seed(author)(introduce(ada, "Ada"))
+            _ <- store.settle((Greeter = greeter))
+            _ <- destroy(factory, ada)
+            _ <- TestClock.adjust(1.second)
+            settled <- store.settle((Greeter = greeter))
+            names <- names.get
+          yield assertTrue(names == List(Some("Ada"), None), settled == Settled(Nil)),
       on("an inline read model folds revealed values, fetching the keys of an append's batch at once"): factory =>
         for
           gets <- Ref.make(List.empty[Set[Tag]])

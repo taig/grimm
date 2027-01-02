@@ -103,7 +103,7 @@ object Scenario:
       job: String,
       title: String,
       history: List[Given],
-      when: Taking,
+      when: Pick,
       portTable: List[Answer],
       expected: Outcome.Reacted
   ) extends Scenario:
@@ -114,7 +114,7 @@ object Scenario:
       (field("job", string) :*
         field("title", string) :*
         field("given", collection.list(Given.schema)) :*
-        field("when", Taking.schema) :*
+        field("when", Pick.schema) :*
         field("portTable", collection.list(Answer.schema)) :*
         field("then", Outcome.Reacted.schema)).to[Scenario.Attempt]
 
@@ -125,7 +125,7 @@ object Scenario:
       job: String,
       title: String,
       history: List[Given],
-      when: Taking,
+      when: Pick,
       expected: Outcome.Reacted
   ) extends Scenario:
     override val element: String = s"job:$job"
@@ -135,7 +135,7 @@ object Scenario:
       (field("job", string) :*
         field("title", string) :*
         field("given", collection.list(Given.schema)) :*
-        field("when", Taking.schema) :*
+        field("when", Pick.schema) :*
         field("then", Outcome.Reacted.schema)).to[Scenario.GivingUp]
 
   // Before `schema`, which reads it while the object initializes
@@ -195,13 +195,13 @@ object Trigger:
   * the projection of its read model is kept by, as the job's lookup finds it then. It is idle if the lookup doesn't.
   * Every value that the command it issues is `supplied` is pinned by name.
   */
-final case class Taking(key: List[String], at: Instant, supplied: SortedMap[String, Json])
+final case class Pick(key: List[String], at: Instant, supplied: SortedMap[String, Json])
 
-object Taking:
-  val schema: otter.Json.Record[Taking] =
+object Pick:
+  val schema: otter.Json.Record[Pick] =
     (field("key", collection.list(string)) :*
       field("at", instant) :*
-      field("supplied", dictionary.map(payload))).to[Taking]
+      field("supplied", dictionary.map(payload))).to[Pick]
 
 /** A row of a scenario's port table: the port answers `request` with `response`. A request that the automation or job
   * makes is looked up by comparing it with each row's as JSON.
@@ -438,7 +438,7 @@ object Outcome:
 
 /** What a runner observed. A scenario passes when the observed outcome equals the expected one. `Invalid` means the
   * scenario doesn't decode against the event model it runs with, and `InvalidModel` that the event model itself breaks
-  * rules, so neither says anything about the behaviour. `Unreactable` means the scenario's automation or job threw at
+  * rules, so neither says anything about the behavior. `Unreactable` means the scenario's automation or job threw at
   * its trigger or its row, which no outcome can expect.
   */
 enum Result:

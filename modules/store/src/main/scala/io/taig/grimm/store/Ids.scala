@@ -32,7 +32,7 @@ private object Ids:
       (MurmurHash3.stringHash(name, seed).toLong << 32) | (MurmurHash3.stringHash(name, seed + 1).toLong & 0xffffffffL)
     val most = trigger.getMostSignificantBits ^ half(1)
     val least = trigger.getLeastSignificantBits ^ half(3)
-    eighth(most, least)
+    version8(most, least)
 
   /** Which of its two commands a job issues for a row. */
   enum Issued(val name: String):
@@ -55,8 +55,8 @@ private object Ids:
         digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(part.length).array)
         digest.update(part)
     val hash = ByteBuffer.wrap(digest.digest)
-    eighth(hash.getLong, hash.getLong)
+    version8(hash.getLong, hash.getLong)
 
   /** The version 8 UUID of the bits `most` and `least`, those of its version and its variant 10 overwritten. */
-  private def eighth(most: Long, least: Long): UUID =
+  private def version8(most: Long, least: Long): UUID =
     UUID((most & ~0xf000L) | 0x8000L, (least & 0x3fffffffffffffffL) | Long.MinValue)

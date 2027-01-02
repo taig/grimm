@@ -48,7 +48,7 @@ private[store] object AutomationRunner:
   final private class Triggers[F[_], R](
       backend: Backend[F],
       automation: Automation[?, ?, ?, ?, ?, ?, ?, ?, ?],
-      pauses: Store.Settings.Backoff,
+      pauses: Store.Settings.Doubling,
       handle: (StoredEvent, F[Any] => F[Any]) => F[Reaction[Any, R]],
       now: F[Instant],
       signal: Signal => F[Unit]
@@ -102,15 +102,15 @@ private[store] object AutomationRunner:
                 .flatMap: next =>
                   Registry
                     .advance(id, registration, next.fold(head)(_.position))
-                    .within(transaction)
+                    .tryIn(transaction)
                     .flatMap:
                       case true => next.fold[F[Looked[F, R]]](F.pure(Idle(due = None)))(begin)
                       // Such as another node that moved the checkpoint, or a call that began a pause
                       case false => F.pure(Changed())
 
     /** The event that is due for longest, unless it is one of those `besides` or another node may still handle it. If
-      * none is due, when the first one will be, if there is any. If the last try of it crashed, this finds that, and
-      * doesn't begin another one.
+      * none is due, when the first one will be, if there is any. If the last attempt at it crashed, this finds that,
+      * and doesn't begin another one.
       */
     private def again(
         starts: Starts[F],
@@ -151,8 +151,8 @@ private[store] object AutomationRunner:
       override def unmoved(reaction: Reaction[Any, R]): F[Option[Throwable]] = F.pure(None)
 
       /** For its pause, or for as long as the automation still tries it, whichever is shorter. None if the automation's
-        * time was over as the try ended, so the event is given up. That time stands still while the runner pauses, as
-        * all of these times are [[Backend.Registration.active]] ones.
+        * time was over as the attempt ended, so the event is given up. That time stands still while the runner pauses,
+        * as all of these times are [[Backend.Registration.active]] ones.
         */
       override def retryIn(started: Starts.Started, ended: Instant, now: Instant): Option[FiniteDuration] =
         // Qualified, as `scala.concurrent.duration.Duration` is imported

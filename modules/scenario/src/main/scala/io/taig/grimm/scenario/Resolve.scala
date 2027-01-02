@@ -66,8 +66,8 @@ private object Resolve:
       _ <- Reaction.reaches(model, automation)(ending(scenario.expected))
     yield automation
 
-  /** The job of `model` that `scenario` is tied to, once every name the scenario holds resolves, as [[taking]] says: it
-    * has a port table only if the job calls a port, and the outcome it is expected to lead to is one that an attempt
+  /** The job of `model` that `scenario` is tied to, once every name the scenario holds resolves, as [[picking]] says:
+    * it has a port table only if the job calls a port, and the outcome it is expected to lead to is one that an attempt
     * reaches, by [[Reaction.reaches]].
     */
   def attempt[M](
@@ -75,7 +75,7 @@ private object Resolve:
       scenario: Scenario.Attempt
   ): Either[String, Job[?, ?, ?, ?, ?, ?, ?, ?, M]] =
     for
-      job <- taking(model, scenario.job, scenario.history, scenario.when)(_.command)
+      job <- picking(model, scenario.job, scenario.history, scenario.when)(_.command)
       _ <- Either.cond(
         scenario.portTable.isEmpty || job.port.isDefined,
         (),
@@ -84,7 +84,7 @@ private object Resolve:
       _ <- Reaction.reaches(model, job)(ending(scenario.expected))
     yield job
 
-  /** The job of `model` that `scenario` is tied to, once every name the scenario holds resolves, as [[taking]] says:
+  /** The job of `model` that `scenario` is tied to, once every name the scenario holds resolves, as [[picking]] says:
     * the outcome it is expected to lead to is one that giving up reaches, by [[Reaction.reachesGivingUp]].
     */
   def givingUp[M](
@@ -92,7 +92,7 @@ private object Resolve:
       scenario: Scenario.GivingUp
   ): Either[String, Job[?, ?, ?, ?, ?, ?, ?, ?, M]] =
     for
-      job <- taking(model, scenario.job, scenario.history, scenario.when)(_.lastCommand)
+      job <- picking(model, scenario.job, scenario.history, scenario.when)(_.lastCommand)
       _ <- Reaction.reachesGivingUp(model, job)(ending(scenario.expected))
     yield job
 
@@ -100,7 +100,7 @@ private object Resolve:
     * its read model and a time that every store holds, and the values it supplies are those of the `issued` one of its
     * two commands.
     */
-  private def taking[M](model: EventModel[?, ?, ?, ?, ?, ?, ?, M], name: String, history: List[Given], when: Taking)(
+  private def picking[M](model: EventModel[?, ?, ?, ?, ?, ?, ?, M], name: String, history: List[Given], when: Pick)(
       issued: Job[?, ?, ?, ?, ?, ?, ?, ?, M] => Command[?, ?, ?, ?, ?, ?, ?, M]
   ): Either[String, Job[?, ?, ?, ?, ?, ?, ?, ?, M]] =
     for

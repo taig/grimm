@@ -82,7 +82,6 @@ object Wishing:
   object OpenWishes extends ReadModel(Wishes, standing, version = 1, Inline):
     val byUrgency =
       lookup(wish => (Equal(wish.open, boolean), Descending(wish.priority, int))).due(wish => wish.due)
-    val byTime = lookup(_ => EmptyTuple).due(wish => wish.due)
     val byBook = lookup(wish => Equal(wish.book, bookId)).paged
 
   /** When a member is reminded next. */

@@ -113,8 +113,14 @@ def automation[N <: String & Singleton, M](name: N)(using metadata: Metadata[M])
   Automation.Named(name, metadata)
 
 /** A job, which works off the rows that are due of a read model, declared in order:
-  * `job("TranslateAbstract").takes(…)(…).reads(…).thenReads(…).calls(…)(…).issues(…)(…).drops(…) .givesUp(attempts =
-  * 3)(…)(…).metadata(…)`. What it takes, issues and gives up with can't be left out.
+  *
+  * {{{
+  * job("TranslateAbstract")
+  *   .takes(…)(…).reads(…).thenReads(…).calls(…)(…).issues(…)(…).drops(…)
+  *   .givesUp(attempts = 3)(…)(…).metadata(…)
+  * }}}
+  *
+  * What it takes, issues and gives up with can't be left out.
   */
 def job[N <: String & Singleton, M](name: N)(using metadata: Metadata[M]): Job.Named[N, M] = Job.Named(name, metadata)
 
