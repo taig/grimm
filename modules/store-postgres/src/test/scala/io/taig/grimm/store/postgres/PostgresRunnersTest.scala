@@ -24,6 +24,8 @@ import io.taig.grimm.store.Runners
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.TenureNumber
+import skunk.codec.all.text
+import skunk.implicits.*
 import zio.*
 import zio.interop.catz.*
 import zio.test.*
@@ -101,6 +103,28 @@ object PostgresRunnersTest extends ZIOSpecDefault:
             Signal.Runner.LockTaken(cutNode),
             Signal.Runner.LockLost(cutNode),
             Signal.Runner.LockTaken(cutNode)
+          )
+        )
+      ,
+      test(
+        "Postgres takes a node for gone that didn't acknowledge for half a minute what it was sent, or that it is there"
+      ):
+        // Only a machine that vanishes shows what this leads to, and that takes as long
+        for
+          config <- TestPostgres.fresh
+          id <- Random.nextUUID
+          settings <- NodeConnection[Task](config, id)(_ => ZIO.unit).use: connection =>
+            connection.ask(
+              _.session.execute(
+                sql"SELECT name, setting FROM pg_settings WHERE name LIKE 'tcp%'".query(text *: text)
+              )
+            )
+        yield assertTrue(
+          settings.toMap == Map(
+            "tcp_keepalives_idle" -> "15",
+            "tcp_keepalives_interval" -> "5",
+            "tcp_keepalives_count" -> "3",
+            "tcp_user_timeout" -> "30000"
           )
         )
       ,

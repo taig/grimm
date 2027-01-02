@@ -157,11 +157,16 @@ private[postgres] object NodeConnection:
 
   /** After how many seconds without a word either side asks the other whether it is still there, how many seconds later
     * it asks again, and how often it does before it takes the connection for lost.
+    *
+    * A system asks nothing while the other side hasn't acknowledged yet what it was sent, such as that something was
+    * appended. So Postgres also takes the connection for lost once that takes `limit` seconds, which is as long as all
+    * of its asking does. Java has nothing like that for a node.
     */
   private object Probes:
     val idle: Int = 15
     val interval: Int = 5
     val count: Int = 3
+    val limit: Int = idle + interval * count
 
   private val prefix: String = "grimm "
 
@@ -183,7 +188,8 @@ private[postgres] object NodeConnection:
       .flatMap(id => Either.catchNonFatal(UUID.fromString(id)).toOption)
 
   /** Keeps a session that does nothing for long, has Postgres notice within half a minute that its node is gone, and
-    * gives it the name that it is shown as.
+    * gives it the name that it is shown as. Where the system of Postgres knows none of these timings, Postgres only
+    * logs that.
     */
   private val enduring: Query[String, String] =
     sql"""SELECT concat(
@@ -191,6 +197,7 @@ private[postgres] object NodeConnection:
             set_config('tcp_keepalives_idle', '#${Probes.idle.toString}', false),
             set_config('tcp_keepalives_interval', '#${Probes.interval.toString}', false),
             set_config('tcp_keepalives_count', '#${Probes.count.toString}', false),
+            set_config('tcp_user_timeout', '#${(Probes.limit * 1000).toString}', false),
             set_config('application_name', $text, false)
           )""".query(text)
 
