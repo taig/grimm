@@ -9,11 +9,12 @@ import scala.collection.immutable.SortedMap
 /** Examples of cancelling a session, which ends every registration in it, and of telling everyone who held one. */
 object CancellationScenarios:
   import AgendaScenarios.adaSignedUp
+  import ConferenceScenarios.byGrace
   import RegistrationScenarios.*
-  import ScheduleScenarios.{byGrace, organizing}
+  import SessionScenarios.organized
 
   /** DevConf, chaired by ada and published, with the keynote that ada and grace registered for. */
-  val booked: List[io.taig.grimm.Emitted[String]] = organizing ++ List(
+  val booked: List[io.taig.grimm.Emitted[String]] = organized ++ List(
     conferencePublished(ConferencePublished(devconf)),
     sessionScheduled(SessionScheduled(keynote, devconf, morning, capacity = 10)),
     registered(Registered(registration, ada, keynote, devconf, morning)),
