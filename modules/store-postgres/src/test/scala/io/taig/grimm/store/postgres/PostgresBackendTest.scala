@@ -730,8 +730,10 @@ object PostgresBackendTest extends ZIOSpecDefault:
         _ <- Handovers.meanwhile *> sleeping.interruptFork
         closed <- pool.close.exit
         slept <- sleeping.poll.map(_.isDefined)
+        // Whatever is left behind may still ask for one, which nobody would close anymore
+        late <- pool.store.use(_ => ZIO.unit).exit.replicateZIO(4)
         left <- TestPostgres.container.flatMap(TestPostgres.connections(_, config.database))
-      yield assertTrue(closed.isSuccess, slept, left == 0)
+      yield assertTrue(closed.isSuccess, slept, late.forall(_.isFailure), left == 0)
     ,
     test("a store whose pool has one connection builds and takes over beside another one"):
       for

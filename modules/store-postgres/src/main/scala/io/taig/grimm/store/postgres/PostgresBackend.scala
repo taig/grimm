@@ -1705,8 +1705,8 @@ object PostgresBackend:
     * a [[Defect.UnnameableSchema]], a schema whose name is empty or longer than Postgres keeps whole: it would truncate
     * it, so two such names would share a schema, but not the advisory locks taken on their whole names.
     *
-    * It closes once every session came back. One may still wait for the answer to a statement although whoever sent it
-    * was canceled, as a statement can't be (ADR 0070).
+    * It [[closing closes]] once every session came back. One may still wait for the answer to a statement although
+    * whoever sent it was canceled, as a statement can't be (ADR 0070).
     */
   private[postgres] def pool[F[_]](config: PostgresConfig, size: Int)(using
       F: Async[F]
@@ -1719,25 +1719,47 @@ object PostgresBackend:
     if config.schema.isEmpty || Names.long(config.schema) then
       Resource.raiseError(Defect.UnnameableSchema(config.schema): Throwable)
     else
-      for
-        options <- Resource.eval(Probes.options[F])
-        sessions <- Session
-          .Builder[F]
-          .withHost(config.host)
-          .withPort(config.port)
-          .withUserAndPassword(config.user, config.password)
-          .withDatabase(config.database)
-          .withSocketOptions(Session.DefaultSocketOptions ++ options)
-          .withConnectionParameters(
-            // A statement that waited for a lock has to see what was committed meanwhile, whatever the database's default
-            Session.DefaultConnectionParameters ++ Probes.parameters ++
-              Map("plan_cache_mode" -> "force_custom_plan", "default_transaction_isolation" -> "read committed")
-          )
-          .pooled(size)
-        // Skunk's pool fails to close if a session isn't back, and then closes none of the others
-        used <- Resource.make(SignallingRef.of[F, Long](0))(_.waitUntil(_ == 0))
-      yield Resource.make(used.update(_ + 1))(_ => used.update(_ - 1)) *>
-        sessions.map(_.mapK(StatementFailure.concealing[F]))
+      Resource
+        .eval(Probes.options[F])
+        .flatMap: options =>
+          closing:
+            Session
+              .Builder[F]
+              .withHost(config.host)
+              .withPort(config.port)
+              .withUserAndPassword(config.user, config.password)
+              .withDatabase(config.database)
+              .withSocketOptions(Session.DefaultSocketOptions ++ options)
+              .withConnectionParameters(
+                // A statement that waited for a lock has to see what was committed meanwhile, whatever the database's
+                // default
+                Session.DefaultConnectionParameters ++ Probes.parameters ++
+                  Map("plan_cache_mode" -> "force_custom_plan", "default_transaction_isolation" -> "read committed")
+              )
+              .pooled(size)
+        .map(_.map(_.mapK(StatementFailure.concealing[F])))
+
+  /** `pool`, which closes once everything it gave out came back, and gives out nothing from then on. Skunk's own fails
+    * to close if a session isn't back, and then leaves every other one open. It opens new ones afterwards, which nobody
+    * closes.
+    */
+  private def closing[F[_], A](pool: Resource[F, Resource[F, A]])(using F: Async[F]): Resource[F, Resource[F, A]] =
+    // How many are out, or none once it is closed
+    def close(out: SignallingRef[F, Option[Long]]): F[Unit] =
+      out.waitUntil(_.contains(0)) *> out
+        .modify:
+          case Some(0) => (None, true)
+          case others  => (others, false)
+        .flatMap(close(out).unlessA(_))
+    for
+      sessions <- pool
+      out <- Resource.make(SignallingRef.of[F, Option[Long]](Some(0)))(close)
+      give = out.modify:
+        case Some(count) => (Some(count + 1), true)
+        case None        => (None, false)
+    yield Resource.make(give.flatMap(F.raiseUnless(_)(IllegalStateException("The pool is closed"))))(_ =>
+      out.update(_.map(_ - 1))
+    ) *> sessions
 
   /** A console that prints nothing, for skunk's debug output: Grimm never logs (ADR 0009). */
   private def silent[F[_]](using F: Async[F]): Console[F] = new Console[F]:

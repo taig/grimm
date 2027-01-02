@@ -92,11 +92,12 @@ port, and its transaction is rolled back. Only if the statement on its way is th
 committed, whenever the database gets to it. That is as if the node had been a little faster. By then, the transaction
 has compared the checkpoint, the registration or the entry with what it expected, and holds them locked. So whoever runs
 the runners next waits for it, and then finds that they changed (ADR 0024, ADR 0065). In the same way, an append holds
-the store-wide lock until it is committed or rolled back. The only write without a transaction destroys the key of
-somebody who is erased. That was to happen anyway, and does no more if it happens twice.
+the store-wide lock until it is committed or rolled back. Only keys are written without a transaction. One that is drawn
+for somebody new is used by nothing yet, and the key of somebody who is erased was to be destroyed anyway.
 
 **What it had begun stays noted.** If the same node takes the lock again, that counts nothing. If another one does, it
-counts as a crash once that one comes across it, unless the store answered before: then it is still taken back.
+counts as a crash once that one comes across it. If the store answers before, and the node has it open still, it is
+taken back after all.
 
 **Its connection is missing from the pool** until it ended. A pool that closes waits for it, as the driver's own one
 fails otherwise and leaves every other connection open. But the store doesn't wait for the pool for longer than three
@@ -109,9 +110,9 @@ We measured it with a node whose runners always had something to do, as its data
 
 | | Without the limits | With them |
 |---|---|---|
-| The runners stopped after | more than 90 s | 3.0 s |
-| The store closed after | didn't get there | another 3.0 s |
-| The node gave way after | 82 s, which was 12 s after the database came back | 34 s, half a minute of it until the probes found out |
+| It stopped its runners in | more than 90 s | 3.0 s |
+| It closed its store in | never got there | another 3.0 s |
+| It gave way after | 78 s, which was 8 s after the database came back | 29 s, which its probes took to find out |
 
 ## Considered
 
