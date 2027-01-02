@@ -18,7 +18,7 @@ object JsonScenariosTest extends ZIOSpecDefault:
     ,
     Scenarios.pure(conferenceModel)(decoded.collect {
       case Right(
-            scenario: (Scenario.Command | Scenario.Decode | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp)
+            scenario: Scenario.ForPure
           ) =>
         scenario
     }*)

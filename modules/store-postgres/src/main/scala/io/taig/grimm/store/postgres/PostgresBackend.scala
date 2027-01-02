@@ -322,7 +322,7 @@ final private class PostgresBackend[F[_]](
         // Only with the version it registers, so a version stored already keeps its checkpoint
         _ <- session
           .execute(
-            sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure, paused_until, refusals, paused_for)
+            sql"""INSERT INTO #$checkpoints (kind, name, version, #$registrationColumns)
                   VALUES ($runner, $registration)""".command
           )((RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None)))
           .whenA(inserted == Completion.Insert(1))
@@ -345,7 +345,7 @@ final private class PostgresBackend[F[_]](
               session
                 .execute(
                   sql"""INSERT INTO #$checkpoints
-                          (kind, name, version, position, failed_position, failure, paused_until, refusals, paused_for)
+                          (kind, name, version, #$registrationColumns)
                         VALUES ($runner, $registration) ON CONFLICT DO NOTHING""".command
                 )((id, next))
                 .map(_ == Completion.Insert(1))
@@ -353,9 +353,9 @@ final private class PostgresBackend[F[_]](
               session
                 .execute(
                   sql"""UPDATE #$checkpoints
-                        SET (position, failed_position, failure, paused_until, refusals, paused_for) = ($registration)
+                        SET (#$registrationColumns) = ($registration)
                         WHERE (kind, name, version) = ($runner)
-                          AND (position, failed_position, failure, paused_until, refusals, paused_for)
+                          AND (#$registrationColumns)
                             IS NOT DISTINCT FROM ($registration)""".command
                 )((next, id, from))
                 .map(_ == Completion.Update(1))
@@ -364,7 +364,7 @@ final private class PostgresBackend[F[_]](
                 .execute(
                   sql"""DELETE FROM #$checkpoints
                         WHERE (kind, name, version) = ($runner)
-                          AND (position, failed_position, failure, paused_until, refusals, paused_for)
+                          AND (#$registrationColumns)
                             IS NOT DISTINCT FROM ($registration)""".command
                 )((id, from))
                 .map(_ == Completion.Delete(1))
@@ -379,7 +379,7 @@ final private class PostgresBackend[F[_]](
       session
         .execute(
           sql"""INSERT INTO #$entryTable
-                  (kind, name, version, key, position, tried, due, failures, failure, node, started)
+                  (kind, name, version, key, #$entryStateColumns)
                 VALUES (${PostgresBackend.runner}, $entryKey, ${PostgresBackend.entryState})
                 ON CONFLICT (kind, name, version, key) DO NOTHING""".command
         )((runner, entry.key, entry))
@@ -392,9 +392,9 @@ final private class PostgresBackend[F[_]](
         case Some(next) =>
           session
             .execute(
-              sql"""UPDATE #$entryTable SET (position, tried, due, failures, failure, node, started) = (${PostgresBackend.entryState})
+              sql"""UPDATE #$entryTable SET (#$entryStateColumns) = (${PostgresBackend.entryState})
                     WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
-                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM (${PostgresBackend.entryState})""".command
+                      AND (#$entryStateColumns) IS NOT DISTINCT FROM (${PostgresBackend.entryState})""".command
             )((next, runner, from.key, from))
             .map(_ == Completion.Update(1))
         case None =>
@@ -402,7 +402,7 @@ final private class PostgresBackend[F[_]](
             .execute(
               sql"""DELETE FROM #$entryTable
                     WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
-                      AND (position, tried, due, failures, failure, node, started) IS NOT DISTINCT FROM (${PostgresBackend.entryState})""".command
+                      AND (#$entryStateColumns) IS NOT DISTINCT FROM (${PostgresBackend.entryState})""".command
             )((runner, from.key, from))
             .map(_ == Completion.Delete(1))
 
@@ -848,7 +848,7 @@ final private class PostgresBackend[F[_]](
   private def registrations(session: Session[F]): F[Map[RunnerId, Backend.Registration]] =
     session
       .execute(
-        sql"""SELECT kind, name, version, position, failed_position, failure, paused_until, refusals, paused_for
+        sql"""SELECT kind, name, version, #$registrationColumns
               FROM #$checkpoints""".query(registered)
       )
       .map(_.toMap)
@@ -1244,9 +1244,11 @@ object PostgresBackend:
     case RunnerId.Automation(name) => ("automation", name, 0)
     case RunnerId.Job(name)        => ("job", name, 0)
 
-  /** A registration, as the `position`, `failed_position`, `failure`, `paused_until`, `refusals` and `paused_for`
-    * columns of the registry.
-    */
+  /** The columns of the registry that [[registration]] writes, and that [[registered]] reads after the runner's. */
+  private val registrationColumns: String =
+    "position, failed_position, failure, paused_until, refusals, paused_for"
+
+  /** A registration, as the [[registrationColumns]] of the registry. */
   private val registration: Encoder[Backend.Registration] =
     (int8 *: int8.opt *: text.opt *: instant.opt *: int4.opt *: interval).contramap: registration =>
       (
@@ -1292,9 +1294,10 @@ object PostgresBackend:
     case Backend.Entry.Taken.Event(_)         => None
     case Backend.Entry.Taken.Row(_, position) => Some(position.value)
 
-  /** What an entry says of its key, as the `position`, `tried`, `due`, `failures`, `failure`, `node` and `started`
-    * columns of `entry`.
-    */
+  /** The columns of `entry` that [[entryState]] writes, and that [[entry]] reads after the key. */
+  private val entryStateColumns: String = "position, tried, due, failures, failure, node, started"
+
+  /** What an entry says of its key, as the [[entryStateColumns]] of `entry`. */
   private val entryState: Encoder[Backend.Entry] =
     (int8.opt *: instant.opt *: instant *: int4 *: text.opt *: uuid.opt *: instant.opt).contramap: entry =>
       (
@@ -1309,7 +1312,7 @@ object PostgresBackend:
 
   /** The columns of `entry`, aliased so, that [[entry]] reads. */
   private val entryColumns: String =
-    List("key", "position", "tried", "due", "failures", "failure", "node", "started").map("entry." + _).mkString(", ")
+    s"key, $entryStateColumns".split(", ").map("entry." + _).mkString(", ")
 
   /** A row of `entry`, but for the runner it is of. */
   private val entry: Decoder[Backend.Entry] =

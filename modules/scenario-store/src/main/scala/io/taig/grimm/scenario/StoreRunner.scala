@@ -39,7 +39,7 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]](model: X,
     * so the Pure runner runs them instead.
     */
   def run(
-      scenario: Scenario.Command | Scenario.Read | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp
+      scenario: Scenario.ForStore
   ): F[Result] = violations match
     case Some(violations) => F.pure(Result.InvalidModel(violations))
     case None             =>

@@ -38,10 +38,9 @@ final private[store] class Waking[F[_]] private (appends: SignallingRef[F, Long]
     Time
       .now[F]
       .flatMap: now =>
-        val pause = rest.due.fold(Waking.longest): due =>
-          if !due.isAfter(now) then Duration.Zero
-          else if due.isAfter(now.plusNanos(Waking.longest.toNanos)) then Waking.longest
-          else java.time.Duration.between(now, due).toNanos.nanoseconds
+        // What is due in centuries is more than a `FiniteDuration` holds
+        val pause =
+          rest.due.map(List(_, now.plusNanos(Waking.longest.toNanos)).min).fold(Waking.longest)(Time.between(now, _))
         F.race(F.sleep(pause), F.race(appends.waitUntil(_ != heard), rest.stirred.getOrElse(F.never))).void
 
 private[store] object Waking:

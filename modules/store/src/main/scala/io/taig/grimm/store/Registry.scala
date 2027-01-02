@@ -20,7 +20,12 @@ private[store] object Registry:
 
   /** The registration of the runner `id` in the registry of `backend`, which acquiring the store made. */
   def registration[F[_]](backend: Backend[F], id: RunnerId)(using F: MonadThrow[F]): F[Backend.Registration] =
-    backend.registry.flatMap(_.get(id).liftTo[F](IllegalStateException(s"The runner $id isn't registered")))
+    backend.registry.flatMap(registered(_, id))
+
+  /** The registration of the runner `id` in `registry`, as [[registration]] reads it. */
+  def registered[F[_]](registry: Map[RunnerId, Backend.Registration], id: RunnerId)(using
+      F: MonadThrow[F]
+  ): F[Backend.Registration] = registry.get(id).liftTo[F](IllegalStateException(s"The runner $id isn't registered"))
 
   /** A swap on the registration of the runner `id` from `from` to `next`, as [[Backend.Transaction.swap]] makes it. */
   final case class Swap(id: RunnerId, from: Option[Backend.Registration], next: Option[Backend.Registration]):

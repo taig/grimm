@@ -42,7 +42,7 @@ final class Pure[M](model: EventModel[?, ?, ?, ?, ?, ?, ?, M]):
   private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)
 
   def run(
-      scenario: Scenario.Command | Scenario.Decode | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp
+      scenario: Scenario.ForPure
   ): Result = violations match
     case Some(violations) => Result.InvalidModel(violations)
     case None             =>

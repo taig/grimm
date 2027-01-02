@@ -155,9 +155,7 @@ private[store] object AutomationRunner:
         * as all of these times are [[Backend.Registration.active]] ones.
         */
       override def retryIn(started: Starts.Started, ended: Instant, now: Instant): Option[FiniteDuration] =
-        // Qualified, as `scala.concurrent.duration.Duration` is imported
-        def until(at: Instant): FiniteDuration =
-          java.time.Duration.between(started.since, at).toNanos.max(0).nanoseconds
+        def until(at: Instant): FiniteDuration = Time.between(started.since, at)
         val pause = pauses.after(started.failures)
         automation.givesUpAfter match
           case None        => Some(pause)

@@ -20,7 +20,7 @@ object SampleScenarios:
   val givingUp: List[Scenario.GivingUp] = RecordingScenarios.givingUp
 
   /** What the Pure runner can run: everything but the reads. */
-  val pure: List[Scenario.Command | Scenario.Decode | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp] =
+  val pure: List[Scenario.ForPure] =
     List.concat(commands, decodes, reactions, attempts, givingUp)
 
   /** What only the Store runner can run. */
@@ -28,7 +28,7 @@ object SampleScenarios:
     ScheduleScenarios.reads ++ RecordingScenarios.reads
 
   /** What the Store runner can run: everything but the decodes. */
-  val store: List[Scenario.Command | Scenario.Read | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp] =
+  val store: List[Scenario.ForStore] =
     List.concat(commands, reads, reactions, attempts, givingUp)
 
   val all: List[Scenario] = pure ++ reads

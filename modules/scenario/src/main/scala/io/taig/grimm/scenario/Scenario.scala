@@ -29,6 +29,12 @@ sealed trait Scenario:
   def element: String
 
 object Scenario:
+  /** What the Pure runner runs: every scenario but one that reads, as it keeps no rows. */
+  type ForPure = Scenario.Command | Scenario.Decode | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp
+
+  /** What the Store runner runs: every scenario but one that only decodes. */
+  type ForStore = Scenario.Command | Scenario.Read | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp
+
   /** A scenario of the command named `command`: the events before it, the input it is executed with, and whether it is
     * accepted or rejected.
     */

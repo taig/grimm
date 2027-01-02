@@ -561,8 +561,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       asked <- now
       // A node that stops takes back what it attempts, and then gives the lock up at once. So the lock comes first
       runnerLock <- backend.runnerLockHolder
-      registered = (id: RunnerId) =>
-        registry.get(id).liftTo[F](IllegalStateException(s"The runner $id isn't registered"))
+      registered = Registry.registered[F](registry, _)
       readModels <- asynchronous.traverse: readModel =>
         val id: RunnerId.ReadModel = RunnerId.ReadModel(readModel.id)
         registered(id).flatMap: registration =>
@@ -632,9 +631,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     val recorded =
       if after >= head then F.pure(None)
       else backend.read(Query.All, after, upTo = head).head.map(_.recorded).compile.last
-    // Qualified, as `scala.concurrent.duration.Duration` is imported
     recorded
-      .map(_.map(recorded => java.time.Duration.between(recorded, asked).toNanos.max(0).nanoseconds))
+      .map(_.map(Time.between(_, asked)))
       .map(Status.Progress(checkpoint, _))
 
   /** The runner of `automation`, which calls its port through `handlers`. */

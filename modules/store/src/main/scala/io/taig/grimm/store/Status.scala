@@ -152,12 +152,14 @@ object Status:
       val (running, crashed) = entries
         .mapFilter((entry, attempted) => entry.start.map(start => (entry, attempted, start.node)))
         .partition((_, _, node) => holder.contains(node))
-      val failed = entries.mapFilter: (entry, attempted) =>
-        failure(entry).filter(_ => entry.waits).map(Failed(attempted, _, entry.due))
+      val failed = entries
+        .filter((entry, _) => entry.waits)
+        .sortBy((entry, _) => entry)(using Backend.Attempts.mostFailed)
+        .mapFilter((entry, attempted) => failure(entry).map(Failed(attempted, _, entry.due)))
       Attempts(
         running.map((entry, attempted, _) => Running(attempted, failure(entry))),
         crashed.map((entry, attempted, node) => Crashed(attempted, failure(entry), node)),
-        SetAside(failed.sortBy(failed => (-failed.failure.times, failed.due)), attempts.others)
+        SetAside(failed, attempts.others)
       )
 
   /** What is `attempted` just now, on the node that holds the runner lock, and how it failed before, if it did. */

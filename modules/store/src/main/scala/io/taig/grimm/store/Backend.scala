@@ -633,6 +633,9 @@ object Backend:
       entries.filter(entry => entry.failure.isEmpty && entry.start.isEmpty).map(_.taken.position).minOption
 
   object Attempts:
+    /** Those that failed most often first, and of those that failed as often, those due first. */
+    val mostFailed: Ordering[Entry] = Ordering.by(entry => (entry.failure.fold(0)(-_.times), entry.due))
+
     /** What a runner's `entries` say, if `waiting` of all it has failed and wait, be they among those or not. */
     private[store] def of(entries: List[Entry], waiting: Long): Attempts =
       Attempts(entries, others = waiting - entries.count(_.waits))

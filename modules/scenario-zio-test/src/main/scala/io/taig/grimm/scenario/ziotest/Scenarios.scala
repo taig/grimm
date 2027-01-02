@@ -19,7 +19,7 @@ import zio.test.*
 object Scenarios:
   /** Runs every scenario on the Pure runner over `model`. */
   def pure[M](model: EventModel[?, ?, ?, ?, ?, ?, ?, M])(
-      scenarios: (Scenario.Command | Scenario.Decode | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp)*
+      scenarios: Scenario.ForPure*
   ): Spec[Any, Nothing] =
     val runner = Pure(model)
     specs("Pure", scenarios)(scenario => ZIO.succeed(runner.run(scenario)))
@@ -28,7 +28,7 @@ object Scenarios:
     * `acquire` yields: `Scenarios.store(conference, Store.memory[Task](conference))(…)`.
     */
   def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]](model: X, acquire: Resource[Task, Store[Task, X]])(
-      scenarios: (Scenario.Command | Scenario.Read | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp)*
+      scenarios: Scenario.ForStore*
   ): Spec[Any, Throwable] =
     val runner = StoreRunner(model, acquire)
     specs("Store", scenarios)(runner.run)

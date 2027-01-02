@@ -520,7 +520,7 @@ object MemoryBackend:
   /** What `entries` say of a runner's attempts, naming at most `limit` of those that failed and wait. */
   private def attempts(entries: List[Backend.Entry], limit: Int): Backend.Attempts =
     val (waiting, rest) = entries.partition(_.waits)
-    val most = waiting.sortBy(entry => (entry.failure.fold(0)(-_.times), entry.due)).take(limit)
+    val most = waiting.sorted(using Backend.Attempts.mostFailed).take(limit)
     Backend.Attempts.of(rest ++ most, waiting = waiting.size)
 
   /** What `rows`, which `lookup` finds with `arguments` at some time, leave to do at the one that is the argument with
