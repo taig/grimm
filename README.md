@@ -1,8 +1,8 @@
 # Grimm
 
 Event sourcing for Scala 3, built on [Dynamic Consistency Boundaries](https://dcb.events) (DCB). You declare your domain
-as data: events, commands, constraints, read models and automations. Grimm interprets that declaration, in memory for
-fast tests and on Postgres in production.
+as data: events, commands, constraints, read models, automations and jobs. Grimm interprets that declaration, in memory
+for fast tests and on Postgres in production.
 
 > [!WARNING]
 > Grimm is a highly experimental work in progress, and nothing uses it yet. It is published as snapshots only, and any
@@ -15,8 +15,8 @@ fast tests and on Postgres in production.
 - **The domain, and nothing else.** Commands and projections are pure functions. Tables, indexes, transactions, retries
   and checkpoints are Grimm's concern.
 - **One model, checked early.** The whole bounded context is one value. Much of what can be wrong with it doesn't
-  compile, such as a command that emits an unknown event or an automation whose port isn't bound. The rest is refused
-  before a store opens.
+  compile, such as a command that emits an unknown event, or an automation or a job whose port isn't bound. The rest is
+  refused before a store opens.
 - **Tests without a database.** The in-memory store is held to the same conformance suite as the Postgres store.
 - **The full history, and still erasure.** Events are never changed or deleted. Personal values are encrypted with a key
   per person, and erasing the person destroys the key.
@@ -223,9 +223,10 @@ val database: Resource[IO, Store[IO, courses.type]] =
   Store.postgres[IO](courses, config).flatTap(_.runners)
 ```
 
-`runners` keeps asynchronous read models up to date, runs automations and erases personal data. This model needs none of
-that yet. If its automations called ports, `runners` would take a handler for each of them. Every node may start the
-runners: one of them runs them at a time, and the others stand by.
+`runners` keeps asynchronous read models up to date, runs automations and jobs, and erases personal data. This model needs
+none of that yet. If its automations or jobs called ports, `runners` would take a handler for each of them. Every node may
+start the runners: one of them runs them at a time, and the others stand by. Once there is nothing to do, they ask the
+database for nothing.
 
 ### 4. Test it
 
@@ -284,6 +285,7 @@ The [sample](modules/sample/src/main/scala/io/taig/grimm/sample) models a confer
 | Read models | Are updated inline or asynchronously, read as a command left them, and rebuilt from the events for a new version | [agenda.scala](modules/sample/src/main/scala/io/taig/grimm/sample/agenda.scala) |
 | Lookups | Find rows by equality, range, text beginnings, nearness or overlap, by what they don't hold, or by being due, the most urgent first, with ordering, paging and counts. Each is a `val` of its read model's object | [conferences.scala](modules/sample/src/main/scala/io/taig/grimm/sample/conferences.scala) |
 | Automations | React to events at least once, by calling a port, issuing a command, or both. An event that fails is tried again, for good or for as long as the automation declares, and holds up no other | [abstracts.scala](modules/sample/src/main/scala/io/taig/grimm/sample/abstracts.scala) |
+| Jobs | Work off the rows of a read model that are due, the most urgent first, by calling a port if they have one and issuing a command. A row that fails as often as the job declares is given up with a command that records it | [recordings.scala](modules/sample/src/main/scala/io/taig/grimm/sample/recordings.scala) |
 | Event versions | Read events of an older shape through upcasters | [registration.scala](modules/sample/src/main/scala/io/taig/grimm/sample/registration.scala) |
 | Erasure | Makes a person's data unreadable, in events and read models | [users.scala](modules/sample/src/main/scala/io/taig/grimm/sample/users.scala) |
 
@@ -293,7 +295,7 @@ For running a store, Grimm also has:
 - **Deploys beside the running version.** A new version builds its read models first and then takes the store over. Only
   a release of Grimm that migrates its own tables has to build while nobody serves.
 - **Typed signals and a status** instead of log lines. The status shows what keeps failing, and whether each job keeps up.
-  Neither ever holds event data.
+  Neither ever holds event data, but the key of a row that a job works on.
 
 Erasure has limits, such as backups that still hold a key. Read [what it doesn't cover](docs/erasure.md) before you rely
 on it.
@@ -316,7 +318,8 @@ The stores work with any effect type that has a cats-effect `Async`, such as `IO
 ## Documentation
 
 - [Glossary](GLOSSARY.md): what every term means
-- [Operating a store](docs/operations.md): importing, deploying, rolling back, sizing and troubleshooting
+- [Operating a store](docs/operations.md): importing, deploying, rolling back, automations and jobs, sizing, and what to do
+  when something is wrong
 - [Erasure](docs/erasure.md): what erasing a person does, and what it leaves untouched
 - [Decision records](docs/adr): why Grimm is the way it is
 
