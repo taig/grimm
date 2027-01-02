@@ -39,19 +39,17 @@ object ReactionTest extends ZIOSpecDefault:
   /** Raised or thrown where a test makes something fail. */
   val boom: RuntimeException = RuntimeException("boom")
 
-  /** The three dependencies of a step, which record into `log` that they were called, over `history`, the trigger last.
-    * `reading` is what reading raises, if anything, `answering` is the port's answer and `ending` the command's
-    * outcome, accepted with the command's name, its input and its metadata.
+  /** The three dependencies of a step, which record into `log` that they were called, over `history`. `reading` is what
+    * reading raises, if anything, `answering` is the port's answer and `ending` the command's outcome, accepted with
+    * the command's name, its input and its metadata.
     */
-  final class Recording(
+  trait Recorded(
       history: List[Event[Any, Author]],
-      reading: Option[Throwable] = None,
-      answering: Any => Attempt[Any] = _ => Right(()),
-      ending: Attempt[Either[Rejected[String], Unit]] = Right(Right(()))
+      reading: Option[Throwable],
+      answering: Any => Attempt[Any],
+      ending: Attempt[Either[Rejected[String], Unit]]
   ):
     val log: ListBuffer[String] = ListBuffer.empty
-
-    val trigger: Event[Any, Author] = history.last
 
     def read(items: NonEmptyList[QueryItem]): Attempt[List[Event[Any, Author]]] =
       log += "read"
@@ -68,6 +66,15 @@ object ReactionTest extends ZIOSpecDefault:
     ): Attempt[Either[Rejected[String], (String, Any, Author)]] =
       log += "execute"
       ending.map(_.map(_ => (command.name, input, metadata)))
+
+  /** What is [[Recorded]] of a step of an automation, which the last event of `history` triggers. */
+  final class Recording(
+      history: List[Event[Any, Author]],
+      reading: Option[Throwable] = None,
+      answering: Any => Attempt[Any] = _ => Right(()),
+      ending: Attempt[Either[Rejected[String], Unit]] = Right(Right(()))
+  ) extends Recorded(history, reading, answering, ending):
+    val trigger: Event[Any, Author] = history.last
 
     def step[A, S, I, E <: String, Sup <: NamedTuple.AnyNamedTuple](
         automation: Automation[?, ?, A, S, ?, I, E, Sup, Author]

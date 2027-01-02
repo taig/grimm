@@ -125,11 +125,11 @@ object Statuses:
               _ <- store.seed(automaton)(wishes("1", book = Some("Persuasion")))
               position <- head(factory)
               _ <- store.seed(automaton)(wishes("2", due = after(1.hour)))
-              _ <- store.settle((Supplier = dealer.supply))
+              _ <- store.settle((Supplier = dealer.answer))
               once <- store.status
               _ <- advance(1.second)
               over <- store.status.map(jobOf)
-              _ <- store.settle((Supplier = dealer.supply))
+              _ <- store.settle((Supplier = dealer.answer))
               twice <- store.status.map(jobOf)
               row = Status.Row(List("1"), position)
               later = rows(1, first = after(1.hour))
@@ -151,9 +151,9 @@ object Statuses:
             dealer <- dealer()
             _ <- dealer.answering(_ => ZIO.fail(Closed()))
             _ <- store.seed(automaton)(wishes("again"))
-            _ <- store.settle((Supplier = dealer.supply)) *> advance(500.millis)
+            _ <- store.settle((Supplier = dealer.answer)) *> advance(500.millis)
             _ <- store.seed(automaton)(List("changed", "denied", "waiting").map(wishes(_))*)
-            _ <- store.settle((Supplier = dealer.supply)) *> advance(500.millis) *> dealer.lately
+            _ <- store.settle((Supplier = dealer.answer)) *> advance(500.millis) *> dealer.lately
             _ <- store.seed(automaton)(
               wishes("changed", book = Some("better")),
               wishes("new", due = after(1.second)),
@@ -161,7 +161,7 @@ object Statuses:
             )
             _ <- store.execute(refusing)(Denial(WishId("denied"), alice, BookId("denied")), automaton)
             shown <- store.status.map(jobOf)
-            _ <- store.settle((Supplier = dealer.supply))
+            _ <- store.settle((Supplier = dealer.answer))
             asked <- dealer.lately
           yield assertTrue(
             asked.toSet == books("again", "better", "new").toSet,
@@ -229,7 +229,7 @@ object Statuses:
                 position <- head(factory)
                 node <- node
                 (crashed, counted) <- dying(supply => dead.settle((Supplier = supply))):
-                  (store.status.map(jobOf) <* store.settle((Supplier = dealer.supply)), store.status.map(jobOf)).tupled
+                  (store.status.map(jobOf) <* store.settle((Supplier = dealer.answer)), store.status.map(jobOf)).tupled
               yield (Status.Row(List("1"), position), node, crashed, counted)
           (row, node, crashed, counted) = outcome
           failure = Status.Failure(times = 1, classOf[Crashed].getName)
@@ -349,12 +349,12 @@ object Statuses:
           outcome <- (stuck, Store[Task](placings, factory)).tupled.use: (stuck, other) =>
             for
               running <- stuck
-                .runners((Supplier = dealer.supply))
+                .runners((Supplier = dealer.answer))
                 .surround(reached.await *> other.status.map(jobOf))
               again <- Promise.make[Nothing, Unit]
               crashed <- Store[Task](placings, Attempts.appending(factory, again)).use: dead =>
                 dead
-                  .settle((Supplier = dealer.supply))
+                  .settle((Supplier = dealer.answer))
                   .fork
                   .flatMap: settling =>
                     again.await *> other.status.map(jobOf) <* settling.interrupt

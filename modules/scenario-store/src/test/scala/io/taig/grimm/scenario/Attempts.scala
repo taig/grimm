@@ -127,11 +127,11 @@ object Attempts:
       (asked, left) <- Store[Task](placings, resting(factory, stuck), pausing()).use: store =>
         for
           _ <- store.seed(automaton)(wishes("1"))
-          _ <- tries(dealer, 1 to 2)(store.settle((Supplier = dealer.supply)))
-          _ <- store.settle((Supplier = dealer.supply))
+          _ <- dealer.askedAt(1 to 2)(store.settle((Supplier = dealer.answer)))
+          _ <- store.settle((Supplier = dealer.answer))
           asked <- dealer.lately
           _ <- dealer.answering(_ => stuck.succeed(()) *> ZIO.fail(Closed()))
-          last <- advance(2.seconds) *> store.settle((Supplier = dealer.supply)).fork
+          last <- advance(2.seconds) *> store.settle((Supplier = dealer.answer)).fork
           _ <- eventually(failures(factory).map(_ == List(3)))
           _ <- last.interrupt
           left <- failures(factory)
@@ -158,13 +158,11 @@ object Attempts:
   def failures(factory: Backend.Factory[Task]): Task[List[Int]] =
     factory.backend.use(_.entries(runner, limit = None)).map(_.flatMap(_.failure).map(_.times))
 
-  /** At which of the `seconds`, each a second after the one before, `dealer` was asked for a book, as `settle` ran at
-    * it.
+  /** At which of the `seconds`, each a second after the one before, anything failed as `settle` ran at it, and how
+    * often that had failed by then.
     */
-  def tries(dealer: Dealer, seconds: Range)(settle: Task[Any]): Task[List[Int]] =
-    dealer.lately *> seconds.toList
-      .traverse(second => advance(1.second) *> settle *> dealer.lately.map(_.as(second)))
-      .map(_.flatten)
+  def failuresAt(seconds: Range)(settle: Task[Settled]): Task[List[(Int, Int)]] =
+    Provider.each(seconds)(settle).map(_.flatMap((second, settled) => settled.failed.map(second -> _.failures)))
 
   /** What `job` tries of the first wish, whose row the last event in the database that `factory` opens is in. */
   def tried(job: String, factory: Backend.Factory[Task]): Task[Tried.Row] =
@@ -186,17 +184,17 @@ object Attempts:
             for
               dealer <- dealer(books("1")*)
               _ <- store.seed(automaton)(wishes("1", priority = 2), wishes("2"))
-              _ <- store.settle((Supplier = dealer.supply))
+              _ <- store.settle((Supplier = dealer.answer))
               first <- dealer.lately
-              second <- tries(dealer, 1 to 2)(store.settle((Supplier = dealer.supply)))
+              second <- dealer.askedAt(1 to 2)(store.settle((Supplier = dealer.answer)))
               open <- store.get(OpenWishes, WishId("1")).map(_.open)
               _ <- advance(1.second)
-              settled <- store.settle((Supplier = dealer.supply))
+              settled <- store.settle((Supplier = dealer.answer))
               third <- dealer.lately
               after <- store.get(OpenWishes, WishId("1")).map(_.open)
               left <- entries(factory)
               _ <- advance(1.hour)
-              later <- store.settle((Supplier = dealer.supply))
+              later <- store.settle((Supplier = dealer.answer))
               never <- dealer.lately
             yield assertTrue(
               first == books("1", "2"),
@@ -222,7 +220,7 @@ object Attempts:
                   // Whoever has a place free looks for the next row meanwhile
                   _ <- dealer.answering(_ => Handovers.meanwhile *> ZIO.fail(Closed()))
                   _ <- store.seed(automaton)(wishes("1"))
-                  settled <- store.settle((Supplier = dealer.supply))
+                  settled <- store.settle((Supplier = dealer.answer))
                   open <- store.get(OpenWishes, WishId("1")).map(_.open)
                   left <- entries(factory)
                 yield assertTrue(settled.failed.map(_.failures) == List(1), !open, left == 0),
@@ -237,7 +235,7 @@ object Attempts:
                   dealer <- dealer()
                   _ <- dead.seed(automaton)(wishes("1"))
                   (settled, open) <- dying(supply => dead.settle((Supplier = supply))):
-                    store.settle((Supplier = dealer.supply)) <*> store.get(OpenWishes, WishId("1")).map(_.open)
+                    store.settle((Supplier = dealer.answer)) <*> store.get(OpenWishes, WishId("1")).map(_.open)
                   asked <- dealer.lately
                 yield assertTrue(classes(settled) == List("Crashed"), !open, asked.isEmpty)
           )
@@ -251,8 +249,8 @@ object Attempts:
               _ <- dealer.answering(_ => ZIO.succeed(0))
               _ <- store.seed(automaton)(joined(Joined(alice)), wishes("1"))
               tried <- tried("OrderBooks", factory)
-              first <- store.settle((Supplier = dealer.supply))
-              after <- tries(dealer, 1 to 10)(store.settle((Supplier = dealer.supply)))
+              first <- store.settle((Supplier = dealer.answer))
+              after <- dealer.askedAt(1 to 10)(store.settle((Supplier = dealer.answer)))
               open <- store.get(OpenWishes, WishId("1")).map(_.open)
             yield assertTrue(
               unmoved(first) == List(Defect.Unmoved(tried, Reaction.Ending.Skipped(requested = true)) -> 1),
@@ -266,8 +264,8 @@ object Attempts:
               // Another wish of hers had the same book ordered already
               _ <- store.seed(automaton)(joined(Joined(alice)), arrival(alice, "1", WishId("2")), wishes("1"))
               tried <- tried("OrderBooks", factory)
-              first <- store.settle((Supplier = dealer.supply))
-              after <- tries(dealer, 1 to 10)(store.settle((Supplier = dealer.supply)))
+              first <- store.settle((Supplier = dealer.answer))
+              after <- dealer.askedAt(1 to 10)(store.settle((Supplier = dealer.answer)))
               ending = Reaction.Ending.Dropped(requested = true, "AlreadyOrdered")
             yield assertTrue(unmoved(first) == List(Defect.Unmoved(tried, ending) -> 1), after.take(2) == List(1, 3)),
         on("as its command is accepted without an event"): factory =>
@@ -277,8 +275,8 @@ object Attempts:
               _ <- dealer.answering(_ => ZIO.succeed(0))
               _ <- store.seed(automaton)(wishes("1"))
               tried <- tried("NoteWishes", factory)
-              first <- store.settle((Supplier = dealer.supply))
-              after <- tries(dealer, 1 to 10)(store.settle((Supplier = dealer.supply)))
+              first <- store.settle((Supplier = dealer.answer))
+              after <- dealer.askedAt(1 to 10)(store.settle((Supplier = dealer.answer)))
               open <- store.get(OpenWishes, WishId("1")).map(_.open)
               ending = Reaction.Ending.Issued(requested = true, emitted = Nil)
             yield assertTrue(unmoved(first) == List(Defect.Unmoved(tried, ending) -> 1), after == List(1), !open),
@@ -289,8 +287,8 @@ object Attempts:
               _ <- dealer.answering(_ => ZIO.succeed(2))
               _ <- store.seed(automaton)(wishes("1"))
               tried <- tried("NoteWishes", factory)
-              first <- store.settle((Supplier = dealer.supply))
-              after <- tries(dealer, 1 to 10)(store.settle((Supplier = dealer.supply)))
+              first <- store.settle((Supplier = dealer.answer))
+              after <- dealer.askedAt(1 to 10)(store.settle((Supplier = dealer.answer)))
               open <- store.get(OpenWishes, WishId("1")).map(_.open)
               ending = Reaction.Ending.Issued(requested = true, emitted = List("Reminded", "Reminded"))
             yield assertTrue(unmoved(first) == List(Defect.Unmoved(tried, ending) -> 1), after == List(1), !open)
@@ -303,17 +301,13 @@ object Attempts:
               // Bob never joined, so his wish can't be denied either
               _ <- store.seed(automaton)(wishes("1", member = bob))
               position <- head(factory)
-              _ <- store.settle((Supplier = dealer.supply))
-              _ <- advance(1.second) *> store.settle((Supplier = dealer.supply))
-              last <- advance(2.seconds) *> store.settle((Supplier = dealer.supply))
+              _ <- store.settle((Supplier = dealer.answer))
+              _ <- advance(1.second) *> store.settle((Supplier = dealer.answer))
+              last <- advance(2.seconds) *> store.settle((Supplier = dealer.answer))
               asked <- dealer.lately
-              failures <- List
-                .range(1, 10)
-                .traverse: second =>
-                  advance(1.second) *> store.settle((Supplier = dealer.supply)).map(_.failed.map(second -> _.failures))
-                .map(_.flatten)
+              failures <- failuresAt(1 to 9)(store.settle((Supplier = dealer.answer)))
               _ <- store.seed(automaton)(joined(Joined(bob)))
-              settled <- advance(3.seconds) *> store.settle((Supplier = dealer.supply))
+              settled <- advance(3.seconds) *> store.settle((Supplier = dealer.answer))
               open <- store.get(OpenWishes, WishId("1")).map(_.open)
               never <- dealer.lately
               row = Tried.Row("OrderBooks", List("1"), position)
@@ -333,14 +327,10 @@ object Attempts:
               dealer <- dealer(books("1")*)
               _ <- store.seed(automaton)(joined(Joined(alice)), arrival(alice, "1", WishId("2")), wishes("1"))
               position <- head(factory)
-              _ <- tries(dealer, 1 to 3)(store.settle((Supplier = dealer.supply)))
-              last <- advance(1.second) *> store.settle((Supplier = dealer.supply))
+              _ <- dealer.askedAt(1 to 3)(store.settle((Supplier = dealer.answer)))
+              last <- advance(1.second) *> store.settle((Supplier = dealer.answer))
               _ <- dealer.lately
-              failures <- List
-                .range(1, 10)
-                .traverse: second =>
-                  advance(1.second) *> store.settle((Supplier = dealer.supply)).map(_.failed.map(second -> _.failures))
-                .map(_.flatten)
+              failures <- failuresAt(1 to 9)(store.settle((Supplier = dealer.answer)))
               never <- dealer.lately
               givingUp: Tried.GivingUp = Tried.GivingUp("OrderBooks", List("1"), position)
               ending = Reaction.Ending.Dropped(requested = false, "AlreadyOrdered")
@@ -378,7 +368,7 @@ object Attempts:
           for
             dealer <- dealer(books("1")*)
             _ <- store.seed(automaton)(wishes("1", member = bob))
-            settled <- List.fill(5)(store.settle((Supplier = dealer.supply))).sequence
+            settled <- List.fill(5)(store.settle((Supplier = dealer.answer))).sequence
             asked <- dealer.lately
           yield assertTrue(
             settled.map(_.failed.map(_.failures)) == List(List(1), List(2), List(3, 4), List(5), List(6)),
@@ -389,7 +379,7 @@ object Attempts:
         on("however often the store was opened again since"): factory =>
           for
             dealer <- dealer(books("1")*)
-            settled = Store[Task](placings, factory, pausing()).use(_.settle((Supplier = dealer.supply)))
+            settled = Store[Task](placings, factory, pausing()).use(_.settle((Supplier = dealer.answer)))
             _ <- Store[Task](placings, factory).use(_.seed(automaton)(wishes("1")))
             failed <- List(0.seconds, 1.second, 2.seconds, 1.hour).traverse(advance(_) *> settled.map(_.failed))
             asked <- dealer.lately
@@ -400,7 +390,7 @@ object Attempts:
               exhausted <- exhausting(factory)
               dealer <- dealer()
               (settled, open) <- Store[Task](placings, factory, pausing()).use: store =>
-                (store.settle((Supplier = dealer.supply)), store.get(OpenWishes, WishId("1")).map(_.open)).tupled
+                (store.settle((Supplier = dealer.answer)), store.get(OpenWishes, WishId("1")).map(_.open)).tupled
               asked <- dealer.lately
               left <- entries(factory)
             yield exhausted && assertTrue(settled == Settled(Nil), !open, asked.isEmpty, left == 0)
@@ -417,7 +407,7 @@ object Attempts:
               ).tupled
                 .use: (tireless, placings) =>
                   for
-                    settled <- tireless.settle((Supplier = dealer.supply))
+                    settled <- tireless.settle((Supplier = dealer.answer))
                     // Neither took the store over from the other, so both still write to it
                     written <- List(tireless.seed(automaton)(), placings.seed(automaton)()).sequence.exit
                   yield (settled.failed.map(_.failures), written.isSuccess)
@@ -429,14 +419,14 @@ object Attempts:
             for
               dealer <- dealer(books("1")*)
               _ <- Store[Task](tireless, factory, pausing()).use: store =>
-                store.seed(automaton)(wishes("1")) *> tries(dealer, 1 to 8)(store.settle((Supplier = dealer.supply)))
+                store.seed(automaton)(wishes("1")) *> dealer.askedAt(1 to 8)(store.settle((Supplier = dealer.answer)))
               before <- failures(factory)
               _ <- dealer.lately
               (early, settled, open) <- Store[Task](placings, factory, pausing()).use: store =>
                 for
-                  _ <- advance(3.seconds) *> store.settle((Supplier = dealer.supply))
+                  _ <- advance(3.seconds) *> store.settle((Supplier = dealer.answer))
                   early <- store.get(OpenWishes, WishId("1")).map(_.open)
-                  settled <- advance(1.second) *> store.settle((Supplier = dealer.supply))
+                  settled <- advance(1.second) *> store.settle((Supplier = dealer.answer))
                   open <- store.get(OpenWishes, WishId("1")).map(_.open)
                 yield (early, settled, open)
               asked <- dealer.lately
@@ -448,12 +438,12 @@ object Attempts:
             for
               dealer <- dealer(books("1", "better")*)
               _ <- store.seed(automaton)(wishes("1"))
-              _ <- tries(dealer, 1 to 2)(store.settle((Supplier = dealer.supply)))
+              _ <- dealer.askedAt(1 to 2)(store.settle((Supplier = dealer.answer)))
               before <- failures(factory)
               _ <- store.seed(automaton)(wishes("1", book = Some("better")))
-              _ <- dealer.lately *> store.settle((Supplier = dealer.supply))
+              _ <- dealer.lately *> store.settle((Supplier = dealer.answer))
               first <- dealer.lately
-              after <- tries(dealer, 1 to 10)(store.settle((Supplier = dealer.supply)))
+              after <- dealer.askedAt(1 to 10)(store.settle((Supplier = dealer.answer)))
               open <- store.get(OpenWishes, WishId("1")).map(_.open)
             yield assertTrue(before == List(2), first == books("better"), after == List(1, 3), !open),
         on("while the last one ran, so it isn't given up"): factory =>
@@ -464,7 +454,7 @@ object Attempts:
                 case BookId("1") => store.seed(automaton)(wishes("1", book = Some("better"))) *> ZIO.fail(Closed())
                 case _           => ZIO.succeed(7)
               _ <- store.seed(automaton)(wishes("1"))
-              settled <- store.settle((Supplier = dealer.supply))
+              settled <- store.settle((Supplier = dealer.answer))
               asked <- dealer.lately
               ordered <- store.get(OpenWishes, WishId("1"))
               left <- entries(factory)
@@ -479,12 +469,12 @@ object Attempts:
             for
               dealer <- dealer(books("1", "better")*)
               _ <- store.seed(automaton)(wishes("1"))
-              first <- store.settle((Supplier = dealer.supply))
+              first <- store.settle((Supplier = dealer.answer))
               _ <- dealer.failing(books("better")*) *> dealer.lately
-              second <- advance(1.second) *> store.settle((Supplier = dealer.supply))
+              second <- advance(1.second) *> store.settle((Supplier = dealer.answer))
               asked <- dealer.lately
               open <- store.get(OpenWishes, WishId("1")).map(_.open)
-              third <- advance(1.second) *> store.settle((Supplier = dealer.supply))
+              third <- advance(1.second) *> store.settle((Supplier = dealer.answer))
               denied <- store.get(OpenWishes, WishId("1")).map(!_.open)
             yield assertTrue(
               first.failed.map(_.failures) == List(1),
@@ -500,7 +490,7 @@ object Attempts:
             exhausted <- exhausting(factory)
             dealer <- dealer(books("better")*)
             settled <- Store[Task](placings, factory, pausing()).use: store =>
-              store.seed(automaton)(wishes("1", book = Some("better"))) *> store.settle((Supplier = dealer.supply))
+              store.seed(automaton)(wishes("1", book = Some("better"))) *> store.settle((Supplier = dealer.answer))
             asked <- dealer.lately
           yield exhausted && assertTrue(settled.failed.map(_.failures) == List(1), asked == books("better"))
       ),
@@ -512,7 +502,7 @@ object Attempts:
               _ <- dead.seed(automaton)(wishes("1"))
               settled <- List(0.seconds, 1.second, 2.seconds).traverse: pause =>
                 advance(pause) *>
-                  dying(supply => dead.settle((Supplier = supply)))(store.settle((Supplier = dealer.supply)))
+                  dying(supply => dead.settle((Supplier = supply)))(store.settle((Supplier = dealer.answer)))
               open <- store.get(OpenWishes, WishId("1")).map(_.open)
               asked <- dealer.lately
               left <- entries(factory)
@@ -539,8 +529,8 @@ object Attempts:
                     _ <- replaced.succeed(())
                     refused <- working.join
                     before <- failures(factory)
-                    settled <- next.settle((Supplier = dealer.supply))
-                    after <- tries(dealer, 1 to 2)(next.settle((Supplier = dealer.supply)))
+                    settled <- next.settle((Supplier = dealer.answer))
+                    after <- dealer.askedAt(1 to 2)(next.settle((Supplier = dealer.answer)))
                   yield (refused, before, settled, after)
             yield assertTrue(
               refused.causeOption
@@ -566,11 +556,11 @@ object Attempts:
                 Store[Task](placings, factory, pausing())
               ).tupled.use: (dead, store) =>
                 for
-                  working <- dead.settle((Supplier = dealer.supply)).fork
-                  settled <- reached.await *> store.settle((Supplier = dealer.supply))
-                  _ <- advance(3.seconds) *> store.settle((Supplier = dealer.supply))
+                  working <- dead.settle((Supplier = dealer.answer)).fork
+                  settled <- reached.await *> store.settle((Supplier = dealer.answer))
+                  _ <- advance(3.seconds) *> store.settle((Supplier = dealer.answer))
                   early <- store.get(OpenWishes, WishId("1")).map(_.open)
-                  _ <- advance(1.second) *> store.settle((Supplier = dealer.supply))
+                  _ <- advance(1.second) *> store.settle((Supplier = dealer.answer))
                   open <- store.get(OpenWishes, WishId("1")).map(_.open)
                   _ <- working.interrupt
                 yield (settled, early, open)
@@ -589,10 +579,10 @@ object Attempts:
           dealer <- dealer()
           reached <- Promise.make[Nothing, Unit]
           _ <- Store[Task](placings, appending(factory, reached), pausing()).use: store =>
-            store.settle((Supplier = dealer.supply)).fork.flatMap(working => reached.await *> working.interrupt)
+            store.settle((Supplier = dealer.answer)).fork.flatMap(working => reached.await *> working.interrupt)
           left <- failures(factory)
           (settled, open) <- Store[Task](placings, factory, pausing()).use: store =>
-            (store.settle((Supplier = dealer.supply)), store.get(OpenWishes, WishId("1")).map(_.open)).tupled
+            (store.settle((Supplier = dealer.answer)), store.get(OpenWishes, WishId("1")).map(_.open)).tupled
           asked <- dealer.lately
         yield exhausted && assertTrue(left == List(3), settled == Settled(Nil), !open, asked.isEmpty),
       on("a deploy in the middle of a row costs no attempt, and failures and their pauses carry over"): factory =>
@@ -602,7 +592,7 @@ object Attempts:
           reached <- Promise.make[Nothing, Unit]
           // The first wish fails, and the second one is never answered
           supply = (book: BookId) =>
-            if book == BookId("1") then dealer.supply(book) else reached.succeed(()) *> ZIO.never
+            if book == BookId("1") then dealer.answer(book) else reached.succeed(()) *> ZIO.never
           running <- opened:
             Store[Task](placings, factory, pausing())
               .evalTap(_.seed(automaton)(wishes("1", priority = 2), wishes("2")))
@@ -617,9 +607,9 @@ object Attempts:
                 _ <- running.close
                 store <- opening.join
                 before <- failures(factory)
-                settled <- store.settle((Supplier = dealer.supply))
+                settled <- store.settle((Supplier = dealer.answer))
                 first <- dealer.lately
-                after <- tries(dealer, 1 to 10)(store.settle((Supplier = dealer.supply)))
+                after <- dealer.askedAt(1 to 10)(store.settle((Supplier = dealer.answer)))
               yield (before, settled, first, after)
           signals <- recorded
         yield assertTrue(
@@ -638,7 +628,7 @@ object Attempts:
               for
                 _ <- store.seed(automaton)(wishes("1"))
                 position <- head(factory)
-                _ <- tries(dealer, 1 to 11)(store.settle((Supplier = dealer.supply)))
+                _ <- dealer.askedAt(1 to 11)(store.settle((Supplier = dealer.answer)))
               yield position
             signals <- recorded
             closed = classOf[Closed].getName
@@ -658,9 +648,9 @@ object Attempts:
               for
                 _ <- store.seed(automaton)(wishes("1", member = bob))
                 position <- head(factory)
-                _ <- tries(dealer, 1 to 8)(store.settle((Supplier = dealer.supply)))
+                _ <- dealer.askedAt(1 to 8)(store.settle((Supplier = dealer.answer)))
                 _ <- store.seed(automaton)(joined(Joined(bob)))
-                _ <- advance(4.seconds) *> store.settle((Supplier = dealer.supply))
+                _ <- advance(4.seconds) *> store.settle((Supplier = dealer.answer))
               yield position
             signals <- recorded
             undropped = classOf[Defect.Undropped].getName
@@ -686,8 +676,8 @@ object Attempts:
                 _ <- dead.seed(automaton)(wishes("1"))
                 position <- head(factory)
                 node <- last
-                _ <- dying(supply => dead.settle((Supplier = supply)))(store.settle((Supplier = dealer.supply)))
-                _ <- advance(1.second) *> store.settle((Supplier = dealer.supply))
+                _ <- dying(supply => dead.settle((Supplier = supply)))(store.settle((Supplier = dealer.answer)))
+                _ <- advance(1.second) *> store.settle((Supplier = dealer.answer))
               yield (node, position)
             signals <- recorded
             crashed = classOf[Crashed].getName
@@ -708,7 +698,7 @@ object Attempts:
                 _ <- store.seed(automaton)(joined(Joined(alice)), arrival(alice, "2", WishId("3")))
                 position <- store.seed(automaton)(wishes("1", priority = 2)) *> head(factory)
                 next <- store.seed(automaton)(wishes("2")) *> head(factory)
-                _ <- store.settle((Supplier = dealer.supply))
+                _ <- store.settle((Supplier = dealer.answer))
               yield (position, next)
             signals <- recorded
             unmoved = classOf[Defect.Unmoved].getName
@@ -730,8 +720,8 @@ object Attempts:
               _ <- other.seed(automaton)(joined(Joined(alice)), wishes("1"))
               position <- head(factory)
               settled <- Store[Task](WorkingOff.ordering, overtaking, pausing(job = "OrderBooks"), record).use: store =>
-                tries(dealer, 1 to 3)(store.settle((Supplier = dealer.supply))) *> advance(1.second) *>
-                  store.settle((Supplier = dealer.supply))
+                dealer.askedAt(1 to 3)(store.settle((Supplier = dealer.answer))) *> advance(1.second) *>
+                  store.settle((Supplier = dealer.answer))
               signals <- recorded
             yield assertTrue(
               settled.failed.map(_.failures) == List(3),
@@ -745,7 +735,7 @@ object Attempts:
         on("costs a row no attempt, however often it does, and also after some that failed"): factory =>
           for
             dealer <- dealer(books("1")*)
-            settled = Store[Task](placings, factory, pausing()).use(_.settle((Supplier = dealer.supply)))
+            settled = Store[Task](placings, factory, pausing()).use(_.settle((Supplier = dealer.answer)))
             _ <- Store[Task](placings, factory).use(_.seed(automaton)(wishes("1")))
             _ <- settled *> advance(1.second) *> settled
             _ <- dealer.answering(_ => ZIO.fail(Port.NotNow()))
@@ -774,14 +764,14 @@ object Attempts:
                   // for it would be made anymore by then
                   case BookId("1") => reached.succeed(()) *> eventually(paused) *> ZIO.fail(Closed())
                   case _           => reached.await *> ZIO.fail(Port.NotNow(Some(after(1.minute))))
-                *> store.seed(automaton)(wishes("1"), wishes("2")) *> store.settle((Supplier = dealer.supply))
+                *> store.seed(automaton)(wishes("1"), wishes("2")) *> store.settle((Supplier = dealer.answer))
               before <- failures(factory)
               _ <- dealer.lately *> dealer.failing()
               (early, settled, open) <- Store[Task](hasty, factory, pausing()).use: store =>
                 for
-                  _ <- advance(59.seconds) *> store.settle((Supplier = dealer.supply))
+                  _ <- advance(59.seconds) *> store.settle((Supplier = dealer.answer))
                   early <- store.get(OpenWishes, WishId("1")).map(_.open)
-                  settled <- advance(1.second) *> store.settle((Supplier = dealer.supply))
+                  settled <- advance(1.second) *> store.settle((Supplier = dealer.answer))
                   open <- store.count(OpenWishes.byUrgency)((true, after(1.minute)))
                 yield (early, settled, open)
               asked <- dealer.lately

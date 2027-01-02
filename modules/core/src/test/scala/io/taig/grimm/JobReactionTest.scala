@@ -34,34 +34,14 @@ object JobReactionTest extends ZIOSpecDefault:
   val order: Order = Order(wish, alice, BookId("1"), number = 7)
   val denial: Denial = Denial(wish, alice, BookId("1"))
 
-  /** The dependencies of a step, which record into `log` that they were called, over `history`. `answering` is the
-    * port's answer and `ending` the command's outcome, accepted with the command's name, its input and its metadata.
-    */
+  /** What is [[ReactionTest.Recorded]] of a step of a job that takes Alice's wish. */
   final class Recording(
       history: List[Event[Any, Author]],
       answering: Any => Attempt[Any] = _ => Right(7),
       ending: Attempt[Either[Rejected[String], Unit]] = Right(Right(()))
-  ):
-    val log: ListBuffer[String] = ListBuffer.empty
-
+  ) extends ReactionTest.Recorded(history, reading = None, answering, ending):
     /** The row of Alice's wish at its last event, the second of the history. */
     val taken: Job.Taken[WishId, Standing] = Job.Taken((key = wish, state = standing), Position(2))
-
-    def read(items: NonEmptyList[QueryItem]): Attempt[List[Event[Any, Author]]] =
-      log += "read"
-      Right(history.filter(event => items.exists(_.matches(event.eventType, event.tags))))
-
-    def answer(request: Any): Attempt[Any] =
-      log += "answer"
-      answering(request)
-
-    def execute(
-        command: String,
-        input: Any,
-        metadata: Author
-    ): Attempt[Either[Rejected[String], (String, Any, Author)]] =
-      log += "execute"
-      ending.map(_.map(_ => (command, input, metadata)))
 
     def step(
         job: Job[?, WishId, Standing, ?, ?, ?, ?, ?, Author]
@@ -69,7 +49,7 @@ object JobReactionTest extends ZIOSpecDefault:
       Reaction.step(job, taken)(
         read,
         answer,
-        [I] => (command, input: I, metadata) => execute(command.name, input, metadata)
+        [I] => (command, input: I, metadata) => execute(command, input, metadata)
       )
 
     def givingUp(
@@ -77,7 +57,7 @@ object JobReactionTest extends ZIOSpecDefault:
     ): Attempt[Reaction[Any, (String, Any, Author)]] =
       Reaction.givingUp(job, taken)(
         read,
-        [I] => (command, input: I, metadata) => execute(command.name, input, metadata)
+        [I] => (command, input: I, metadata) => execute(command, input, metadata)
       )
 
   /** Orders a wished book and denies the wish in the end, recording into `log` when it builds its request, its inputs

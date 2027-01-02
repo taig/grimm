@@ -57,12 +57,6 @@ object GivingUp:
       .metadata(_ => automaton)
   )
 
-  /** At which of the `seconds`, each a second after the one before, `bell` was asked to ring, as `settle` ran at it. */
-  def tries(bell: Ringer, seconds: Range)(settle: Task[Any]): Task[List[Int]] =
-    seconds.toList
-      .traverse(second => advance(1.second) *> settle *> bell.lately.map(_.as(second)))
-      .map(_.flatten)
-
   def apply(database: Database): Spec[Any, Throwable] =
     def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
@@ -73,11 +67,11 @@ object GivingUp:
             for
               bell <- ringer(cursed)
               _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
-              _ <- store.settle((Bell = bell.ring))
+              _ <- store.settle((Bell = bell.answer))
               first <- bell.lately
-              before <- tries(bell, 1 to 9)(store.settle((Bell = bell.ring)))
+              before <- bell.askedAt(1 to 9)(store.settle((Bell = bell.answer)))
               failing <- store.status.map(setAside(_).map(event => event.failure.times -> event.due))
-              after <- tries(bell, 10 to 30)(store.settle((Bell = bell.ring)))
+              after <- bell.askedAt(10 to 30)(store.settle((Bell = bell.answer)))
               open <- store.status.map(setAside)
             yield assertTrue(
               first == books("1", "2"),
@@ -96,9 +90,9 @@ object GivingUp:
             settled <- Store[Task](patient, factory, pausing(), record).use: store =>
               for
                 _ <- store.seed(automaton)(lend(alice, "1"))
-                _ <- store.settle((Bell = bell.ring))
-                _ <- advance(1.second) *> store.settle((Bell = bell.ring))
-                settled <- advance(9.seconds) *> store.settle((Bell = bell.ring))
+                _ <- store.settle((Bell = bell.answer))
+                _ <- advance(1.second) *> store.settle((Bell = bell.answer))
+                settled <- advance(9.seconds) *> store.settle((Bell = bell.answer))
               yield settled
             signals <- recorded.map(_.collect { case signal: Signal.Automation => signal })
             loan <- loans(factory).map(_.head)
@@ -127,7 +121,7 @@ object GivingUp:
                 failing <- store.settle((Bell = slow)).fork
                 _ <- reached.await *> advance(10.seconds)
                 // To the other node it crashed, which that counts at first
-                _ <- other.settle((Bell = bell.ring)) *> other.settle((Bell = bell.ring))
+                _ <- other.settle((Bell = bell.answer)) *> other.settle((Bell = bell.answer))
                 rung <- bell.lately
                 _ <- handled.succeed(()) *> failing.join
               yield rung
@@ -137,7 +131,7 @@ object GivingUp:
         for
           bell <- ringer(cursed)
           settled = Store[Task](patient, factory, pausing()).use: store =>
-            store.settle((Bell = bell.ring)) *> store.status.map(setAside(_).map(_.failure.times))
+            store.settle((Bell = bell.answer)) *> store.status.map(setAside(_).map(_.failure.times))
           _ <- Store[Task](patient, factory).use(_.seed(automaton)(lend(alice, "1")))
           first <- settled
           within <- advance(6.seconds) *> settled
@@ -160,19 +154,19 @@ object GivingUp:
           for
             bell <- ringer(cursed)
             _ <- store.seed(automaton)(lend(alice, "1"))
-            _ <- advance(365.days) *> store.settle((Bell = bell.ring))
+            _ <- advance(365.days) *> store.settle((Bell = bell.answer))
             first <- bell.lately
-            after <- tries(bell, 1 to 30)(store.settle((Bell = bell.ring)))
+            after <- bell.askedAt(1 to 30)(store.settle((Bell = bell.answer)))
           yield assertTrue(first == List(cursed), after == List(1, 3, 7, 10)),
       on("an event is tried at least once, however short the time is and however long ago it was appended"): factory =>
         Store[Task](hasty, factory, pausing()).use: store =>
           for
             bell <- ringer(cursed)
             _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
-            _ <- advance(365.days) *> store.settle((Bell = bell.ring))
+            _ <- advance(365.days) *> store.settle((Bell = bell.answer))
             first <- bell.lately
             open <- store.status.map(setAside)
-            _ <- advance(1.hour) *> store.settle((Bell = bell.ring))
+            _ <- advance(1.hour) *> store.settle((Bell = bell.answer))
             after <- bell.lately
           yield assertTrue(first == books("1", "2"), open.isEmpty, after.isEmpty),
       on("an automation that declares no time keeps trying"): factory =>
@@ -180,7 +174,7 @@ object GivingUp:
           for
             bell <- ringer(cursed)
             _ <- store.seed(automaton)(lend(alice, "1"))
-            _ <- List.range(0, 50).traverse(_ => store.settle((Bell = bell.ring)) *> advance(365.days))
+            _ <- List.range(0, 50).traverse(_ => store.settle((Bell = bell.answer)) *> advance(365.days))
             rung <- bell.lately
             failures <- store.status.map(setAside(_).map(_.failure.times))
           yield assertTrue(rung.size == 50, failures == List(50)),
@@ -193,14 +187,14 @@ object GivingUp:
             for
               bell <- ringer(cursed)
               _ <- patient.seed(automaton)(lend(alice, "1"))
-              _ <- patient.settle((Bell = bell.ring))
-              _ <- advance(1.hour) *> tireless.settle((Bell = bell.ring))
+              _ <- patient.settle((Bell = bell.answer))
+              _ <- advance(1.hour) *> tireless.settle((Bell = bell.answer))
               kept <- tireless.status.map(setAside(_).map(_.failure.times))
-              _ <- advance(1.hour) *> patient.settle((Bell = bell.ring))
+              _ <- advance(1.hour) *> patient.settle((Bell = bell.answer))
               open <- tireless.status.map(setAside)
               // Neither took the store over from the other, so both still write to it
               _ <- List(patient.seed(automaton)(lend(alice, "2")), tireless.seed(automaton)(lend(alice, "3"))).sequence_
-              _ <- bell.lately *> tireless.settle((Bell = bell.ring))
+              _ <- bell.lately *> tireless.settle((Bell = bell.answer))
               rung <- bell.lately
             yield assertTrue(kept == List(2), open.isEmpty, rung == books("2", "3"))
       ,
@@ -220,8 +214,8 @@ object GivingUp:
           outcome <- Store[Task](hasty, failing, pausing(), record).use: store =>
             for
               _ <- store.seed(automaton)(lend(alice, "1"))
-              failed <- store.settle((Bell = bell.ring)).exit
-              _ <- down.set(false) *> store.settle((Bell = bell.ring))
+              failed <- store.settle((Bell = bell.answer)).exit
+              _ <- down.set(false) *> store.settle((Bell = bell.answer))
               open <- store.status.map(setAside)
             yield (failed.isFailure, open)
           rung <- bell.lately
@@ -258,8 +252,8 @@ object GivingUp:
             _ <- store.seed(automaton)(lend(alice, "1"))
             cut <- store.settle((Bell = (_: BookId) => reached.succeed(()) *> ZIO.never)).fork
             _ <- reached.await *> cut.interrupt
-            _ <- advance(365.days) *> store.settle((Bell = bell.ring))
+            _ <- advance(365.days) *> store.settle((Bell = bell.answer))
             first <- bell.lately
-            after <- tries(bell, 1 to 30)(store.settle((Bell = bell.ring)))
+            after <- bell.askedAt(1 to 30)(store.settle((Bell = bell.answer)))
           yield assertTrue(first == List(cursed), after == List(1, 3, 7, 10))
     )

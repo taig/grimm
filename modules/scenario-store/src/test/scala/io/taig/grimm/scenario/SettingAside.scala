@@ -113,16 +113,8 @@ object SettingAside:
       )
     )
 
-  /** A bell that rings for every book but those that `broken` holds by then, and records each call in `rung`. */
-  final class Ringer(val rung: Ref[List[BookId]], val broken: Ref[Set[BookId]]):
-    val ring: BookId => Task[Unit] = book =>
-      rung.update(_ :+ book) *> ZIO.whenZIO(broken.get.map(_.contains(book)))(ZIO.fail(Broken())).unit
-
-    /** The books it was asked to ring for since this was asked last. */
-    val lately: Task[List[BookId]] = rung.getAndSet(Nil)
-
-  def ringer(broken: BookId*): Task[Ringer] =
-    (Ref.make(List.empty[BookId]), Ref.make(broken.toSet)).mapN(Ringer(_, _))
+  /** A bell that rings for every book but those among `books`. */
+  def ringer(books: BookId*): Task[Provider[Unit]] = Provider((), Broken())(books*)
 
   def books(names: String*): List[BookId] = names.toList.map(BookId(_))
 
@@ -144,7 +136,7 @@ object SettingAside:
               bell <- ringer(cursed)
               _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"), lend(alice, "3"))
               positions <- loans(factory)
-              settled <- store.settle((Bell = bell.ring))
+              settled <- store.settle((Bell = bell.answer))
               rung <- bell.lately
             yield assertTrue(
               rung == books("1", "2", "3"),
@@ -173,7 +165,7 @@ object SettingAside:
             for
               bell <- ringer()
               _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"), lend(alice, "3"))
-              settled <- store.settle((Bell = bell.ring))
+              settled <- store.settle((Bell = bell.answer))
               rung <- bell.lately
             yield assertTrue(rung == books("2", "3"), classes(settled) == List("Unreactable")),
         on("as its command throws"): factory =>
@@ -197,21 +189,16 @@ object SettingAside:
             for
               bell <- ringer(cursed)
               _ <- store.seed(automaton)(lend(alice, "1"))
-              _ <- store.settle((Bell = bell.ring))
+              _ <- store.settle((Bell = bell.answer))
               first <- bell.lately
-              // Settles at each of the twelve seconds that follow, and says at which of them the bell was asked to ring
-              seconds <- List
-                .range(1, 13)
-                .traverse: second =>
-                  advance(1.second) *> store.settle((Bell = bell.ring)) *> bell.lately.map(_.as(second))
-                .map(_.flatten)
+              seconds <- bell.askedAt(1 to 12)(store.settle((Bell = bell.answer)))
               failing <- store.status.map(setAside(_).map(_.failure.times))
-              _ <- bell.broken.set(Set.empty)
+              _ <- bell.open
               _ <- advance(4.seconds)
-              settled <- store.settle((Bell = bell.ring))
+              settled <- store.settle((Bell = bell.answer))
               succeeded <- bell.lately
               open <- store.status.map(setAside)
-              _ <- advance(1.hour) *> store.settle((Bell = bell.ring))
+              _ <- advance(1.hour) *> store.settle((Bell = bell.answer))
               after <- bell.lately
             yield assertTrue(
               first == List(cursed),
@@ -230,12 +217,12 @@ object SettingAside:
             for
               bell <- ringer(cursed)
               _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"))
-              _ <- store.settle((Bell = bell.ring))
+              _ <- store.settle((Bell = bell.answer))
               failing <- store.status.map(setAside(_).size)
               // Somebody else notices her of it meanwhile
               _ <- store.seed(automaton)(noticed(Noticed(id, alice, cursed)))
               _ <- bell.lately *> advance(1.second)
-              settled <- store.settle((Bell = bell.ring))
+              settled <- store.settle((Bell = bell.answer))
               rung <- bell.lately
               open <- store.status.map(setAside)
             yield assertTrue(failing == 1, settled == Settled(Nil), rung.isEmpty, open.isEmpty)
@@ -248,9 +235,9 @@ object SettingAside:
               bell <- ringer(broken*)
               _ <- store.seed(automaton)(joined(Joined(alice)))
               _ <- store.seed(List(stored(lend(alice, "1"), trigger)))
-              _ <- ZIO.foreachDiscard(broken)(_ => store.step(ringUnnoticed, (Bell = bell.ring)))
-              _ <- bell.broken.set(Set.empty) *> advance(1.hour)
-              reaction <- store.step(ringUnnoticed, (Bell = bell.ring))
+              _ <- ZIO.foreachDiscard(broken)(_ => store.step(ringUnnoticed, (Bell = bell.answer)))
+              _ <- bell.open *> advance(1.hour)
+              reaction <- store.step(ringUnnoticed, (Bell = bell.answer))
             yield reaction match
               case Reaction.Issued(_, List(event)) => Some(noticeOf(event).id)
               case _                               => None
@@ -289,10 +276,10 @@ object SettingAside:
           for
             bell <- ringer(books(old*)*)
             _ <- store.seed(automaton)(old.map(lend(alice, _))*)
-            _ <- store.settle((Bell = bell.ring))
+            _ <- store.settle((Bell = bell.answer))
             _ <- bell.lately *> advance(1.second)
             _ <- store.seed(automaton)(lend(alice, "new 0"), lend(alice, "new 1"), lend(alice, "new 2"))
-            _ <- store.settle((Bell = bell.ring))
+            _ <- store.settle((Bell = bell.answer))
             rung <- bell.lately
           yield assertTrue(
             rung.size == 23,
@@ -312,7 +299,7 @@ object SettingAside:
               (failures, settled, rung) <- Store[Task](ringing, factory).use: next =>
                 for
                   failures <- next.status.map(setAside)
-                  settled <- next.settle((Bell = bell.ring))
+                  settled <- next.settle((Bell = bell.answer))
                   rung <- bell.lately
                 yield (failures, settled, rung)
             // The second one comes first, as it is due since it was taken
@@ -328,10 +315,10 @@ object SettingAside:
                 for
                   _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))
                   _ <- down.set(true)
-                  failed <- store.settle((Bell = bell.ring)).exit
+                  failed <- store.settle((Bell = bell.answer)).exit
                   _ <- down.set(false)
                   open <- store.status.map(setAside)
-                  settled <- store.settle((Bell = bell.ring))
+                  settled <- store.settle((Bell = bell.answer))
                   notices <- noticesIn(factory)
                 yield (failed.isFailure, open, settled, notices)
               rung <- bell.lately
@@ -343,9 +330,9 @@ object SettingAside:
           before <- Store[Task](ringing, factory, pausing()).use: store =>
             for
               _ <- store.seed(automaton)(lend(alice, "1"))
-              _ <- store.settle((Bell = bell.ring))
+              _ <- store.settle((Bell = bell.answer))
               _ <- advance(1.second)
-              _ <- store.settle((Bell = bell.ring))
+              _ <- store.settle((Bell = bell.answer))
               status <- store.status
             yield setAside(status)
           _ <- bell.lately
@@ -353,10 +340,10 @@ object SettingAside:
             for
               after <- store.status.map(setAside)
               _ <- advance(1.second)
-              _ <- store.settle((Bell = bell.ring))
+              _ <- store.settle((Bell = bell.answer))
               early <- bell.lately
               _ <- advance(1.second)
-              _ <- store.settle((Bell = bell.ring))
+              _ <- store.settle((Bell = bell.answer))
               due <- bell.lately
               failures <- store.status.map(setAside(_).map(_.failure.times))
             yield (after, early, due, failures)
@@ -367,10 +354,10 @@ object SettingAside:
             for
               bell <- ringer(books("1", "3")*)
               _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
-              _ <- store.settle((Bell = bell.ring))
+              _ <- store.settle((Bell = bell.answer))
               _ <- advance(1.second)
               _ <- store.seed(automaton)(lend(alice, "3"))
-              _ <- store.settle((Bell = bell.ring))
+              _ <- store.settle((Bell = bell.answer))
               status <- store.status
               loans <- loans(factory)
               broken = classOf[Broken].getName
@@ -391,10 +378,10 @@ object SettingAside:
           _ <- Store[Task](ringing, factory, pausing(), record).use: store =>
             for
               _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
-              _ <- store.settle((Bell = bell.ring))
-              _ <- advance(1.second) *> store.settle((Bell = bell.ring))
-              _ <- bell.broken.set(Set.empty)
-              _ <- advance(2.seconds) *> store.settle((Bell = bell.ring))
+              _ <- store.settle((Bell = bell.answer))
+              _ <- advance(1.second) *> store.settle((Bell = bell.answer))
+              _ <- bell.open
+              _ <- advance(2.seconds) *> store.settle((Bell = bell.answer))
             yield ()
           signals <- recorded.map(_.collect { case signal: Signal.Automation => signal })
           loan <- loans(factory).map(_.head)
@@ -414,7 +401,7 @@ object SettingAside:
           for
             bell <- ringer(books("1", "2")*)
             _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"), lend(alice, "3"))
-            settled <- store.settle((Bell = bell.ring))
+            settled <- store.settle((Bell = bell.answer))
             rung <- bell.lately
           yield assertTrue(rung.sortBy(_.value) == books("1", "2", "3"), settled.failed.map(_.failures) == List(1, 1))
       ,
@@ -423,7 +410,7 @@ object SettingAside:
           for
             bell <- ringer(cursed)
             _ <- store.seed(automaton)(lend(alice, "1"))
-            settled <- store.settle((Bell = bell.ring))
+            settled <- store.settle((Bell = bell.answer))
           yield assertTrue(settled.failed.map(_.cause) match
             case List(unanswered @ Unanswered(Tried.Event("RingLoans", _), "Bell")) =>
               unanswered.cause match
@@ -434,13 +421,13 @@ object SettingAside:
         for
           bell <- ringer(cursed)
           _ <- Store[Task](ringing, factory).use: store =>
-            store.seed(automaton)(lend(alice, "1")) *> store.settle((Bell = bell.ring))
+            store.seed(automaton)(lend(alice, "1")) *> store.settle((Bell = bell.answer))
           _ <- bell.lately
           _ <- Store[Task](silent, factory).use_
           (open, rung) <- Store[Task](ringing, factory).use: store =>
             for
               open <- store.status.map(setAside)
-              _ <- advance(1.hour) *> store.settle((Bell = bell.ring))
+              _ <- advance(1.hour) *> store.settle((Bell = bell.answer))
               rung <- bell.lately
             yield (open, rung)
         yield assertTrue(open.isEmpty, rung.isEmpty),
@@ -462,8 +449,8 @@ object SettingAside:
                     _ <- replaced.succeed(())
                     refused <- handling.join
                     open <- next.status.map(setAside)
-                    settled <- next.settle((Bell = bell.ring))
-                    _ <- advance(1.second) *> next.settle((Bell = bell.ring))
+                    settled <- next.settle((Bell = bell.answer))
+                    _ <- advance(1.second) *> next.settle((Bell = bell.answer))
                     rung <- bell.lately
                   yield (refused, open, settled, rung)
               yield assertTrue(
@@ -484,11 +471,11 @@ object SettingAside:
         for
           bell <- ringer(cursed)
           _ <- Store[Task](ringing, factory, pausing()).use: store =>
-            store.seed(automaton)(lend(alice, "1")) *> store.settle((Bell = bell.ring))
-          _ <- bell.lately *> bell.broken.set(Set.empty) *> advance(1.hour)
+            store.seed(automaton)(lend(alice, "1")) *> store.settle((Bell = bell.answer))
+          _ <- bell.lately *> bell.open *> advance(1.hour)
           (status, off) <- Store[Task](ringing, factory, pausing(enabled = false)).use: store =>
-            store.settle((Bell = bell.ring)) *> (store.status, bell.lately).tupled
-          on <- Store[Task](ringing, factory, pausing()).use(_.settle((Bell = bell.ring)) *> bell.lately)
+            store.settle((Bell = bell.answer)) *> (store.status, bell.lately).tupled
+          on <- Store[Task](ringing, factory, pausing()).use(_.settle((Bell = bell.answer)) *> bell.lately)
         yield assertTrue(
           state(status) == Some(Status.State.Disabled),
           setAside(status).map(_.failure.times) == List(1),
@@ -509,23 +496,22 @@ object SettingAside:
     def unless[A](down: Task[Boolean], error: Throwable = lost)(task: Task[A]): Task[A] =
       ZIO.whenZIO(down)(ZIO.fail(error)) *> task
 
+    /** `backend`, which can't write anything while it is `down`. */
+    private def unwritable(backend: Backend[Task], down: Task[Boolean]): Backend[Task] =
+      new Forwarding(backend):
+        override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+          unless(down)(backend.transaction(body))
+
     /** `factory`, whose stores can't write anything while they are `down`. */
     def lasting(factory: Backend.Factory[Task], down: Task[Boolean]): Backend.Factory[Task] =
-      factory.map: backend =>
-        new Forwarding(backend):
-          override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
-            unless(down)(backend.transaction(body))
+      factory.map(unwritable(_, down))
 
     val all: List[(String, Outage)] = List(
       "as the head is read" -> ((backend, down) =>
         new Forwarding(backend):
           override val head = unless(down)(backend.head)
       ),
-      "as an event is taken" -> ((backend, down) =>
-        new Forwarding(backend):
-          override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
-            unless(down)(backend.transaction(body))
-      ),
+      "as an event is taken" -> unwritable,
       "after the checkpoint moved, as the event's start is written" -> ((backend, down) =>
         new Forwarding(backend):
           override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =

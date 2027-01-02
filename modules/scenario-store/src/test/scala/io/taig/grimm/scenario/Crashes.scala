@@ -8,7 +8,6 @@ import io.taig.grimm.Port
 import io.taig.grimm.Reaction
 import io.taig.grimm.scenario.Conformance.Database
 import io.taig.grimm.scenario.GivingUp.patient
-import io.taig.grimm.scenario.GivingUp.tries
 import io.taig.grimm.scenario.Handovers.eventually
 import io.taig.grimm.scenario.Handovers.limit
 import io.taig.grimm.scenario.Handovers.opened
@@ -45,17 +44,9 @@ import scala.concurrent.duration.*
   * unless a test moves it.
   */
 object Crashes:
-  /** What `body` finds while `settle`, given a bell that never answers for the cursed book, is stuck there. That is all
-    * another node sees of a process that died: nothing it holds is given back.
-    */
+  /** What `body` finds while `settle`, given a bell that never answers for the cursed book, is stuck there. */
   def dying[A](settle: (BookId => Task[Unit]) => Task[Any])(body: Task[A]): Task[A] =
-    for
-      reached <- Promise.make[Nothing, Unit]
-      handling <- settle(book => (reached.succeed(()) *> ZIO.never).when(book == cursed).unit).fork
-      _ <- reached.await
-      result <- body
-      _ <- handling.interrupt
-    yield result
+    Provider.dying(settle, answers = { case book if book != cursed => ZIO.unit })(body)
 
   /** The next node on the database that `factory` opens finds no failure of the cursed book's loan, and rings for it.
     */
@@ -64,7 +55,7 @@ object Crashes:
       (record, recorded) <- Conformance.recording
       bell <- ringer()
       (open, settled) <- Store[Task](ringing, factory, signals = record).use: store =>
-        (store.status.map(setAside), store.settle((Bell = bell.ring))).tupled
+        (store.status.map(setAside), store.settle((Bell = bell.answer))).tupled
       rung <- bell.lately
       signals <- recorded.map(automations)
     yield assertTrue(open.isEmpty, settled == Settled(Nil), rung == List(cursed), signals.isEmpty)
@@ -95,10 +86,10 @@ object Crashes:
             _ <- dead.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
             (settled, first, failing, later) <- dying(ring => dead.settle((Bell = ring))):
               for
-                settled <- store.settle((Bell = bell.ring))
+                settled <- store.settle((Bell = bell.answer))
                 first <- bell.lately
                 failing <- store.status.map(setAside(_).map(event => event.failure.times -> event.due))
-                later <- tries(bell, 1 to 3)(store.settle((Bell = bell.ring)))
+                later <- bell.askedAt(1 to 3)(store.settle((Bell = bell.answer)))
               yield (settled, first, failing, later)
             open <- store.status.map(setAside)
           yield assertTrue(
@@ -118,8 +109,8 @@ object Crashes:
               for
                 _ <- dead.seed(automaton)(lend(alice, "1"))
                 node <- last
-                settled <- dying(ring => dead.settle((Bell = ring)))(store.settle((Bell = bell.ring)))
-                _ <- advance(1.second) *> store.settle((Bell = bell.ring))
+                settled <- dying(ring => dead.settle((Bell = ring)))(store.settle((Bell = bell.answer)))
+                _ <- advance(1.second) *> store.settle((Bell = bell.answer))
               yield (node, settled)
           signals <- recorded.map(automations)
           loan <- loans(factory).map(_.head)
@@ -137,7 +128,7 @@ object Crashes:
           for
             bell <- ringer()
             _ <- dead.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
-            reaction <- dying(ring => dead.step(ringLoans, (Bell = ring)))(store.step(ringLoans, (Bell = bell.ring)))
+            reaction <- dying(ring => dead.step(ringLoans, (Bell = ring)))(store.step(ringLoans, (Bell = bell.answer)))
             failures <- store.status.map(setAside(_).map(_.failure.times))
           yield assertTrue(reaction == Reaction.Called(BookId("2")), failures == List(1)),
       on("an event that keeps crashing is given up once the time is over for which its automation tries it"): factory =>
@@ -151,8 +142,8 @@ object Crashes:
                 // Every attempt ends in a crash, which the other node finds at once
                 seconds <- List(0, 1, 2, 4, 3).traverse: pause =>
                   advance(pause.seconds) *>
-                    dying(ring => dead.settle((Bell = ring)))(store.settle((Bell = bell.ring))).map(_.failed.size)
-                _ <- advance(1.hour) *> store.settle((Bell = bell.ring))
+                    dying(ring => dead.settle((Bell = ring)))(store.settle((Bell = bell.answer))).map(_.failed.size)
+                _ <- advance(1.hour) *> store.settle((Bell = bell.answer))
                 open <- store.status.map(setAside)
               yield (seconds, open)
           rung <- bell.lately
@@ -177,11 +168,11 @@ object Crashes:
               (found, early, due) <- dying(ring => dead.settle((Bell = ring))):
                 for
                   _ <- advance(365.days)
-                  found <- store.settle((Bell = bell.ring))
+                  found <- store.settle((Bell = bell.answer))
                   early <- bell.lately
                   due <- store.status.map(setAside(_).map(_.due))
                 yield (found, early, due)
-              last <- store.settle((Bell = bell.ring))
+              last <- store.settle((Bell = bell.answer))
               rung <- bell.lately
               open <- store.status.map(setAside)
             yield assertTrue(
@@ -201,7 +192,7 @@ object Crashes:
             _ <- running.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
             (settled, open) <- running
               .runners((Bell = (_: BookId) => reached.succeed(()) *> ZIO.never))
-              .surround(reached.await *> (store.settle((Bell = bell.ring)), store.status.map(setAside)).tupled)
+              .surround(reached.await *> (store.settle((Bell = bell.answer)), store.status.map(setAside)).tupled)
             rung <- bell.lately
           yield assertTrue(settled == Settled(Nil), open.isEmpty, rung == books("2")),
       on("an event that is refused as the runner pauses isn't tried anymore, so no crash after that counts for it"):
@@ -220,10 +211,10 @@ object Crashes:
                 settled <- dying(ring => dead.settle((Bell = refusing(ring)))):
                   for
                     _ <- eventually(
-                      store.status.map(state).map(_.contains(Status.State.Paused(Pauses.after(1.minute))))
+                      store.status.map(state).map(_.contains(Status.State.Paused(WorkingOff.after(1.minute))))
                     )
                     _ <- eventually(tried(factory).map(_ == 1))
-                    settled <- advance(1.minute) *> store.settle((Bell = bell.ring))
+                    settled <- advance(1.minute) *> store.settle((Bell = bell.answer))
                   yield settled
                 rung <- bell.lately
                 loans <- loans(factory)
@@ -268,14 +259,14 @@ object Crashes:
             _ <- Store[Task](ringing, factory, pausing()).use: store =>
               for
                 _ <- store.seed(automaton)(lend(alice, "1"))
-                _ <- store.settle((Bell = bell.ring))
+                _ <- store.settle((Bell = bell.answer))
                 _ <- advance(1.second) *> dying(ring => store.settle((Bell = ring)))(ZIO.unit)
               yield ()
             _ <- bell.lately
             (open, rung, failures) <- Store[Task](ringing, factory, pausing()).use: store =>
               for
                 open <- store.status.map(setAside(_).map(event => event.failure.times -> event.due))
-                _ <- store.settle((Bell = bell.ring))
+                _ <- store.settle((Bell = bell.answer))
                 rung <- bell.lately
                 failures <- store.status.map(setAside(_).map(_.failure.times))
               yield (open, rung, failures)
@@ -294,7 +285,7 @@ object Crashes:
           _ <- Store[Task](ringing, Outages.lasting(factory, down.get)).use: store =>
             store.seed(automaton)(lend(alice, "1")) *>
               dying(ring => store.settle((Bell = ring)))(down.set(true))
-          settled <- Store[Task](ringing, factory).use(_.settle((Bell = bell.ring)))
+          settled <- Store[Task](ringing, factory).use(_.settle((Bell = bell.answer)))
         yield assertTrue(settled.failed.map(_.failures) == List(1)),
       on(
         "a node that loses the runner lock and takes it again counts nothing that it cut off, even if it can't say so"
@@ -341,7 +332,7 @@ object Crashes:
             reached <- Promise.make[Nothing, Unit]
             bell <- ringer(cursed)
             // The first loan fails, and the second one is never answered
-            ring = (book: BookId) => if book == cursed then bell.ring(book) else reached.succeed(()) *> ZIO.never
+            ring = (book: BookId) => if book == cursed then bell.answer(book) else reached.succeed(()) *> ZIO.never
             running <- opened:
               Store[Task](ringing, factory, pausing())
                 .evalTap(_.seed(automaton)(lend(alice, "1"), lend(alice, "2")))
@@ -356,9 +347,9 @@ object Crashes:
                   _ <- running.close
                   next <- opening.join
                   open <- next.status.map(setAside(_).map(event => event.failure.times -> event.due))
-                  settled <- next.settle((Bell = bell.ring))
+                  settled <- next.settle((Bell = bell.answer))
                   rung <- bell.lately
-                  later <- tries(bell, 1 to 2)(next.settle((Bell = bell.ring)))
+                  later <- bell.askedAt(1 to 2)(next.settle((Bell = bell.answer)))
                   failures <- next.status.map(setAside(_).map(_.failure.times))
                 yield (open, settled, rung, later, failures)
             signals <- recorded

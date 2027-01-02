@@ -15,7 +15,9 @@ import io.taig.grimm.scenario.NoticingScenarios.*
 import io.taig.grimm.scenario.Ports.*
 import io.taig.grimm.scenario.SettingAside.advance
 import io.taig.grimm.scenario.SettingAside.books
+import io.taig.grimm.scenario.SettingAside.ringer
 import io.taig.grimm.scenario.SettingAside.setAside
+import io.taig.grimm.scenario.WorkingOff.after
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Settled
 import io.taig.grimm.store.Signal
@@ -39,28 +41,6 @@ import scala.concurrent.duration.*
   * what of that outlives a store. The node's clock is the test's, which stands still unless a test moves it.
   */
 object Pauses:
-  /** A bell that is answered by then as `answers` says, and records each call in `rung`. */
-  final class Desk(rung: Ref[List[BookId]], answers: Ref[BookId => Task[Unit]]):
-    val ring: BookId => Task[Unit] = book => rung.update(_ :+ book) *> answers.get.flatMap(_(book))
-
-    /** Answers each call as `answer` does from now on. */
-    def answering(answer: BookId => Task[Unit]): Task[Unit] = answers.set(answer)
-
-    /** Asks to be left alone at each call from now on, `until` a time, if one is given. */
-    def refusing(until: Option[Instant] = None): Task[Unit] = answering(_ => ZIO.fail(Port.NotNow(until)))
-
-    /** Answers each call from now on. */
-    val open: Task[Unit] = answering(_ => ZIO.unit)
-
-    /** The books it was asked to ring for since this was asked last. */
-    val lately: Task[List[BookId]] = rung.getAndSet(Nil)
-
-  val staffed: Task[Desk] =
-    (Ref.make(List.empty[BookId]), Ref.make[BookId => Task[Unit]](_ => ZIO.unit)).mapN(Desk(_, _))
-
-  /** The time `duration` after the test began, as its clock starts there. */
-  def after(duration: FiniteDuration): Instant = Instant.EPOCH.plusNanos(duration.toNanos)
-
   def paused(until: Instant): Settled = Settled(failed = Nil, paused = List(Settled.Paused(runner, until)))
 
   def apply(database: Database): Spec[Any, Throwable] =
@@ -72,23 +52,23 @@ object Pauses:
       ): factory =>
         Store[Task](ringing, factory).use: store =>
           for
-            desk <- staffed
+            desk <- ringer()
             // The first one fails, so it is due again after a second
             _ <- desk.answering(_ => ZIO.fail(Broken()))
             _ <- store.seed(automaton)(lend(alice, "1"))
-            _ <- store.settle((Bell = desk.ring))
+            _ <- store.settle((Bell = desk.answer))
             _ <- desk.refusing(Some(after(10.seconds)))
             _ <- store.seed(automaton)(lend(alice, "2"), lend(alice, "3"))
-            _ <- desk.lately *> store.settle((Bell = desk.ring))
+            _ <- desk.lately *> store.settle((Bell = desk.answer))
             refused <- desk.lately
             _ <- desk.open
             meanwhile <- List
               .range(1, 10)
               .traverse: second =>
                 advance(1.second) *> store.seed(automaton)(lend(alice, s"new $second")) *>
-                  store.settle((Bell = desk.ring)) *> desk.lately
+                  store.settle((Bell = desk.answer)) *> desk.lately
             _ <- advance(1.second)
-            _ <- store.settle((Bell = desk.ring))
+            _ <- store.settle((Bell = desk.answer))
             afterwards <- desk.lately
           yield assertTrue(
             refused == books("2"),
@@ -99,13 +79,13 @@ object Pauses:
       on("without a time, the pauses double up to half an hour, and start over after an answer"): factory =>
         Store[Task](ringing, factory).use: store =>
           // Settles at each minute of `minutes`, and says at which of them the bell was asked to ring
-          def rungAt(desk: Desk, minutes: Range): Task[List[Int]] =
+          def rungAt(desk: Provider[Unit], minutes: Range): Task[List[Int]] =
             minutes.toList
               .traverse: minute =>
-                store.settle((Bell = desk.ring)) *> desk.lately.map(_.as(minute)) <* advance(1.minute)
+                store.settle((Bell = desk.answer)) *> desk.lately.map(_.as(minute)) <* advance(1.minute)
               .map(_.flatten)
           for
-            desk <- staffed
+            desk <- ringer()
             _ <- desk.refusing()
             _ <- store.seed(automaton)(lend(alice, "1"))
             refused <- rungAt(desk, 0 until 130)
@@ -124,14 +104,14 @@ object Pauses:
         factory =>
           Store[Task](ringing, factory).use: store =>
             for
-              desk <- staffed
+              desk <- ringer()
               _ <- advance(1.hour)
               _ <- desk.refusing(Some(after(1.hour)))
               _ <- store.seed(automaton)(lend(alice, "1"))
-              past <- store.settle((Bell = desk.ring))
+              past <- store.settle((Bell = desk.answer))
               _ <- advance(1.minute)
               _ <- desk.refusing(Some(Instant.MAX))
-              ever <- store.settle((Bell = desk.ring))
+              ever <- store.settle((Bell = desk.answer))
               state <- store.status.map(state)
             yield assertTrue(
               past == paused(after(61.minutes)),
@@ -142,11 +122,11 @@ object Pauses:
       on("several calls that are refused at once lengthen the pause once"): factory =>
         Store[Task](ringing, factory, bell(concurrency = 3)).use: store =>
           for
-            desk <- staffed
+            desk <- ringer()
             _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"), lend(alice, "3"), lend(alice, "4"))
             refusing = gathering(3).flatMap(together => desk.answering(_ => together *> ZIO.fail(Port.NotNow())))
             settled <- List(1.minute, 2.minutes, 4.minutes).traverse: pause =>
-              refusing *> store.settle((Bell = desk.ring)) <* advance(pause)
+              refusing *> store.settle((Bell = desk.answer)) <* advance(pause)
             rung <- desk.lately
           yield assertTrue(
             settled == List(paused(after(1.minute)), paused(after(3.minutes)), paused(after(7.minutes))),
@@ -155,17 +135,17 @@ object Pauses:
       on("of several times that are named at once, the latest counts"): factory =>
         Store[Task](ringing, factory, bell(concurrency = 4)).use: store =>
           for
-            desk <- staffed
+            desk <- ringer()
             _ <- store.seed(automaton)(lend(alice, "10"), lend(alice, "30"), lend(alice, "20"), lend(alice, "none"))
             together <- gathering(4)
             _ <- desk.answering: book =>
               together *>
                 ZIO.fail(Port.NotNow(book.value.toIntOption.map(minutes => after(minutes.minutes))))
-            settled <- store.settle((Bell = desk.ring))
+            settled <- store.settle((Bell = desk.answer))
             _ <- desk.lately *> desk.open *> advance(30.minutes - 1.milli)
-            early <- store.settle((Bell = desk.ring))
+            early <- store.settle((Bell = desk.answer))
             _ <- advance(1.milli)
-            due <- store.settle((Bell = desk.ring))
+            due <- store.settle((Bell = desk.answer))
             rung <- desk.lately
           yield assertTrue(
             settled == paused(after(30.minutes)),
@@ -177,11 +157,11 @@ object Pauses:
         Store[Task](ringing, factory, bell(concurrency = 2)).use: store =>
           val until = after(5.minutes)
           for
-            desk <- staffed
+            desk <- ringer()
             answered <- Promise.make[Nothing, Unit]
             _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
             _ <- gathering(2).flatMap(together => desk.answering(_ => together *> ZIO.fail(Port.NotNow())))
-            _ <- store.settle((Bell = desk.ring))
+            _ <- store.settle((Bell = desk.answer))
             // Both are called again once that pause is over, which the port didn't end yet
             _ <- advance(1.minute)
             together <- gathering(2)
@@ -191,12 +171,12 @@ object Pauses:
                 together *> store.status.map(state).repeatUntil(_.contains(Status.State.Paused(until))) *> answered
                   .succeed(())
                   .unit
-            settled <- store.settle((Bell = desk.ring))
+            settled <- store.settle((Bell = desk.answer))
             late <- answered.isDone
             status <- store.status
             // Nor does it start the pauses over
             _ <- desk.refusing() *> advance(4.minutes)
-            next <- store.settle((Bell = desk.ring))
+            next <- store.settle((Bell = desk.answer))
           yield assertTrue(
             late,
             settled == paused(until),
@@ -224,13 +204,13 @@ object Pauses:
           settings = Store.Settings(automations = Map("RingUnnoticed" -> Store.Settings.Automation(concurrency = 2)))
           outcome <- Store[Task](unnoticed, reading, settings, signals).use: store =>
             for
-              desk <- staffed
+              desk <- ringer()
               _ <- desk.refusing()
               _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))
-              settled <- store.settle((Bell = desk.ring))
+              settled <- store.settle((Bell = desk.answer))
               rung <- desk.lately
               _ <- desk.open *> advance(1.minute)
-              after <- store.settle((Bell = desk.ring))
+              after <- store.settle((Bell = desk.answer))
               later <- desk.lately
               notices <- noticesIn(factory)
             yield (settled.paused.map(_.until), rung.size, after, later.toSet, notices)
@@ -238,19 +218,19 @@ object Pauses:
       on("no event counts a failure for it, and one that failed before keeps the failures it had"): factory =>
         Store[Task](ringing, factory, SettingAside.pausing()).use: store =>
           for
-            desk <- staffed
+            desk <- ringer()
             _ <- desk.answering(_ => ZIO.fail(Broken()))
             _ <- store.seed(automaton)(lend(alice, "failed"))
-            _ <- store.settle((Bell = desk.ring))
+            _ <- store.settle((Bell = desk.answer))
             _ <- desk.refusing() *> advance(1.second)
             _ <- store.seed(automaton)(lend(alice, "new"))
-            first <- store.settle((Bell = desk.ring))
+            first <- store.settle((Bell = desk.answer))
             _ <- advance(1.minute)
-            second <- store.settle((Bell = desk.ring))
+            second <- store.settle((Bell = desk.answer))
             refused <- store.status.map(setAside)
             _ <- advance(2.minutes)
             _ <- desk.answering(_ => ZIO.fail(Broken()))
-            failed <- store.settle((Bell = desk.ring))
+            failed <- store.settle((Bell = desk.answer))
           yield assertTrue(
             List(first, second).flatMap(_.failed).isEmpty,
             refused.map(_.failure.times) == List(1),
@@ -263,18 +243,18 @@ object Pauses:
             val failing = books("1", "2")
             val breaking = (book: BookId) => ZIO.fail(Broken()).when(failing.contains(book)).unit
             for
-              desk <- staffed
+              desk <- ringer()
               _ <- desk.answering(breaking)
               _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
-              _ <- store.settle((Bell = desk.ring))
+              _ <- store.settle((Bell = desk.answer))
               _ <- advance(1.second) *> desk.refusing(Some(after(1.hour)))
               _ <- store.seed(automaton)(lend(alice, "3"))
-              _ <- store.settle((Bell = desk.ring))
+              _ <- store.settle((Bell = desk.answer))
               _ <- desk.lately *> desk.answering(breaking) *> advance(1.hour - 1.second)
               tries <- List
                 .range(0, 30)
                 .traverse: second =>
-                  store.settle((Bell = desk.ring)) *> desk.lately.map(_.map(_ -> second)) <* advance(1.second)
+                  store.settle((Bell = desk.answer)) *> desk.lately.map(_.map(_ -> second)) <* advance(1.second)
               open <- store.status.map(setAside)
             yield assertTrue(
               // One second was over as the pause began, so they fail as they would have without it until ten are
@@ -288,10 +268,10 @@ object Pauses:
           val settings = SettingAside.pausing(concurrency = 2)
           Store[Task](GivingUp.patient, factory, settings).use: store =>
             for
-              desk <- staffed
+              desk <- ringer()
               _ <- desk.answering(_ => ZIO.fail(Broken()))
               _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
-              _ <- store.settle((Bell = desk.ring))
+              _ <- store.settle((Bell = desk.answer))
               _ <- advance(1.second)
               together <- gathering(2)
               until = after(1.hour)
@@ -302,25 +282,25 @@ object Pauses:
                     1.minute
                   ) *>
                     ZIO.fail(Broken())
-              settled <- store.settle((Bell = desk.ring))
+              settled <- store.settle((Bell = desk.answer))
               open <- store.status.map(setAside)
             yield assertTrue(settled.failed.map(_.failures) == List(2), open.map(_.failure.times).toSet == Set(1, 2))
       ,
       on("a pause goes on after the store is reopened, by another version as well, and grows from there"): factory =>
         for
-          desk <- staffed
+          desk <- ringer()
           _ <- desk.refusing()
           before <- Store[Task](ringing, factory).use: store =>
-            store.seed(automaton)(lend(alice, "1")) *> store.settle((Bell = desk.ring))
+            store.seed(automaton)(lend(alice, "1")) *> store.settle((Bell = desk.answer))
           _ <- advance(1.minute)
           // Refused once more by the next store, for two minutes now
-          again <- Store[Task](ringing, factory).use(_.settle((Bell = desk.ring)))
+          again <- Store[Task](ringing, factory).use(_.settle((Bell = desk.answer)))
           _ <- desk.lately *> advance(1.minute)
           (state, during) <- Store[Task](Ports.noticing, factory).use: store =>
-            (store.status.map(state), store.settle((Bell = desk.ring))).tupled
+            (store.status.map(state), store.settle((Bell = desk.answer))).tupled
           early <- desk.lately
           _ <- advance(1.minute)
-          last <- Store[Task](Ports.noticing, factory).use(_.settle((Bell = desk.ring)))
+          last <- Store[Task](Ports.noticing, factory).use(_.settle((Bell = desk.answer)))
         yield assertTrue(
           before == paused(after(1.minute)),
           again == paused(after(3.minutes)),
@@ -332,10 +312,10 @@ object Pauses:
       on("every node's status shows until when an automation pauses, and that it runs once that is over"): factory =>
         (Store[Task](ringing, factory), Store[Task](ringing, factory)).tupled.use: (store, other) =>
           for
-            desk <- staffed
+            desk <- ringer()
             _ <- desk.refusing()
             _ <- store.seed(automaton)(lend(alice, "1"))
-            _ <- store.settle((Bell = desk.ring))
+            _ <- store.settle((Bell = desk.answer))
             during <- (store.status, other.status).tupled
             _ <- advance(1.minute)
             over <- (store.status, other.status).tupled
@@ -351,19 +331,19 @@ object Pauses:
             (record, recorded) <- Conformance.recording
             _ <- Store[Task](ringing, factory, bell(concurrency = 2), record).use: store =>
               for
-                desk <- staffed
+                desk <- ringer()
                 _ <- store.seed(automaton)(lend(alice, "1"), lend(alice, "2"))
                 together <- gathering(2)
                 _ <- desk.answering(_ => together *> ZIO.fail(Port.NotNow()))
-                _ <- store.settle((Bell = desk.ring))
+                _ <- store.settle((Bell = desk.answer))
                 _ <- desk.refusing(Some(after(1.hour))) *> advance(1.minute)
-                _ <- store.settle((Bell = desk.ring))
+                _ <- store.settle((Bell = desk.answer))
                 // Nothing tells of a settle that finds the pause
-                _ <- store.settle((Bell = desk.ring))
+                _ <- store.settle((Bell = desk.answer))
                 _ <- desk.open *> advance(1.hour)
-                _ <- store.settle((Bell = desk.ring))
+                _ <- store.settle((Bell = desk.answer))
                 _ <- store.seed(automaton)(lend(alice, "3"))
-                _ <- store.settle((Bell = desk.ring))
+                _ <- store.settle((Bell = desk.answer))
               yield ()
             signals <- recorded.map(_.collect { case signal: (Signal.Runner | Signal.Automation) => signal })
           yield assertTrue(
@@ -381,10 +361,10 @@ object Pauses:
             case _                       => ZIO.unit
         Store[Task](Ports.noticing, factory, Store.Settings.default, overtaken).use: store =>
           for
-            desk <- staffed
+            desk <- ringer()
             _ <- desk.refusing()
             _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))
-            settled <- store.settle((Bell = desk.ring))
+            settled <- store.settle((Bell = desk.answer))
             rung <- desk.lately
             notices <- noticesIn(factory)
           yield assertTrue(settled == paused(after(1.minute)), rung == books("1"), notices == 2)
@@ -392,13 +372,13 @@ object Pauses:
       on("a step does nothing while the automation pauses, and handles what was refused once that is over"): factory =>
         Store[Task](ringing, factory).use: store =>
           for
-            desk <- staffed
+            desk <- ringer()
             _ <- desk.refusing()
             _ <- store.seed(automaton)(lend(alice, "1"))
-            refused <- store.step(ringLoans, (Bell = desk.ring))
-            during <- store.step(ringLoans, (Bell = desk.ring))
+            refused <- store.step(ringLoans, (Bell = desk.answer))
+            during <- store.step(ringLoans, (Bell = desk.answer))
             _ <- desk.open *> advance(1.minute)
-            after <- store.step(ringLoans, (Bell = desk.ring))
+            after <- store.step(ringLoans, (Bell = desk.answer))
           yield assertTrue(
             refused == Reaction.Unanswered(BookId("1"), Port.NotNow()),
             during == Reaction.Idle,
@@ -406,10 +386,10 @@ object Pauses:
           ),
       on("an automation that is switched off keeps its pause"): factory =>
         for
-          desk <- staffed
+          desk <- ringer()
           _ <- desk.refusing()
           _ <- Store[Task](ringing, factory).use: store =>
-            store.seed(automaton)(lend(alice, "1")) *> store.settle((Bell = desk.ring))
+            store.seed(automaton)(lend(alice, "1")) *> store.settle((Bell = desk.answer))
           off <- Store[Task](ringing, factory, bell(enabled = false)).use(_.status.map(state))
           on <- Store[Task](ringing, factory).use(_.status.map(state))
         yield assertTrue(
