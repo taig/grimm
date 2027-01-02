@@ -34,7 +34,9 @@ object Signal:
       */
     case BackingOff(runner: RunnerId, position: Option[Position], exception: String, retryIn: FiniteDuration)
 
-    /** The runner `runner`, which failed before, took a step again, and its failure is cleared. */
+    /** The runner `runner`, which failed before, on this node or another one, took a step again, and its failure is
+      * cleared.
+      */
     case Resumed(runner: RunnerId)
 
     /** The port of the runner `runner` asked to be left alone, so the runner pauses `until` a time, by the clock of

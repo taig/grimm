@@ -92,5 +92,7 @@ declare different jobs don't share a store.
   another node may have begun with what it is now, and a crash of that one would go unnoticed.
 - **`Settled.Failed` names what was `Tried`,** an event or a row. A row's key may be personal, so no message of an error
   holds it, and only the field does.
+- **The first step that succeeds after the runners started clears what the store failed the job with before,** whichever
+  node recorded that. Every other runner clears it as its checkpoint moves, and that of a job never does.
 - **The status lists jobs by what they have to do** (ADR 0074). If the store fails a job, signals report it as they do for
   every runner.

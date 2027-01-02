@@ -1498,6 +1498,68 @@ object RunnerTimingTest extends ZIOSpecDefault:
           all.map((_, at) => at).distinct == all.map((_, at) => at),
           !open.open
         )
+      ,
+      test(
+        "what the store failed a job with is no longer shown once the job works again, also if another node runs it by then"
+      ):
+        for
+          database <- MemoryDatabase.empty[Task]
+          asked <- asked
+          (record, recorded) <- Conformance.recording
+          failing = database.factory.map: backend =>
+            new Forwarding(backend):
+              override def appending[A](body: Backend.Appending[Task] => Task[A]) =
+                ZIO.fail(IllegalStateException("The disk is full"))
+          state = (status: Status) => status.runners.find(_.runner == WorkingOff.runner).map(_.state)
+          _ <- database.store(placings).use(_.seed(automaton)(wishes("1")))
+          before <- Store[Task](placings, failing).use: store =>
+            store.runners((Supplier = asked.supply)).surround(settled *> store.status).map(state)
+          after <- Store[Task](placings, database.factory, signals = record).use: store =>
+            store.runners((Supplier = asked.supply)).surround(settled *> store.status).map(state)
+          signals <- recorded
+        yield assertTrue(
+          before == Some(Status.State.BackingOff(classOf[IllegalStateException].getName)),
+          after == Some(Status.State.Running),
+          signals.contains(Signal.Runner.Resumed(WorkingOff.runner))
+        )
+      ,
+      test("what the store failed a job with is cleared after all if the store fails once more just as it is cleared"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          asked <- asked
+          placed <- Ref.make(false)
+          cleared <- Ref.make(false)
+          // The first time that it is asked for
+          failing = (done: Ref[Boolean]) =>
+            ZIO.whenZIO(done.getAndSet(true).map(!_))(ZIO.fail(IllegalStateException("The disk is full")))
+          faltering = database.factory.map: backend =>
+            new Forwarding(backend):
+              override def appending[A](body: Backend.Appending[Task] => Task[A]) =
+                failing(placed) *> backend.appending(body)
+              override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+                backend.transaction: transaction =>
+                  body:
+                    new Forwarding.Transaction(transaction):
+                      override def swap(
+                          id: RunnerId,
+                          from: Option[Backend.Registration],
+                          next: Option[Backend.Registration]
+                      ) =
+                        failing(cleared).when(from.exists(_.failure.isDefined) && next.exists(_.failure.isEmpty)) *>
+                          transaction.swap(id, from, next)
+          _ <- database.store(placings).use(_.seed(automaton)(wishes("1")))
+          (before, after) <- Store[Task](placings, faltering).use: store =>
+            val state = store.status.map(_.runners.find(_.runner == WorkingOff.runner).map(_.state))
+            store
+              .runners((Supplier = asked.supply))
+              .surround:
+                (settled *> state) <*> (advance(1.second) *> advance(1.minute) *> state)
+          cleared <- cleared.get
+        yield assertTrue(
+          before == Some(Status.State.BackingOff(classOf[IllegalStateException].getName)),
+          after == Some(Status.State.Running),
+          cleared
+        )
     ) @@ TestAspect.timeout(Handovers.limit)
 
   override val spec: Spec[TestEnvironment, Any] =

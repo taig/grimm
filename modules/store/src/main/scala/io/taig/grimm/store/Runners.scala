@@ -107,18 +107,18 @@ private[grimm] object Runners:
     )
 
   /** Clears the failure recorded for the runner `id` in the registry, if any, keeping its checkpoint. If the
-    * registration changed meanwhile, such as by a pause that began, this looks again, as nothing else clears it before
-    * the checkpoint next advances. A failure that can't be cleared stays until then.
+    * registration changed meanwhile, such as by a pause that began, this looks again, as nothing else may ever clear
+    * it. It fails if the store does.
     */
   private def recover[F[_]](backend: Backend[F], id: RunnerId)(using F: MonadThrow[F]): F[Unit] =
-    val cleared = backend.registry.flatMap(Registry.recover(_, id).forallM(_.on(backend)))
-    Tenured.unlessReplaced(cleared.iterateUntil(identity).void, failed = ())
+    backend.registry.flatMap(Registry.recover(_, id).forallM(_.on(backend))).iterateUntil(identity).void
 
   /** Takes `runner`'s steps, as `step` does one, for as long as they find something to do, and rests once one finds
     * nothing, until `waking` or what the step says wakes it. A failing step records its failure with a swap on the
     * runner's registration in `backend`, reports that it backs off, and waits for its backoff before it tries again.
     * The first step that succeeds after one failed clears the failure with another, even if it had nothing to do, and
-    * reports that the runner resumed.
+    * reports that the runner resumed. So does the first one of all if a failure is recorded already, which another node
+    * left, or this one before it lost the runner lock. Nothing else clears that of a job, whose checkpoint never moves.
     *
     * Ends as a [[Defect.Replaced]] if the store was taken over. What a step only reads isn't refused then, but may be
     * gone, so a failing step first asks with a transaction that does nothing.
@@ -131,27 +131,34 @@ private[grimm] object Runners:
       settings: Store.Settings,
       signal: Signal => F[Unit]
   )(using F: Temporal[F]): F[Nothing] =
+    /** Goes on after the last `failures` steps failed. */
     def from(failures: Int): F[Nothing] =
-      (waking.heard, step.attempt).flatMapN:
+      // A failure that can't be cleared is the store's again
+      val stepping = step <* recover(backend, runner.runner).whenA(failures > 0)
+      (waking.heard, stepping.attempt).flatMapN:
         case (heard, Right(rest)) =>
-          (recover(backend, runner.runner) *> signal(Signal.Runner.Resumed(runner.runner)))
-            .whenA(failures > 0) *>
+          signal(Signal.Runner.Resumed(runner.runner)).whenA(failures > 0) *>
             rest.traverse_(waking.rest(_, heard)) *> from(failures = 0)
-        case (_, Left(error)) =>
-          val retryIn = settings.backoff.after(failures + 1)
-          val exception = exceptionOf(error)
-          // Reported before it is recorded, so no node sees a failure its signal hasn't announced. A failure whose
-          // position can't be read isn't recorded, but reported all the same
-          Tenured.confirm(backend) *> runner
-            .failedAt(error)
-            .attempt
-            .map(_.toOption)
-            .flatTap(position => signal(Signal.Runner.BackingOff(runner.runner, position, exception, retryIn)))
-            .flatMap(
-              _.traverse_(position => fail(backend, runner.runner, Backend.Failure(position, exception)))
-            ) *>
-            F.sleep(retryIn) *> from(failures + 1)
-    from(failures = 0)
+        case (_, Left(error)) => backOff(error, failures + 1)
+
+    /** Backs off from `error`, the last of `failures` in a row. */
+    def backOff(error: Throwable, failures: Int): F[Nothing] =
+      val retryIn = settings.backoff.after(failures)
+      val exception = exceptionOf(error)
+      // Reported before it is recorded, so no node sees a failure its signal hasn't announced. A failure whose
+      // position can't be read isn't recorded, but reported all the same
+      Tenured.confirm(backend) *> runner
+        .failedAt(error)
+        .attempt
+        .map(_.toOption)
+        .flatTap(position => signal(Signal.Runner.BackingOff(runner.runner, position, exception, retryIn)))
+        .flatMap(_.traverse_(position => fail(backend, runner.runner, Backend.Failure(position, exception)))) *>
+        F.sleep(retryIn) *> from(failures)
+
+    Registry
+      .registration(backend, runner.runner)
+      .attempt
+      .flatMap(_.fold(backOff(_, failures = 1), registration => from(if registration.failure.isDefined then 1 else 0)))
 
   /** Where `readModel`'s runner failed with `error`: a fold at the event it names, and anything else at the checkpoint.
     */
