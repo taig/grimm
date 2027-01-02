@@ -101,7 +101,7 @@ final private[store] class JobSource[F[_], K, S, M](
   ): F[Option[Looked[F, R]]] =
     val entry = Backend.Entry(takenOf(found.row), due = at, failure = None, start = None)
     starts
-      .begin(found.entry, entry, registration.active(at)):
+      .begin(found.entry, entry, registration.moment(at)):
         _.rows(NonEmptyList.one(readModel -> List(found.row.key)))
           .map(_.get(readModel.id).flatMap(_.find(_.position == found.row.position)))
       .map:
@@ -168,7 +168,11 @@ final private[store] class JobSource[F[_], K, S, M](
     /** For its pause. None if that was its last attempt. Giving it up has no last one, and waits for the longest pause
       * each time.
       */
-    override def retryIn(started: Starts.Started, ended: Instant, now: Instant): Option[FiniteDuration] =
+    override def retryIn(
+        started: Starts.Started,
+        ended: Backend.Moment,
+        now: Backend.Moment
+    ): Option[FiniteDuration] =
       if exhausted then Some(pauses.limit)
       else Option.when(started.failures < job.attempts)(pauses.after(started.failures))
 

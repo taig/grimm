@@ -13,9 +13,9 @@ import java.time.Instant
   * never more than `concurrency`. One step of the runner fills one place of it and doesn't wait for what it started, so
   * something slow holds up nothing but its own place.
   *
-  * What a fiber raises fails the runner, not what it handled: the next step raises it. The one after that waits for
-  * what it starts, until something ended well again, so a runner that keeps failing backs off ever longer, and doesn't
-  * begin with everything at once.
+  * What a fiber raises fails the runner, not what it handled: the next step raises it. As long as the runner fails,
+  * each step waits for what it starts, until one gets through that raises nothing. So a runner that keeps failing backs
+  * off ever longer, and doesn't begin with everything at once.
   *
   * Only one step is taken at a time.
   */
@@ -25,29 +25,31 @@ final private[store] class Window[F[_], K] private (
     supervisor: Supervisor[F]
 )(using F: Async[F]):
   /** Raises what failed the runner since this was last asked for, if anything did. */
-  private val failing: F[Unit] =
+  private val raising: F[Unit] =
     state.modify(state => (state.copy(failed = None), state.failed)).flatMap(_.traverse_(F.raiseError[Unit]))
 
   /** Waits for a free place, and starts there what `next` finds, given the keys of what runs already, which it never
     * answers with. If it finds nothing to start, it says when the next thing it knows of falls due, and this what to
     * rest until: that, or the end of anything that runs, as there may be something to start then, or to raise.
+    *
+    * @param failing
+    *   whether the runner failed last, so that it is doubtful that it gets anything done. Then this waits for what it
+    *   starts, and raises what that fails with
     */
-  def step(next: Set[K] => F[Window.Next[F, K]]): F[Option[Rest[F]]] =
-    val stepped = for
+  def step(failing: Boolean)(next: Set[K] => F[Window.Next[F, K]]): F[Option[Rest[F]]] =
+    for
       _ <- state.waitUntil(state => state.failed.isDefined || state.running.size < concurrency)
       // Before it raises what failed, so that whatever ends from here on, or fails, ends the rest
       before <- state.get
-      _ <- failing
+      _ <- raising
       rest <- next(before.running).flatMap:
         case Window.Next.Nothing(due) =>
           val stirred = Option.when(before.running.nonEmpty)(state.waitUntil(_.ended != before.ended))
           F.pure(Some(Rest(due, stirred)))
         case Window.Next.Work(key, work) =>
           val ended = state.waitUntil(state => state.failed.isDefined || !state.running(key))
-          start(key, work) *> (ended *> failing).whenA(before.failedLast).as(None)
-      _ <- state.update(_.copy(failedLast = false)).whenA(before.failedLast)
+          start(key, work) *> (ended *> raising).whenA(failing).as(None)
     yield rest
-    stepped.onError(_ => state.update(_.copy(failedLast = true)))
 
   private def start(key: K, work: F[Unit]): F[Unit] =
     val ending = F.guaranteeCase(work): outcome =>
@@ -72,10 +74,9 @@ private[store] object Window:
     /** Nothing before it is `due`, if the runner knows of something that will be. */
     case Nothing(due: Option[Instant])
 
-  /** What is `running`, by its key, how much has `ended` so far, what `failed` the runner since it was last raised, and
-    * whether the runner `failedLast`, so that it is doubtful that it gets anything done.
+  /** What is `running`, by its key, how much has `ended` so far, and what `failed` the runner since it was last raised.
     */
-  final private case class State[K](running: Set[K], ended: Long, failed: Option[Throwable], failedLast: Boolean):
+  final private case class State[K](running: Set[K], ended: Long, failed: Option[Throwable]):
     def started(key: K): State[K] = copy(running = running + key)
 
     def ended(key: K, failed: Option[Throwable]): State[K] =
@@ -86,6 +87,6 @@ private[store] object Window:
     */
   def apply[F[_], K](concurrency: Int)(using F: Async[F]): Resource[F, Window[F, K]] =
     (
-      Resource.eval(SignallingRef.of[F, State[K]](State(Set.empty, ended = 0, failed = None, failedLast = false))),
+      Resource.eval(SignallingRef.of[F, State[K]](State(Set.empty, ended = 0, failed = None))),
       Supervisor[F](await = false)
     ).mapN(new Window(concurrency, _, _))

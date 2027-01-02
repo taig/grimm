@@ -135,13 +135,23 @@ object Statuses:
               later = rows(1, first = after(1.hour))
             yield assertTrue(
               jobOf(once).map(_.attempts) ==
-                Some(aside(Status.Failed(row, Status.Failure(times = 1, unanswered), due = after(1.second)))),
+                Some(
+                  aside(
+                    Status
+                      .Failed(row, Status.Failure(since = Instant.EPOCH, times = 1, unanswered), due = after(1.second))
+                  )
+                ),
               jobOf(once).map(_.backlog) == Some(Backlog(due = None, later)),
               List("Persuasion", alice.value).forall(!once.toString.contains(_)),
               over.map(_.attempts) == jobOf(once).map(_.attempts),
               over.map(_.backlog) == Some(Backlog(due = rows(1, first = after(0.seconds)), later)),
               twice.map(_.attempts) ==
-                Some(aside(Status.Failed(row, Status.Failure(times = 2, unanswered), due = after(3.seconds)))),
+                Some(
+                  aside(
+                    Status
+                      .Failed(row, Status.Failure(since = Instant.EPOCH, times = 2, unanswered), due = after(3.seconds))
+                  )
+                ),
               twice.map(_.backlog) == Some(Backlog(due = None, later))
             )
       ,
@@ -203,7 +213,7 @@ object Statuses:
                     _ <- other.seed(automaton)(wishes("1", book = Some("better")))
                     changed <- other.status.map(jobOf)
                   yield (shown, elsewhere, changed)
-              failure = Status.Failure(times = 1, unanswered)
+              failure = Status.Failure(since = Instant.EPOCH, times = 1, unanswered)
             yield assertTrue(
               jobOf(shown).map(_.attempts) == Some(
                 Status.Attempts.none
@@ -232,7 +242,7 @@ object Statuses:
                   (store.status.map(jobOf) <* store.settle((Supplier = dealer.answer)), store.status.map(jobOf)).tupled
               yield (Status.Row(List("1"), position), node, crashed, counted)
           (row, node, crashed, counted) = outcome
-          failure = Status.Failure(times = 1, classOf[Crashed].getName)
+          failure = Status.Failure(since = Instant.EPOCH, times = 1, classOf[Crashed].getName)
         yield assertTrue(
           crashed.map(_.attempts) ==
             Some(Status.Attempts.none.copy(crashed = List(Status.Crashed(row, failure = None, node)))),
@@ -252,7 +262,15 @@ object Statuses:
               none = Status.Attempts.none
             yield assertTrue(
               jobOf(during._1) ==
-                Some(Status.Runner.Job(runner, backlog, Status.State.Paused(after(1.minute)), none, none)),
+                Some(
+                  Status.Runner.Job(
+                    runner,
+                    backlog,
+                    Status.State.Paused(since = Instant.EPOCH, until = after(1.minute)),
+                    none,
+                    none
+                  )
+                ),
               during._1 == during._2,
               jobOf(over._1) == Some(Status.Runner.Job(runner, backlog, Status.State.Running, none, none)),
               over._1 == over._2
@@ -316,7 +334,7 @@ object Statuses:
               aside(
                 Status.Failed(
                   Status.Row(List("new"), position),
-                  Status.Failure(times = 1, unanswered),
+                  Status.Failure(since = after(3.seconds), times = 1, unanswered),
                   due = after(4.seconds)
                 )
               )
@@ -324,7 +342,9 @@ object Statuses:
             givingUp.most.size == Status.SetAside.listed,
             givingUp.others == 5,
             givingUp.most.map(failed => failed.failure -> failed.due).distinct ==
-              List(Status.Failure(times = 4, classOf[Defect.Undropped].getName) -> after(7.seconds)),
+              List(
+                Status.Failure(since = Instant.EPOCH, times = 4, classOf[Defect.Undropped].getName) -> after(7.seconds)
+              ),
             shown.map(_.backlog) == Some(Backlog(due = None, later = None)),
             over.map(_.backlog) == Some(Backlog(due = rows(26, first = Instant.EPOCH), later = None))
           )
@@ -337,7 +357,7 @@ object Statuses:
           shown.map(_.backlog) == Some(Backlog(due = rows(1, first = Instant.EPOCH), later = None)),
           shown.map(_.attempts) == Some(Status.Attempts.none),
           shown.map(_.givingUp.setAside.most.map(_.failure)) ==
-            Some(List(Status.Failure(times = 3, unanswered))),
+            Some(List(Status.Failure(since = after(1.second), times = 3, unanswered))),
           shown.map(_.givingUp.setAside.others) == Some(0)
         ),
       on("every node shows for which row a job issues its last command, and apart if its node is gone"): factory =>
@@ -360,7 +380,7 @@ object Statuses:
                     again.await *> other.status.map(jobOf) <* settling.interrupt
             yield (running, crashed)
           (running, crashed) = outcome
-          failure = Some(Status.Failure(times = 3, unanswered))
+          failure = Some(Status.Failure(since = after(1.second), times = 3, unanswered))
         yield assertTrue(
           running.map(_.givingUp.running.map(_.failure)) == Some(List(failure)),
           running.map(job => (job.givingUp.crashed, job.givingUp.setAside)) == Some((Nil, Status.SetAside.nothing)),
@@ -398,7 +418,13 @@ object Statuses:
               setAside.others == 10,
               setAside.most.take(2) == loans
                 .take(2)
-                .map(Status.Failed(_, Status.Failure(times = 2, broken), due = Instant.EPOCH.plusSeconds(3))),
+                .map(
+                  Status.Failed(
+                    _,
+                    Status.Failure(since = Instant.EPOCH, times = 2, broken),
+                    due = Instant.EPOCH.plusSeconds(3)
+                  )
+                ),
               setAside.most.map(_.failure.times) == List(2, 2) ++ List.fill(18)(1)
             )
       ,

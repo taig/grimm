@@ -75,7 +75,7 @@ final private[store] class AutomationSource[F[_], R](
               val entry =
                 Backend.Entry(Backend.Entry.Taken.Event(event.position), due = at, failure = None, start = None)
               starts
-                .take(transaction, entry, registration.active(at))
+                .take(transaction, entry, registration.moment(at))
                 .map(_.fold(Changed()): started =>
                   Begun(started, Triggered(event.position, F.pure(event)), registration.pause))
             transaction
@@ -83,7 +83,7 @@ final private[store] class AutomationSource[F[_], R](
               .map(_.headOption)
               .flatMap: next =>
                 Registry
-                  .advance(id, registration, next.fold(head)(_.position))
+                  .reposition(id, registration, next.fold(head)(_.position))
                   .tryIn(transaction)
                   .flatMap:
                     case true => next.fold[F[Looked[F, R]]](F.pure(Idle(due = None)))(begin)
@@ -107,7 +107,7 @@ final private[store] class AutomationSource[F[_], R](
           val position = entry.taken.position
           val work = Triggered(position, read(position))
           starts
-            .retry(entry, registration.active(at))
+            .retry(entry, registration.moment(at))
             .flatMap:
               case Starts.Beginning.Begun(started, _) => F.pure(Begun(started, work, registration.pause))
               case Starts.Beginning.Crashed(started)  => F.pure(Crash(started, work))
@@ -133,16 +133,20 @@ final private[store] class AutomationSource[F[_], R](
     override def unmoved(reaction: Reaction[Any, R]): F[Option[Throwable]] = F.pure(None)
 
     /** For its pause, or for as long as the automation still tries it, whichever is shorter. None if the automation's
-      * time was over as the attempt ended, so the event is given up. That time stands still while the runner pauses, as
-      * all of these times are [[Backend.Registration.active]] ones.
+      * time was over as the attempt ended, so the event is given up. Nothing of that time passes while the runner
+      * pauses.
       */
-    override def retryIn(started: Starts.Started, ended: Instant, now: Instant): Option[FiniteDuration] =
-      def until(at: Instant): FiniteDuration = Time.between(started.since, at)
+    override def retryIn(
+        started: Starts.Started,
+        ended: Backend.Moment,
+        now: Backend.Moment
+    ): Option[FiniteDuration] =
       val pause = pauses.after(started.failures)
       automation.givesUpAfter match
         case None        => Some(pause)
         case Some(after) =>
-          Option.when(until(ended) < after)(pause.min(after - until(now)).max(Duration.Zero))
+          Option.when(started.since.activeUntil(ended) < after):
+            pause.min(after - started.since.activeUntil(now)).max(Duration.Zero)
 
     /** Once an event is given up, nothing is left of it. */
     override val followedUp: Boolean = false

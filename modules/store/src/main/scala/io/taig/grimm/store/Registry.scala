@@ -55,7 +55,7 @@ private[store] object Registry:
     registry.get(erasure) match
       case None => Some(Swap(erasure, from = None, Some(Backend.Registration(Position.start, failure = None))))
       case Some(registration) =>
-        again.filter(_ < registration.checkpoint).map(again => advance(erasure, registration, again))
+        again.filter(_ < registration.checkpoint).map(again => reposition(erasure, registration, again))
 
   /** The deletes of every registration in `registry` that isn't declared: an erasure runner other than `erasure`, which
     * erases something else, an automation that isn't among `automations`, so one declared again later starts at the
@@ -90,15 +90,26 @@ private[store] object Registry:
       .filterNot((id, _) => registry.contains(id))
       .map((id, position) => Swap(id, from = None, Some(Backend.Registration(position, failure = None))))
 
-  /** Moves the checkpoint of the runner `id` from where `registration` has it to `to`, which clears its failure. */
+  /** Moves the checkpoint of the runner `id` from where `registration` has it to `to`, as it is done with everything up
+    * to there, which clears its failure.
+    */
   def advance(id: RunnerId, registration: Backend.Registration, to: Position): Swap =
     Swap(id, Some(registration), Some(registration.copy(checkpoint = to, failure = None)))
+
+  /** Moves the checkpoint of the runner `id` from where `registration` has it to `to`, which says nothing of whether it
+    * gets anything done. So its failure stays (ADR 0075).
+    */
+  def reposition(id: RunnerId, registration: Backend.Registration, to: Position): Swap =
+    Swap(id, Some(registration), Some(registration.copy(checkpoint = to)))
 
   /** `registration` once the runner's port asked `at` a time to be left alone, `until` another one if it named it. It
     * did so for a call that began while `pauseBefore` was the runner's last pause.
     *
     * While the pause lasts, that call ran beside the one that began it. So it counts as the same refusal, and the
     * latest time that any of them names is the one that holds. A time that is over is as good as none.
+    *
+    * As long as the port hasn't answered since an earlier pause, this one goes on from there, so the runner pauses
+    * since the first of them.
     */
   def refused(
       registration: Backend.Registration,
@@ -110,23 +121,48 @@ private[store] object Registry:
     val pause = registration.pause match
       case Some(pause) if pause.lasts(at) => pause.copy(until = (pause.until :: named.toList).max)
       case over                           =>
-        val refusals = over.fold(1)(pause => if pauseBefore.contains(pause) then pause.refusals + 1 else pause.refusals)
-        Backend.Pause(named.getOrElse(at.plusNanos(pauses.after(refusals).toNanos)), refusals)
+        val refusals =
+          over.fold(1)(pause => if pauseBefore.exists(_.is(pause)) then pause.refusals + 1 else pause.refusals)
+        val until = named.getOrElse(at.plusNanos(pauses.after(refusals).toNanos))
+        Backend.Pause(since = over.fold(at)(_.since), until, refusals)
     val began = registration.pause.filter(_.lasts(at)).fold(at)(_.until)
     val longer = java.time.Duration.between(began, pause.until)
     registration.copy(pause = Some(pause), pausedFor = registration.pausedFor.plus(longer))
 
-  /** `registration` once the runner's port answered a call that began while `pauseBefore` was the runner's last pause.
-    * It ends that pause, and no other one: one that began since was asked for after this call was made.
+  /** `registration` once the runner's port answered, `at` a time, a call that began while `pauseBefore` was the
+    * runner's last pause. It ends that pause, and no other one: one that began since was asked for after this call was
+    * made. But the port did answer, so it has asked to be left alone without an answer only since then.
     */
-  def answered(registration: Backend.Registration, pauseBefore: Option[Backend.Pause]): Backend.Registration =
-    registration.copy(pause = registration.pause.filterNot(pauseBefore.contains))
+  def answered(
+      registration: Backend.Registration,
+      pauseBefore: Option[Backend.Pause],
+      at: Instant
+  ): Backend.Registration =
+    val pause = registration.pause.filterNot(pause => pauseBefore.exists(_.is(pause)))
+    registration.copy(pause = pause.map(_.copy(since = at)))
 
-  /** Records `failure` for the runner `id`, keeping its checkpoint where `registry` has it, if it is registered. */
+  /** Records `failure` for the runner `id`, keeping its checkpoint where `registry` has it, if it is registered. If
+    * `registry` has an earlier failure of it, it got nothing done since that one, so it has failed for as long.
+    */
   def fail(registry: Map[RunnerId, Backend.Registration], id: RunnerId, failure: Backend.Failure): Option[Swap] =
     registry
       .get(id)
-      .map(registration => Swap(id, Some(registration), Some(registration.copy(failure = Some(failure)))))
+      .map: registration =>
+        val since = (failure.since :: registration.failure.map(_.since).toList).min
+        Swap(id, Some(registration), Some(registration.copy(failure = Some(failure.copy(since = since)))))
+
+  /** Records that the runner `id` took a step after it failed, if it did, keeping its checkpoint where `registry` has
+    * it. One that goes through the events is done with some or at the head, so that clears its failure. An automation
+    * or a job may only have counted a crash, met a pause or failed at something by its own fault, so its failure stays
+    * until it is done with something (ADR 0075).
+    */
+  def resume(registry: Map[RunnerId, Backend.Registration], id: RunnerId): Option[Swap] = id match
+    case RunnerId.ReadModel(_) | RunnerId.Erasure(_) => recover(registry, id)
+    case RunnerId.Automation(_) | RunnerId.Job(_)    =>
+      for
+        registration <- registry.get(id)
+        failure <- registration.failure.filterNot(_.resumed)
+      yield Swap(id, Some(registration), Some(registration.copy(failure = Some(failure.copy(resumed = true)))))
 
   /** Clears the failure recorded for the runner `id`, keeping its checkpoint where `registry` has it, if it failed. */
   def recover(registry: Map[RunnerId, Backend.Registration], id: RunnerId): Option[Swap] =

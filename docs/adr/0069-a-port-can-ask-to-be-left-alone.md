@@ -6,7 +6,9 @@ Amends ADR 0031: a registration holds its runner's pause as well, and a swap com
 checkpoint alone. Amends ADR 0033: an unanswered port is no failure of the event if it asked to be left alone. Amends
 ADR 0065: an entry without a failure is also one whose event was met with that answer, and a pause takes nothing of the
 time for which an automation tries an event. Amended by ADR 0070: the entry of an event that is refused is written once
-more, as it says that an attempt at it runs.
+more, as it says that an attempt at it runs. Amended by ADR 0075: a pause says since when the port has asked to be left
+alone, which an answer to a call from before the pause starts over. An entry holds a time on the wall and how long its
+runner had paused by then, in place of a time of the clock that stands still.
 
 A provider has limits. Once one is reached, it refuses every request for a while, and often says for how long. To an
 automation, each refusal was a failure like any other (ADR 0065). So every event ran into the limit by itself, was set

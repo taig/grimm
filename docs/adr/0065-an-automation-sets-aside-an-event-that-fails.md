@@ -11,7 +11,10 @@ a backend keeps the entries. Amended by ADR 0069: a port that asks to be left al
 pauses, and that takes nothing of the time for which it tries an event. Amended by ADR 0070: an entry says which attempt
 at its event runs, and an attempt that a crash left behind counts as a failure. Amended by ADR 0071: the key of an entry
 may be that of a row, which a job took. Amended by ADR 0074: the status lists at most 20 of the events that an
-automation set aside, and counts the others.
+automation set aside, and counts the others. Amended by ADR 0075: an entry says when its event was first tried as a time
+on the wall, and how long the automation had paused by then. What the store failed the automation with is cleared once
+it is done with an event, and not as it takes one. The step after a restart waits for what it starts as well, if the one
+before the restart failed.
 
 An automation goes on past an event that fails (#171, part of #170). Before, it stopped there until the event succeeded,
 so one mail that no provider accepts held up every other mail. Now the event is **set aside**: the automation tries it

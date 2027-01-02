@@ -425,8 +425,9 @@ list again after each row.
 answers alike, whether it runs the runners or not.
 
 - **`state` says why nothing happens,** if so:
-  - `Paused`: its provider [is to be left alone](#when-a-provider-is-out-of-reach-or-wants-to-be-left-alone).
-  - `BackingOff`: [the store fails it](#when-a-runner-backs-off).
+  - `Paused`: its provider [is to be left alone](#when-a-provider-is-out-of-reach-or-wants-to-be-left-alone), `until` a
+    time, and has been `since` another one.
+  - `BackingOff`: [the store fails it](#when-a-runner-backs-off), and has `since` a time.
   - `Disabled`: the settings of the node you asked switch it off.
   - It is `Running` also if no node holds the `runnerLock`, so look at that as well.
 - **`progress.oldestPending` says how long the oldest event has waited** that an automation hasn't tried yet. What it
@@ -436,12 +437,18 @@ answers alike, whether it runs the runners or not.
   failed and waits for its next attempt.
 - **`attempts.running` lists what it works on,** which is as much as its `concurrency` at most. If that stays the same,
   a call of its port hangs.
-- **`attempts.setAside` lists what failed and is tried again:** the 20 that failed most, each with how often it failed,
-  the class of the last error and when it is tried next, and how many `others` there are.
+- **`attempts.setAside` lists what failed and is tried again:** the 20 that failed most, each with how often it failed
+  and `since` when, the class of the last error and when it is tried next, and how many `others` there are.
 - **`attempts.crashed` lists what a node was working on that is gone.** See
   [When a process crashes](#when-a-process-crashes).
 - **`givingUp` lists the rows that used up their attempts,** in the same way. A row is there only until the job's last
   command was accepted, which takes a moment. One that is set aside there needs you.
+
+**`since` tells a minute from a day** (ADR 0075). Of an event or a row, it is when the first attempt that failed began.
+Of a runner that backs off, it is when the store first failed it, without the runner getting anything done after that.
+Of one that is `Paused`, it is when its port first asked to be left alone, without an answer after that. It is a time on
+the wall, which no further failure changes, and neither does a restart, a deploy or a pause. What fails or pauses after
+a success starts over, and so does a row once an event changed it.
 
 **An automation or a job keeps up** as long as what it has to do doesn't grow, and the oldest of it waits no longer than
 you expect. If one doesn't, give it a higher `concurrency` in `Store.Settings.automations` or `Store.Settings.jobs`, as
@@ -551,9 +558,10 @@ all of them up. Every automation that declares when it gives up loses events in 
 - **The time for which an automation tries an event** stands still during the pause.
 - **A job gives nothing up during a pause** either, although its last command calls no port.
 
-`store.status` shows `Paused` with the time it goes on at, and an event that was refused as pending.
-`Signal.Runner.Paused` reports when a pause begins or gets longer, and `Signal.Runner.Unpaused` when the provider
-answered again. Nothing is reported as the time is over.
+`store.status` shows `Paused` with the time it goes on at, and an event that was refused as pending. Its `since` says
+when the first pause began, if the provider hasn't answered after it, however many there were. If that was yesterday,
+look at the provider, and don't wait for the next pause to end. `Signal.Runner.Paused` reports when a pause begins or
+gets longer, and `Signal.Runner.Unpaused` when the provider answered again. Nothing is reported as the time is over.
 
 - **A restart doesn't end a pause,** and neither does a deploy. If you know that the provider is back, wait for the end
   that the status shows.
@@ -590,7 +598,8 @@ rows to take.
 
 `Signal.Runner.BackingOff` names the runner and the class of the error. It is tried again after a second, and after
 twice as long each time, up to a minute by default (`Store.Settings.backoff`). `Signal.Runner.Resumed` says that it is
-over.
+over. Until then, the status shows `since` when. If an automation or a job backs off again before it was done with any
+event or row, that is still the time of the first failure, whichever node ran it.
 
 - **An automation or a job backs off only if the store fails it,** such as a connection that is lost or a lock that
   isn't free in time. The status shows `BackingOff`. Nothing is set aside for it, and no attempt is counted. It goes on

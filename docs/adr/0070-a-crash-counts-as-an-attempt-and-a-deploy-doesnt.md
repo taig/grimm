@@ -7,7 +7,8 @@ is refused as an automation pauses does have its entry written, as the attempt t
 handled again as after a crash. Amends ADR 0066: who holds the runner lock also decides what crashed. Amended by ADR
 0071: what is said of an event here holds for a row that a job works on, and a node that is done with a row leaves an
 entry alone that is of the row as it is by then. Amended by ADR 0074: the status shows apart what crashed and wasn't
-counted yet, and an event whose attempt was taken back as pending.
+counted yet, and an event whose attempt was taken back as pending. Amended by ADR 0075: a start is a time on the wall,
+and says how long the runner had paused by then.
 
 An event that takes its process down with it, such as one whose request needs more memory than there is, was started
 over and over. Nobody was left to count it, so it never got a pause, its automation never gave it up, and nothing showed

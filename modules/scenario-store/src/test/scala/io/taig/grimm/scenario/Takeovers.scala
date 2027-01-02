@@ -455,7 +455,7 @@ object Takeovers:
       Backend.Entry.Taken.Event(Position(1)),
       due = Instant.EPOCH,
       failure = None,
-      Some(Backend.Entry.Start(UUID(1, 1), at = Instant.EPOCH))
+      Some(Backend.Entry.Start(UUID(1, 1), at = Backend.Moment(Instant.EPOCH, paused = java.time.Duration.ZERO)))
     )
 
     /** How long a test waits for what has to happen, only so that one that hangs fails. What takes runners milliseconds
@@ -634,7 +634,8 @@ object Takeovers:
           "setting an event aside",
           prepared = _.transaction(_.writeEntry(notify, started))
         ): (backend, _) =>
-          val failure = Backend.Entry.Failure(since = Instant.EPOCH, times = 1, "java.lang.IllegalStateException")
+          val since = Backend.Moment(Instant.EPOCH, paused = java.time.Duration.ZERO)
+          val failure = Backend.Entry.Failure(since, times = 1, "java.lang.IllegalStateException")
           backend.transaction(_.swapEntry(notify, started, Some(started.copy(failure = Some(failure), start = None))))
         ,
         uncommitted(
@@ -813,7 +814,7 @@ object Takeovers:
                 (name, step) =>
                   Runners.Looped[Task](
                     RunnerId.Automation(name),
-                    Resource.pure(
+                    Resource.pure(_ =>
                       ZIO.acquireReleaseWith(stepping.update(_ + 1))(_ => stepping.update(_ - 1))(_ => step)
                     ),
                     failedAt = _ => ZIO.succeed(Position.start)

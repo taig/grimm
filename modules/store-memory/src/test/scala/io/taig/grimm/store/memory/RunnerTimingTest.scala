@@ -415,11 +415,11 @@ object RunnerTimingTest extends ZIOSpecDefault:
                     status <- store.status
                     // Qualified, as `scala.concurrent.duration.Duration` is imported
                     waited = java.time.Duration.between(appended, asked).toNanos.nanos
-                  yield (moved.position, waited, status)
+                  yield (moved.position, appended, waited, status)
               yield (idle, failed)
           node <- recorded.map(_.collectFirst { case Signal.Runner.LockTaken(node) => node })
         yield
-          val (moved, waited, status) = failed
+          val (moved, appended, waited, status) = failed
           val mentions: RunnerId.ReadModel = RunnerId.ReadModel(Deliveries.Mentions.id)
           val fragile: RunnerId.ReadModel = RunnerId.ReadModel(Fragile.id)
           val erasure = ErasureRunner.id(fragility.model.erasing)
@@ -444,7 +444,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
               Status.Runner.ReadModel(
                 fragile,
                 started.copy(oldestPending = Some(waited)),
-                Status.State.BackingOffAt(moved, classOf[IllegalStateException].getName)
+                Status.State.BackingOffAt(since = appended, moved, classOf[IllegalStateException].getName)
               ),
               Status.Runner.Erasure(erasure, atHead, Status.State.Running)
             )
@@ -577,7 +577,8 @@ object RunnerTimingTest extends ZIOSpecDefault:
               yield (erasure.position, recorded, erased, cleared, profile)
           (position, recorded, erased, cleared, profile) = outcome
         yield assertTrue(
-          recorded.flatMap(_.failure) == Some(Backend.Failure(position, classOf[IllegalStateException].getName)),
+          recorded.flatMap(_.failure) ==
+            Some(Backend.Failure(since = Instant.EPOCH, position, classOf[IllegalStateException].getName)),
           recorded.exists(_.checkpoint.value < position.value),
           erased == Right(()),
           cleared.flatMap(_.failure).isEmpty,
@@ -803,7 +804,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
           rung.take(2) == List(BookId("1") -> 0L, BookId("2") -> 0L),
           rung.drop(2).toSet == Set(BookId("1") -> 600L, BookId("2") -> 600L, BookId("3") -> 600L),
           rung.size == 5,
-          during == Some(Status.State.Paused(until)),
+          during == Some(Status.State.Paused(since = Instant.EPOCH, until)),
           over == Some(Status.State.Running),
           reported == List(Signal.Runner.Paused(runner, until) -> 0L, Signal.Runner.Unpaused(runner) -> 600L)
         )
@@ -892,8 +893,8 @@ object RunnerTimingTest extends ZIOSpecDefault:
         yield assertTrue(
           calls == 6,
           state(status).exists:
-            case Status.State.BackingOff(exception) => exception == classOf[IllegalStateException].getName
-            case _                                  => false
+            case Status.State.BackingOff(_, exception) => exception == classOf[IllegalStateException].getName
+            case _                                     => false
           ,
           Ports.attempts(status, "RingLoans").setAside == Status.SetAside.nothing,
           signals.collect { case Signal.Runner.BackingOff(`runner`, _, _, retryIn) => retryIn } ==
@@ -903,7 +904,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
         )
       ,
       test("a pause that begins just as a runner recovers is kept, and doesn't keep it from recovering"):
-        val pause = Backend.Pause(Instant.EPOCH.plusSeconds(3600), refusals = 1)
+        val pause = Backend.Pause(since = Instant.EPOCH, until = Instant.EPOCH.plusSeconds(3600), refusals = 1)
         for
           down <- Ref.make(true)
           begun <- Ref.make(false)
@@ -934,7 +935,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
               .runners((Bell = (_: BookId) => ZIO.unit))
               .surround:
                 passing(2.seconds) *> down.set(false) *> passing(5.seconds) *> store.status
-        yield assertTrue(state(after) == Some(Status.State.Paused(pause.until)))
+        yield assertTrue(state(after) == Some(Status.State.Paused(pause.since, pause.until)))
       ,
       test("a slow event holds neither the checkpoint nor later ones, and a crash repeats nothing but it"):
         for
@@ -1518,9 +1519,44 @@ object RunnerTimingTest extends ZIOSpecDefault:
             store.runners((Supplier = asked.supply)).surround(settled *> store.status).map(state)
           signals <- recorded
         yield assertTrue(
-          before == Some(Status.State.BackingOff(classOf[IllegalStateException].getName)),
+          before == Some(Status.State.BackingOff(since = Instant.EPOCH, classOf[IllegalStateException].getName)),
           after == Some(Status.State.Running),
           signals.contains(Signal.Runner.Resumed(WorkingOff.runner))
+        )
+      ,
+      test("a job has failed since its first failure, also if the store couldn't record that one"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          asked <- asked
+          silent <- Ref.make(true)
+          failing = database.factory.map: backend =>
+            new Forwarding(backend):
+              override def appending[A](body: Backend.Appending[Task] => Task[A]) =
+                ZIO.fail(IllegalStateException("The disk is full"))
+
+              override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+                backend.transaction: transaction =>
+                  body:
+                    new Forwarding.Transaction(transaction):
+                      override def swap(
+                          id: RunnerId,
+                          from: Option[Backend.Registration],
+                          next: Option[Backend.Registration]
+                      ) =
+                        ZIO.whenZIO(silent.get)(ZIO.fail(IllegalStateException("The disk is full"))) *>
+                          transaction.swap(id, from, next)
+          _ <- database.store(placings).use(_.seed(automaton)(wishes("1")))
+          (before, after) <- Store[Task](placings, failing).use: store =>
+            val state = store.status.map(_.runners.find(_.runner == WorkingOff.runner).map(_.state))
+            advance(1.minute) *> store
+              .runners((Supplier = asked.supply))
+              .surround:
+                (advance(10.seconds) *> state <* silent.set(false)) <*> (advance(1.minute) *> state)
+        yield assertTrue(
+          before == Some(Status.State.Running),
+          after == Some(
+            Status.State.BackingOff(since = Instant.EPOCH.plusSeconds(60), classOf[IllegalStateException].getName)
+          )
         )
       ,
       test("what the store failed a job with is cleared after all if the store fails once more just as it is cleared"):
@@ -1556,7 +1592,7 @@ object RunnerTimingTest extends ZIOSpecDefault:
                 (settled *> state) <*> (advance(1.second) *> advance(1.minute) *> state)
           cleared <- cleared.get
         yield assertTrue(
-          before == Some(Status.State.BackingOff(classOf[IllegalStateException].getName)),
+          before == Some(Status.State.BackingOff(since = Instant.EPOCH, classOf[IllegalStateException].getName)),
           after == Some(Status.State.Running),
           cleared
         )
