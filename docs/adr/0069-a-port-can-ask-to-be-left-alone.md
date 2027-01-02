@@ -6,7 +6,7 @@ Amends ADR 0031: a registration holds its runner's pause as well, and a swap com
 checkpoint alone. Amends ADR 0033: an unanswered port is no failure of the event if it asked to be left alone. Amends
 ADR 0065: an entry without a failure is also one whose event was met with that answer, and a pause takes nothing of the
 time for which an automation tries an event. Amended by ADR 0070: the entry of an event that is refused is written once
-more, as it says that a try of it runs.
+more, as it says that an attempt at it runs.
 
 A provider has limits. Once one is reached, it refuses every request for a while, and often says for how long. To an
 automation, each refusal was a failure like any other (ADR 0065). So every event ran into the limit by itself, was set
@@ -47,9 +47,9 @@ moves the checkpoint for the next event, and either could undo what the other on
 registration changed reads it again and decides anew.
 
 **The event was taken, so its entry stays,** and the event is tried again once the pause is over. All that is written to
-the entry is that no try of the event runs anymore (ADR 0070). An event that had failed before keeps its failures, and
-its next pause goes on from there. An event whose first call was refused wasn't tried yet: its first try is the one
-after the pause.
+the entry is that no attempt at the event runs anymore (ADR 0070). An event that had failed before keeps its failures,
+and its next pause goes on from there. An event whose first call was refused wasn't tried yet: its first attempt is the
+one after the pause.
 
 **A pause takes nothing of the time for which an automation tries an event** (ADR 0065). Otherwise a provider that asks
 to be left alone for a day would have every event given up that had failed once before, at its first failure after that.
@@ -82,9 +82,9 @@ news: its end was reported when it began, and the port may say "not now" again a
 - **Keep the pause in a table of its own.** It would be read beside the registration at every step, and would have to go
   when the registration does.
 - **Let the time of an event go on during a pause,** as what nobody needs after a day isn't needed after a day of pauses
-  either. But the event would be lost because its provider was busy, after fewer tries than without the limit.
-- **Move the first try of each event that is set aside as a pause begins.** That needs no second clock, but writes every
-  entry of the automation at each pause, and misses those that are being handled just then.
+  either. But the event would be lost because its provider was busy, after fewer attempts than without the limit.
+- **Move the first attempt of each event that is set aside as a pause begins.** That needs no second clock, but writes
+  every entry of the automation at each pause, and misses those that are being handled just then.
 - **Report the end of a pause when its time has come.** A runner would have to wake up for it, also if it has nothing to
   do, and a node that just started would report the end of a pause that another one began.
 
@@ -98,7 +98,7 @@ news: its end was reported when it began, and the port may say "not now" again a
 - **If the store fails before a pause is written,** nobody knows of it. The runner backs off, and then asks the port once
   more.
 - **An event may be given up later than its automation declares,** by as long as the automation paused since its first
-  try. What must not happen after a certain time is for the automation to skip, by the time it finds in the event.
+  attempt. What must not happen after a certain time is for the automation to skip, by the time it finds in the event.
 - **A time an entry is due at may be over while its automation pauses,** and the status shows it like that. The event is
   tried at that time or at the end of the pause, whichever comes later.
 - **`store.react` knows no pause,** as it has no registration. "Not now" is an unanswered port there, like any other.

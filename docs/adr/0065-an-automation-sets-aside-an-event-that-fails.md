@@ -6,11 +6,12 @@ report each event that failed, the one that succeeded after that and the one tha
 set aside, and settling answers with what failed. Amends ADR 0012: an automation that only calls a port, with a
 concurrency of one, is no longer an ordered outbox. Amends ADR 0029: an automation that is switched off keeps what it
 set aside. Amends ADR 0031: what of the events before a checkpoint is still open is kept beside the registry. Amends ADR
-0033: an unanswered port and an undropped rejection neither stop a runner nor are raised by `settle`. Amended by ADR
-0069: a port that asks to be left alone fails no event, the automation pauses, and that takes nothing of the time for
-which it tries an event. Amended by ADR 0070: an entry says which try of its event runs, and a try that a crash left
-behind counts as a failure. Amended by ADR 0071: the key of an entry may be that of a row, which a job took. Amended by
-ADR 0074: the status lists at most 20 of the events that an automation set aside, and counts the others.
+0033: an unanswered port and an undropped rejection neither stop a runner nor are raised by `settle`. Extends ADR 0032:
+a backend keeps the entries. Amended by ADR 0069: a port that asks to be left alone fails no event, the automation
+pauses, and that takes nothing of the time for which it tries an event. Amended by ADR 0070: an entry says which attempt
+at its event runs, and an attempt that a crash left behind counts as a failure. Amended by ADR 0071: the key of an entry
+may be that of a row, which a job took. Amended by ADR 0074: the status lists at most 20 of the events that an
+automation set aside, and counts the others.
 
 An automation goes on past an event that fails (#171, part of #170). Before, it stopped there until the event succeeded,
 so one mail that no provider accepts held up every other mail. Now the event is **set aside**: the automation tries it
@@ -38,8 +39,8 @@ lost, the store-wide lock that isn't free in time. Then nothing is known about t
 and this costs no attempt, and the runner backs off, as it did before. An application version that was replaced writes
 no entry at all.
 
-**Each try starts over.** It reads the decision model anew, so an event that became pointless meanwhile is skipped, and
-derives the command's fresh values from the event's id, so they are the same each time.
+**Each attempt starts over.** It reads the decision model anew, so an event that became pointless meanwhile is skipped,
+and derives the command's fresh values from the event's id, so they are the same each time.
 
 **Retries and new events take turns,** and both count towards the concurrency window. So an outage that left thousands of
 events behind delays a new one by one retry at most, and a stream of new events doesn't keep the old ones waiting for
@@ -56,14 +57,14 @@ declares none. An event that still fails once the time is over is given up: its 
 `Signal.Automation.GivenUp` names the event's position, how often it failed and the class of the last error. Nothing else
 tells of it, so a failure that the application should record belongs in the port's response, as before.
 
-- **The time counts from the first try,** which the entry holds, so it goes on across restarts and deploys. Counted from
-  when the event was appended, a backlog or a day without runners would use the time up before anything was tried.
+- **The time counts from the first attempt,** which the entry holds, so it goes on across restarts and deploys. Counted
+  from when the event was appended, a backlog or a day without runners would use the time up before anything was tried.
 - **Only a failure gives an event up, never the time alone.** So each event is tried once at least. One whose time ran
-  out while nothing ran, or while its automation was switched off, has another try first. A try that was cut off in good
-  order is none, so an event that never failed has its whole time yet. One that crashed is one, and is judged by when it
-  began (ADR 0070).
-- **The last pause ends with the time,** so an event has its last try right as its time is over. With whole pauses, which
-  double, a time of ten minutes would end after 17, or after eight without that last try.
+  out while nothing ran, or while its automation was switched off, has another attempt first. An attempt that was cut
+  off in good order isn't counted, so an event that never failed has its whole time yet. One that crashed is, and is
+  judged by when it began (ADR 0070).
+- **The last pause ends with the time,** so an event has its last attempt right as its time is over. With whole pauses,
+  which double, a time of ten minutes would end after 17, or after eight without that last attempt.
 - **It is declared and no setting,** unlike the pauses beside it, because it decides what gets lost. That must not depend
   on the environment, and it reads beside the command and the rejections that are dropped.
 - **It is no part of the application version** (ADR 0056), as it changes nothing about what a store holds. The node that
@@ -82,15 +83,15 @@ then have to catch it to go on, and one that expects several would see one.
   checkpoint for months.
 - **Give up by default.** An event nobody handled is only visible in a signal. Something that is tried for good shows in
   the status until somebody solves it. So an automation has to say that it gives up.
-- **Give up after a number of tries.** What makes an event pointless is how old it is, such as a reminder nobody needs
-  after a day. How many tries fit into a day follows from the pauses, which are a setting, so changing those would change
-  what gets lost.
+- **Give up after a number of attempts.** What makes an event pointless is how old it is, such as a reminder nobody
+  needs after a day. How many attempts fit into a day follows from the pauses, which are a setting, so changing those
+  would change what gets lost.
 - **Keep what was given up in the status.** Nobody would ever take it off that list, and nothing tries it again. An
   automation whose failures somebody has to look at doesn't give up.
 - **Keep the order.** Every event of an automation would have to wait for the one that failed, which is what this ends.
   An option to keep the order, or to keep it among the events with the same tag, can be added once something needs it.
-- **Ask the handler whether an error is worth another try.** A provider's errors are rarely that clear, and an unneeded
-  call every hour is cheap. What the domain should record belongs in the port's response.
+- **Ask the handler whether an error is worth another attempt.** A provider's errors are rarely that clear, and an
+  unneeded call every hour is cheap. What the domain should record belongs in the port's response.
 
 ## Consequences
 
@@ -115,8 +116,8 @@ then have to catch it to go on, and one that expects several would see one.
   event waits for its pause (ADR 0070).
 - **The position an entry names is always before the checkpoint,** so nothing finds the event by going on from there. The
   runner reads the one event at that position.
-- **Every try of an event costs two small transactions** beside what its command appends: one that says that it began,
-  which also takes the event if it is its first one, and one that says how it ended. Before, it was one, for the
+- **Every attempt at an event costs two small transactions** beside what its command appends: one that says that it
+  began, which also takes the event if it is its first one, and one that says how it ended. Before, it was one, for the
   checkpoint.
 - **`store.step` sets an event aside as well,** and still answers with its reaction. It handles an event that is due again
   before a new one.

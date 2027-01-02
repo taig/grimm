@@ -1,9 +1,9 @@
 # A job gives up a row with its last command
 
-Extends ADR 0068: a store issues the last command of a job. Amends ADR 0071: a try that leaves its row as it was failed,
-a job tries a row as often as it declares, and settling tries it once more to give it up. Amends ADR 0009: signals
-report each failure of a row, one that succeeded after that and one that was given up, and name the row by its key.
-Amended by ADR 0074: the status shows the rows at their last command apart from those that are tried again.
+Extends ADR 0068: a store issues the last command of a job. Amends ADR 0071: an attempt that leaves its row as it was
+failed, a job tries a row as often as it declares, and settling tries it once more to give it up. Amends ADR 0009:
+signals report each failure of a row, one that succeeded after that and one that was given up, and name the row by its
+key. Amended by ADR 0074: the status shows the rows at their last command apart from those that are tried again.
 
 A job declares how many attempts a row has, and the command that follows the last one (ADR 0068). This is how a store
 keeps to that (#180, part of #170).

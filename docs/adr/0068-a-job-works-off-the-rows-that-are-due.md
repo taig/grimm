@@ -2,7 +2,7 @@
 
 Extends ADR 0015: an event model declares its jobs beside its automations. Extends ADR 0033: an attempt of a job is the
 step of an automation, with a row in the place of the event. Amends ADR 0064: a job refers to a read model as well, and
-takes its lookup by name for the reason an event model takes its read models by name. Amends ADR 0075: what delivers the
+takes its lookup by name for the reason an event model takes its read models by name. Amends ADR 0073: what delivers the
 read model of a lookup of what is due is part of the lookup's type. Beside ADR 0004 and ADR 0065, which are about
 automations. Extended by ADR 0071: how a store takes the rows, and what it keeps of them. Extended by ADR 0072: what
 counts as a failure of a row, and how a store gives one up.
@@ -11,7 +11,7 @@ An automation is a poor fit for work that waits. It takes events in the order th
 for just now comes after a thousand requests that were made at once. It can't begin later, such as in 30 days. And
 nobody sees what it has yet to do, other than that its checkpoint is behind.
 
-A **job** (#178, part of #170) works off the rows that a lookup of what is due finds (ADR 0075). For a row it may read a
+A **job** (#178, part of #170) works off the rows that a lookup of what is due finds (ADR 0073). For a row it may read a
 decision model and call a port, and it issues a command, whose events move the row on or take it off the list:
 
 ```scala

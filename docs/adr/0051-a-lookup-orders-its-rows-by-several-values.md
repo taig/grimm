@@ -1,6 +1,6 @@
 # A lookup orders its rows by several values
 
-Amends ADR 0020, by which a lookup has at most one ordering and a cursor holds one value, and ADR 0022, by which `Near` takes no other ordering because no ordering does. Extends ADR 0039 to an index over several orderings. Extended by ADR 0075: a lookup of what is due ends with an ordering by its instant, which nothing but the key comes after.
+Amends ADR 0020, by which a lookup has at most one ordering and a cursor holds one value, and ADR 0022, by which `Near` takes no other ordering because no ordering does. Extends ADR 0039 to an index over several orderings. Extended by ADR 0073: a lookup of what is due ends with an ordering by its instant, which nothing but the key comes after.
 
 A lookup took one ordering, and the key decided between the rows that tie in it. Whoever wanted sessions by their rating and then by their title had to work both into one value of the state, which can't be done for a rating that descends and a title that ascends. Now a lookup takes as many orderings as wanted, written among its filters:
 

@@ -1,13 +1,13 @@
 # The runner lock is held by a connection
 
-Implements #175. Amends ADR 0012, under which the runner lock is a lease. Amends ADR 0030: taking the lock and reading who holds it no longer bring the node's time, as nothing expires. Amends ADR 0056, under which the lock is taken and renewed in a transaction. Supersedes the last consequence of ADR 0024, which keeps it in a table. Amends ADR 0057 and ADR 0058: a takeover frees no runner lock, and an open store that lost its connection occupies its tenure again. Amended by ADR 0067: a node listens on the connection for appends as well, and stops its runners once it doesn't hear of them anymore. Amended by ADR 0070: who holds the lock also decides whether what another node handled crashed.
+Implements #175. Amends ADR 0012, under which the runner lock is a lease. Amends ADR 0030: taking the lock and reading who holds it no longer bring the node's time, as nothing expires. Amends ADR 0056, under which the lock is taken and renewed in a transaction. Supersedes the last consequence of ADR 0024, which keeps it in a table. Amends ADR 0028, which lists that table among Grimm's own, and ADR 0032, under which taking the lock is an operation of a transaction. Amends ADR 0057 and ADR 0058: a takeover frees no runner lock, and an open store that lost its connection occupies its tenure again. Amended by ADR 0067: a node listens on the connection for appends as well, and stops its runners once it doesn't hear of them anymore. Amended by ADR 0070: who holds the lock also decides whether what another node handled crashed.
 
 The runner lock was a row that its holder renewed every few seconds, and that every node that stood by tried to take as often. A store where nothing happened was written to all the time, for as long as a node ran. If the holder died, nobody ran the runners until the lease expired, and when that was depended on the clocks of two nodes.
 
 Now the **connection** that every node holds beside its pools (ADR 0058) holds the lock as well. On Postgres it is an advisory lock of that session. Postgres frees it once the connection is gone, whether the node closed its store, crashed or was cut off. There is no lease, nothing to renew and no clock to compare, and the table is gone.
 
 - **A node that holds the lock does nothing to keep it.**
-- **A node that stands by asks every few seconds,** as `Store.Settings.standby` says, five by default. It never waits in Postgres, as a statement that waits can't be cancelled. Asking writes nothing either.
+- **A node that stands by asks every few seconds,** as `Store.Settings.standby` says, five by default. It never waits in Postgres, as a statement that waits can't be canceled. Asking writes nothing either.
 - **A node that never starts the runners never asks,** and so never holds the lock.
 
 The lock still isn't what keeps the data right. A checkpoint only moves from where its writer expects it (ADR 0024), and automations are at least once (ADR 0004). So two nodes may run the runners for a moment, and only repeat work.

@@ -478,14 +478,14 @@ doesn't tell you enough, log the error in the port's handler, where you know wha
 
 1. **Many fail with the same error of their port:** the provider is down, or refuses your credentials. Have the handler
    [say so](#when-a-provider-is-out-of-reach-or-wants-to-be-left-alone), or a job uses up the attempts of everything
-   that is due. Once the cause is gone, each of them succeeds at its next try. If they would be given up before that,
-   switch the automation or the job off until then, which loses nothing. An event whose time is over by then has another
-   try.
+   that is due. Once the cause is gone, each of them succeeds at its next attempt. If they would be given up before
+   that, switch the automation or the job off until then, which loses nothing. An event whose time is over by then has
+   another attempt.
 2. **One fails again and again with an error of its port:** the provider doesn't accept this one request. If it never
    will, have the handler answer with a response that says so instead of raising an error, and record it with the
    command.
 3. **`Defect.Undropped`:** its command is rejected. If nothing is left to do in that case, add the rejection to
-   `.drops(…)`. Otherwise, do what the command misses. The next try decides anew by what is so by then.
+   `.drops(…)`. Otherwise, do what the command misses. The next attempt decides anew by what is so by then.
 4. **`Defect.Unmoved`** is a mistake in a job: it skipped the row, or its command was accepted or dropped, and the row
    is as it was. Have the command emit an event that the read model folds into the row, or have the lookup not find such
    rows. In a test, `store.settle` answers with the error, whose message says how the attempt ended.
@@ -509,9 +509,9 @@ it is accepted.
 Two things decide for how long something is tried:
 
 - **The declaration says when to give up,** because that decides what gets lost: `.givesUp(after = 1.day)` for an
-  automation, and `.givesUp(attempts = 3)(…)` for a job. The time counts from the first try, and not from when the event
-  was recorded. It goes on while nothing runs. Another time or number also applies to what failed already, from the
-  moment a node with it runs the runners.
+  automation, and `.givesUp(attempts = 3)(…)` for a job. The time counts from the first attempt, and not from when the
+  event was recorded. It goes on while nothing runs. Another time or number also applies to what failed already, from
+  the moment a node with it runs the runners.
 - **The settings say how long the pauses are,** `pauses` in `Store.Settings.automations` and `Store.Settings.jobs`. With
   the defaults, three attempts at a row are over within three seconds, and ten within nine minutes. With a shorter
   `limit`, things succeed sooner after an outage, and a provider that is down gets more requests.
@@ -536,9 +536,9 @@ val mail: Mailer.Handler[IO] = request =>
     case OutOfReach               => IO.raiseError(Port.NotNow())
 ```
 
-**Without this, an outage uses up the attempts of a whole queue.** A job that declares three attempts is done with a row
-after three seconds. It goes on with the next one while the provider is still down, and so on until it gave up
-everything that is due. Every automation that declares when it gives up loses events in the same way, only later.
+**Without this, an outage uses up the attempts of everything that is due.** A job that declares three attempts is done
+with a row after three seconds. It goes on with the next one while the provider is still down, and so on until it gave
+all of them up. Every automation that declares when it gives up loses events in the same way, only later.
 
 - **Only say it if the next request would fail as well:** the connection is refused, the provider says that it is
   unavailable or that you sent too much, or it doesn't accept your credentials. If one request runs into a timeout or an
@@ -570,9 +570,9 @@ Until a node comes across it, the status lists it as `crashed`, with the id of t
 there for as long as no node runs the runners, or the automation or the job pauses, is switched off or has more urgent
 rows to take.
 
-- **One crash says little.** It hits everything that was being worked on, and most of that succeeds on its next try. If
-  the same one crashes again, it is most likely the cause. Switch its automation or job off, or give it a `concurrency`
-  of one to find out which it is, and then fix what handles it.
+- **One crash says little.** It hits everything that was being worked on, and most of that succeeds on its next attempt.
+  If the same one crashes again, it is most likely the cause. Switch its automation or job off, or give it a
+  `concurrency` of one to find out which it is, and then fix what handles it.
 - **Stop a process in good order,** or each deploy looks like a crash. On the signal to stop, which is `SIGTERM` on most
   platforms, have the application release its store. That cancels what runs, without waiting for the ports, and takes it
   back, so it costs no attempt and the next node goes on with it at once. It takes a moment if the store answers, and six
@@ -765,7 +765,7 @@ val notServedBy = lookup(stop => ContainsNone(stop.lines, string)).list
 
 ### Finding what is due
 
-A lookup declared with `due` finds the rows that wait to be worked on, the most urgent first (ADR 0075):
+A lookup declared with `due` finds the rows that wait to be worked on, the most urgent first (ADR 0073):
 
 ```scala
 val byUrgency = lookup(open => Descending(open.priority, int)).due(open => open.due)
