@@ -25,8 +25,8 @@ object Read:
   type State[X] = X match
     case Read[?, s, ?] => s
 
-  /** What a command or an automation reads inline from an `R`, in every step: a keyed read, or a global projection, and
-    * never a decision model, as it reads exactly one of those (ADR 0008).
+  /** What a command, an automation or a job reads inline from an `R`, in every step: a keyed read, or a global
+    * projection, and never a decision model, as it reads exactly one of those (ADR 0008).
     */
   type Inline[R, M] = OfKey[R, ?, M] | GlobalProjection[?, ?, ?, M]
 

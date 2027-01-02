@@ -37,6 +37,8 @@ final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private[stor
     *   1. registers every declared automation that isn't registered at the head, so it ignores what came before, keeps
     *      the checkpoint of one that is, whatever changed in its declaration, and deletes the registration of every
     *      automation that isn't declared, with what it set aside, so one added again later starts at the head
+    *   1. registers every declared job that isn't registered, which begins with whatever is open, and deletes the
+    *      registration of every job that isn't declared, with what it knows of the rows that failed
     *   1. records the [[Tagging]] of every declared event type, which the next version is held to
     *   1. begins the tenure of this version, which has a runner lock of its own
     *

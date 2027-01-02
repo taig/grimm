@@ -51,8 +51,8 @@ object Defect:
       extends Defect(s"The store was asked for a value of $tagType with $held, which no store holds")
 
   /** A history was to be imported into a store that isn't a new one, as `reason` says: it holds events, or it was
-    * opened before, so read models, automations and the erasure runner may be registered with it already (ADR 0044).
-    * Nothing was appended.
+    * opened before, so read models, automations, jobs and the erasure runner may be registered with it already (ADR
+    * 0044). Nothing was appended.
     */
   final case class Unimportable(reason: String) extends Defect(s"A history can't be imported into the store: $reason")
 

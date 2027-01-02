@@ -9,9 +9,9 @@ import scala.annotation.publicInBinary
 /** A named, reusable selection of reads: a permanent literal name `N`, parameters `P` (a named tuple of valued tag
   * types, each taking one value, an optional one or a set of them) and reads `R` (a named tuple of [[Read]]s:
   * projections, the holders of constraints' values and other decision models). It reads in one or more steps: the first
-  * is keyed by the parameters, and each further one by what the steps before it found. A command or an automation reads
-  * exactly one of these, bound to its input or to the data of the event that triggers it, or declares one inline that
-  * is named after it.
+  * is keyed by the parameters, and each further one by what the steps before it found. A command, an automation or a
+  * job reads exactly one of these, bound to its input, to the data of the event that triggers it or to the row it
+  * takes, or declares one inline that is named after it.
   */
 final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M] @publicInBinary private[grimm] (
     val name: N,
@@ -24,8 +24,8 @@ final class DecisionModel[N <: String, P <: AnyNamedTuple, R <: AnyNamedTuple, M
     * state, which a further step starts from.
     *
     * Every step reads up to the same head, and a command's append condition holds what each of them read, so an event
-    * that changes a key that was found conflicts as much as one that changes what was read by it. An automation reads
-    * them all unguarded.
+    * that changes a key that was found conflicts as much as one that changes what was read by it. An automation or a
+    * job reads them all unguarded.
     */
   inline def thenReads[Ns <: Tuple, Vs <: Tuple](
       declare: Path[DecisionModel.State[R], DecisionModel.State[R]] => NamedTuple.NamedTuple[Ns, Vs]
@@ -188,9 +188,9 @@ object DecisionModel:
       => (C =:= Shape.Each[V]) => Takes[X, Parameter.Each[K, V], Shape.One]:
       override private[grimm] def values(value: X): Option[Set[Any]] = Some(Set(keys.in(value).getOrElse(Set.empty)))
 
-  /** The model a command or an automation declares inline, `.reads(input => (seats = Seats.of(input.session)))`, named
-    * `name` after it: one parameter per keyed read, under the read's name, of the tag type its read is keyed by and
-    * with its cardinality, bound to the read's path into the input. A global projection is read as it is, with no
+  /** The model a command, an automation or a job declares inline, `.reads(input => (seats = Seats.of(input.session)))`,
+    * named `name` after it: one parameter per keyed read, under the read's name, of the tag type its read is keyed by
+    * and with its cardinality, bound to the read's path into the input. A global projection is read as it is, with no
     * parameter.
     */
   @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))

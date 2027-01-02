@@ -11,8 +11,8 @@ import io.taig.grimm.Unreactable
 
 /** What runs a store's runners: the runner lock that decides which node runs them, a loop per async read model that
   * catches it up, step by step, each step one commit of at most a batch of events and the checkpoint they move, a loop
-  * that runs the erasure runner, and a loop per automation, each step one event. A loop that finds nothing to do rests,
-  * and asks the store for nothing until something wakes it (ADR 0067).
+  * that runs the erasure runner, and a loop per automation and per job, each step one event or row. A loop that finds
+  * nothing to do rests, and asks the store for nothing until something wakes it (ADR 0067).
   */
 private[grimm] object Runners:
   /** Runs the loops of `readModels`, which catch up through `commits`, of `erasure`, and those `attempting` what the
@@ -161,9 +161,9 @@ private[grimm] object Runners:
       case Defect.Unfoldable(_, position, _) => F.pure(position)
       case _                                 => commits.checkpoint(readModel)
 
-  /** The class of what failed a runner or an event: what a fold's handler or a column threw, if anything did, what
-    * failed erasing an erasure event, what an automation's declaration threw, what a port's handler raised, else
-    * `error`'s own. Never its message, which may hold personal data.
+  /** The class of what failed a runner, an event or a row: what a fold's handler or a column threw, if anything did,
+    * what failed erasing an erasure event, what an automation's or a job's declaration threw, what a port's handler
+    * raised, else `error`'s own. Never its message, which may hold personal data.
     */
   private[store] def exceptionOf(error: Throwable): String =
     error match
