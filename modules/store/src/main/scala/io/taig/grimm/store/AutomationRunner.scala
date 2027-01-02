@@ -63,7 +63,7 @@ private[store] object AutomationRunner:
     import AttemptRunner.Looking
     import AttemptRunner.Work
 
-    override val id: RunnerId = RunnerId.Automation(automation.name)
+    override val id: RunnerId.Attempting = RunnerId.Automation(automation.name)
 
     override val port: Option[String] = automation.port.map(_.name)
 

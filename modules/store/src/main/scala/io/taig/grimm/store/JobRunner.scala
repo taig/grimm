@@ -83,7 +83,7 @@ private[store] object JobRunner:
     import AttemptRunner.Looking
     import AttemptRunner.Work
 
-    override val id: RunnerId = RunnerId.Job(job.name)
+    override val id: RunnerId.Attempting = RunnerId.Job(job.name)
 
     override val port: Option[String] = job.port.map(_.name)
 
@@ -177,7 +177,7 @@ private[store] object JobRunner:
       private val exhausted: Boolean =
         entry.filter(_.taken == takenOf(row)).exists(_.exhausted(job.attempts))
 
-      override val tried: Tried =
+      override val tried: Tried.Row | Tried.GivingUp =
         if exhausted then Tried.GivingUp(job.name, row.key, row.position)
         else Tried.Row(job.name, row.key, row.position)
 

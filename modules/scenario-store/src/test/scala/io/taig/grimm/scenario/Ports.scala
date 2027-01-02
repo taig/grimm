@@ -46,7 +46,7 @@ object Ports:
 
   val unnoticed = EventModel("Noticing")(events, EmptyTuple, Noticing.noticing, EmptyTuple, ringUnnoticed)
 
-  val runner: RunnerId = RunnerId.Automation("RingLoans")
+  val runner: RunnerId.Automation = RunnerId.Automation("RingLoans")
 
   /** What the bell's handler raises while it is broken. */
   final class Broken extends RuntimeException("The bell is broken")

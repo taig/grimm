@@ -37,7 +37,7 @@ final private[store] class AttemptRunner[F[_], R](
 )(using F: Async[F]):
   import AttemptRunner.*
 
-  val id: RunnerId = source.id
+  val id: RunnerId.Attempting = source.id
 
   /** The runner's registration, which acquiring the store made. */
   private val registration: F[Backend.Registration] = Registry.registration(backend, id)
@@ -65,8 +65,9 @@ final private[store] class AttemptRunner[F[_], R](
       case ((looking, pausing), (starts, window)) =>
         window.step: running =>
           unlessPaused(looking.next(starts, _, running, tried = Set.empty)).map:
-            case Left(paused) => Left(Some(paused.until))
-            case Right(found) => found.map(found => found.key -> work(starts, pausing, found).void)
+            case Paused(until)      => Window.Next.Nothing(Some(until))
+            case Idle(due)          => Window.Next.Nothing(due)
+            case found: Found[F, R] => Window.Next.Work(found.key, work(starts, pausing, found).void)
 
   /** Handles everything that is there to try, and answers how far that came, going on from what `before` says. It tries
     * nothing twice that is as it was, however short its pause is, and starts nothing once it met a pause of the runner,
@@ -83,16 +84,22 @@ final private[store] class AttemptRunner[F[_], R](
             .flatMap: settling =>
               val step = window.step: running =>
                 settling.get.flatMap: sofar =>
-                  if sofar.paused.isDefined then F.pure(Left(None))
+                  if sofar.paused.isDefined then F.pure(Window.Next.Nothing(due = None))
                   else
                     unlessPaused(looking.next(starts, _, running, sofar.tried)).flatMap:
-                      case Left(paused)        => settling.update(_.and(paused)).as(Left(Some(paused.until)))
-                      case Right(Left(due))    => F.pure(Left(due))
-                      case Right(Right(found)) =>
+                      case Paused(until) =>
+                        settling.update(_.and(Settled.Paused(id, until))).as(Window.Next.Nothing(Some(until)))
+                      case Idle(due)          => F.pure(Window.Next.Nothing(due))
+                      case found: Found[F, R] =>
                         val work = this.work(starts, pausing, found)
                         settling
                           .update(_.trying(found.work.tried))
-                          .as(Right(found.key -> work.flatMap(_.traverse_(left => settling.update(_.and(left))))))
+                          .as(
+                            Window.Next.Work(
+                              found.key,
+                              work.flatMap(_.traverse_(left => settling.update(_.and(left))))
+                            )
+                          )
               def settled: F[Settling] = step.flatMap:
                 case Some(Rest(_, None))          => settling.get
                 case Some(Rest(_, Some(stirred))) => stirred *> settled
@@ -108,25 +115,22 @@ final private[store] class AttemptRunner[F[_], R](
         source.looking
           .flatMap(looking => unlessPaused(looking.next(starts, _, running = Set.empty, tried = Set.empty)))
           .flatMap:
-            case Right(Right(crashed: Crash[F, R])) => crash(starts, crashed) *> next
-            case Right(Right(begun: Begun[F, R]))   => attempt(starts, pausing, begun).map(Some(_))
-            case Right(Left(_)) | Left(_)           => F.pure(None)
+            case crashed: Crash[F, R] => crash(starts, crashed) *> next
+            case begun: Begun[F, R]   => attempt(starts, pausing, begun).map(Some(_))
+            case Idle(_) | Paused(_)  => F.pure(None)
       next
 
-  /** What `look` finds to do, given the runner's registration, or when there may be something if there is nothing. Or
-    * that the runner pauses, if it does, and then it doesn't look. It looks again for as long as something changed
-    * under it.
+  /** What `look` finds, given the runner's registration. If the runner pauses, this says so, and doesn't look. It looks
+    * again for as long as something changed under it.
     */
-  private def unlessPaused(
-      look: Backend.Registration => F[Looked[F, R]]
-  ): F[Either[Settled.Paused, Either[Option[Instant], Found[F, R]]]] =
+  private def unlessPaused(look: Backend.Registration => F[Looked[F, R]]): F[Next[F, R]] =
     (registration, now).flatMapN: (registration, at) =>
       registration.pause.filter(_.lasts(at)) match
-        case Some(pause) => F.pure(Left(Settled.Paused(id, pause.until)))
+        case Some(pause) => F.pure(Paused(pause.until))
         case None        =>
           look(registration).flatMap:
-            case found: Found[F, R] => F.pure(Right(Right(found)))
-            case Idle(due)          => F.pure(Right(Left(due)))
+            case found: Found[F, R] => F.pure(found)
+            case idle: Idle[F, R]   => F.pure(idle)
             case Changed()          => unlessPaused(look)
 
   /** Handles what was `found`, or counts that its last attempt crashed. Answers why it is left undone, if it is. */
@@ -221,7 +225,7 @@ private[store] object AttemptRunner:
   /** Where an [[AttemptRunner]] finds what it tries. Handling that leads to a reaction with the result `R`. */
   trait Source[F[_], R]:
     /** The runner that this is the source of. */
-    def id: RunnerId
+    def id: RunnerId.Attempting
 
     /** The name of the port that handling calls, if it calls any. */
     def port: Option[String]
@@ -274,17 +278,23 @@ private[store] object AttemptRunner:
         tried: Set[Tried]
     ): F[Looked[F, R]]
 
+  /** What there is for a runner to do next. */
+  sealed trait Next[F[_], R]
+
+  /** Nothing before the time `until`, as the runner pauses. */
+  final case class Paused[F[_], R](until: Instant) extends Next[F, R]
+
   /** What looking for something to try led to. */
   sealed trait Looked[F[_], R]
 
   /** There is nothing to try before it is `due`, if anything is to be tried at some time that is known. */
-  final case class Idle[F[_], R](due: Option[Instant]) extends Looked[F, R]
+  final case class Idle[F[_], R](due: Option[Instant]) extends Looked[F, R], Next[F, R]
 
   /** Something changed what was looked at meanwhile, such as another node, so this is to look again. */
   final case class Changed[F[_], R]() extends Looked[F, R]
 
   /** Some `work` that an attempt was `started` at. */
-  sealed trait Found[F[_], R] extends Looked[F, R]:
+  sealed trait Found[F[_], R] extends Looked[F, R], Next[F, R]:
     def started: Starts.Started
 
     def work: Work[F, R]

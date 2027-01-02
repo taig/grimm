@@ -114,7 +114,7 @@ object Defect:
     * any other (ADR 0072). So the job would take the row again at once, and for good. `ending` names event types and
     * rejections only.
     */
-  final case class Unmoved(tried: Tried, ending: Reaction.Ending)
+  final case class Unmoved(tried: Tried.Row | Tried.GivingUp, ending: Reaction.Ending)
       extends Defect(s"${Unmoved.step(ending)} by ${tried.by} left ${tried.what} as it was")
 
   object Unmoved:
@@ -123,12 +123,17 @@ object Defect:
       case Reaction.Ending.Issued(_, Nil)        => "A command without an event"
       case Reaction.Ending.Issued(_, emitted)    => s"A command that emitted ${emitted.mkString(", ")}"
       case Reaction.Ending.Dropped(_, rejection) => s"A command that ended in $rejection"
-      case _                                     => "A skip"
+      case Reaction.Ending.Skipped(_)            => "A skip"
+      // None of these reaches the question whether the row moved
+      case Reaction.Ending.Undropped(_, rejection) => s"A command that ended in $rejection"
+      case Reaction.Ending.Unanswered              => "A request without an answer"
+      case Reaction.Ending.Called                  => "A request alone"
+      case Reaction.Ending.Idle                    => "Nothing"
 
   /** The settings give the automation or the job that `runner` runs a concurrency window of `concurrency`, less than
     * one, so it could never handle anything. Acquiring the store refused to start.
     */
-  final case class Windowless(runner: RunnerId, concurrency: Int)
+  final case class Windowless(runner: RunnerId.Attempting, concurrency: Int)
       extends Defect(s"The runner $runner has a concurrency window of $concurrency, less than one")
 
   /** A catch-up was asked to fold up to `upTo`, past the head `head`: it would move its checkpoint past events appended

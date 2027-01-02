@@ -25,4 +25,4 @@ object Settled:
   final case class Failed(tried: Tried, failures: Int)(val cause: Throwable)
 
   /** The runner `runner` pauses `until` a time, by this node's clock (ADR 0069). */
-  final case class Paused(runner: RunnerId, until: Instant)
+  final case class Paused(runner: RunnerId.Attempting, until: Instant)

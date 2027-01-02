@@ -1562,11 +1562,12 @@ object Store:
 
   /** The first automation or job of `model` whose settings give it a concurrency window of less than one. */
   private def windowless(model: EventModel[?, ?, ?, ?, ?, ?, ?, ?], settings: Settings): Option[Defect.Windowless] =
-    val automations =
+    val automations: List[(RunnerId.Attempting, Int)] =
       model.automations.map(automation =>
         RunnerId.Automation(automation.name) -> settings.automation(automation.name).concurrency
       )
-    val jobs = model.jobs.map(job => RunnerId.Job(job.name) -> settings.job(job.name).concurrency)
+    val jobs: List[(RunnerId.Attempting, Int)] =
+      model.jobs.map(job => RunnerId.Job(job.name) -> settings.job(job.name).concurrency)
     (automations ++ jobs).collectFirst:
       case (runner, concurrency) if concurrency < 1 => Defect.Windowless(runner, concurrency)
 

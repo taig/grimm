@@ -19,7 +19,7 @@ import java.util.UUID
   */
 final private[store] class Starts[F[_]] private (
     backend: Backend[F],
-    runner: RunnerId,
+    runner: RunnerId.Attempting,
     node: UUID,
     open: Ref[F, Map[Backend.Entry.Key, Starts.Started]]
 )(using F: Async[F]):
@@ -151,7 +151,9 @@ private[store] object Starts:
   /** The attempts of `runner` on the node `node`, for as long as it runs there. Release it once nothing runs anymore:
     * whatever hasn't ended by then was cut off, which isn't counted, so this takes it back.
     */
-  def apply[F[_]](backend: Backend[F], runner: RunnerId, node: UUID)(using F: Async[F]): Resource[F, Starts[F]] =
+  def apply[F[_]](backend: Backend[F], runner: RunnerId.Attempting, node: UUID)(using
+      F: Async[F]
+  ): Resource[F, Starts[F]] =
     Resource.make(
       Ref.of[F, Map[Backend.Entry.Key, Started]](Map.empty).map(new Starts(backend, runner, node, _))
     )(_.takeBackAll)

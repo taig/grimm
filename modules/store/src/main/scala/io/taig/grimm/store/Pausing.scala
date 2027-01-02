@@ -21,7 +21,7 @@ import java.time.Instant
   */
 final private[store] class Pausing[F[_]] private (
     backend: Backend[F],
-    runner: RunnerId,
+    runner: RunnerId.Attempting,
     now: F[Instant],
     signal: Signal => F[Unit],
     writing: Mutex[F],
@@ -85,7 +85,7 @@ final private[store] class Pausing[F[_]] private (
 
 private[store] object Pausing:
   /** The pauses of `runner`, whose registration `backend` keeps. */
-  def apply[F[_]](backend: Backend[F], runner: RunnerId, now: F[Instant], signal: Signal => F[Unit])(using
+  def apply[F[_]](backend: Backend[F], runner: RunnerId.Attempting, now: F[Instant], signal: Signal => F[Unit])(using
       F: Concurrent[F]
   ): F[Pausing[F]] =
     (Mutex[F], F.ref(Option.empty[Instant])).mapN(new Pausing(backend, runner, now, signal, _, _))

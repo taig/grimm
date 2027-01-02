@@ -174,7 +174,8 @@ object Attempts:
       .map(_.flatten)
 
   /** What `job` tries of the first wish, whose row the last event in the database that `factory` opens is in. */
-  def tried(job: String, factory: Backend.Factory[Task]): Task[Tried] = head(factory).map(Tried.Row(job, List("1"), _))
+  def tried(job: String, factory: Backend.Factory[Task]): Task[Tried.Row] =
+    head(factory).map(Tried.Row(job, List("1"), _))
 
   /** What `settled` says failed as it left its row as it was, and how often. */
   def unmoved(settled: Settled): List[(Throwable, Int)] =
@@ -323,7 +324,7 @@ object Attempts:
               open <- store.get(OpenWishes, WishId("1")).map(_.open)
               never <- dealer.lately
               row = Tried.Row("OrderBooks", List("1"), position)
-              givingUp = Tried.GivingUp("OrderBooks", List("1"), position)
+              givingUp: Tried.GivingUp = Tried.GivingUp("OrderBooks", List("1"), position)
             yield assertTrue(
               asked == books("1", "1", "1"),
               last.failed.map(failed => failed.tried -> failed.failures) == List(row -> 3, givingUp -> 4),
@@ -348,7 +349,7 @@ object Attempts:
                   advance(1.second) *> store.settle((Supplier = dealer.supply)).map(_.failed.map(second -> _.failures))
                 .map(_.flatten)
               never <- dealer.lately
-              givingUp = Tried.GivingUp("OrderBooks", List("1"), position)
+              givingUp: Tried.GivingUp = Tried.GivingUp("OrderBooks", List("1"), position)
               ending = Reaction.Ending.Dropped(requested = false, "AlreadyOrdered")
             yield assertTrue(
               unmoved(last) == List(Defect.Unmoved(givingUp, ending) -> 4),

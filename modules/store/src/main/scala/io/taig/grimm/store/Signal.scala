@@ -43,10 +43,10 @@ object Signal:
       * this node, and starts nothing before it. Reported again if the port asks for it once more after that, which
       * makes the pause longer, and if another call that ran at once was told a later time (ADR 0069).
       */
-    case Paused(runner: RunnerId, until: Instant)
+    case Paused(runner: RunnerId.Attempting, until: Instant)
 
     /** The port of the runner `runner` answered again, for the first time since the runner paused, so that is over. */
-    case Unpaused(runner: RunnerId)
+    case Unpaused(runner: RunnerId.Attempting)
 
     /** `node` took the runner lock, and runs the runners until it loses it. */
     case LockTaken(node: UUID)
