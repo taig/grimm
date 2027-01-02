@@ -66,8 +66,9 @@ of its last event says which piece of work it was, but that event may be about a
 down has to know whether a key is personal, which ids that mean nothing outside of the application aren't.
 
 **Settling tries each row once, and gives it up once.** So a row whose last attempt fails as a test settles is given up
-within the same call, and if that fails as well, settling ends and says so. `Settled.Failed` tells the two apart, as what
-was tried is a `Tried.Row` or a `Tried.GivingUp`.
+within the same call, and if that fails as well, settling ends and says so. It looks once more whenever something ended
+that it worked on, so that holds for any concurrency. `Settled.Failed` tells the two apart, as what was tried is a
+`Tried.Row` or a `Tried.GivingUp`.
 
 ## Considered
 

@@ -12,13 +12,13 @@ import scala.concurrent.duration.*
   * @param due
   *   when the next thing falls due that the runner knows of, by the node's clock, if it knows of any
   * @param stirred
-  *   ends once something changed since the runner looked that it has going on itself
+  *   ends once something changed since the runner looked that it has going on itself, if it had anything going on
   */
-final private[grimm] case class Rest[F[_]](due: Option[Instant], stirred: F[Unit])
+final private[grimm] case class Rest[F[_]](due: Option[Instant], stirred: Option[F[Unit]])
 
 private[grimm] object Rest:
   /** The rest of a runner that only ever has something to do once something was appended. */
-  def untilAppended[F[_]](using F: Temporal[F]): Rest[F] = Rest(due = None, stirred = F.never)
+  def untilAppended[F[_]]: Rest[F] = Rest(due = None, stirred = None)
 
 /** Wakes whoever rests because there was nothing to do in the store: once something was appended, by whichever process,
   * once what they wait for themselves is there, or after an hour, in case nobody heard of an append (ADR 0067).
@@ -42,7 +42,7 @@ final private[store] class Waking[F[_]] private (appends: SignallingRef[F, Long]
           if !due.isAfter(now) then Duration.Zero
           else if due.isAfter(now.plusNanos(Waking.longest.toNanos)) then Waking.longest
           else java.time.Duration.between(now, due).toNanos.nanoseconds
-        F.race(F.sleep(pause), F.race(appends.waitUntil(_ != heard), rest.stirred)).void
+        F.race(F.sleep(pause), F.race(appends.waitUntil(_ != heard), rest.stirred.getOrElse(F.never))).void
 
 private[store] object Waking:
   /** How long anybody rests at most. */

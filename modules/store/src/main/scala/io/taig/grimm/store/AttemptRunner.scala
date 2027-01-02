@@ -70,7 +70,8 @@ final private[store] class AttemptRunner[F[_], R](
 
   /** Handles everything that is there to try, and answers how far that came, going on from what `before` says. It tries
     * nothing twice that is as it was, however short its pause is, and starts nothing once it met a pause of the runner,
-    * so it ends.
+    * so it ends. What ended may leave something else to try, such as a row that is to be given up, so it ends only once
+    * it finds nothing although nothing runs anymore.
     */
   def settle(before: Settling): F[Settling] =
     if before.paused.isDefined then F.pure(before)
@@ -92,7 +93,11 @@ final private[store] class AttemptRunner[F[_], R](
                         settling
                           .update(_.trying(found.work.tried))
                           .as(Right(found.key -> work.flatMap(_.traverse_(left => settling.update(_.and(left))))))
-              step.iterateUntil(_.isDefined) *> window.settled *> settling.get
+              def settled: F[Settling] = step.flatMap:
+                case Some(Rest(_, None))          => settling.get
+                case Some(Rest(_, Some(stirred))) => stirred *> settled
+                case None                         => settled
+              settled
 
   /** Handles one thing, the first that the source finds. None if there is nothing to try, or if the runner pauses. It
     * counts every crash that it finds before that.

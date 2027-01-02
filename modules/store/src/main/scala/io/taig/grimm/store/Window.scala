@@ -39,11 +39,9 @@ final private[store] class Window[F[_], K] private (
         start(key, work) *>
           (state.waitUntil(state => state.failed.isDefined || !state.running(key)) *> failing).whenA(before.doubtful)
       _ <- state.update(_.copy(doubtful = false)).whenA(before.doubtful)
-    yield found.swap.toOption.map(Rest(_, stirred = state.waitUntil(_.ended != before.ended)))
+    yield found.swap.toOption
+      .map(Rest(_, stirred = Option.when(before.running.nonEmpty)(state.waitUntil(_.ended != before.ended))))
     stepped.onError(_ => state.update(_.copy(doubtful = true)))
-
-  /** Waits until nothing runs, and raises what failed the runner, if anything did. */
-  val settled: F[Unit] = state.waitUntil(_.running.isEmpty) *> failing
 
   /** Raises what failed the runner since this was last asked for, if anything did. */
   private def failing: F[Unit] =

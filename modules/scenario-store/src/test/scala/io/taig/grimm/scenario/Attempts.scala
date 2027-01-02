@@ -43,6 +43,7 @@ import zio.test.Spec
 import zio.test.TestAspect
 import zio.test.TestResult
 import zio.test.assertTrue
+import zio.test.live
 import zio.test.suite
 import zio.test.test
 
@@ -216,6 +217,37 @@ object Attempts:
               never.isEmpty
             )
       ,
+      suite("A row is given up within the call of settle in which its last attempt failed")(
+        List(1, 3).flatMap: concurrency =>
+          val window = s"with a window of $concurrency"
+          List(
+            on(s"$window, as the port doesn't answer"): factory =>
+              Store[Task](hasty, factory, pausing(concurrency)).use: store =>
+                for
+                  dealer <- dealer()
+                  // Whoever has a place free looks for the next row meanwhile
+                  _ <- dealer.answering(_ => Handovers.meanwhile *> ZIO.fail(Closed()))
+                  _ <- store.seed(automaton)(wishes("1"))
+                  settled <- store.settle((Supplier = dealer.supply))
+                  open <- store.get(OpenWishes, WishId("1")).map(_.open)
+                  left <- entries(factory)
+                yield assertTrue(settled.failed.map(_.failures) == List(1), !open, left == 0),
+            on(s"$window, as the process before died with it"): factory =>
+              // It takes a while until the crash is counted
+              val slow = factory.map: backend =>
+                new Forwarding(backend):
+                  override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
+                    live(ZIO.sleep(zio.Duration.fromMillis(50))) *> backend.transaction(body)
+              (Store[Task](hasty, factory), Store[Task](hasty, slow, pausing(concurrency))).tupled.use: (dead, store) =>
+                for
+                  dealer <- dealer()
+                  _ <- dead.seed(automaton)(wishes("1"))
+                  (settled, open) <- dying(supply => dead.settle((Supplier = supply))):
+                    store.settle((Supplier = dealer.supply)) <*> store.get(OpenWishes, WishId("1")).map(_.open)
+                  asked <- dealer.lately
+                yield assertTrue(classes(settled) == List("Crashed"), !open, asked.isEmpty)
+          )
+      ),
       suite("An attempt fails that leaves its row as it was")(
         on("as it skips the row"): factory =>
           Store[Task](WorkingOff.ordering, factory, pausing(job = "OrderBooks")).use: store =>
