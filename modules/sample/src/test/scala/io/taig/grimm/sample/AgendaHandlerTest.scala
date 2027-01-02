@@ -20,6 +20,7 @@ object AgendaHandlerTest extends ZIOSpecDefault:
 
   val translate: Translator.Handler[Task] = request => ZIO.succeed(Translation(request.text))
   val mail: Mailer.Handler[Task] = _ => ZIO.unit
+  val transcribe: Transcriber.Handler[Task] = request => ZIO.succeed(Transcript(request.address))
 
   def handler(acquire: Resource[Task, Store[Task, conferenceModel.type]]): Spec[Any, Throwable] =
     suite("handleAgenda")(
@@ -31,7 +32,7 @@ object AgendaHandlerTest extends ZIOSpecDefault:
               sessionScheduled(withLinus),
               sessionScheduled(SessionScheduled(workshop, devconf, lateMorning, capacity = 20))
             )
-            settled <- store.settle((Translator = translate, Mailer = mail))
+            settled <- store.settle((Translator = translate, Mailer = mail, Transcriber = transcribe))
             _ <- store.seed(byAda)(sessionScheduled(SessionScheduled(opening, devconf, early, capacity = 20)))
             _ <- handleRegistration(store)(ada, keynote, devconf)
             _ <- handleRegistration(store)(ada, opening, devconf)

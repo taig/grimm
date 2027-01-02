@@ -53,6 +53,12 @@ object VoucherId:
   def apply(value: UUID): VoucherId = value
   val schema: Json.Primitive.Text[VoucherId] = uuid
 
+opaque type RecordingId = UUID
+
+object RecordingId:
+  def apply(value: UUID): RecordingId = value
+  val schema: Json.Primitive.Text[RecordingId] = uuid
+
 /** The identity provider's subject, such as `google|1234`. */
 opaque type IdentityId = String
 

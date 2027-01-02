@@ -6,6 +6,7 @@ import io.taig.otter.Json
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import scala.concurrent.duration.DurationInt
 
 // Abstracts: the chair submits a session's abstract, and an automation has it translated by an external translator,
 // which is paid per call.
@@ -133,17 +134,20 @@ val Contact = projection("Contact", by = User)(Option.empty[Personal[UserId, Str
   .on(userSignedUp)((_, event) => Some(event.data.email))
 
 /** Mails the user a confirmation of each registration. It calls nothing but the mail server, and issues no command. The
-  * address of a user erased before the mail goes out reads shredded, so they are sent nothing.
+  * address of a user erased before the mail goes out reads shredded, so they are sent nothing. It gives up after a day:
+  * the seat has been on the user's agenda since they registered, and a confirmation that late only makes them wonder.
   */
 val confirmRegistration = automation("ConfirmRegistration")
   .triggeredBy(registered)
   .reads(event => (email = Contact.of(event.user)))
   .calls(Mailer): (event, state) =>
     state.email.flatMap(_.revealed).map(Mail(_, "You're registered", s"Your seat: ${event.data.registration}"))
+  .givesUp(after = 1.day)
 
 /** Mails everyone who held a seat in a session that is cancelled, once for each registration the cancellation ends. The
   * mail says which conference it is about, which the event doesn't: it names the session, the session its conference,
-  * if it was ever scheduled, and the conference has the title.
+  * if it was ever scheduled, and the conference has the title. It never gives up, as nobody should find out at a closed
+  * door.
   */
 val announceCancellation = automation("AnnounceCancellation")
   .triggeredBy(registrationEnded)
