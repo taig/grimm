@@ -96,53 +96,45 @@ final class MemoryBackend[F[_]] private (
   override def rows(id: ReadModel.Id, keys: List[List[String]]): F[List[Backend.Row]] =
     state.get.map(_.rows(id, keys))
 
-  override def lookup(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
-      after: Option[Backend.After],
-      limit: Option[Int]
-  ): F[List[Backend.Row]] =
-    F.fromEither(Backend.declared(readModels, id, lookup))
+  override def lookup(search: Backend.Search, after: Option[Backend.After], limit: Option[Int]): F[List[Backend.Row]] =
+    F.fromEither(Backend.declared(readModels, search.readModel, search.lookup))
       .flatMap: (_, lookup) =>
         state.get.map: current =>
-          val rows = MemoryBackend.ordered(current, id, lookup, arguments, after)
+          val rows = MemoryBackend.ordered(current, search.readModel, lookup, search.arguments, after)
           limit.fold(rows)(rows.take)
 
   override def startable(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
+      search: Backend.Search,
       runner: RunnerId,
       at: Instant,
       limit: Int
   ): F[List[Backend.Startable]] =
-    F.fromEither(Backend.declared(readModels, id, lookup))
+    F.fromEither(Backend.declared(readModels, search.readModel, search.lookup))
       .flatMap: (_, lookup) =>
         state.get.map: current =>
           val entries = current.entries.getOrElse(runner, Map.empty)
           MemoryBackend
-            .ordered(current, id, lookup, arguments, after = None)
+            .ordered(current, search.readModel, lookup, search.arguments, after = None)
             .map(row => Backend.Startable(row, entries.get(Backend.Entry.Key.Row(row.key))))
             .filter(found =>
               found.entry.forall(entry => !entry.due.isAfter(at) || entry.taken.position != found.row.position)
             )
             .take(limit)
 
-  override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]] =
-    this.lookup(id, lookup, arguments, after = None, limit = None).map(_.map(_.key))
+  override def keys(search: Backend.Search): F[List[List[String]]] =
+    lookup(search, after = None, limit = None).map(_.map(_.key))
 
   override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[Json]]]): F[List[Long]] =
     F.fromEither(Backend.declared(readModels, id, lookup))
       .flatMap: (_, lookup) =>
         state.get.map(current => arguments.map(MemoryBackend.matching(current, id, lookup, _).size.toLong))
 
-  override def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[Backend.Counted]] =
-    F.fromEither(Backend.counting(readModels, id, lookup))
+  override def countPer(search: Backend.Search): F[List[Backend.Counted]] =
+    F.fromEither(Backend.counting(readModels, search.readModel, search.lookup))
       .flatMap: (_, lookup, counting) =>
         state.get.map: current =>
           MemoryBackend
-            .matching(current, id, lookup, arguments)
+            .matching(current, search.readModel, lookup, search.arguments)
             .flatMap: row =>
               val elements = row.columns.get(counting.per).flatMap(_.asArray).orEmpty.toList
               val highest = counting.highest.flatMap(row.columns.get)
@@ -157,26 +149,24 @@ final class MemoryBackend[F[_]] private (
               )
             .toList
 
-  override def backlog(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Backlog] =
-    F.fromEither(Backend.timed(readModels, id, lookup))
+  override def backlog(search: Backend.Search): F[Backlog] =
+    F.fromEither(Backend.timed(readModels, search.readModel, search.lookup))
       .flatMap: (_, lookup, timed) =>
         state.get.flatMap: current =>
-          val rows = MemoryBackend.matching(current, id, lookup, arguments.updated(timed, None))
-          F.fromEither(MemoryBackend.backlog(rows, lookup, arguments, timed))
+          val rows = MemoryBackend.matching(current, search.readModel, lookup, search.arguments.updated(timed, None))
+          F.fromEither(MemoryBackend.backlog(rows, lookup, search.arguments, timed))
 
   override def workload(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
+      search: Backend.Search,
       runner: RunnerId,
       attempts: Int,
       at: Instant,
       limit: Int
   ): F[Backend.Workload] =
-    F.fromEither(Backend.timed(readModels, id, lookup))
+    F.fromEither(Backend.timed(readModels, search.readModel, search.lookup))
       .flatMap: (_, lookup, timed) =>
         state.get.flatMap: current =>
-          val rows = MemoryBackend.matching(current, id, lookup, arguments.updated(timed, None))
+          val rows = MemoryBackend.matching(current, search.readModel, lookup, search.arguments.updated(timed, None))
           val entries = current.entries.getOrElse(runner, Map.empty)
           val entered = rows.map: folded =>
             folded -> entries
@@ -185,7 +175,7 @@ final class MemoryBackend[F[_]] private (
           val open = entered.collect:
             case (row, entry) if entry.forall(entry => entry.start.isEmpty && !entry.due.isAfter(at)) => row
           val (exhausted, others) = entered.flatMap(_._2).partition(_.exhausted(attempts))
-          F.fromEither(MemoryBackend.backlog(open, lookup, arguments, timed))
+          F.fromEither(MemoryBackend.backlog(open, lookup, search.arguments, timed))
             .map: backlog =>
               Backend.Workload(
                 backlog,

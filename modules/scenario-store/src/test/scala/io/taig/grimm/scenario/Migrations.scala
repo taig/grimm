@@ -65,14 +65,9 @@ object Migrations:
     override val registry = afterwards(backend.registry)
     override def entries(runner: RunnerId, limit: Option[Int]) = afterwards(backend.entries(runner, limit))
     override def attempts(runner: RunnerId, limit: Int) = afterwards(backend.attempts(runner, limit))
-    override def startable(
-        id: io.taig.grimm.ReadModel.Id,
-        lookup: String,
-        arguments: List[Option[io.circe.Json]],
-        runner: RunnerId,
-        at: java.time.Instant,
-        limit: Int
-    ) = afterwards(backend.startable(id, lookup, arguments, runner, at, limit))
+    override def startable(search: Backend.Search, runner: RunnerId, at: java.time.Instant, limit: Int) = afterwards(
+      backend.startable(search, runner, at, limit)
+    )
     override val eventTypes: Task[List[Backend.EventType]] = afterwards(backend.eventTypes)
     override def read(query: Query, after: Position, upTo: Position) =
       Stream.exec(afterwards(ZIO.unit)) ++ backend.read(query, after, upTo)

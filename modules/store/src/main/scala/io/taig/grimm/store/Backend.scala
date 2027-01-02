@@ -110,9 +110,8 @@ trait Backend[F[_]]:
     */
   def rows(id: ReadModel.Id, keys: List[List[String]]): F[List[Backend.Row]]
 
-  /** The rows of the read model `id` that its lookup named `lookup` matches with `arguments`, one per filter in the
-    * order they are declared, `None` for a filter that is left out, in the lookup's order: at most `limit` of them, and
-    * only those past `after` in that order.
+  /** The rows that the lookup of `search` matches with its arguments, in the lookup's order: at most `limit` of them,
+    * and only those past `after` in that order.
     *
     * Every row matches a filter that is left out, one whose column holds no value included. Otherwise, a row matches a
     * filter by its derived column for the filter's path, and a row whose column holds no value matches no argument, but
@@ -150,19 +149,12 @@ trait Backend[F[_]]:
     * `after`'s: for a nearness ordering, `after`'s value is a point, `[x, y, z]`, whose chord from the center the row's
     * is compared with.
     */
-  def lookup(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
-      after: Option[Backend.After],
-      limit: Option[Int]
-  ): F[List[Backend.Row]]
+  def lookup(search: Backend.Search, after: Option[Backend.After], limit: Option[Int]): F[List[Backend.Row]]
 
-  /** The keys of the rows of the read model `id` that its lookup named `lookup` matches with `arguments`, each one
-    * printed value per kept-by tag type: those of the rows that [[lookup]] answers with, given the same arguments, past
-    * no cursor and without a limit, in the same order.
+  /** The keys of the rows that [[lookup]] answers the same `search` with, past no cursor and without a limit, in the
+    * same order, each one printed value per kept-by tag type.
     */
-  def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]]
+  def keys(search: Backend.Search): F[List[List[String]]]
 
   /** How many rows of the read model `id` its lookup named `lookup` matches with each of `arguments`, in their order:
     * as many as [[lookup]] answers with, given the same arguments, past no cursor and without a limit. All of them are
@@ -170,19 +162,18 @@ trait Backend[F[_]]:
     */
   def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[Json]]]): F[List[Long]]
 
-  /** How many of the rows that the lookup named `lookup` of the read model `id` matches with `arguments`, which are
-    * those [[count]] counts, hold each element of the arrays in the column that the lookup counts by, in no particular
-    * order. An element that none of them holds isn't there, and a row whose column holds no value holds none. Elements
-    * are the same if they are equal as JSON, as for [[io.taig.grimm.Lookup.Kind.Contains]], and a row counts once for
-    * an element that its array repeats.
+  /** How many of the rows that [[lookup]] finds by `search`, which are those [[count]] counts, hold each element of the
+    * arrays in the column that the lookup counts by, in no particular order. An element that none of them holds isn't
+    * there, and a row whose column holds no value holds none. Elements are the same if they are equal as JSON, as for
+    * [[io.taig.grimm.Lookup.Kind.Contains]], and a row counts once for an element that its array repeats.
     */
-  def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[Backend.Counted]]
+  def countPer(search: Backend.Search): F[List[Backend.Counted]]
 
-  /** The rows that the lookup named `lookup` of the read model `id`, which is one of what is due, matches with every
-    * one of `arguments` but the time in them: how many are due by that time, which are those [[count]] counts, how many
-    * later, and when the first of either is due. All of it is as of one moment.
+  /** The rows that the lookup of `search`, which is one of what is due, matches with every one of its arguments but the
+    * time in them: how many are due by that time, which are those [[count]] counts, how many later, and when the first
+    * of either is due. All of it is as of one moment.
     */
-  def backlog(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Backlog]
+  def backlog(search: Backend.Search): F[Backlog]
 
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
@@ -192,19 +183,12 @@ trait Backend[F[_]]:
     */
   def registry: F[Map[RunnerId, Backend.Registration]]
 
-  /** What the runner `runner` may start `at` a time of the rows that [[lookup]] finds with the same arguments, past no
-    * cursor: at most `limit` of them, in the same order, each with the entry that the runner has of it, if it has one.
-    * It leaves out a row whose entry isn't due by then, unless that is of the row at another position, and so says
-    * nothing of the row as it is. All of it is as of one moment.
+  /** What the runner `runner` may start `at` a time of the rows that [[lookup]] finds by `search`, past no cursor: at
+    * most `limit` of them, in the same order, each with the entry that the runner has of it, if it has one. It leaves
+    * out a row whose entry isn't due by then, unless that is of the row at another position, and so says nothing of the
+    * row as it is. All of it is as of one moment.
     */
-  def startable(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
-      runner: RunnerId,
-      at: Instant,
-      limit: Int
-  ): F[List[Backend.Startable]]
+  def startable(search: Backend.Search, runner: RunnerId, at: Instant, limit: Int): F[List[Backend.Startable]]
 
   /** The entries of `runner`, at most `limit` of them, those due earliest first, and of events that are due at once the
     * one at the earliest position. Rows that are due at once come in any order. Which of them are due already is up to
@@ -217,8 +201,8 @@ trait Backend[F[_]]:
     */
   def attempts(runner: RunnerId, limit: Int): F[Backend.Attempts]
 
-  /** What the job `runner` has to do `at` a time of the rows that the lookup named `lookup` of the read model `id`,
-    * which is one of what is due, matches with every one of `arguments` but the time in them, which is `at` as well.
+  /** What the job `runner` has to do `at` a time of the rows that the lookup of `search`, which is one of what is due,
+    * matches with every one of its arguments but the time in them, which is `at` as well.
     *
     * An entry counts as long as its row is one of those and at the position that the entry says, and is as good as not
     * there otherwise. Those of rows that are [[Backend.Entry.exhausted]] after `attempts` are told apart from the
@@ -229,9 +213,7 @@ trait Backend[F[_]]:
     * All of it is as of one moment.
     */
   def workload(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
+      search: Backend.Search,
       runner: RunnerId,
       attempts: Int,
       at: Instant,
@@ -698,6 +680,26 @@ object Backend:
     * event is to blame, and the class of the `exception`, never its message, which may hold personal data.
     */
   final case class Failure(position: Position, exception: String)
+
+  /** What is asked of a backend through the lookup named `lookup` of the read model `readModel`, given the `arguments`
+    * of its filters in the order they are declared, `None` for a filter that is left out.
+    */
+  final case class Search(readModel: io.taig.grimm.ReadModel.Id, lookup: String, arguments: List[Option[Json]])
+
+  object Search:
+    /** What is asked of a backend for `lookup` with `arguments`, one per filter as JSON, unless there is one that no
+      * two stores compare alike.
+      */
+    private[store] def of(
+        lookup: io.taig.grimm.Lookup[?, ?, ?, ?, ?],
+        arguments: List[Json]
+    ): Either[Defect.Incomparable, Search] =
+      Comparison
+        .comparable(lookup)(arguments)
+        .bimap(
+          Defect.Incomparable(lookup.readModel.id, lookup.name, _),
+          Search(lookup.readModel.id, lookup.name, _)
+        )
 
   /** A row of a read model: its `key`, one printed value per kept-by tag type, its state as JSON, and the position of
     * the last event folded into it.

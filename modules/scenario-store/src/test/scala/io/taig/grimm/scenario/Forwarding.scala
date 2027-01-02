@@ -33,39 +33,21 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def tenure: Task[Option[Backend.Tenure]] = backend.tenure
   override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
   override def rows(id: ReadModel.Id, keys: List[List[String]]) = backend.rows(id, keys)
-  override def lookup(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[io.circe.Json]],
-      after: Option[Backend.After],
-      limit: Option[Int]
-  ) = backend.lookup(id, lookup, arguments, after, limit)
+  override def lookup(search: Backend.Search, after: Option[Backend.After], limit: Option[Int]) =
+    backend.lookup(search, after, limit)
   override def attempts(runner: RunnerId, limit: Int) = backend.attempts(runner, limit)
-  override def startable(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[io.circe.Json]],
-      runner: RunnerId,
-      at: Instant,
-      limit: Int
-  ) = backend.startable(id, lookup, arguments, runner, at, limit)
+  override def startable(search: Backend.Search, runner: RunnerId, at: Instant, limit: Int) =
+    backend.startable(search, runner, at, limit)
   override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[io.circe.Json]]]) =
     backend.count(id, lookup, arguments)
-  override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
-    backend.keys(id, lookup, arguments)
-  override def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
-    backend.countPer(id, lookup, arguments)
-  override def backlog(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
-    backend.backlog(id, lookup, arguments)
-  override def workload(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[io.circe.Json]],
-      runner: RunnerId,
-      attempts: Int,
-      at: Instant,
-      limit: Int
-  ) = backend.workload(id, lookup, arguments, runner, attempts, at, limit)
+  override def keys(search: Backend.Search) =
+    backend.keys(search)
+  override def countPer(search: Backend.Search) =
+    backend.countPer(search)
+  override def backlog(search: Backend.Search) =
+    backend.backlog(search)
+  override def workload(search: Backend.Search, runner: RunnerId, attempts: Int, at: Instant, limit: Int) =
+    backend.workload(search, runner, attempts, at, limit)
   override def versions = backend.versions
   override def registry = backend.registry
   override def entries(runner: RunnerId, limit: Option[Int]) = backend.entries(runner, limit)

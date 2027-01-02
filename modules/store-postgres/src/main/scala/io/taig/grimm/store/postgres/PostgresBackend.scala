@@ -570,24 +570,18 @@ final private class PostgresBackend[F[_]](
     * which compares code points as [[Backend.keys]] does. `NULL` sorts last in either direction and matches nothing,
     * but for a filter by what a row doesn't hold.
     */
-  override def lookup(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
-      after: Option[Backend.After],
-      limit: Option[Int]
-  ): F[List[Backend.Row]] =
-    F.fromEither(Backend.declared(readModels, id, lookup))
+  override def lookup(search: Backend.Search, after: Option[Backend.After], limit: Option[Int]): F[List[Backend.Row]] =
+    F.fromEither(Backend.declared(readModels, search.readModel, search.lookup))
       .flatMap: (readModel, lookup) =>
         val seek = after.map(PostgresBackend.seek(readModel, lookup, _))
         val statement =
           sql"""SELECT #${key(readModel)}, stored.state, stored.position
                 FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments, $jsonb AS seek) request
-                WHERE #${(matches(readModel, lookup, arguments) :: seek.toList).mkString(" AND ")}
+                WHERE #${(matches(readModel, lookup, search.arguments) :: seek.toList).mkString(" AND ")}
                 #${ordered(readModel, lookup)}
                 #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(
             (
-              PostgresBackend.encoded(lookup, arguments),
+              PostgresBackend.encoded(lookup, search.arguments),
               Json.obj(
                 "orderings" -> Json.fromValues(after.toList.flatMap(_.orderings).map(_.getOrElse(Json.Null))),
                 "key" -> Json.fromValues(after.toList.flatMap(_.key).map(Json.fromString))
@@ -604,14 +598,12 @@ final private class PostgresBackend[F[_]](
     * waits. As it is, it hashes the entries that wait once, unless they are too many to be held in memory.
     */
   override def startable(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
+      search: Backend.Search,
       runner: RunnerId,
       at: Instant,
       limit: Int
   ): F[List[Backend.Startable]] =
-    F.fromEither(Backend.declared(readModels, id, lookup))
+    F.fromEither(Backend.declared(readModels, search.readModel, search.lookup))
       .flatMap: (readModel, lookup) =>
         val statement =
           sql"""SELECT #${key(readModel)}, stored.state, stored.position, #$entryColumns
@@ -619,7 +611,7 @@ final private class PostgresBackend[F[_]](
                   SELECT stored.*
                   FROM #${table(readModel)} stored
                     CROSS JOIN (SELECT $jsonb AS arguments) request
-                  WHERE #${matches(readModel, lookup, arguments)}
+                  WHERE #${matches(readModel, lookup, search.arguments)}
                     AND EXISTS (
                       SELECT FROM #$entryTable entry
                       WHERE (entry.kind, entry.name, entry.version) = (${PostgresBackend.runner})
@@ -635,28 +627,29 @@ final private class PostgresBackend[F[_]](
                       AND entry.key = to_jsonb(#${key(readModel)})
                 #${ordered(readModel, lookup)}""".query(rowOf *: PostgresBackend.entry.opt)
         sessions
-          .use(_.execute(statement)((PostgresBackend.encoded(lookup, arguments), runner, at, limit, runner)))
+          .use(_.execute(statement)((PostgresBackend.encoded(lookup, search.arguments), runner, at, limit, runner)))
           .map(_.map(Backend.Startable(_, _)))
 
   /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. It answers one row,
     * whose array holds the keys one after the other: a row of its own for each costs far more than what is in it. A
     * global read model's one row has a key without a value, so whether it is there says it all.
     */
-  override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]] =
-    F.fromEither(Backend.declared(readModels, id, lookup))
+  override def keys(search: Backend.Search): F[List[List[String]]] =
+    F.fromEither(Backend.declared(readModels, search.readModel, search.lookup))
       .flatMap: (readModel, declared) =>
         if readModel.keys.isEmpty then
-          count(id, lookup, List(arguments)).map(_.flatMap(count => List.fill(count.toInt)(Nil)))
+          count(search.readModel, search.lookup, List(search.arguments))
+            .map(_.flatMap(count => List.fill(count.toInt)(Nil)))
         else
           val statement =
             sql"""SELECT array(
                     SELECT #${key(readModel)}
                     FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request
-                    WHERE #${matches(readModel, declared, arguments)}
+                    WHERE #${matches(readModel, declared, search.arguments)}
                     #${ordered(readModel, declared)}
                   )""".query(_text)
           sessions
-            .use(_.unique(statement)(PostgresBackend.encoded(declared, arguments)))
+            .use(_.unique(statement)(PostgresBackend.encoded(declared, search.arguments)))
             .map(_.flattenTo(List).grouped(readModel.keys.size).toList)
 
   /** One statement, so every count is as of the one snapshot it reads, over the rows that [[lookup]] finds with the
@@ -709,8 +702,8 @@ final private class PostgresBackend[F[_]](
     * element however often its array repeats it. An element is given in the form that comes first as text, which only
     * the zeros of its numbers decide between.
     */
-  override def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[Backend.Counted]] =
-    F.fromEither(Backend.counting(readModels, id, lookup))
+  override def countPer(search: Backend.Search): F[List[Backend.Counted]] =
+    F.fromEither(Backend.counting(readModels, search.readModel, search.lookup))
       .flatMap: (readModel, lookup, counting) =>
         val per = s"stored.${derived(readModel, counting.per)._1}"
         val highest = counting.highest.fold("NULL::jsonb"): path =>
@@ -723,18 +716,18 @@ final private class PostgresBackend[F[_]](
                   FROM jsonb_array_elements(#$per) element
                   GROUP BY element.value
                 ) held
-                WHERE #${matches(readModel, lookup, arguments)}
+                WHERE #${matches(readModel, lookup, search.arguments)}
                 GROUP BY held.value""".query(jsonb *: int8 *: jsonb.opt)
         sessions
-          .use(_.execute(statement)(PostgresBackend.encoded(lookup, arguments)))
+          .use(_.execute(statement)(PostgresBackend.encoded(lookup, search.arguments)))
           .map(_.map(Backend.Counted(_, _, _)))
 
   /** One statement, over the rows that [[lookup]] would find at any time with the same arguments, in up to two groups:
     * those that are due and those that are due later. `OFFSET 0` keeps Postgres from reading the time out of the
     * arguments again for each row, which took most of the statement's time.
     */
-  override def backlog(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[Backlog] =
-    F.fromEither(Backend.timed(readModels, id, lookup))
+  override def backlog(search: Backend.Search): F[Backlog] =
+    F.fromEither(Backend.timed(readModels, search.readModel, search.lookup))
       .flatMap: (readModel, lookup, timed) =>
         val (name, holds) = derived(readModel, lookup.filters(timed).column)
         val at = PostgresBackend.cast(holds, s"(request.arguments -> $timed)")
@@ -742,10 +735,10 @@ final private class PostgresBackend[F[_]](
           sql"""SELECT stored.#$name <= given.at, count(*), min(stored.#$name)
                 FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request,
                   LATERAL (SELECT #$at AS at OFFSET 0) given
-                WHERE #${matches(readModel, lookup, arguments.updated(timed, None))}
+                WHERE #${matches(readModel, lookup, search.arguments.updated(timed, None))}
                 GROUP BY 1""".query(bool *: PostgresBackend.backlogged)
         sessions
-          .use(_.execute(statement)(PostgresBackend.encoded(lookup, arguments)))
+          .use(_.execute(statement)(PostgresBackend.encoded(lookup, search.arguments)))
           .map(_.toMap)
           .map(rows => Backlog(due = rows.get(true), later = rows.get(false)))
 
@@ -754,19 +747,17 @@ final private class PostgresBackend[F[_]](
     * key, so that the rows are read only once otherwise, as by [[backlog]], however many of them have an entry.
     */
   override def workload(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
+      search: Backend.Search,
       runner: RunnerId,
       attempts: Int,
       at: Instant,
       limit: Int
   ): F[Backend.Workload] =
-    F.fromEither(Backend.timed(readModels, id, lookup))
+    F.fromEither(Backend.timed(readModels, search.readModel, search.lookup))
       .flatMap: (readModel, lookup, timed) =>
         val (name, holds) = derived(readModel, lookup.filters(timed).column)
         val time = PostgresBackend.cast(holds, s"(request.arguments -> $timed)")
-        val rows = matches(readModel, lookup, arguments.updated(timed, None))
+        val rows = matches(readModel, lookup, search.arguments.updated(timed, None))
         val statement =
           sql"""WITH request AS (SELECT $jsonb AS arguments),
                 entered AS (
@@ -804,7 +795,9 @@ final private class PostgresBackend[F[_]](
             .query(PostgresBackend.backlog *: int8 *: int8 *: PostgresBackend.entry.opt)
         sessions
           .use(
-            _.execute(statement)((PostgresBackend.encoded(lookup, arguments), attempts, runner, at, limit, limit))
+            _.execute(statement)(
+              (PostgresBackend.encoded(lookup, search.arguments), attempts, runner, at, limit, limit)
+            )
           )
           .flatMap: rows =>
             val (givingUp, others) = rows.flatMap(_._4).partition(_.exhausted(attempts))

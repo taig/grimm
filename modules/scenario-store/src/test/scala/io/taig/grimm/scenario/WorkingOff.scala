@@ -697,26 +697,14 @@ object WorkingOff:
     val happened = java.util.concurrent.atomic.AtomicBoolean(false)
     factory.map: backend =>
       new Forwarding(backend):
-        override def startable(
-            id: ReadModel.Id,
-            lookup: String,
-            arguments: List[Option[io.circe.Json]],
-            runner: RunnerId,
-            at: Instant,
-            limit: Int
-        ) = backend.startable(id, lookup, arguments, runner, at, limit) <*
-          happening.unless(happened.getAndSet(true))
+        override def startable(search: Backend.Search, runner: RunnerId, at: Instant, limit: Int) =
+          backend.startable(search, runner, at, limit) <*
+            happening.unless(happened.getAndSet(true))
 
   private val unread: (String, Outages.Outage) = "as the rows are read that it may take" -> ((backend, down) =>
     new Forwarding(backend):
-      override def startable(
-          id: ReadModel.Id,
-          lookup: String,
-          arguments: List[Option[io.circe.Json]],
-          runner: RunnerId,
-          at: Instant,
-          limit: Int
-      ) = Outages.unless(down)(backend.startable(id, lookup, arguments, runner, at, limit))
+      override def startable(search: Backend.Search, runner: RunnerId, at: Instant, limit: Int) =
+        Outages.unless(down)(backend.startable(search, runner, at, limit))
   )
 
   private val unanswered: (String, Outages.Outage) = "as it is asked whether a row moved, once its command ended" ->

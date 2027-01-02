@@ -214,8 +214,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       Store.Looks[X, N, S, K]
   )(arguments: A): F[List[K]] =
     val readModel = lookup.readModel
-    comparable(lookup, Comparison.arguments(lookup, arguments))
-      .flatMap(backend.keys(readModel.id, lookup.name, _))
+    searching(lookup, Comparison.arguments(lookup, arguments))
+      .flatMap(backend.keys)
       .flatMap(_.traverse(Store.key(readModel, _)).liftTo[F])
 
   /** How many rows of `lookup`'s read model it matches with `arguments`, which are the ones it is looked up with,
@@ -272,8 +272,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
   def backlog[N <: String, K, S, A](lookup: Lookup.Due[N, K, S, A, ?])(using
       Store.Looks[X, N, S, K]
   )(arguments: A): F[Backlog] =
-    comparable(lookup, Comparison.arguments(lookup, arguments))
-      .flatMap(backend.backlog(lookup.readModel.id, lookup.name, _))
+    searching(lookup, Comparison.arguments(lookup, arguments)).flatMap(backend.backlog)
 
   /** The rows `lookup` matches with `arguments` as JSON, as a scenario holds them, in the order it answers with them.
     */
@@ -338,25 +337,19 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       counting: Lookup.Counting[?, E, C],
       arguments: List[io.circe.Json]
   ): F[Map[E, C]] =
-    comparable(lookup, arguments)
-      .flatMap(backend.countPer(lookup.readModel.id, lookup.name, _))
+    searching(lookup, arguments)
+      .flatMap(backend.countPer)
       .flatMap: counted =>
         Columns
           .counts(counting, counted)
           .leftMap(Defect.UndecodableCount(lookup.readModel.id, lookup.name, _))
           .liftTo[F]
 
-  /** The `arguments` of `lookup` as the backend compares them, `None` for a filter that is left out. One that no two
-    * stores compare alike is a [[Defect.Incomparable]].
+  /** What the backend is asked for `lookup` with `arguments`. One that no two stores compare alike is a
+    * [[Defect.Incomparable]].
     */
-  private def comparable(
-      lookup: Lookup[?, ?, ?, ?, ?],
-      arguments: List[io.circe.Json]
-  ): F[List[Option[io.circe.Json]]] =
-    Comparison
-      .comparable(lookup)(arguments)
-      .leftMap(Defect.Incomparable(lookup.readModel.id, lookup.name, _))
-      .liftTo[F]
+  private def searching(lookup: Lookup[?, ?, ?, ?, ?], arguments: List[io.circe.Json]): F[Backend.Search] =
+    Backend.Search.of(lookup, arguments).liftTo[F]
 
   /** The rows `lookup` matches, each as the backend answered it and decoded. */
   private def found[K, S](
@@ -366,8 +359,8 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       limit: Option[Int]
   ): F[List[(Backend.Row, Lookup.Row[K, S])]] =
     val readModel = lookup.readModel
-    comparable(lookup, arguments)
-      .flatMap(backend.lookup(readModel.id, lookup.name, _, after, limit))
+    searching(lookup, arguments)
+      .flatMap(backend.lookup(_, after, limit))
       .flatMap(_.traverse(row => F.fromEither(Store.decoded(readModel, row)).tupleLeft(row)))
 
   /** The state of `readModel`'s row for the printed `key`, as a scenario names it. */
@@ -553,98 +546,18 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     * taken meanwhile may be shown as pending and as running, and what a node attempts that took the runner lock
     * meanwhile as crashed.
     */
-  val status: F[Status] =
-    for
-      // The registry once, before the head, so that every runner is read at the same moment and none is past the head
-      registry <- backend.registry
-      head <- backend.head
-      asked <- now
-      // A node that stops takes back what it attempts, and then gives the lock up at once. So the lock comes first
-      runnerLock <- backend.runnerLockHolder
-      registered = Registry.registered[F](registry, _)
-      readModels <- asynchronous.traverse: readModel =>
-        val id: RunnerId.ReadModel = RunnerId.ReadModel(readModel.id)
-        registered(id).flatMap: registration =>
-          progress(registration.checkpoint, untried = None, head, asked)
-            .map(Status.Runner.ReadModel(id, _, Status.State.following(registration)))
-      automations <- model.automations.traverse: automation =>
-        val id: RunnerId.Automation = RunnerId.Automation(automation.name)
-        val enabled = settings.automation(automation.name).enabled
-        for
-          registration <- registered(id)
-          attempts <- backend.attempts(id, limit = Status.SetAside.listed)
-          progress <- progress(registration.checkpoint, attempts.untried, head, asked)
-        yield Status.Runner.Automation(
-          id,
-          progress,
-          Status.State.attempting(registration, enabled, asked),
-          Status.Attempts.of(attempts, runnerLock) { case Backend.Entry.Taken.Event(position) => position }
-        )
-      jobs <- model.jobs.traverse(job => registered(RunnerId.Job(job.name)).flatMap(shown(job, _, runnerLock, asked)))
-      erasing <- registered(erasure.id).flatMap: registration =>
-        progress(registration.checkpoint, untried = None, head, asked)
-          .map(Status.Runner.Erasure(erasure.id, _, Status.State.following(registration)))
-    yield Status(head, runnerLock, readModels ++ automations ++ jobs :+ erasing)
-
-  /** What the status shows of `job`, with its runner registered as `registration` and the runner lock held by
-    * `runnerLock`, as of `asked`.
-    */
-  private def shown[K, S](
-      job: Job[?, K, S, ?, ?, ?, ?, ?, ?],
-      registration: Backend.Registration,
-      runnerLock: Option[UUID],
-      asked: Instant
-  ): F[Status.Runner] =
-    def rows(attempts: Backend.Attempts): Status.Attempts[Status.Row] =
-      Status.Attempts.of(attempts, runnerLock):
-        case Backend.Entry.Taken.Row(key, position) => Status.Row(key, position)
-    for
-      arguments <- comparable(job.lookup, job.taking.arguments(asked))
-      workload <- backend.workload(
-        job.lookup.readModel.id,
-        job.lookup.name,
-        arguments,
-        RunnerId.Job(job.name),
-        job.attempts,
-        at = asked,
-        limit = Status.SetAside.listed
-      )
-    yield Status.Runner.Job(
-      RunnerId.Job(job.name),
-      workload.backlog,
-      Status.State.attempting(registration, settings.job(job.name).enabled, asked),
-      attempts = rows(workload.attempts),
-      givingUp = rows(workload.givingUp)
-    )
-
-  /** How far a runner came that is at `checkpoint`, with the store at `head` and its oldest pending event's wait
-    * measured up to `asked`. That is the first one after the checkpoint, or the one at `untried`, if the runner took it
-    * already, but it is as if it had never tried it.
-    */
-  private def progress(
-      checkpoint: Position,
-      untried: Option[Position],
-      head: Position,
-      asked: Instant
-  ): F[Status.Progress] =
-    val after = (checkpoint :: untried.toList.map(position => Position(position.value - 1))).min
-    val recorded =
-      if after >= head then F.pure(None)
-      else backend.read(Query.All, after, upTo = head).head.map(_.recorded).compile.last
-    recorded
-      .map(_.map(Time.between(_, asked)))
-      .map(Status.Progress(checkpoint, _))
+  val status: F[Status] = StatusReader(backend, model, asynchronous, erasure.id, settings, now).status
 
   /** The runner of `automation`, which calls its port through `handlers`. */
   private def runner[A, S, I, E <: String, Sup <: AnyNamedTuple, M](
       automation: Automation[?, ?, A, S, ?, I, E, Sup, M],
       handlers: Store.Handlers[F]
   ): AttemptRunner[F, List[Event[Any, M]]] =
-    AutomationRunner(
+    val settings = this.settings.automation(automation.name)
+    val source = AutomationSource[F, List[Event[Any, M]]](
       backend,
-      node.id,
       automation,
-      settings.automation(automation.name),
+      settings.pauses,
       (stored, calling) =>
         // Revealed each time it is tried, so a subject that was erased meanwhile reads shredded
         Stream
@@ -667,25 +580,27 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
       now,
       signal
     )
+    AttemptRunner(backend, node.id, settings.concurrency, source, now, signal)
 
   /** The runner of `job`, which calls its port through `handlers`. */
   private def runner[K, S, E <: String, Sup <: AnyNamedTuple, L <: String, LS <: AnyNamedTuple, M](
       job: Job[?, K, S, ?, E, Sup, L, LS, M],
       handlers: Store.Handlers[F]
   ): AttemptRunner[F, List[Event[Any, M]]] =
-    JobRunner(
+    val settings = this.settings.job(job.name)
+    val source = JobSource[F, K, S, M](
       backend,
-      node.id,
       job,
       readModels,
-      settings.job(job.name),
-      at => comparable(job.lookup, job.taking.arguments(at)),
+      settings.pauses,
+      at => searching(job.lookup, job.taking.arguments(at)),
       (taken, calling) =>
         attempt(job, taken, handlers, supplied = None, Store.unreactable(job.name, taken.position), calling),
       taken => giveUp(job, taken, supplied = None, Store.unreactable(job.name, taken.position)),
       now,
       signal
     )
+    AttemptRunner(backend, node.id, settings.concurrency, source, now, signal)
 
   /** The runners of the automations and then of the jobs that the settings don't switch off, which call their ports
     * through `handlers`.

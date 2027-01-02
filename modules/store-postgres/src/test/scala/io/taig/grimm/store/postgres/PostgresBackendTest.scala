@@ -480,7 +480,8 @@ object PostgresBackendTest extends ZIOSpecDefault:
           .open(readModels)
           .use: backend =>
             def startable(limit: Int) =
-              backend.startable(Open.id, "byPriority", List(Some(Json.fromString(noon.toString))), runner, noon, limit)
+              val search = Backend.Search(Open.id, "byPriority", List(Some(Json.fromString(noon.toString))))
+              backend.startable(search, runner, noon, limit)
             for
               waiting <- startable(1_000)
               _ <- backend.transaction: transaction =>

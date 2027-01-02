@@ -10,7 +10,6 @@ import io.taig.grimm.Fixture.joined
 import io.taig.grimm.Noticing.automaton
 import io.taig.grimm.Port
 import io.taig.grimm.Reaction
-import io.taig.grimm.ReadModel
 import io.taig.grimm.Wishing.*
 import io.taig.grimm.command
 import io.taig.grimm.job
@@ -109,14 +108,8 @@ object Attempts:
   def resting(factory: Backend.Factory[Task], stuck: Promise[Nothing, Unit]): Backend.Factory[Task] =
     factory.map: backend =>
       new Forwarding(backend):
-        override def startable(
-            id: ReadModel.Id,
-            lookup: String,
-            arguments: List[Option[io.circe.Json]],
-            runner: RunnerId,
-            at: Instant,
-            limit: Int
-        ) = ZIO.never.whenZIO(stuck.isDone) *> backend.startable(id, lookup, arguments, runner, at, limit)
+        override def startable(search: Backend.Search, runner: RunnerId, at: Instant, limit: Int) =
+          ZIO.never.whenZIO(stuck.isDone) *> backend.startable(search, runner, at, limit)
 
   /** `factory`, whose stores get stuck for good as they append anything, which they say by then. */
   def appending(factory: Backend.Factory[Task], reached: Promise[Nothing, Unit]): Backend.Factory[Task] =

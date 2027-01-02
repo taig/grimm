@@ -45,10 +45,10 @@ that are due but whose row is off the list or changed since, which nothing else 
 meanwhile. It remembers which rows it tried at which position, across all of its rounds. So it ends, also if a command
 left its row as it was, and however short the pauses are.
 
-**What automations and jobs do alike is written once.** `AttemptRunner` has the window, the entry of what runs, a crash, a
-failure and its pause, a port that asks to be left alone, and settling. What differs is its source: `AutomationRunner`
-finds an event after the checkpoint or one that is set aside, `JobRunner` a row. So a job does everything about a failing
-port that an automation does, and a fix holds for both.
+**What automations and jobs do alike is written once.** `AttemptRunner` has the window, the entry of what runs, a crash,
+a failure and its pause, a port that asks to be left alone, and settling. What differs is its source: `AutomationSource`
+finds an event after the checkpoint or one that is set aside, `JobSource` a row. So a job does everything about a
+failing port that an automation does, and a fix holds for both.
 
 **The settings of a job are those of an automation,** `Store.Settings.jobs`: its `concurrency`, its `pauses`, and whether
 it is `enabled`. Switched off, it takes nothing, also not in settling, and keeps what it knows of the rows that failed.
