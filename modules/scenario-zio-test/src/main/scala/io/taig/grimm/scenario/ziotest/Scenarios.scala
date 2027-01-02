@@ -24,11 +24,11 @@ object Scenarios:
     val runner = Pure(model)
     specs("Pure", scenarios)(scenario => ZIO.succeed(runner.run(scenario)))
 
-  /** Runs every command, read and reaction scenario on the Store runner over `model`, each on a fresh store that
+  /** Runs every scenario but one that only decodes on the Store runner over `model`, each on a fresh store that
     * `acquire` yields: `Scenarios.store(conference, Store.memory[Task](conference))(…)`.
     */
   def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]](model: X, acquire: Resource[Task, Store[Task, X]])(
-      scenarios: (Scenario.Command | Scenario.Read | Scenario.Reaction)*
+      scenarios: (Scenario.Command | Scenario.Read | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp)*
   ): Spec[Any, Throwable] =
     val runner = StoreRunner(model, acquire)
     specs("Store", scenarios)(runner.run)
