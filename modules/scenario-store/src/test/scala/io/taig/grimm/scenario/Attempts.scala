@@ -741,11 +741,13 @@ object Attempts:
             for
               dealer <- dealer(books("1")*)
               paused = factory.backend.use(_.registry).map(_.get(runner).exists(_.pause.isDefined))
+              reached <- Promise.make[Nothing, Unit]
               _ <- Store[Task](hasty, factory, pausing(concurrency = 2)).use: store =>
                 dealer.answering:
-                  // The first wish fails only once the supplier asked to be left alone for the second one
-                  case BookId("1") => eventually(paused) *> ZIO.fail(Closed())
-                  case _           => ZIO.fail(Port.NotNow(Some(after(1.minute))))
+                  // The first wish fails only once the supplier asked to be left alone for the second one, and no call
+                  // for it would be made anymore by then
+                  case BookId("1") => reached.succeed(()) *> eventually(paused) *> ZIO.fail(Closed())
+                  case _           => reached.await *> ZIO.fail(Port.NotNow(Some(after(1.minute))))
                 *> store.seed(automaton)(wishes("1"), wishes("2")) *> store.settle((Supplier = dealer.supply))
               before <- failures(factory)
               _ <- dealer.lately *> dealer.failing()
