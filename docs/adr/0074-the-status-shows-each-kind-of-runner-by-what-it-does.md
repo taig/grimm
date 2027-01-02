@@ -4,7 +4,8 @@ Implements #181, part of #170. Extends ADR 0032: a backend answers what a status
 status shows the jobs, and what automations and jobs attempt. Amends ADR 0029: whether a job is switched off is read
 from the settings of the node that is asked as well. Amends ADR 0065: the status no longer lists everything an
 automation set aside. Amends ADR 0070: a crash that nobody counted yet shows in the status. Amends ADR 0071: the status
-shows the jobs. Amends ADR 0072: it shows the rows that a job gives up apart from those that it tries again.
+shows the jobs. Amends ADR 0072: it shows the rows that a job gives up apart from those that it tries again. Amended by
+ADR 0075: the status says since when something failed, pauses or backs off.
 
 `store.status` said the same four things of every runner: its checkpoint, how long its oldest pending event has waited,
 what it does, and what it set aside. A job has no checkpoint and no events that wait, but a list of rows.

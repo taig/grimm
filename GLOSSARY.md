@@ -169,7 +169,7 @@ The sequence position up to which a read model version, whatever its delivery, o
 _Avoid_: Offset, cursor (where a page ended), bookmark, subscription position
 
 **Runner**:
-Something that a store keeps going on its own: an asynchronous read model, the erasure runner and an automation, each of which processes the event store from its own checkpoint, and a job, which works off rows. All runners of a store run on the one node that holds its runner lock. A runner that finds nothing to do rests until an append wakes it, or something is due that it waits for. A failing runner records why, backs off and tries again for good, never skipping the event it fails at. An automation or a job fails only if the store does, and sets aside an event or a row that fails. One whose port asks to be left alone pauses. The runners of a replaced application version stop.
+Something that a store keeps going on its own: an asynchronous read model, the erasure runner and an automation, each of which processes the event store from its own checkpoint, and a job, which works off rows. All runners of a store run on the one node that holds its runner lock. A runner that finds nothing to do rests until an append wakes it, or something is due that it waits for. A failing runner records why and since when, backs off and tries again for good, never skipping the event it fails at. An automation or a job fails only if the store does, and sets aside an event or a row that fails. One whose port asks to be left alone pauses. The runners of a replaced application version stop.
 _Avoid_: Worker, processor, subscription, consumer group
 
 **Runner Lock**:
@@ -249,7 +249,7 @@ What an automation does with an event that still fails once the time is over for
 _Avoid_: Expire, time out, discard, drop (a rejection), dead letter
 
 **Pause**:
-The time in which a runner starts nothing, neither an event nor a row, whether new or set aside, because its port asked to be left alone. It lasts until the time the port named, or otherwise a minute, and twice as long each time the port asks again after one, up to half an hour. An answer starts that over. Calls that are refused at once count as one. It is kept with the checkpoint, so it outlasts a restart or a deploy, and every node sees it. The time that an event or a row which is set aside waits before it is tried again is a pause as well, of that one alone.
+The time in which a runner starts nothing, neither an event nor a row, whether new or set aside, because its port asked to be left alone. It lasts until the time the port named, or otherwise a minute, and twice as long each time the port asks again after one, up to half an hour. An answer starts that over. Calls that are refused at once count as one. It is kept with the checkpoint, so it outlasts a restart or a deploy, and every node sees it, along with since when the port has asked for it without an answer in between. The time that an event or a row which is set aside waits before it is tried again is a pause as well, of that one alone.
 _Avoid_: Rate limit (the provider's, which may be why), throttle, circuit breaker, backoff (of a runner that failed)
 
 **Attempt**:
@@ -257,7 +257,7 @@ One time that an automation handles an event, or a job a row, to its end, which 
 _Avoid_: Delivery, execution, run
 
 **Entry**:
-What a store keeps of an event or a row that a runner took and isn't done with: how often it failed and when it may be tried again, and whether an attempt at it runs, and on which node. An event has one from the moment its automation's checkpoint moves past it until it is handled or given up. A row has one from the moment its job starts it until the job's command is accepted, and what waits for its first attempt has none. It says at which position the row was taken, so it says nothing of a row that an event changed since. It holds identifiers, times and the class of the last error, and never data.
+What a store keeps of an event or a row that a runner took and isn't done with: how often it failed, since when, and when it may be tried again, and whether an attempt at it runs, and on which node. An event has one from the moment its automation's checkpoint moves past it until it is handled or given up. A row has one from the moment its job starts it until the job's command is accepted, and what waits for its first attempt has none. It says at which position the row was taken, so it says nothing of a row that an event changed since. It holds identifiers, times and the class of the last error, and never data.
 _Avoid_: Task, message, queue item, reservation
 
 **Crash**:
@@ -291,7 +291,7 @@ A typed report of something that happened while the store started, served or ran
 _Avoid_: Log event, notification, hook, alert
 
 **Status**:
-What a store's runners are doing, as every node reads it from the store: the head, the node that holds the runner lock, and of each runner whether it runs, backs off, pauses and until when, or is switched off. Of one that processes events, it shows the checkpoint and how long the oldest event has waited that it hasn't tried yet. Of a job, it shows the backlog as the job would take it: without the rows that it works on, and without those that wait for their next attempt. Of an automation and a job, it shows which events or rows are being attempted, which ones were on a node that is gone, and which are set aside. Of those, it lists the few that failed most and counts the others. The rows that a job gives up are apart from those that it tries again. It names a row by its key, and holds no state and no event data.
+What a store's runners are doing, as every node reads it from the store: the head, the node that holds the runner lock, and of each runner whether it runs, backs off and since when, pauses and since and until when, or is switched off. Of one that processes events, it shows the checkpoint and how long the oldest event has waited that it hasn't tried yet. Of a job, it shows the backlog as the job would take it: without the rows that it works on, and without those that wait for their next attempt. Of an automation and a job, it shows which events or rows are being attempted, which ones were on a node that is gone, and which are set aside. Of those, it lists the few that failed most and counts the others. Of each that failed, it says since when. Every time it gives is one on the wall, so what a runner paused or was switched off for is part of the time that passed. The rows that a job gives up are apart from those that it tries again. It names a row by its key, and holds no state and no event data.
 _Avoid_: Health, metrics, lag report
 
 ### The whole

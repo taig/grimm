@@ -133,6 +133,33 @@ private[postgres] object Migrations:
                    |  ADD COLUMN paused_for interval NOT NULL DEFAULT '0',
                    |  ADD CHECK ((paused_until IS NULL) = (refusals IS NULL))""".stripMargin,
       schema => s"ALTER TABLE $schema.checkpoint ALTER COLUMN paused_for DROP DEFAULT"
+    ),
+    List(
+      // How long the runner had paused in all as what it took was first tried, and as the attempt that runs began, so
+      // that either is a time on the wall (ADR 0075). Until now, both were times of a clock that stood still while the
+      // runner paused. So what was written before is too early by as long as the runner had paused by then
+      schema => s"""ALTER TABLE $schema.entry
+                   |  ADD COLUMN tried_paused interval,
+                   |  ADD COLUMN started_paused interval""".stripMargin,
+      schema => s"UPDATE $schema.entry SET tried_paused = '0' WHERE tried IS NOT NULL",
+      schema => s"UPDATE $schema.entry SET started_paused = '0' WHERE started IS NOT NULL",
+      schema => s"""ALTER TABLE $schema.entry
+                   |  ADD CHECK ((tried IS NULL) = (tried_paused IS NULL)),
+                   |  ADD CHECK ((started IS NULL) = (started_paused IS NULL))""".stripMargin,
+      // Since when a runner has failed, and whether it took a step again, though it got nothing done. And since when it
+      // pauses. Nothing tells the first one of a failure from before, which is forgotten, and recorded again if the
+      // runner goes on failing. For a pause from before, it is the time it would have been if the runner had paused
+      // without a break and never before, which is too early if it did
+      schema => s"""ALTER TABLE $schema.checkpoint
+                   |  ADD COLUMN failed_since timestamptz,
+                   |  ADD COLUMN resumed boolean,
+                   |  ADD COLUMN paused_since timestamptz""".stripMargin,
+      schema => s"""UPDATE $schema.checkpoint
+                   |SET failed_position = NULL, failure = NULL, paused_since = paused_until - paused_for""".stripMargin,
+      schema => s"""ALTER TABLE $schema.checkpoint
+                   |  ADD CHECK ((failed_since IS NULL) = (failure IS NULL)),
+                   |  ADD CHECK ((resumed IS NULL) = (failure IS NULL)),
+                   |  ADD CHECK ((paused_since IS NULL) = (paused_until IS NULL))""".stripMargin
     )
   )
 

@@ -35,7 +35,7 @@ final private[store] class Pausing[F[_]] private (
     F.ref(false)
       .flatMap: answered =>
         handle(call => unlessPaused *> call <* answered.set(true)).attempt
-          .flatTap(_ => answered.get.flatMap(answered => resume(pauseBefore).whenA(answered && pauseBefore.isDefined)))
+          .flatTap(_ => answered.get.flatMap(resume(pauseBefore).whenA(_)))
           .rethrow
 
   /** Until when the runner pauses, if `cause` says that its port asked for that. It is what a call was answered with
@@ -60,9 +60,16 @@ final private[store] class Pausing[F[_]] private (
       (paused.get, now).flatMapN: (until, at) =>
         until.filter(_.isAfter(at)).traverse_(until => F.raiseError(Pausing.Uncalled(until)))
 
-  /** Ends `pauseBefore`, unless it isn't the runner's pause anymore. */
+  /** Ends `pauseBefore`, unless it isn't the runner's pause anymore. Then the one that is has lasted without an answer
+    * only since now. This asks for the registration only if there may be a pause.
+    */
   private def resume(pauseBefore: Option[Backend.Pause]): F[Unit] =
-    change(Registry.answered(_, pauseBefore))(_ => signal(Signal.Runner.Unpaused(runner))).void
+    def answered(at: Instant): F[Unit] =
+      change(Registry.answered(_, pauseBefore, at)): registration =>
+        signal(Signal.Runner.Unpaused(runner)).whenA(registration.pause.isEmpty)
+      .flatMap(registration => paused.set(registration.pause.map(_.until)))
+    writing.lock.surround:
+      (paused.get, now).flatMapN((until, at) => answered(at).whenA(pauseBefore.isDefined || until.isDefined))
 
   /** Changes the runner's registration to what `next` makes of it, and then does what comes `afterwards`, unless
     * nothing changed. If another writer changed the registration meanwhile, such as the runner, which moves its

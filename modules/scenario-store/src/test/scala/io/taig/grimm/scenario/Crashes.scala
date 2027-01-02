@@ -211,7 +211,9 @@ object Crashes:
                 settled <- dying(ring => dead.settle((Bell = refusing(ring)))):
                   for
                     _ <- eventually(
-                      store.status.map(state).map(_.contains(Status.State.Paused(WorkingOff.after(1.minute))))
+                      store.status
+                        .map(state)
+                        .map(_.contains(Status.State.Paused(since = Instant.EPOCH, until = WorkingOff.after(1.minute))))
                     )
                     _ <- eventually(tried(factory).map(_ == 1))
                     settled <- advance(1.minute) *> store.settle((Bell = bell.answer))

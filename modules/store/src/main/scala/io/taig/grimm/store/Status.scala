@@ -83,18 +83,29 @@ object Status:
 
     /** The runner failed at `position`, the event it failed at or its checkpoint if no event is to blame, with an
       * exception of the class `exception`, and waits for its backoff before it tries again. It never skips the event.
+      *
+      * @param since
+      *   when it failed first, if it hasn't got anything done in between
       */
-    final case class BackingOffAt(position: Position, exception: String) extends Following
+    final case class BackingOffAt(since: Instant, position: Position, exception: String) extends Following
 
     /** The store failed the runner with an exception of the class `exception`, and it waits for its backoff before it
       * goes on.
+      *
+      * @param since
+      *   when the store failed it first, if it wasn't done with any event or row in between. That it took one doesn't
+      *   count, and neither does one that failed by itself, or that its port refused
       */
-    final case class BackingOff(exception: String) extends Attempting
+    final case class BackingOff(since: Instant, exception: String) extends Attempting
 
     /** The runner's port asked to be left alone, so it starts nothing and calls the port for nothing `until` a time, by
       * the clock of the node that runs the runners (ADR 0069).
+      *
+      * @param since
+      *   when the first of these pauses began, if the port asked for one after the other and never answered in between.
+      *   If it only answered a call from before the last one, when it did
       */
-    final case class Paused(until: Instant) extends Attempting
+    final case class Paused(since: Instant, until: Instant) extends Attempting
 
     /** The settings of the node asked switch off the automation or the job, so no node with those settings runs it (ADR
       * 0029). It keeps what it knows, and goes on from there once it is switched on again.
@@ -103,7 +114,7 @@ object Status:
 
     /** The state of a runner that never skips an event, as its `registration` says. */
     private[store] def following(registration: Backend.Registration): Following =
-      registration.failure.fold(Running)(failure => BackingOffAt(failure.position, failure.exception))
+      registration.failure.fold(Running)(failure => BackingOffAt(failure.since, failure.position, failure.exception))
 
     /** The state `at` a time of the runner of an automation or a job, as its `registration` says and the settings,
       * which have it `enabled` or not. One that backs off while it pauses is shown to back off, as that says that
@@ -113,8 +124,9 @@ object Status:
       if !enabled then Disabled
       else
         registration.failure
-          .map(failure => BackingOff(failure.exception))
-          .orElse(registration.pause.filter(_.lasts(at)).map(pause => Paused(pause.until)))
+          .filterNot(_.resumed)
+          .map(failure => BackingOff(failure.since, failure.exception))
+          .orElse(registration.pause.filter(_.lasts(at)).map(pause => Paused(pause.since, pause.until)))
           .getOrElse(Running)
 
   /** The row at `key`, one printed value per tag type that its read model is kept by, as the event at `position` left
@@ -148,7 +160,8 @@ object Status:
       val entries = attempts.entries
         .sortBy(entry => (entry.taken.position, entry.key))
         .mapFilter(entry => attempted.lift(entry.taken).tupleLeft(entry))
-      def failure(entry: Backend.Entry) = entry.failure.map(failure => Failure(failure.times, failure.exception))
+      def failure(entry: Backend.Entry) =
+        entry.failure.map(failure => Failure(failure.since.at, failure.times, failure.exception))
       val (running, crashed) = entries
         .mapFilter((entry, attempted) => entry.start.map(start => (entry, attempted, start.node)))
         .partition((_, _, node) => holder.contains(node))
@@ -190,5 +203,10 @@ object Status:
     */
   final case class Failed[+A](attempted: A, failure: Failure, due: Instant)
 
-  /** That something failed `times` times, once at least, and last with an exception of the class `exception`. */
-  final case class Failure(times: Int, exception: String)
+  /** That something failed `times` times, once at least, and last with an exception of the class `exception`.
+    *
+    * @param since
+    *   when the first attempt that failed began, by the clock of the node that made it. What the runner paused or was
+    *   switched off for since then is part of the time that passed
+    */
+  final case class Failure(since: Instant, times: Int, exception: String)

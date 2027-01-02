@@ -34,8 +34,8 @@ object Signal:
       */
     case BackingOff(runner: RunnerId, position: Option[Position], exception: String, retryIn: FiniteDuration)
 
-    /** The runner `runner`, which failed before, on this node or another one, took a step again, and its failure is
-      * cleared.
+    /** The runner `runner`, which failed before, on this node or another one, took a step again, so it doesn't back off
+      * anymore.
       */
     case Resumed(runner: RunnerId)
 

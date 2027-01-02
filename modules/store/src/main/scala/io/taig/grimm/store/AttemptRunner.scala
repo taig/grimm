@@ -26,6 +26,10 @@ import scala.concurrent.duration.*
   *
   * If the port asks to be left alone, the attempt didn't fail either. The runner pauses, and starts nothing before that
   * is over. Then what was tried is due again (ADR 0069).
+  *
+  * If the store fails the runner, its registration says so until the runner is done with something, or nothing is left
+  * that it isn't done with (ADR 0075). It looks at the registration before it looks for anything, and clears the
+  * failure then.
   */
 final private[store] class AttemptRunner[F[_], R](
     backend: Backend[F],
@@ -55,19 +59,25 @@ final private[store] class AttemptRunner[F[_], R](
   private val working: Resource[F, (Starts[F], Window[F, Backend.Entry.Key])] =
     (starts, Window[F, Backend.Entry.Key](concurrency)).tupled
 
+  /** What looks for the next thing to try, what decides over the runner's pauses, and whether the runner was done with
+    * anything since the store last failed it, for as long as it runs.
+    */
+  private val looking: Resource[F, (Looking[F, R], Pausing[F], Ref[F, Boolean])] =
+    Resource.eval((source.looking, pausing, F.ref(false)).tupled)
+
   /** The steps of the runner, each of which starts to handle one thing, up to its concurrency at once. If there is
     * nothing to start, a step says what to rest until: that the next thing is due that the source knows of, or the
-    * runner's pause over, or that one ended that is handled. Once the resource is released, whatever is still handled
-    * was canceled.
+    * runner's pause over, or that one ended that is handled. Given that the runner is failing, a step waits for what it
+    * starts. Once the resource is released, whatever is still handled was canceled.
     */
-  val steps: Resource[F, F[Option[Rest[F]]]] =
-    (Resource.eval((source.looking, pausing).tupled), working).mapN:
-      case ((looking, pausing), (starts, window)) =>
-        window.step: running =>
-          unlessPaused(looking.next(starts, _, running, tried = Set.empty)).map:
+  val steps: Resource[F, Runners.Step[F]] =
+    (looking, working).mapN:
+      case ((looking, pausing, done), (starts, window)) =>
+        window.step(_): running =>
+          next(done, running)(looking.next(starts, _, running, tried = Set.empty)).map:
             case Paused(until)      => Window.Next.Nothing(Some(until))
             case Idle(due)          => Window.Next.Nothing(due)
-            case found: Found[F, R] => Window.Next.Work(found.key, work(starts, pausing, found).void)
+            case found: Found[F, R] => Window.Next.Work(found.key, work(starts, pausing, done, found).void)
 
   /** Handles everything that is there to try, and answers how far that came, going on from what `before` says. It tries
     * nothing twice that is as it was, however short its pause is, and starts nothing once it met a pause of the runner,
@@ -77,21 +87,22 @@ final private[store] class AttemptRunner[F[_], R](
   def settle(before: Settling): F[Settling] =
     if before.paused.isDefined then F.pure(before)
     else
-      (Resource.eval((source.looking, pausing).tupled), working).tupled.use:
-        case ((looking, pausing), (starts, window)) =>
+      (looking, working).tupled.use:
+        case ((looking, pausing, done), (starts, window)) =>
           Ref
             .of[F, Settling](before)
             .flatMap: settling =>
-              val step = window.step: running =>
+              // A failure ends this, so it never goes on after one
+              val step = window.step(failing = false): running =>
                 settling.get.flatMap: sofar =>
                   if sofar.paused.isDefined then F.pure(Window.Next.Nothing(due = None))
                   else
-                    unlessPaused(looking.next(starts, _, running, sofar.tried)).flatMap:
+                    next(done, running)(looking.next(starts, _, running, sofar.tried)).flatMap:
                       case Paused(until) =>
                         settling.update(_.and(Settled.Paused(id, until))).as(Window.Next.Nothing(Some(until)))
                       case Idle(due)          => F.pure(Window.Next.Nothing(due))
                       case found: Found[F, R] =>
-                        val work = this.work(starts, pausing, found)
+                        val work = this.work(starts, pausing, done, found)
                         settling
                           .update(_.trying(found.work.tried))
                           .as(
@@ -110,37 +121,61 @@ final private[store] class AttemptRunner[F[_], R](
     * counts every crash that it finds before that.
     */
   val step: F[Option[Attempted[R]]] =
-    (starts, Resource.eval(pausing)).tupled.use: (starts, pausing) =>
-      def next: F[Option[Attempted[R]]] =
-        source.looking
-          .flatMap(looking => unlessPaused(looking.next(starts, _, running = Set.empty, tried = Set.empty)))
-          .flatMap:
-            case crashed: Crash[F, R] => crash(starts, crashed) *> next
-            case begun: Begun[F, R]   => attempt(starts, pausing, begun).map(Some(_))
-            case Idle(_) | Paused(_)  => F.pure(None)
-      next
+    (looking, starts).tupled.use:
+      case ((looking, pausing, done), starts) =>
+        def step: F[Option[Attempted[R]]] =
+          next(done, running = Set.empty)(looking.next(starts, _, running = Set.empty, tried = Set.empty)).flatMap:
+            case crashed: Crash[F, R] => crash(starts, crashed) *> step
+            case begun: Begun[F, R]   =>
+              // Nothing looks at the registration after this
+              attempt(starts, pausing, begun)
+                .flatTap(attempted => Runners.recover(backend, id).whenA(attempted.left.isEmpty))
+                .map(Some(_))
+            case Idle(_) | Paused(_) => F.pure(None)
+        step
 
   /** What `look` finds, given the runner's registration. If the runner pauses, this says so, and doesn't look. It looks
     * again for as long as something changed under it.
+    *
+    * If the registration says that the store failed the runner, this clears that, provided that the runner was `done`
+    * with something since, or that nothing is left to try while nothing is `running`.
     */
-  private def unlessPaused(look: Backend.Registration => F[Looked[F, R]]): F[Next[F, R]] =
-    (registration, now).flatMapN: (registration, at) =>
-      registration.pause.filter(_.lasts(at)) match
-        case Some(pause) => F.pure(Paused(pause.until))
-        case None        =>
-          look(registration).flatMap:
-            case found: Found[F, R] => F.pure(found)
-            case idle: Idle[F, R]   => F.pure(idle)
-            case Changed()          => unlessPaused(look)
+  private def next(done: Ref[F, Boolean], running: Set[Backend.Entry.Key])(
+      look: Backend.Registration => F[Looked[F, R]]
+  ): F[Next[F, R]] =
+    def from(registration: Backend.Registration): F[Next[F, R]] =
+      now.flatMap: at =>
+        registration.pause.filter(_.lasts(at)) match
+          case Some(pause) => F.pure(Paused(pause.until))
+          case None        =>
+            look(registration).flatMap:
+              case found: Found[F, R] => F.pure(found)
+              case idle: Idle[F, R]   =>
+                backend
+                  .entries(id, limit = Some(1))
+                  .flatMap(open => Runners.recover(backend, id).whenA(open.isEmpty))
+                  .whenA(registration.failure.isDefined && running.isEmpty)
+                  .as(idle)
+              case Changed() => looked
+    def looked: F[Next[F, R]] =
+      (registration, done.get).flatMapN: (registration, done) =>
+        if done && registration.failure.isDefined then Runners.recover(backend, id) *> looked else from(registration)
+    looked.onError(_ => done.set(false))
 
-  /** Handles what was `found`, or counts that its last attempt crashed. Answers why it is left undone, if it is. */
+  /** Handles what was `found`, or counts that its last attempt crashed. Answers why it is left undone, if it is, and
+    * notes whether the runner is `done` with it or the store failed it.
+    */
   private def work(
       starts: Starts[F],
       pausing: Pausing[F],
+      done: Ref[F, Boolean],
       found: Found[F, R]
-  ): F[Option[Settled.Failed | Settled.Paused]] = found match
-    case begun: Begun[F, R]   => attempt(starts, pausing, begun).map(_.left)
-    case crashed: Crash[F, R] => crash(starts, crashed).widen
+  ): F[Option[Settled.Failed | Settled.Paused]] =
+    val left: F[Option[Settled.Failed | Settled.Paused]] = found match
+      case begun: Begun[F, R] =>
+        attempt(starts, pausing, begun).map(_.left).flatTap(left => done.set(true).whenA(left.isEmpty))
+      case crashed: Crash[F, R] => crash(starts, crashed).widen
+    left.onError(_ => done.set(false))
 
   /** Handles what was `begun`, and then deletes its entry, or has it [[fail]]. If its port asked to be left alone, the
     * runner pauses, and the entry is what it was before, so what was tried is due once the pause is over. Raises what
@@ -192,21 +227,24 @@ final private[store] class AttemptRunner[F[_], R](
     * changed the entry meanwhile: then this is false, and counts nothing.
     *
     * @param ended
-    *   when the attempt ended, given what time it is now, both by the runner's [[Backend.Registration.active]] clock
+    *   when the attempt ended, given which moment it is now
     */
-  private def fail(starts: Starts[F], found: Found[F, R], cause: Throwable, ended: Instant => Instant)(
-      before: F[Unit]
-  ): F[Boolean] =
+  private def fail(
+      starts: Starts[F],
+      found: Found[F, R],
+      cause: Throwable,
+      ended: Backend.Moment => Backend.Moment
+  )(before: F[Unit]): F[Boolean] =
     val started = found.started
     val failures = started.failures
     val exception = Runners.exceptionOf(cause)
     (registration, now).flatMapN: (registration, at) =>
-      val active = registration.active(at)
+      val moment = registration.moment(at)
       val failure = Backend.Entry.Failure(started.since, failures, exception)
 
       def waiting(pause: FiniteDuration): Backend.Entry =
         started.entry.copy(due = DateTime.truncated(at.plusNanos(pause.toNanos)), failure = Some(failure))
-      val (next, report) = found.work.retryIn(started, ended(active), active) match
+      val (next, report) = found.work.retryIn(started, ended(moment), moment) match
         case Some(retryIn) => (Some(waiting(retryIn)), Ended.Failed(failures, exception, retryIn))
         case None          =>
           (Option.when(found.work.followedUp)(waiting(Duration.Zero)), Ended.LastFailed(failures, exception))
@@ -249,9 +287,9 @@ private[store] object AttemptRunner:
     def unmoved(reaction: Reaction[Any, R]): F[Option[Throwable]]
 
     /** How long it waits until it is tried again, from `now` on, now that the attempt that was `started` failed, which
-      * `ended` at a time. None if that was its last one. Both are [[Backend.Registration.active]] times.
+      * `ended` at a moment. None if that was its last one.
       */
-    def retryIn(started: Starts.Started, ended: Instant, now: Instant): Option[FiniteDuration]
+    def retryIn(started: Starts.Started, ended: Backend.Moment, now: Backend.Moment): Option[FiniteDuration]
 
     /** Whether something is to be done about it once its last attempt failed, which is due at once. If not, its entry
       * goes.

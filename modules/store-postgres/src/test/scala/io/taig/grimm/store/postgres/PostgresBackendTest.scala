@@ -487,7 +487,8 @@ object PostgresBackendTest extends ZIOSpecDefault:
               _ <- backend.transaction: transaction =>
                 waiting.traverse_ : found =>
                   val taken = Backend.Entry.Taken.Row(found.row.key, found.row.position)
-                  val failure = Backend.Entry.Failure(since = noon, times = 1, exception = "Closed")
+                  val since = Backend.Moment(noon, paused = java.time.Duration.ZERO)
+                  val failure = Backend.Entry.Failure(since, times = 1, exception = "Closed")
                   transaction.writeEntry(runner, Backend.Entry(taken, noon.plusSeconds(1), Some(failure), start = None))
               _ <- execute(config)(s"ANALYZE ${config.schema}.noting_v1")
               _ <- execute(config)(s"ANALYZE ${config.schema}.entry")
@@ -1284,6 +1285,48 @@ object PostgresBackendTest extends ZIOSpecDefault:
             !leased
           )
         .map(_.reduce(_ && _))
+    ,
+    test("a migration keeps what failed and how long it may still be tried, and a pause, if not exactly since when"):
+      val noon = java.time.Instant.parse("2027-01-01T12:00:00Z")
+      val runner = RunnerId.Automation("Notify")
+      val node = java.util.UUID(1, 1)
+      for
+        config <- TestPostgres.fresh
+        // The tables as they were before ADR 0075, whose entries hold times of a clock that stood still in a pause
+        _ <- PostgresBackend.factory[Task](config, Migrations.all.take(11)).backend.use_
+        _ <- execute(config)(
+          s"""INSERT INTO ${config.schema}.checkpoint
+                (kind, name, version, position, failed_position, failure, paused_until, refusals, paused_for)
+              VALUES ('automation', 'Notify', 0, 5, 5, 'Closed', '$noon', 2, '3 minutes')"""
+        )
+        _ <- execute(config)(
+          s"""INSERT INTO ${config.schema}.entry
+                (kind, name, version, key, tried, due, failures, failure, node, started)
+              VALUES ('automation', 'Notify', 0, '3', '$noon', '$noon', 2, 'Closed', NULL, NULL),
+                ('automation', 'Notify', 0, '4', NULL, '$noon', 0, NULL, '$node', '$noon')"""
+        )
+        (registration, entries) <- PostgresBackend
+          .factory[Task](config)
+          .backend
+          .use: backend =>
+            backend.takingOver(_.migrate) *>
+              (backend.registry.map(_.get(runner)), backend.entries(runner, limit = None)).tupled
+        at = Backend.Moment(noon, paused = java.time.Duration.ZERO)
+        event = (position: Long) => Backend.Entry.Taken.Event(Position(position))
+      yield assertTrue(
+        registration == Some(
+          Backend.Registration(
+            Position(5),
+            failure = None,
+            Some(Backend.Pause(since = noon.minusSeconds(180), until = noon, refusals = 2)),
+            pausedFor = java.time.Duration.ofMinutes(3)
+          )
+        ),
+        entries == List(
+          Backend.Entry(event(3), due = noon, Some(Backend.Entry.Failure(at, times = 2, "Closed")), start = None),
+          Backend.Entry(event(4), due = noon, failure = None, Some(Backend.Entry.Start(node, at)))
+        )
+      )
     ,
     test("a history is imported into the tables of every release before that opened no store on them"):
       val history = fs2.Stream(

@@ -124,7 +124,8 @@ object Conformance:
       Crashes(database),
       WorkingOff(database),
       Attempts(database),
-      Statuses(database)
+      Statuses(database),
+      Lasting(database)
     )
 
   /** The registration of a runner at `position`, which failed last as `failure` says, if it did, and never paused. */
@@ -300,7 +301,7 @@ object Conformance:
         ),
       keeping("a swap on a read model version records its failure and clears it, keeping its checkpoint"): backend =>
         val id = RunnerId.ReadModel(first.id)
-        val failure = Backend.Failure(Position(3), "java.lang.ArithmeticException")
+        val failure = Backend.Failure(Instant.EPOCH, Position(3), "java.lang.ArithmeticException")
         for
           _ <- backend.register(first)
           recorded <- backend.swap(
@@ -370,7 +371,7 @@ object Conformance:
         .map(_.getOrElse(mentions.id, Nil).map(row => row.key -> row).toMap)
 
     val failing = ZIO.fail(IllegalStateException("Failing on purpose"))
-    val failure = Backend.Failure(Position(3), "java.lang.ArithmeticException")
+    val failure = Backend.Failure(Instant.EPOCH, Position(3), "java.lang.ArithmeticException")
 
     suite("Transactions")(
       on("a transaction that fails leaves nothing it wrote, moved or advanced"): backend =>
@@ -757,16 +758,28 @@ object Conformance:
           registry == Map(notify -> Backend.Registration(Position(2), failure = None))
         ),
       on("a swap records a failure and a pause and clears them without moving the checkpoint"): backend =>
-        val failed = registered(Position(2), Some(Backend.Failure(Position(3), "java.lang.IllegalStateException")))
+        val failed =
+          registered(Position(2), Some(Backend.Failure(Instant.EPOCH, Position(3), "java.lang.IllegalStateException")))
+        val since = Instant.parse("2027-01-01T11:00:00.654321Z")
         val until = Instant.parse("2027-01-01T12:00:00.123456Z")
         // As long as a pause can be at most
         val longest = java.time.Duration.between(Instant.EPOCH, Instant.parse("9999-12-31T23:59:59.999999Z"))
         val paused =
-          registered(Position(2)).copy(pause = Some(Backend.Pause(until, refusals = 3)), pausedFor = longest)
+          registered(Position(2)).copy(pause = Some(Backend.Pause(since, until, refusals = 3)), pausedFor = longest)
         val both = failed.copy(pause = paused.pause)
+        val resumed = failed.copy(failure = failed.failure.map(_.copy(resumed = true)))
         // From each one to the next
         val changes =
-          List(registered(Position(2)), failed, registered(Position(2)), paused, both, paused, registered(Position(5)))
+          List(
+            registered(Position(2)),
+            failed,
+            resumed,
+            registered(Position(2)),
+            paused,
+            both,
+            paused,
+            registered(Position(5))
+          )
         for
           _ <- backend.swap(notify, from = None, changes.headOption)
           stored <- changes
@@ -776,15 +789,19 @@ object Conformance:
         yield assertTrue(stored == changes.drop(1).map(next => (true, Some(next))))
       ,
       on("a swap from a registration that changed since writes nothing, whatever of it changed"): backend =>
-        val failure = Backend.Failure(Position(3), "java.lang.IllegalStateException")
-        val pause = Backend.Pause(Instant.parse("2027-01-01T12:00:00Z"), refusals = 1)
+        val failure = Backend.Failure(Instant.EPOCH, Position(3), "java.lang.IllegalStateException")
+        val noon = Instant.parse("2027-01-01T12:00:00Z")
+        val pause = Backend.Pause(since = noon, until = noon.plusSeconds(60), refusals = 1)
         val stored = Backend.Registration(Position(2), Some(failure), Some(pause))
         val stale = List(
           stored.copy(checkpoint = Position(1)),
           stored.copy(failure = None),
+          stored.copy(failure = Some(failure.copy(since = failure.since.plusMillis(1)))),
           stored.copy(failure = Some(failure.copy(position = Position(4)))),
+          stored.copy(failure = Some(failure.copy(resumed = true))),
           stored.copy(failure = Some(failure.copy(exception = "java.lang.ArithmeticException"))),
           stored.copy(pause = None),
+          stored.copy(pause = Some(pause.copy(since = pause.since.plusMillis(1)))),
           stored.copy(pause = Some(pause.copy(until = pause.until.plusMillis(1)))),
           stored.copy(pause = Some(pause.copy(refusals = 2))),
           stored.copy(pausedFor = java.time.Duration.ofNanos(1000))
@@ -1503,7 +1520,7 @@ object Conformance:
               for
                 _ <- store.seed(author)(shelfBuilt(ShelfBuilt(front, 4)))
                 head <- failing.head
-                failed = Backend.Failure(head, "java.lang.ArithmeticException")
+                failed = Backend.Failure(Instant.EPOCH, head, "java.lang.ArithmeticException")
                 _ <- failing.swap(
                   RunnerId.ReadModel(Mentions.id),
                   Some(registered(Position.start)),
@@ -1524,7 +1541,9 @@ object Conformance:
             recorded <- backend.swap(
               RunnerId.ReadModel(Mentions.id),
               Some(registered(Position.start)),
-              Some(registered(Position.start, Some(Backend.Failure(head, "java.lang.ArithmeticException"))))
+              Some(
+                registered(Position.start, Some(Backend.Failure(Instant.EPOCH, head, "java.lang.ArithmeticException")))
+              )
             )
             registry <- backend.registry
           yield assertTrue(

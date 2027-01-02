@@ -291,7 +291,8 @@ final private class PostgresBackend[F[_]](
     override def move(readModel: Backend.ReadModel, from: Position, to: Position): F[Boolean] =
       session
         .execute(
-          sql"""UPDATE #$checkpoints SET position = $int8, failed_position = NULL, failure = NULL
+          sql"""UPDATE #$checkpoints SET position = $int8, failed_since = NULL, failed_position = NULL, failure = NULL,
+                  resumed = NULL
                 WHERE (kind, name, version) = ($runner) AND position = $int8""".command
         )((to.value, RunnerId.ReadModel(readModel.id), from.value))
         .map(_ == Completion.Update(1))
@@ -1239,37 +1240,63 @@ object PostgresBackend:
 
   /** The columns of the registry that [[registration]] writes, and that [[registered]] reads after the runner's. */
   private val registrationColumns: String =
-    "position, failed_position, failure, paused_until, refusals, paused_for"
+    "position, failed_since, failed_position, failure, resumed, paused_since, paused_until, refusals, paused_for"
 
   /** A registration, as the [[registrationColumns]] of the registry. */
   private val registration: Encoder[Backend.Registration] =
-    (int8 *: int8.opt *: text.opt *: instant.opt *: int4.opt *: interval).contramap: registration =>
-      (
-        registration.checkpoint.value,
-        registration.failure.map(_.position.value),
-        registration.failure.map(_.exception),
-        registration.pause.map(_.until),
-        registration.pause.map(_.refusals),
-        registration.pausedFor
-      )
+    (int8 *: instant.opt *: int8.opt *: text.opt *: bool.opt *: instant.opt *: instant.opt *: int4.opt *: interval)
+      .contramap: registration =>
+        (
+          registration.checkpoint.value,
+          registration.failure.map(_.since),
+          registration.failure.map(_.position.value),
+          registration.failure.map(_.exception),
+          registration.failure.map(_.resumed),
+          registration.pause.map(_.since),
+          registration.pause.map(_.until),
+          registration.pause.map(_.refusals),
+          registration.pausedFor
+        )
 
   /** A row of the registry: the runner it registers, and its registration. */
   private val registered: Decoder[(RunnerId, Backend.Registration)] =
-    (text *: text *: int4 *: int8 *: int8.opt *: text.opt *: timestamptz.opt *: int4.opt *: interval).emap:
-      (kind, name, version, position, failedAt, failure, pausedUntil, refusals, pausedFor) =>
-        val id = kind match
-          case "read_model" => Right(RunnerId.ReadModel(ReadModel.Id(name, version)))
-          case "erasure"    => Right(RunnerId.Erasure(Fingerprint.stored(name)))
-          case "automation" => Right(RunnerId.Automation(name))
-          case "job"        => Right(RunnerId.Job(name))
-          case _            => Left(s"No runner is of the kind $kind")
-        id.map: id =>
-          id -> Backend.Registration(
-            Position(position),
-            (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception)),
-            (pausedUntil, refusals).mapN((until, refusals) => Backend.Pause(until.toInstant, refusals)),
+    (text *: text *: int4 *: int8 *: timestamptz.opt *: int8.opt *: text.opt *: bool.opt *: timestamptz.opt *: timestamptz.opt *: int4.opt *: interval)
+      .emap:
+        (
+            kind,
+            name,
+            version,
+            position,
+            failedSince,
+            failedAt,
+            failure,
+            resumed,
+            pausedSince,
+            pausedUntil,
+            refusals,
             pausedFor
-          )
+        ) =>
+          val id = kind match
+            case "read_model" => Right(RunnerId.ReadModel(ReadModel.Id(name, version)))
+            case "erasure"    => Right(RunnerId.Erasure(Fingerprint.stored(name)))
+            case "automation" => Right(RunnerId.Automation(name))
+            case "job"        => Right(RunnerId.Job(name))
+            case _            => Left(s"No runner is of the kind $kind")
+          id.map: id =>
+            id -> Backend.Registration(
+              Position(position),
+              (failedSince, failedAt, failure, resumed).mapN: (since, at, exception, resumed) =>
+                Backend.Failure(since.toInstant, Position(at), exception, resumed),
+              (pausedSince, pausedUntil, refusals).mapN: (since, until, refusals) =>
+                Backend.Pause(since.toInstant, until.toInstant, refusals),
+              pausedFor
+            )
+
+  /** A moment, as the column of the time that it was at, and the one beside it of how long the runner had paused. */
+  private val moment: Codec[Backend.Moment] =
+    (timestamptz *: interval).imap((at, paused) => Backend.Moment(at.toInstant, paused))(moment =>
+      (moment.at.atOffset(ZoneOffset.UTC), moment.paused)
+    )
 
   /** The key of an entry, as its `key` column: an event by its position, and a row by the texts of its key. */
   private val entryKey: Encoder[Backend.Entry.Key] = jsonb.contramap:
@@ -1288,11 +1315,12 @@ object PostgresBackend:
     case Backend.Entry.Taken.Row(_, position) => Some(position.value)
 
   /** The columns of `entry` that [[entryState]] writes, and that [[entry]] reads after the key. */
-  private val entryStateColumns: String = "position, tried, due, failures, failure, node, started"
+  private val entryStateColumns: String =
+    "position, tried, tried_paused, due, failures, failure, node, started, started_paused"
 
   /** What an entry says of its key, as the [[entryStateColumns]] of `entry`. */
   private val entryState: Encoder[Backend.Entry] =
-    (int8.opt *: instant.opt *: instant *: int4 *: text.opt *: uuid.opt *: instant.opt).contramap: entry =>
+    (int8.opt *: moment.opt *: instant *: int4 *: text.opt *: uuid.opt *: moment.opt).contramap: entry =>
       (
         rowPosition(entry.taken),
         entry.failure.map(_.since),
@@ -1309,13 +1337,13 @@ object PostgresBackend:
 
   /** A row of `entry`, but for the runner it is of. */
   private val entry: Decoder[Backend.Entry] =
-    (entryTaken *: timestamptz.opt *: timestamptz *: int4 *: text.opt *: uuid.opt *: timestamptz.opt).map:
+    (entryTaken *: moment.opt *: timestamptz *: int4 *: text.opt *: uuid.opt *: moment.opt).map:
       (taken, tried, due, failures, exception, node, started) =>
         Backend.Entry(
           taken,
           due.toInstant,
-          (tried, exception).mapN((tried, exception) => Backend.Entry.Failure(tried.toInstant, failures, exception)),
-          (node, started).mapN((node, started) => Backend.Entry.Start(node, started.toInstant))
+          (tried, exception).mapN((tried, exception) => Backend.Entry.Failure(tried, failures, exception)),
+          (node, started).mapN(Backend.Entry.Start(_, _))
         )
 
   /** Whether a row of `entry` is of something that failed and that nothing tries, as [[Backend.Entry.waits]] says. */

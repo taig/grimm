@@ -7,7 +7,9 @@ whose checkpoint never moves. Amends ADR 0056: the names of the jobs are part of
 until its next row falls due. Amends ADR 0070: what was handled is done whatever its entry says, unless that is of the
 row as it is by then. Amends ADR 0073: a store reads the rows that a job may start without those that wait. Amended by
 ADR 0072: an attempt that leaves its row as it was failed, a row is tried as often as the job declares and then given
-up, and settling does that within the same call. Amended by ADR 0074: the status shows the jobs.
+up, and settling does that within the same call. Amended by ADR 0074: the status shows the jobs. Amended by ADR 0075:
+what the store failed a job with is cleared once the job is done with a row or has none left, or as settling gets there,
+and not with the first step that succeeds. That of an automation isn't cleared as its checkpoint moves anymore either.
 
 A job declares which rows it works off (ADR 0068). This is how a store does (#179, part of #170).
 

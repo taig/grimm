@@ -116,7 +116,9 @@ object Pauses:
             yield assertTrue(
               past == paused(after(61.minutes)),
               ever == paused(Instant.parse("9999-12-31T23:59:59.999999Z")),
-              state == Some(Status.State.Paused(Instant.parse("9999-12-31T23:59:59.999999Z")))
+              state == Some(
+                Status.State.Paused(since = after(1.hour), until = Instant.parse("9999-12-31T23:59:59.999999Z"))
+              )
             )
       ,
       on("several calls that are refused at once lengthen the pause once"): factory =>
@@ -168,7 +170,9 @@ object Pauses:
             _ <- desk.answering:
               case BookId("1") => together *> ZIO.fail(Port.NotNow(Some(until)))
               case _           =>
-                together *> store.status.map(state).repeatUntil(_.contains(Status.State.Paused(until))) *> answered
+                together *> store.status
+                  .map(state)
+                  .repeatUntil(_.contains(Status.State.Paused(since = Instant.EPOCH, until))) *> answered
                   .succeed(())
                   .unit
             settled <- store.settle((Bell = desk.answer))
@@ -180,7 +184,7 @@ object Pauses:
           yield assertTrue(
             late,
             settled == paused(until),
-            state(status) == Some(Status.State.Paused(until)),
+            state(status) == Some(Status.State.Paused(since = after(1.minute), until)),
             next == paused(after(9.minutes))
           )
       ,
@@ -278,7 +282,9 @@ object Pauses:
               _ <- desk.answering:
                 case BookId("1") => together *> ZIO.fail(Port.NotNow(Some(until)))
                 case _           =>
-                  together *> store.status.map(state).repeatUntil(_.contains(Status.State.Paused(until))) *> advance(
+                  together *> store.status
+                    .map(state)
+                    .repeatUntil(_.contains(Status.State.Paused(since = after(1.second), until))) *> advance(
                     1.minute
                   ) *>
                     ZIO.fail(Broken())
@@ -304,7 +310,7 @@ object Pauses:
         yield assertTrue(
           before == paused(after(1.minute)),
           again == paused(after(3.minutes)),
-          state == Some(Status.State.Paused(after(3.minutes))),
+          state == Some(Status.State.Paused(since = Instant.EPOCH, until = after(3.minutes))),
           during == paused(after(3.minutes)),
           early.isEmpty,
           last == paused(after(7.minutes))
@@ -320,7 +326,7 @@ object Pauses:
             _ <- advance(1.minute)
             over <- (store.status, other.status).tupled
           yield assertTrue(
-            state(during._1) == Some(Status.State.Paused(after(1.minute))),
+            state(during._1) == Some(Status.State.Paused(since = Instant.EPOCH, until = after(1.minute))),
             during._1 == during._2,
             state(over._1) == Some(Status.State.Running),
             over._1 == over._2
@@ -394,7 +400,7 @@ object Pauses:
           on <- Store[Task](ringing, factory).use(_.status.map(state))
         yield assertTrue(
           off == Some(Status.State.Disabled),
-          on == Some(Status.State.Paused(after(1.minute)))
+          on == Some(Status.State.Paused(since = Instant.EPOCH, until = after(1.minute)))
         )
     )
 

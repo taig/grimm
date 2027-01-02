@@ -94,9 +94,10 @@ object StatusTest extends ZIOSpecDefault:
                 case _: Status.Runner.Job                          => true
         sent <- mails.get
       yield assertTrue(
-        status.runners.collect { case Status.Runner.ReadModel(`schedule`, progress, state) =>
-          (state, progress.checkpoint.value < scheduled.value)
-        } == List((Status.State.BackingOffAt(scheduled, classOf[IllegalStateException].getName), true)),
+        status.runners.collect:
+          case Status.Runner.ReadModel(`schedule`, progress, Status.State.BackingOffAt(_, position, exception)) =>
+            (position, exception, progress.checkpoint.value < scheduled.value)
+        == List((scheduled, classOf[IllegalStateException].getName, true)),
         status.runners.collect { case Status.Runner.Automation(`confirmations`, _, state, attempts) =>
           (state, attempts.setAside)
         } == List((Status.State.Running, Status.SetAside.nothing)),

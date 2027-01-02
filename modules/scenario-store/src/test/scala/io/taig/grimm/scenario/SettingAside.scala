@@ -364,8 +364,16 @@ object SettingAside:
             yield assertTrue(
               setAside(status) == List(
                 // The first loan failed at the start and a second in, and the third one once, a second in
-                Status.Failed(loans(0), Status.Failure(times = 2, broken), due = Instant.EPOCH.plusSeconds(3)),
-                Status.Failed(loans(2), Status.Failure(times = 1, broken), due = Instant.EPOCH.plusSeconds(2))
+                Status.Failed(
+                  loans(0),
+                  Status.Failure(since = Instant.EPOCH, times = 2, broken),
+                  due = Instant.EPOCH.plusSeconds(3)
+                ),
+                Status.Failed(
+                  loans(2),
+                  Status.Failure(since = Instant.EPOCH.plusSeconds(1), times = 1, broken),
+                  due = Instant.EPOCH.plusSeconds(2)
+                )
               ),
               state(status) == Some(Status.State.Running),
               progress(status).values.forall(_.checkpoint == status.head)

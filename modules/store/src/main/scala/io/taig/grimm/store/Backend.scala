@@ -15,6 +15,7 @@ import io.taig.grimm.ReadModel
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements, storage only (ADR 0032): events as JSON, in one total order, the rows of the
   * read models it is built with, every read model version stored with its fingerprint, the registry of every
@@ -178,8 +179,8 @@ trait Backend[F[_]]:
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
 
-  /** Every registration in the registry, by the runner it registers: its checkpoint, why its runner failed, if it
-    * hasn't advanced since, and its pause, if it has one.
+  /** Every registration in the registry, by the runner it registers: its checkpoint, why its runner failed, if it got
+    * nothing done since, and its pause, if it has one.
     */
   def registry: F[Map[RunnerId, Backend.Registration]]
 
@@ -506,7 +507,7 @@ object Backend:
   final case class Tenure(number: TenureNumber, version: Fingerprint)
 
   /** A runner as the registry stores it, or a read model version, inline ones included: the `checkpoint` up to which it
-    * processed the event store, why its runner failed, if it hasn't advanced since, its `pause`, if its port asked to
+    * processed the event store, why its runner failed, if it got nothing done since, its `pause`, if its port asked to
     * be left alone and hasn't answered since, and how long it `pausedFor` in all, `pause` included up to its end.
     */
   final case class Registration(
@@ -515,18 +516,35 @@ object Backend:
       pause: Option[Pause] = None,
       pausedFor: Duration = Duration.ZERO
   ):
-    /** What a clock shows `at` a time that stands still whenever the runner pauses. */
-    def active(at: Instant): Instant = pause.filter(_.lasts(at)).fold(at)(_.until).minus(pausedFor)
+    /** The moment that it is for the runner `at` a time. Of a pause that lasts by then, only what is over counts. */
+    def moment(at: Instant): Moment =
+      val left = pause.filter(_.lasts(at)).fold(Duration.ZERO)(pause => Duration.between(at, pause.until))
+      Moment(at, pausedFor.minus(left))
+
+  /** When something of a runner happened: the time on the wall it was `at`, by the clock of the node that ran the
+    * runner, and how long the runner had `paused` in all by then (ADR 0075).
+    */
+  final case class Moment(at: Instant, paused: Duration):
+    /** How long the runner didn't pause from this moment until `later`, or nothing if that came first, as with the
+      * clocks of two nodes it may.
+      */
+    def activeUntil(later: Moment): FiniteDuration = Time.between(at, later.at.minus(later.paused.minus(paused)))
 
   /** That a runner's port asked to be left alone `until` a time, before which the runner starts nothing (ADR 0069). It
     * stays once that time is over, until the port answers.
     *
+    * @param since
+    *   when the port asked for it first, without an answer since then, or when it last answered a call from before this
+    *   pause, which doesn't end it (ADR 0075)
     * @param refusals
     *   how often in a row the port asked for it, this time included. Calls that ran at once count as one
     */
-  final case class Pause(until: Instant, refusals: Int):
+  final case class Pause(since: Instant, until: Instant, refusals: Int):
     /** Whether it isn't over yet `at` a time. */
     def lasts(at: Instant): scala.Boolean = until.isAfter(at)
+
+    /** Whether `other` is this very pause, whatever the port answered since. */
+    def is(other: Pause): scala.Boolean = until == other.until && refusals == other.refusals
 
   /** Something a runner took and isn't done with (ADR 0065): it is being handled, whatever handled it was cut off or
     * crashed, or it failed and waits. It holds identifiers and times only, never data.
@@ -589,14 +607,13 @@ object Backend:
         case Row(key)        => (None, Some(key))
       }(using Ordering.Tuple2(using Ordering.Option, Ordering.Option(using Backend.keys)))
 
-    /** That it failed `times` times, once at least, `since` the first attempt that failed began, by the runner's
-      * [[Registration.active]] clock, and the class of the `exception` it failed with last, never its message, which
-      * may hold personal data.
+    /** That it failed `times` times, once at least, `since` the first attempt that failed began, and the class of the
+      * `exception` it failed with last, never its message, which may hold personal data.
       */
-    final case class Failure(since: Instant, times: Int, exception: String)
+    final case class Failure(since: Moment, times: Int, exception: String)
 
-    /** That the node `node` began to try it `at` a time, by the runner's [[Registration.active]] clock. */
-    final case class Start(node: UUID, at: Instant)
+    /** That the node `node` began to try it `at` a moment. */
+    final case class Start(node: UUID, at: Moment)
 
   /** What a runner took and isn't done with, however much of it failed.
     *
@@ -677,9 +694,16 @@ object Backend:
         .map((readModel, declared, _))
 
   /** Why a runner failed, as the registry records it: the `position` of the event it failed at, or its checkpoint if no
-    * event is to blame, and the class of the `exception`, never its message, which may hold personal data.
+    * event is to blame, and the class of the `exception`, never its message, which may hold personal data (ADR 0075).
+    *
+    * @param since
+    *   when it failed first, by the clock of the node that ran it then, without getting anything done from there on
+    * @param resumed
+    *   whether it took a step again since then, so that it doesn't back off anymore. Its failure stays until it gets
+    *   something done, as a [[Pause]] does until the port answers. Only an automation or a job can take a step that
+    *   says nothing of that
     */
-  final case class Failure(position: Position, exception: String)
+  final case class Failure(since: Instant, position: Position, exception: String, resumed: scala.Boolean = false)
 
   /** What is asked of a backend through the lookup named `lookup` of the read model `readModel`, given the `arguments`
     * of its filters in the order they are declared, `None` for a filter that is left out.

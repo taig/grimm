@@ -5,7 +5,6 @@ import cats.effect.Ref
 import cats.effect.Resource
 import cats.syntax.all.*
 
-import java.time.Instant
 import java.util.UUID
 
 /** The attempts that the runner `runner` began on the node `node` and that haven't ended yet, for as long as it runs
@@ -25,18 +24,18 @@ final private[store] class Starts[F[_]] private (
 )(using F: Async[F]):
   import Starts.*
 
-  /** Begins to try for the first time, `at` a time, what the runner takes in `transaction`, and writes its `entry`.
+  /** Begins to try for the first time, `at` a moment, what the runner takes in `transaction`, and writes its `entry`.
     * None if it has an entry already, so another node took it.
     */
-  def take(transaction: Backend.Transaction[F], entry: Backend.Entry, at: Instant): F[Option[Started]] =
+  def take(transaction: Backend.Transaction[F], entry: Backend.Entry, at: Backend.Moment): F[Option[Started]] =
     write(transaction, found = None, Started(entry, Backend.Entry.Start(node, at)))(there = F.pure(Some(())))
       .map(_.map((started, _) => started))
 
-  /** Begins to try again, `at` a time, what has the entry `entry`, as [[begin]] does. */
-  def retry(entry: Backend.Entry, at: Instant): F[Beginning[Unit]] =
+  /** Begins to try again, `at` a moment, what has the entry `entry`, as [[begin]] does. */
+  def retry(entry: Backend.Entry, at: Backend.Moment): F[Beginning[Unit]] =
     begin(found = Some(entry), entry, at)(there = _ => F.pure(Some(())))
 
-  /** Begins to try, `at` a time, what has the entry `entry` from then on, unless the last attempt at it still runs on
+  /** Begins to try, `at` a moment, what has the entry `entry` from then on, unless the last attempt at it still runs on
     * another node or crashed there. One that this node began is over: it was cut off, and this node couldn't write
     * that.
     *
@@ -48,7 +47,7 @@ final private[store] class Starts[F[_]] private (
     *   what is tried, or none if it isn't there anymore. It is asked only once the entry is written, so nobody else who
     *   begins to try it does so until the transaction ends, and whoever was done with it before is seen
     */
-  def begin[A](found: Option[Backend.Entry], entry: Backend.Entry, at: Instant)(
+  def begin[A](found: Option[Backend.Entry], entry: Backend.Entry, at: Backend.Moment)(
       there: Backend.Transaction[F] => F[Option[A]]
   ): F[Beginning[A]] =
     val counting = found.filter(_.taken == entry.taken)
@@ -127,7 +126,7 @@ private[store] object Starts:
       case _                                                      => Some(entry)
 
     /** When the first attempt began that failed, or this one, if none did before. */
-    val since: Instant = entry.failure.fold(start.at)(_.since)
+    val since: Backend.Moment = entry.failure.fold(start.at)(_.since)
 
     /** How often it failed if this attempt fails, too. */
     val failures: Int = entry.failure.fold(1)(_.times + 1)
