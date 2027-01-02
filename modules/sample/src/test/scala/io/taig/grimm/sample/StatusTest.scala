@@ -62,11 +62,11 @@ object StatusTest extends ZIOSpecDefault:
   /** Runners that look at the store every few milliseconds. */
   val settings: Store.Settings = Store.Settings(poll = 10.milliseconds)
 
-  /** `status` once `done` holds for it, looking every few milliseconds, or a failure after half a minute. */
-  def until(status: Task[Status])(done: Status => Boolean): Task[Status] =
-    status
+  /** What `read` answers once `done` holds for it, looking every few milliseconds, or a failure after half a minute. */
+  def until[A](read: Task[A])(done: A => Boolean): Task[A] =
+    read
       .repeat((Schedule.recurUntil(done) && Schedule.spaced(10.millis)).map(_._1))
-      .timeoutFail(IllegalStateException("The status never showed it"))(30.seconds)
+      .timeoutFail(IllegalStateException("It never came to hold"))(30.seconds)
 
   def backsOff(acquire: Resource[Task, Store[Task, broken.type]]): Task[TestResult] =
     val schedule = RunnerId.ReadModel(BrokenPublicSchedule.id)
@@ -84,23 +84,25 @@ object StatusTest extends ZIOSpecDefault:
         status <- store
           .runners((Translator = unexpected[TranslationRequest, Translation]("Translator"), Mailer = mail))
           .surround:
-            until(store.status): status =>
-              status.runners.exists(runner =>
-                runner.runner == schedule && (runner.state match
-                  case _: Status.State.BackingOff => true
-                  case _                          => false)
-              ) && status.runners.forall(runner => runner.runner == schedule || runner.checkpoint == status.head)
+            // The checkpoint moves past the registration as it is taken, so that alone doesn't say that the mail went out
+            until(mails.get)(_.nonEmpty) *> until(store.status): status =>
+              status.runners.forall:
+                case Status.Runner.ReadModel(`schedule`, _, state) => state != Status.State.Running
+                case Status.Runner.ReadModel(_, progress, _)       => progress.checkpoint == status.head
+                case Status.Runner.Erasure(_, progress, _)         => progress.checkpoint == status.head
+                case Status.Runner.Automation(_, progress, _, _)   => progress.checkpoint == status.head
+                case _: Status.Runner.Job                          => true
         sent <- mails.get
-      yield
-        val byId = status.runners.map(runner => runner.runner -> runner).toMap
-        assertTrue(
-          byId(schedule).state == Status.State.BackingOff(scheduled, classOf[IllegalStateException].getName),
-          byId(schedule).checkpoint.value < scheduled.value,
-          byId(confirmations).state == Status.State.Running,
-          status.runners.collect { case Status.Runner(RunnerId.Erasure(_), _, _, state) => state } ==
-            List(Status.State.Running),
-          sent.map(_.to) == List("ada@example.com")
-        )
+      yield assertTrue(
+        status.runners.collect { case Status.Runner.ReadModel(`schedule`, progress, state) =>
+          (state, progress.checkpoint.value < scheduled.value)
+        } == List((Status.State.BackingOffAt(scheduled, classOf[IllegalStateException].getName), true)),
+        status.runners.collect { case Status.Runner.Automation(`confirmations`, _, state, attempts) =>
+          (state, attempts.setAside)
+        } == List((Status.State.Running, Status.SetAside.nothing)),
+        status.runners.collect { case Status.Runner.Erasure(_, _, state) => state } == List(Status.State.Running),
+        sent.map(_.to) == List("ada@example.com")
+      )
 
   override val spec: Spec[TestEnvironment, Any] = suite("StatusTest")(
     test("a broken async read model version backs off at the event it fails on, on the memory store"):

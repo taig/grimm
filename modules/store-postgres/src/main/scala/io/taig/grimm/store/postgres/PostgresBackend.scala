@@ -6,13 +6,15 @@ import cats.effect.Async
 import cats.effect.Ref
 import cats.effect.Resource
 import cats.effect.std.Console
-import cats.effect.std.NonEmptyHotswap
 import cats.syntax.all.*
 import fs2.Chunk
 import fs2.Stream
+import fs2.concurrent.SignallingRef
 import fs2.io.net.Network
 import io.circe.Json
 import io.circe.syntax.*
+import io.taig.grimm.Comparison
+import io.taig.grimm.Limits
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.QueryItem
@@ -20,9 +22,9 @@ import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
+import io.taig.grimm.store.Backlog
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
-import io.taig.grimm.store.Limits
 import io.taig.grimm.store.Names
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
@@ -46,12 +48,13 @@ import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events in one Postgres schema, in `event`, each read model version in a `<name>_v<n>`
   * table, the current one behind a `view_<name>` view, what those versions are in `read_model`, the registry of every
-  * checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031), the tagging of each event
-  * type in `event_type` (ADR 0048), and the tenure of the application version that holds it in `tenure` (ADR 0056). A
-  * version's table has a column per path its lookups use, named after the path and written with the row: of the scalar
-  * its schema writes, a `cube` of a point's unit vector, a `tstzrange` of a span, a `tsvector` of the beginnings of
-  * texts, or `jsonb`. It has an index per lookup and index method, created before the version is made current, which
-  * holds a text by its first characters and `jsonb` by its hash, so a value of any length fits it (ADR 0039).
+  * checkpoint, each read model version's among them, in `checkpoint` (ADR 0028, ADR 0031), what the runners started and
+  * aren't done with in `entry` (ADR 0065), the tagging of each event type in `event_type` (ADR 0048), and the tenure of
+  * the application version that holds it in `tenure` (ADR 0056). A version's table has a column per path its lookups
+  * use, named after the path and written with the row: of the scalar its schema writes, a `cube` of a point's unit
+  * vector, a `tstzrange` of a span, a `tsvector` of the beginnings of texts, or `jsonb`. It has an index per lookup and
+  * index method, created before the version is made current, which holds a text by its first characters and `jsonb` by
+  * its hash, so a value of any length fits it (ADR 0039).
   *
   * Acquiring it creates its own tables in a schema that has none, and never changes those that are there: a takeover
   * migrates them (ADR 0059). It never creates an extension either: acquiring it refuses, as a
@@ -64,7 +67,6 @@ import scala.concurrent.duration.FiniteDuration
   */
 final private class PostgresBackend[F[_]](
     sessions: Resource[F, Session[F]],
-    connection: Resource[F, Session[F]],
     config: PostgresConfig,
     readModels: List[Backend.ReadModel],
     migrations: List[Migrations.Migration]
@@ -77,11 +79,11 @@ final private class PostgresBackend[F[_]](
   /** Every read model version stored. */
   private val versionTable: String = s"${quote(config.schema)}.read_model"
 
-  /** The lease of the node that runs the store's runners. */
-  private val runnerLock: String = s"${quote(config.schema)}.runner_lock"
-
   /** The registry of the runners' checkpoints. */
   private val checkpoints: String = s"${quote(config.schema)}.checkpoint"
+
+  /** What the runners started and aren't done with. */
+  private val entryTable: String = s"${quote(config.schema)}.entry"
 
   /** The tagging of every event type. */
   private val eventTypeTable: String = s"${quote(config.schema)}.event_type"
@@ -138,54 +140,57 @@ final private class PostgresBackend[F[_]](
           locking.adaptError(timedOut(config.lockTimeout)) *> body(TakingOver(session))
       .adaptError(timedOut(patience))
 
-  /** A connection of its own, whose session holds the node's advisory locks, so Postgres frees them once it is gone.
-    * One of the pool goes back between two transactions, and if the pool has only one, nothing else could run while it
-    * is held.
-    */
-  override def node(version: Fingerprint): Resource[F, Backend.Node[F]] =
-    for
-      connections <- NonEmptyHotswap(connection)
-      building <- Resource.eval(Ref.of[F, Boolean](false))
-    yield Node(version, connections, building)
-
-  /** The node of the application version `version` whose locks are those of the session in `connections`, and which has
-    * the right to build if it is `building`.
+  /** A connection of its own, whose session holds the node's advisory locks. One of the pool goes back between two
+    * transactions, and if the pool has only one, nothing else could run while it is held.
     *
-    * It holds two locks for that: one that any other node asks for, and one that is named after its version, which
-    * tells the others whose node it is.
+    * Connected anew, the node has the store open as before, so it occupies its tenure again at once.
     */
-  private class Node(version: Fingerprint, connections: NonEmptyHotswap[F, Session[F]], building: Ref[F, Boolean])
-      extends Backend.Node[F]:
-    private val builds: (Int, String) = (Lock.Build, config.schema)
+  override def node(id: UUID, version: Fingerprint): Resource[F, Backend.Node[F]] =
+    for
+      occupied <- Resource.eval(Ref.of[F, Option[TenureNumber]](None))
+      connection <- NodeConnection[F](config, id)(link => occupied.get.flatMap(_.traverse_(occupying(link, _))))
+    yield Node(id, version, connection, occupied)
 
-    private val named: (Int, String) = (Lock.Builder, builder(config.schema, version))
+  /** Whoever asks whether the tenure is occupied takes this lock alone, but only for that one statement, so this never
+    * waits for longer.
+    */
+  private def occupying(link: NodeConnection.Link[F], tenure: TenureNumber): F[Unit] =
+    link.session.unique(sharing)((Lock.Occupancy, inTenure(config.schema, tenure))).void
 
-    /** Runs `asking` on the session, or on a new one, which holds nothing yet, if its connection is gone. */
-    private def connected[A](asking: Session[F] => F[A]): F[A] =
-      val reconnecting = building.set(false) *> connections.swap(connection)
-      connections.get.use(_.unique(alive)).void.handleErrorWith(_ => reconnecting) *> connections.get.use(asking)
+  /** The node `id` of the application version `version` whose locks are those of its `connection`, and which `occupied`
+    * a tenure, if it did.
+    *
+    * It holds two locks for the right to build: one that any other node asks for, and one that is named after its
+    * version, which tells the others whose node it is.
+    */
+  private class Node(
+      override val id: UUID,
+      version: Fingerprint,
+      connection: NodeConnection[F],
+      occupied: Ref[F, Option[TenureNumber]]
+  ) extends Backend.Node[F]:
+    private val builds: NodeConnection.Named = (Lock.Build, config.schema)
+
+    private val named: NodeConnection.Named = (Lock.Builder, builder(config.schema, version))
 
     /** Asks once more if another node has the right, but its version's lock is free, or isn't its own: between the two,
       * that node may have given it up, and yet another one taken it.
       */
-    override val takeBuild: F[Backend.Builder] = connected: session =>
-      asking(session).flatMap:
-        case Backend.Builder.Other => asking(session)
+    override val takeBuild: F[Backend.Builder] = connection.ask: link =>
+      asking(link).flatMap:
+        case Backend.Builder.Other => asking(link)
         case builder               => F.pure(builder)
 
-    /** A session that takes a lock twice has to give it up twice, so it asks for this one only if it doesn't have it.
-      * Whoever asks whose node builds shares the version's lock, so two that ask at once never take each other for it.
+    /** Whoever asks whose node builds shares the version's lock, so two that ask at once never take each other for it.
       */
-    private def asking(session: Session[F]): F[Backend.Builder] = F.uncancelable: _ =>
-      building.get
-        .ifM(F.pure(true), session.unique(tryLock)(builds).flatTap(taking(session).whenA(_)))
+    private def asking(link: NodeConnection.Link[F]): F[Backend.Builder] = F.uncancelable: _ =>
+      link
+        .holds(builds)
+        .ifM(F.pure(true), link.take(builds).flatTap(link.session.unique(taken)(named).whenA(_)))
         .ifM(
           F.pure(Backend.Builder.Self),
-          session.unique(tryShared)(named).map(if _ then Backend.Builder.Other else Backend.Builder.Sibling)
+          link.session.unique(tryShared)(named).map(if _ then Backend.Builder.Other else Backend.Builder.Sibling)
         )
-
-    /** Whoever asks shares the version's lock, but only for one statement, so this never waits for longer. */
-    private def taking(session: Session[F]): F[Unit] = building.set(true) *> session.unique(taken)(named).void
 
     /** Asks again and again instead of waiting for the lock in Postgres, as a statement that waits can't be cancelled.
       * The pause between is Postgres's own, so it takes no clock. If the connection is lost meanwhile, the next one
@@ -194,18 +199,26 @@ final private class PostgresBackend[F[_]](
     override def awaitBuild(accepted: Backend.Builder => Boolean): F[Backend.Builder] =
       takeBuild.flatMap: builder =>
         if accepted(builder) then F.pure(builder)
-        else connections.get.use(_.unique(pause)).void.voidError *> awaitBuild(accepted)
+        else connection.use(_.session.unique(pause)).void.voidError *> awaitBuild(accepted)
 
     /** Gives up the version's lock first, so that no other node of it takes this one for a node that builds. */
     override val endBuild: F[Unit] = F.uncancelable: _ =>
-      val ending = connections.get.use(session => session.unique(unlock)(named) *> session.unique(unlock)(builds))
-      building.getAndSet(false).flatMap(ending.void.whenA(_))
+      connection.use: link =>
+        link.holds(builds).flatMap((link.session.unique(NodeConnection.unlock)(named) *> link.release(builds)).whenA(_))
 
-    /** Whoever asks whether the tenure is occupied takes this lock alone, but only for that one statement, so this
-      * never waits for longer.
-      */
     override def occupy(tenure: TenureNumber): F[Unit] =
-      connected(_.unique(sharing)((Lock.Occupancy, occupancy(config.schema, tenure)))).void
+      occupied.set(Some(tenure)) *> connection.ask(occupying(_, tenure))
+
+    /** Once the lock is taken, it is given up on the same connection, as another one never had it. */
+    override def runnerLock(tenure: TenureNumber): Resource[F, Option[Backend.RunnerLock[F]]] =
+      val named = (Lock.Runners, inTenure(config.schema, tenure))
+      Resource
+        .makeFull[F, Option[NodeConnection.Link[F]]](poll =>
+          poll(connection.connected) *> connection.use(link => link.take(named).map(Option.when(_)(link)))
+        )(_.traverse_(_.release(named).voidError))
+        .map(_.map(link => Backend.RunnerLock(link.lost)))
+
+    override val appended: Stream[F, Unit] = Stream.eval(connection.ask(_.pure[F])).flatMap(_.appended)
 
   override def occupied(tenure: TenureNumber): F[Boolean] = sessions.use(occupied(_, tenure))
 
@@ -213,7 +226,7 @@ final private class PostgresBackend[F[_]](
     * own, so it gives the lock up again as it ends.
     */
   private def occupied(session: Session[F], tenure: TenureNumber): F[Boolean] =
-    session.unique(tryAlone)((Lock.Occupancy, occupancy(config.schema, tenure))).map(!_)
+    session.unique(tryAlone)((Lock.Occupancy, inTenure(config.schema, tenure))).map(!_)
 
   /** Asks again and again, as [[Backend.Node.awaitBuild]] does, each time on a connection that it gives back. */
   override def vacated(tenure: TenureNumber): F[Unit] =
@@ -309,16 +322,21 @@ final private class PostgresBackend[F[_]](
         // Only with the version it registers, so a version stored already keeps its checkpoint
         _ <- session
           .execute(
-            sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure)
+            sql"""INSERT INTO #$checkpoints (kind, name, version, #$registrationColumns)
                   VALUES ($runner, $registration)""".command
           )((RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None)))
           .whenA(inserted == Completion.Insert(1))
       yield ()
 
-    /** One statement: an insert that does nothing on a registration, or an update or delete conditioned on the
-      * checkpoint.
+    /** One statement: an insert that does nothing on a registration, or an update or delete conditioned on what it
+      * replaces. Either waits for another one on the same registration to commit, and then compares what that one
+      * wrote.
       */
-    override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
+    override def swap(
+        id: RunnerId,
+        from: Option[Backend.Registration],
+        next: Option[Backend.Registration]
+    ): F[Boolean] =
       Backend.unswappable(id, from, next) match
         case Some(refused) => F.raiseError(refused)
         case None          =>
@@ -326,28 +344,83 @@ final private class PostgresBackend[F[_]](
             case (None, Some(next)) =>
               session
                 .execute(
-                  sql"""INSERT INTO #$checkpoints (kind, name, version, position, failed_position, failure)
+                  sql"""INSERT INTO #$checkpoints
+                          (kind, name, version, #$registrationColumns)
                         VALUES ($runner, $registration) ON CONFLICT DO NOTHING""".command
                 )((id, next))
                 .map(_ == Completion.Insert(1))
             case (Some(from), Some(next)) =>
               session
                 .execute(
-                  sql"""UPDATE #$checkpoints SET (position, failed_position, failure) = ($registration)
-                        WHERE (kind, name, version) = ($runner) AND position = $int8""".command
-                )((next, id, from.value))
+                  sql"""UPDATE #$checkpoints
+                        SET (#$registrationColumns) = ($registration)
+                        WHERE (kind, name, version) = ($runner)
+                          AND (#$registrationColumns)
+                            IS NOT DISTINCT FROM ($registration)""".command
+                )((next, id, from))
                 .map(_ == Completion.Update(1))
             case (Some(from), None) =>
               session
                 .execute(
-                  sql"DELETE FROM #$checkpoints WHERE (kind, name, version) = ($runner) AND position = $int8".command
-                )((id, from.value))
+                  sql"""DELETE FROM #$checkpoints
+                        WHERE (kind, name, version) = ($runner)
+                          AND (#$registrationColumns)
+                            IS NOT DISTINCT FROM ($registration)""".command
+                )((id, from))
                 .map(_ == Completion.Delete(1))
             // Deleting what isn't there writes nothing, but holds only while nothing is
             case (None, None) =>
               session.unique(
                 sql"SELECT NOT EXISTS (SELECT FROM #$checkpoints WHERE (kind, name, version) = ($runner))".query(bool)
               )(id)
+
+    /** Waits for another transaction that wrote the entry to end. */
+    override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Boolean] =
+      session
+        .execute(
+          sql"""INSERT INTO #$entryTable
+                  (kind, name, version, key, #$entryStateColumns)
+                VALUES (${PostgresBackend.runner}, $entryKey, ${PostgresBackend.entryState})
+                ON CONFLICT (kind, name, version, key) DO NOTHING""".command
+        )((runner, entry.key, entry))
+        .map(_ == Completion.Insert(1))
+
+    /** One statement, which waits for another one on the same entry to commit, and then compares what that one wrote.
+      */
+    override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]): F[Boolean] =
+      next match
+        case Some(next) =>
+          session
+            .execute(
+              sql"""UPDATE #$entryTable SET (#$entryStateColumns) = (${PostgresBackend.entryState})
+                    WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
+                      AND (#$entryStateColumns) IS NOT DISTINCT FROM (${PostgresBackend.entryState})""".command
+            )((next, runner, from.key, from))
+            .map(_ == Completion.Update(1))
+        case None =>
+          session
+            .execute(
+              sql"""DELETE FROM #$entryTable
+                    WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
+                      AND (#$entryStateColumns) IS NOT DISTINCT FROM (${PostgresBackend.entryState})""".command
+            )((runner, from.key, from))
+            .map(_ == Completion.Delete(1))
+
+    override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken): F[Boolean] =
+      session
+        .execute(
+          sql"""DELETE FROM #$entryTable
+                WHERE (kind, name, version) = (${PostgresBackend.runner}) AND key = $entryKey
+                  AND position IS NOT DISTINCT FROM ${int8.opt}""".command
+        )((runner, Backend.Entry.Key.of(taken), PostgresBackend.rowPosition(taken)))
+        .map(_ == Completion.Delete(1))
+
+    override def deleteEntries(runner: RunnerId): F[Unit] =
+      session
+        .execute(
+          sql"DELETE FROM #$entryTable WHERE (kind, name, version) = (${PostgresBackend.runner})".command
+        )(runner)
+        .void
 
     /** Takes no DDL lock, which a node that starts would wait for as long as this takes: only the one that builds the
       * version creates its indexes.
@@ -364,20 +437,6 @@ final private class PostgresBackend[F[_]](
         )(id)
         _ <- drop(session, id).whenA(deleted == Completion.Delete(1))
       yield ()
-
-    /** One statement, judging the lease at `at`, never by the database's clock: inserts the lock, or takes it over if
-      * it is `node`'s or expired before `at`.
-      */
-    override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
-      session
-        .option(
-          sql"""INSERT INTO #$runnerLock AS held (holder, expires)
-                VALUES ($uuid, $instant)
-                ON CONFLICT (singleton) DO UPDATE SET holder = excluded.holder, expires = excluded.expires
-                WHERE held.holder = excluded.holder OR held.expires < $instant
-                RETURNING true""".query(bool)
-        )((node, at.plusNanos(lease.toNanos), at))
-        .map(_.isDefined)
 
   /** A transaction on `session` that holds the store-wide lock, so it can insert events. */
   private class Appending(session: Session[F]) extends Transaction(session) with Backend.Appending[F]:
@@ -468,8 +527,6 @@ final private class PostgresBackend[F[_]](
         )((Arr(readModels.map(_.id.name)*), Arr(readModels.map(_.id.version)*)))
         .void
 
-    override val freeRunnerLock: F[Unit] = session.execute(sql"DELETE FROM #$runnerLock".command).void
-
     override def begin(version: Fingerprint): F[Backend.Tenure] =
       session
         .unique(
@@ -513,24 +570,18 @@ final private class PostgresBackend[F[_]](
     * which compares code points as [[Backend.keys]] does. `NULL` sorts last in either direction and matches nothing,
     * but for a filter by what a row doesn't hold.
     */
-  override def lookup(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
-      after: Option[Backend.After],
-      limit: Option[Int]
-  ): F[List[Backend.Row]] =
-    F.fromEither(Backend.declared(readModels, id, lookup))
+  override def lookup(search: Backend.Search, after: Option[Backend.After], limit: Option[Int]): F[List[Backend.Row]] =
+    F.fromEither(Backend.declared(readModels, search.readModel, search.lookup))
       .flatMap: (readModel, lookup) =>
         val seek = after.map(PostgresBackend.seek(readModel, lookup, _))
         val statement =
           sql"""SELECT #${key(readModel)}, stored.state, stored.position
                 FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments, $jsonb AS seek) request
-                WHERE #${(matches(readModel, lookup, arguments) :: seek.toList).mkString(" AND ")}
+                WHERE #${(matches(readModel, lookup, search.arguments) :: seek.toList).mkString(" AND ")}
                 #${ordered(readModel, lookup)}
                 #${limit.fold("")(limit => s"LIMIT $limit")}""".apply(
             (
-              PostgresBackend.encoded(lookup, arguments),
+              PostgresBackend.encoded(lookup, search.arguments),
               Json.obj(
                 "orderings" -> Json.fromValues(after.toList.flatMap(_.orderings).map(_.getOrElse(Json.Null))),
                 "key" -> Json.fromValues(after.toList.flatMap(_.key).map(Json.fromString))
@@ -539,25 +590,66 @@ final private class PostgresBackend[F[_]](
           )
         sessions.use(_.execute(statement.fragment.query(rowOf))(statement.argument))
 
+  /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. Postgres reads the
+    * rows in the index's order, past those that wait, and stops once it has as many as it may have. Only those are
+    * joined with their entries.
+    *
+    * `IS NOT TRUE` keeps Postgres from making a join of the `EXISTS`. It would look up the entry of each row that
+    * waits. As it is, it hashes the entries that wait once, unless they are too many to be held in memory.
+    */
+  override def startable(
+      search: Backend.Search,
+      runner: RunnerId,
+      at: Instant,
+      limit: Int
+  ): F[List[Backend.Startable]] =
+    F.fromEither(Backend.declared(readModels, search.readModel, search.lookup))
+      .flatMap: (readModel, lookup) =>
+        val statement =
+          sql"""SELECT #${key(readModel)}, stored.state, stored.position, #$entryColumns
+                FROM (
+                  SELECT stored.*
+                  FROM #${table(readModel)} stored
+                    CROSS JOIN (SELECT $jsonb AS arguments) request
+                  WHERE #${matches(readModel, lookup, search.arguments)}
+                    AND EXISTS (
+                      SELECT FROM #$entryTable entry
+                      WHERE (entry.kind, entry.name, entry.version) = (${PostgresBackend.runner})
+                        AND entry.key = to_jsonb(#${key(readModel)})
+                        AND entry.position = stored.position
+                        AND entry.due > ${PostgresBackend.instant}
+                    ) IS NOT TRUE
+                  #${ordered(readModel, lookup)}
+                  LIMIT $int4
+                ) stored
+                  LEFT JOIN #$entryTable entry
+                    ON (entry.kind, entry.name, entry.version) = (${PostgresBackend.runner})
+                      AND entry.key = to_jsonb(#${key(readModel)})
+                #${ordered(readModel, lookup)}""".query(rowOf *: PostgresBackend.entry.opt)
+        sessions
+          .use(_.execute(statement)((PostgresBackend.encoded(lookup, search.arguments), runner, at, limit, runner)))
+          .map(_.map(Backend.Startable(_, _)))
+
   /** One statement, over the rows that [[lookup]] finds with the same arguments, in the same order. It answers one row,
     * whose array holds the keys one after the other: a row of its own for each costs far more than what is in it. A
     * global read model's one row has a key without a value, so whether it is there says it all.
     */
-  override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]] =
-    F.fromEither(Backend.declared(readModels, id, lookup))
+  override def keys(search: Backend.Search): F[List[List[String]]] =
+    F.fromEither(Backend.declared(readModels, search.readModel, search.lookup))
       .flatMap: (readModel, declared) =>
         if readModel.keys.isEmpty then
-          count(id, lookup, List(arguments)).map(_.flatMap(count => List.fill(count.toInt)(Nil)))
+          count(search.readModel, search.lookup, List(search.arguments))
+            .map(_.flatMap(count => List.fill(count.toInt)(Nil)))
         else
           val statement =
             sql"""SELECT array(
                     SELECT #${key(readModel)}
                     FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request
-                    WHERE #${matches(readModel, declared, arguments)}
+                    WHERE #${matches(readModel, declared, search.arguments)}
                     #${ordered(readModel, declared)}
                   )""".query(_text)
           sessions
-            .use(_.unique(statement)(PostgresBackend.encoded(declared, arguments)))
+            .use(_.unique(statement)(PostgresBackend.encoded(declared, search.arguments)))
             .map(_.flattenTo(List).grouped(readModel.keys.size).toList)
 
   /** One statement, so every count is as of the one snapshot it reads, over the rows that [[lookup]] finds with the
@@ -610,8 +702,8 @@ final private class PostgresBackend[F[_]](
     * element however often its array repeats it. An element is given in the form that comes first as text, which only
     * the zeros of its numbers decide between.
     */
-  override def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[Backend.Counted]] =
-    F.fromEither(Backend.counting(readModels, id, lookup))
+  override def countPer(search: Backend.Search): F[List[Backend.Counted]] =
+    F.fromEither(Backend.counting(readModels, search.readModel, search.lookup))
       .flatMap: (readModel, lookup, counting) =>
         val per = s"stored.${derived(readModel, counting.per)._1}"
         val highest = counting.highest.fold("NULL::jsonb"): path =>
@@ -624,11 +716,105 @@ final private class PostgresBackend[F[_]](
                   FROM jsonb_array_elements(#$per) element
                   GROUP BY element.value
                 ) held
-                WHERE #${matches(readModel, lookup, arguments)}
+                WHERE #${matches(readModel, lookup, search.arguments)}
                 GROUP BY held.value""".query(jsonb *: int8 *: jsonb.opt)
         sessions
-          .use(_.execute(statement)(PostgresBackend.encoded(lookup, arguments)))
+          .use(_.execute(statement)(PostgresBackend.encoded(lookup, search.arguments)))
           .map(_.map(Backend.Counted(_, _, _)))
+
+  /** One statement, over the rows that [[lookup]] would find at any time with the same arguments, in up to two groups:
+    * those that are due and those that are due later. `OFFSET 0` keeps Postgres from reading the time out of the
+    * arguments again for each row, which took most of the statement's time.
+    */
+  override def backlog(search: Backend.Search): F[Backlog] =
+    F.fromEither(Backend.timed(readModels, search.readModel, search.lookup))
+      .flatMap: (readModel, lookup, timed) =>
+        val (name, holds) = derived(readModel, lookup.filters(timed).column)
+        val at = PostgresBackend.cast(holds, s"(request.arguments -> $timed)")
+        val statement =
+          sql"""SELECT stored.#$name <= given.at, count(*), min(stored.#$name)
+                FROM #${table(readModel)} stored, (SELECT $jsonb AS arguments) request,
+                  LATERAL (SELECT #$at AS at OFFSET 0) given
+                WHERE #${matches(readModel, lookup, search.arguments.updated(timed, None))}
+                GROUP BY 1""".query(bool *: PostgresBackend.backlogged)
+        sessions
+          .use(_.execute(statement)(PostgresBackend.encoded(lookup, search.arguments)))
+          .map(_.toMap)
+          .map(rows => Backlog(due = rows.get(true), later = rows.get(false)))
+
+  /** One statement, whose answer holds the backlog, how many entries failed and wait, and an entry in each of its rows.
+    * It has one row without an entry if there is none. It reads the entries first, and finds the row of each by its
+    * key, so that the rows are read only once otherwise, as by [[backlog]], however many of them have an entry.
+    */
+  override def workload(
+      search: Backend.Search,
+      runner: RunnerId,
+      attempts: Int,
+      at: Instant,
+      limit: Int
+  ): F[Backend.Workload] =
+    F.fromEither(Backend.timed(readModels, search.readModel, search.lookup))
+      .flatMap: (readModel, lookup, timed) =>
+        val (name, holds) = derived(readModel, lookup.filters(timed).column)
+        val time = PostgresBackend.cast(holds, s"(request.arguments -> $timed)")
+        val rows = matches(readModel, lookup, search.arguments.updated(timed, None))
+        val statement =
+          sql"""WITH request AS (SELECT $jsonb AS arguments),
+                entered AS (
+                  SELECT #$entryColumns, entry.failures >= $int4 AS exhausted
+                  FROM #$entryTable entry
+                    JOIN #${table(readModel)} stored ON #${enters(readModel)} AND entry.position = stored.position
+                    CROSS JOIN request
+                  WHERE (entry.kind, entry.name, entry.version) = (${PostgresBackend.runner}) AND #$rows
+                ),
+                backlog AS (
+                  SELECT
+                    count(*) FILTER (WHERE stored.#$name <= given.at) AS due,
+                    min(stored.#$name) FILTER (WHERE stored.#$name <= given.at) AS first_due,
+                    count(*) FILTER (WHERE stored.#$name > given.at) AS later,
+                    min(stored.#$name) FILTER (WHERE stored.#$name > given.at) AS first_later
+                  FROM #${table(readModel)} stored, request, LATERAL (SELECT #$time AS at OFFSET 0) given
+                  WHERE #$rows
+                    AND NOT EXISTS (
+                      SELECT FROM entered entry
+                      WHERE #${enters(readModel)} AND (entry.node IS NOT NULL OR entry.due > ${PostgresBackend.instant})
+                    )
+                )
+                SELECT backlog.due, backlog.first_due, backlog.later, backlog.first_later,
+                  waiting.others, waiting.exhausted, #$entryColumns
+                FROM backlog
+                  CROSS JOIN (
+                    SELECT count(*) FILTER (WHERE NOT exhausted) AS others, count(*) FILTER (WHERE exhausted) AS exhausted
+                    FROM entered WHERE #$waits
+                  ) waiting
+                  LEFT JOIN (
+                    SELECT * FROM entered WHERE NOT #$waits
+                    UNION ALL (${most("NOT exhausted")})
+                    UNION ALL (${most("exhausted")})
+                  ) entry ON TRUE"""
+            .query(PostgresBackend.backlog *: int8 *: int8 *: PostgresBackend.entry.opt)
+        sessions
+          .use(
+            _.execute(statement)(
+              (PostgresBackend.encoded(lookup, search.arguments), attempts, runner, at, limit, limit)
+            )
+          )
+          .flatMap: rows =>
+            val (givingUp, others) = rows.flatMap(_._4).partition(_.exhausted(attempts))
+            rows.headOption
+              .map: (backlog, waiting, exhausted, _) =>
+                Backend.Workload(
+                  backlog,
+                  attempts = Backend.Attempts.of(others, waiting),
+                  givingUp = Backend.Attempts.of(givingUp, waiting = exhausted)
+                )
+              .liftTo[F](IllegalStateException("The workload of a job has no row"))
+
+  /** The condition under which an entry of `readModel`, aliased `entry`, is of the row aliased `stored`, by its key. */
+  private def enters(readModel: Backend.ReadModel): String =
+    val conditions = readModel.keys.zipWithIndex.map: (key, index) =>
+      s"(entry.key ->> $index) = stored.${quote(snake(key))}"
+    ("TRUE" :: conditions).mkString("(", " AND ", ")")
 
   /** The events `query` selects after `after` and up to `upTo`, in position order, at most `limit` of them: one
     * statement on `session`.
@@ -654,8 +840,40 @@ final private class PostgresBackend[F[_]](
   /** Every registration in the registry: one statement on `session`. */
   private def registrations(session: Session[F]): F[Map[RunnerId, Backend.Registration]] =
     session
-      .execute(sql"SELECT kind, name, version, position, failed_position, failure FROM #$checkpoints".query(registered))
+      .execute(
+        sql"""SELECT kind, name, version, #$registrationColumns
+              FROM #$checkpoints""".query(registered)
+      )
       .map(_.toMap)
+
+  override def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]] =
+    sessions.use(
+      _.execute(
+        sql"""SELECT #$entryColumns FROM #$entryTable entry
+              WHERE (kind, name, version) = (${PostgresBackend.runner})
+              ORDER BY due, key LIMIT ${int8.opt}""".query(entry)
+      )((runner, limit.map(_.toLong)))
+    )
+
+  /** One statement, whose answer holds how many entries failed and wait, and an entry in each of its rows. It has one
+    * row without an entry if there is none.
+    */
+  override def attempts(runner: RunnerId, limit: Int): F[Backend.Attempts] =
+    sessions
+      .use:
+        _.execute(
+          sql"""WITH entered AS (
+                  SELECT #$entryColumns FROM #$entryTable entry
+                  WHERE (kind, name, version) = (${PostgresBackend.runner})
+                )
+                SELECT waiting.count, #$entryColumns
+                FROM (SELECT count(*) FROM entered WHERE #$waits) waiting
+                  LEFT JOIN (
+                    SELECT * FROM entered WHERE NOT #$waits
+                    UNION ALL (${most("TRUE")})
+                  ) entry ON TRUE""".query(int8 *: PostgresBackend.entry.opt)
+        )((runner, limit))
+      .map(rows => Backend.Attempts.of(rows.flatMap(_._2), waiting = rows.headOption.fold(0L)(_._1)))
 
   override val eventTypes: F[List[Backend.EventType]] = sessions.use(recorded)
 
@@ -672,12 +890,14 @@ final private class PostgresBackend[F[_]](
             FROM #$eventTypeTable""".query(eventType)
     )
 
-  override def releaseRunnerLock(node: UUID): F[Unit] =
-    sessions.use(_.execute(sql"DELETE FROM #$runnerLock WHERE holder = $uuid".command)(node)).void
-
-  /** Judges the lease at `at`, as taking the lock does. */
-  override def runnerLockHolder(at: Instant): F[Option[UUID]] =
-    sessions.use(_.option(sql"SELECT holder FROM #$runnerLock WHERE expires >= $instant".query(uuid))(at))
+  /** Finds the session that has the lock, which Postgres shows by the name of its node's connection. */
+  override val runnerLockHolder: F[Option[UUID]] =
+    sessions.use: session =>
+      tenured(session).flatMap:
+        _.flatTraverse: held =>
+          session
+            .option(holding)((Lock.Runners, inTenure(config.schema, held.number)))
+            .map(_.flatMap(NodeConnection.identified))
 
   /** The versions stored of `readModel`'s name besides its own. */
   private def others(session: Session[F], readModel: Backend.ReadModel): F[List[ReadModel.Id]] =
@@ -820,7 +1040,7 @@ final private class PostgresBackend[F[_]](
       case io.taig.grimm.Lookup.Kind.StartsWith => s"stored.$name @@ ($argument #>> '{}')::tsquery"
       case io.taig.grimm.Lookup.Kind.Near       =>
         // The GiST index serves the box around the center, the chord decides
-        val box = s"cube_enlarge(${cast(Backend.Holds.Point, s"($argument -> 'center')")}, " +
+        val box = s"cube_enlarge(${cast(Comparison.Holds.Point, s"($argument -> 'center')")}, " +
           s"($argument ->> 'margin')::float8, 3)"
         s"(stored.$name <@ $box AND ${chord(s"stored.$name", argument)} <= ($argument ->> 'within')::float8)"
       case io.taig.grimm.Lookup.Kind.Overlaps =>
@@ -829,6 +1049,7 @@ final private class PostgresBackend[F[_]](
           s"(CASE WHEN ($argument -> '$side' ->> 'inclusive')::boolean THEN '$inclusive' ELSE '$exclusive' END)"
         s"stored.$name && tstzrange(${bound("lower")}, ${bound("upper")}, " +
           s"${inclusive("lower", "[", "(")} || ${inclusive("upper", "]", ")")})"
+      case io.taig.grimm.Lookup.Kind.Due => compares(holds, s"stored.$name", "<=", cast(holds, argument))
       // An ordering is never among the filters
       case io.taig.grimm.Lookup.Kind.Ascending | io.taig.grimm.Lookup.Kind.Descending => "TRUE"
 
@@ -837,6 +1058,8 @@ final private class PostgresBackend[F[_]](
 
   /** The events as one `jsonb` array, inserted in order unless one of their ids is stored already or `condition`
     * selects a stored event. It returns each inserted id with its position, and each id stored already without one.
+    *
+    * If it inserts any, every node is told so once the transaction commits (ADR 0067).
     */
   private def inserting(events: NonEmptyList[NewEvent], condition: Option[AppendCondition]): AppliedFragment =
     val guard = condition.foldMap: condition =>
@@ -851,8 +1074,10 @@ final private class PostgresBackend[F[_]](
             WHERE NOT EXISTS (SELECT FROM duplicate)""".apply((Arr(events.toList.map(_.id)*), records(events))) |+|
       guard |+|
       sql""" ORDER BY appended.ordinal RETURNING id, position
-          )
-          SELECT id, position FROM inserted UNION ALL SELECT id, NULL FROM duplicate""".apply(Void)
+          ),
+          told AS (SELECT pg_notify($text, '') FROM inserted LIMIT 1)
+          SELECT id, position FROM inserted, told UNION ALL SELECT id, NULL FROM duplicate"""
+        .apply(NodeConnection.channel(config.schema))
 
   /** The events as one `jsonb` array of records, each with its `ordinal` among them. */
   private def records(events: NonEmptyList[NewEvent]): Json =
@@ -874,8 +1099,8 @@ final private class PostgresBackend[F[_]](
 object PostgresBackend:
   /** The first keys of the two-int advisory locks a store takes, each with `hashtext` of its schema as the second. All
     * of them are a transaction's, but for those of a node, which its session holds: that it builds, and, with
-    * `hashtext` of what [[builder]] and [[occupancy]] say as the second key, for which application version it does, and
-    * which tenure it has a store open in.
+    * `hashtext` of what [[builder]] and [[inTenure]] say as the second key, for which application version it does,
+    * which tenure it has a store open in, and that it runs the runners of that tenure.
     *
     * No later release may change what names a lock: nodes of two of them run beside each other during a deploy, and
     * only wait for each other if they ask for the same one.
@@ -887,6 +1112,7 @@ object PostgresBackend:
     val Build: Int = 0x67726970
     val Occupancy: Int = 0x67726971
     val Builder: Int = 0x67726972
+    val Runners: Int = 0x67726973
 
   /** What an entry of an index has room for: the bytes of its columns, besides its own header of up to 16, and how many
     * columns there are. A B-tree takes entries of up to 2704 bytes, and a GiST page of 8152 has to hold two, each with
@@ -910,10 +1136,6 @@ object PostgresBackend:
   private val shared: skunk.Query[(Int, String), Boolean] =
     sql"SELECT true FROM pg_advisory_xact_lock_shared($int4, hashtext($text))".query(bool)
 
-  /** Takes the session's lock if it is free, and says whether it did. */
-  private val tryLock: skunk.Query[(Int, String), Boolean] =
-    sql"SELECT pg_try_advisory_lock($int4, hashtext($text))".query(bool)
-
   /** Takes the session's lock, and waits until it is free. */
   private val taken: skunk.Query[(Int, String), Boolean] =
     sql"SELECT true FROM pg_advisory_lock($int4, hashtext($text))".query(bool)
@@ -930,10 +1152,22 @@ object PostgresBackend:
   private val tryShared: skunk.Query[(Int, String), Boolean] =
     sql"SELECT pg_try_advisory_xact_lock_shared($int4, hashtext($text))".query(bool)
 
-  /** What names the lock that the nodes share which have a store of `schema` open in the tenure numbered `tenure`. No
-    * later release may change it, as for every [[Lock]].
+  /** What names the locks of the tenure numbered `tenure` in `schema`: the one that the nodes share which have a store
+    * open in it, and the one of the node that runs its runners. No later release may change it, as for every [[Lock]].
     */
-  private[postgres] def occupancy(schema: String, tenure: TenureNumber): String = s"$schema ${tenure.value}"
+  private[postgres] def inTenure(schema: String, tenure: TenureNumber): String = s"$schema ${tenure.value}"
+
+  /** The name that Postgres shows the session by that holds a lock alone. */
+  private val holding: skunk.Query[(Int, String), String] =
+    sql"""SELECT activity.application_name
+          FROM pg_locks held JOIN pg_stat_activity activity ON activity.pid = held.pid
+          WHERE held.locktype = 'advisory'
+            AND held.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            AND held.classid = $int4::oid
+            AND held.objid = hashtext($text)::oid
+            AND held.objsubid = 2
+            AND held.mode = 'ExclusiveLock'
+            AND held.granted""".query(text)
 
   /** What names the lock that the node has which builds the application version `version` in `schema`. No later release
     * may change it, as for every [[Lock]].
@@ -950,24 +1184,8 @@ object PostgresBackend:
             WHERE pg_namespace.nspname = $text AND pg_class.relname = $text
           )""".query(bool)
 
-  /** Gives the session's lock up, and says whether it held it. */
-  private val unlock: skunk.Query[(Int, String), Boolean] =
-    sql"SELECT pg_advisory_unlock($int4, hashtext($text))".query(bool)
-
-  /** Succeeds while the session has its connection. */
-  private val alive: skunk.Query[Void, Boolean] = sql"SELECT true".query(bool)
-
   /** How long a session waits before it asks for a lock again that it didn't get. */
   private val pause: skunk.Query[Void, Boolean] = sql"SELECT true FROM pg_sleep(0.1)".query(bool)
-
-  /** Keeps a session that does nothing for long, and has Postgres notice within half a minute that its node is gone. */
-  private val enduring: skunk.Query[Void, String] =
-    sql"""SELECT concat(
-            set_config('idle_session_timeout', '0', false),
-            set_config('tcp_keepalives_idle', '15', false),
-            set_config('tcp_keepalives_interval', '5', false),
-            set_config('tcp_keepalives_count', '3', false)
-          )""".query(text)
 
   /** `timeout` as the setting `lock_timeout` takes it, where none at all would mean to wait for good. */
   private def milliseconds(timeout: FiniteDuration): String = s"${timeout.toMillis.max(1)}ms"
@@ -979,6 +1197,18 @@ object PostgresBackend:
 
   /** A time, as the `timestamptz` that holds it to the microsecond. */
   private val instant: Encoder[Instant] = timestamptz.contramap(_.atOffset(ZoneOffset.UTC))
+
+  /** How many rows there are and when the first of them is due. */
+  private val backlogged: Decoder[Backlog.Rows] =
+    (int8 *: timestamptz).map((count, first) => Backlog.Rows(count, first.toInstant))
+
+  /** How many rows are due and when the first of them is, and how many are due later and when the first of those is. */
+  private val backlog: Decoder[Backlog] =
+    (int8 *: timestamptz.opt *: int8 *: timestamptz.opt).map: (due, firstDue, later, firstLater) =>
+      Backlog(
+        firstDue.map(first => Backlog.Rows(due, first.toInstant)),
+        firstLater.map(first => Backlog.Rows(later, first.toInstant))
+      )
 
   /** A read model version's identity, as the `name` and `version` columns of `read_model`. */
   private val versionId: Codec[ReadModel.Id] =
@@ -999,35 +1229,103 @@ object PostgresBackend:
 
   /** A runner's identity, as the `kind`, `name` and `version` columns of the registry: a read model version by its read
     * model's name and its version, the erasure runner by the fingerprint of what it erases, and an automation by its
-    * name, both with version 0.
+    * name, as is a job, all with version 0.
     */
   private val runner: Encoder[RunnerId] = (text *: text *: int4).contramap:
     case RunnerId.ReadModel(id)    => ("read_model", id.name, id.version)
     case RunnerId.Erasure(erasing) => ("erasure", erasing.value, 0)
     case RunnerId.Automation(name) => ("automation", name, 0)
+    case RunnerId.Job(name)        => ("job", name, 0)
 
-  /** A registration, as the `position`, `failed_position` and `failure` columns of the registry. */
+  /** The columns of the registry that [[registration]] writes, and that [[registered]] reads after the runner's. */
+  private val registrationColumns: String =
+    "position, failed_position, failure, paused_until, refusals, paused_for"
+
+  /** A registration, as the [[registrationColumns]] of the registry. */
   private val registration: Encoder[Backend.Registration] =
-    (int8 *: int8.opt *: text.opt).contramap: registration =>
+    (int8 *: int8.opt *: text.opt *: instant.opt *: int4.opt *: interval).contramap: registration =>
       (
         registration.checkpoint.value,
         registration.failure.map(_.position.value),
-        registration.failure.map(_.exception)
+        registration.failure.map(_.exception),
+        registration.pause.map(_.until),
+        registration.pause.map(_.refusals),
+        registration.pausedFor
       )
 
   /** A row of the registry: the runner it registers, and its registration. */
   private val registered: Decoder[(RunnerId, Backend.Registration)] =
-    (text *: text *: int4 *: int8 *: int8.opt *: text.opt).emap: (kind, name, version, position, failedAt, failure) =>
-      val id = kind match
-        case "read_model" => Right(RunnerId.ReadModel(ReadModel.Id(name, version)))
-        case "erasure"    => Right(RunnerId.Erasure(Fingerprint.stored(name)))
-        case "automation" => Right(RunnerId.Automation(name))
-        case _            => Left(s"No runner is of the kind $kind")
-      id.map: id =>
-        id -> Backend.Registration(
-          Position(position),
-          (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception))
+    (text *: text *: int4 *: int8 *: int8.opt *: text.opt *: timestamptz.opt *: int4.opt *: interval).emap:
+      (kind, name, version, position, failedAt, failure, pausedUntil, refusals, pausedFor) =>
+        val id = kind match
+          case "read_model" => Right(RunnerId.ReadModel(ReadModel.Id(name, version)))
+          case "erasure"    => Right(RunnerId.Erasure(Fingerprint.stored(name)))
+          case "automation" => Right(RunnerId.Automation(name))
+          case "job"        => Right(RunnerId.Job(name))
+          case _            => Left(s"No runner is of the kind $kind")
+        id.map: id =>
+          id -> Backend.Registration(
+            Position(position),
+            (failedAt, failure).mapN((at, exception) => Backend.Failure(Position(at), exception)),
+            (pausedUntil, refusals).mapN((until, refusals) => Backend.Pause(until.toInstant, refusals)),
+            pausedFor
+          )
+
+  /** The key of an entry, as its `key` column: an event by its position, and a row by the texts of its key. */
+  private val entryKey: Encoder[Backend.Entry.Key] = jsonb.contramap:
+    case Backend.Entry.Key.Event(position) => Json.fromLong(position.value)
+    case Backend.Entry.Key.Row(key)        => Json.fromValues(key.map(Json.fromString))
+
+  /** What an entry is of, as its `key` and `position` columns: the position is there for a row alone. */
+  private val entryTaken: Decoder[Backend.Entry.Taken] = (jsonb *: int8.opt).emap:
+    case (key, None)           => key.as[Long].bimap(_.getMessage, at => Backend.Entry.Taken.Event(Position(at)))
+    case (key, Some(position)) =>
+      key.as[List[String]].bimap(_.getMessage, Backend.Entry.Taken.Row(_, Position(position)))
+
+  /** The `position` column of an entry of what was `taken`. An event has its position as its key already. */
+  private def rowPosition(taken: Backend.Entry.Taken): Option[Long] = taken match
+    case Backend.Entry.Taken.Event(_)         => None
+    case Backend.Entry.Taken.Row(_, position) => Some(position.value)
+
+  /** The columns of `entry` that [[entryState]] writes, and that [[entry]] reads after the key. */
+  private val entryStateColumns: String = "position, tried, due, failures, failure, node, started"
+
+  /** What an entry says of its key, as the [[entryStateColumns]] of `entry`. */
+  private val entryState: Encoder[Backend.Entry] =
+    (int8.opt *: instant.opt *: instant *: int4 *: text.opt *: uuid.opt *: instant.opt).contramap: entry =>
+      (
+        rowPosition(entry.taken),
+        entry.failure.map(_.since),
+        entry.due,
+        entry.failure.fold(0)(_.times),
+        entry.failure.map(_.exception),
+        entry.start.map(_.node),
+        entry.start.map(_.at)
+      )
+
+  /** The columns of `entry`, aliased so, that [[entry]] reads. */
+  private val entryColumns: String =
+    s"key, $entryStateColumns".split(", ").map("entry." + _).mkString(", ")
+
+  /** A row of `entry`, but for the runner it is of. */
+  private val entry: Decoder[Backend.Entry] =
+    (entryTaken *: timestamptz.opt *: timestamptz *: int4 *: text.opt *: uuid.opt *: timestamptz.opt).map:
+      (taken, tried, due, failures, exception, node, started) =>
+        Backend.Entry(
+          taken,
+          due.toInstant,
+          (tried, exception).mapN((tried, exception) => Backend.Entry.Failure(tried.toInstant, failures, exception)),
+          (node, started).mapN((node, started) => Backend.Entry.Start(node, started.toInstant))
         )
+
+  /** Whether a row of `entry` is of something that failed and that nothing tries, as [[Backend.Entry.waits]] says. */
+  private val waits: String = "(failures > 0 AND node IS NULL)"
+
+  /** The query for those rows of `entered` that failed most, of those that failed and wait and meet the `condition`: as
+    * many as it is given, and of those that failed as often, those due first.
+    */
+  private def most(condition: String): Fragment[Int] =
+    sql"SELECT * FROM entered WHERE #$waits AND #$condition ORDER BY failures DESC, due LIMIT $int4"
 
   /** What depends on the table or view the first argument names, or on its row type, other than the view itself and the
     * one the second argument names: views by their names, anything else, such as a function returning its rows, as
@@ -1107,61 +1405,61 @@ object PostgresBackend:
   private[postgres] def column(path: List[String]): String = Names.column(path)
 
   /** The quoted name of `readModel`'s derived column at `path`, and what it holds. */
-  private def derived(readModel: Backend.ReadModel, path: List[String]): (String, Backend.Holds) =
-    (quote(column(path)), readModel.columns.find(_.path == path).fold(Backend.Holds.Document)(_.holds))
+  private def derived(readModel: Backend.ReadModel, path: List[String]): (String, Comparison.Holds) =
+    (quote(column(path)), readModel.columns.find(_.path == path).fold(Comparison.Holds.Document)(_.holds))
 
   /** The SQL type of a derived column that holds `holds`: text in the `C` collation, so it compares code points, a
     * date-time as a `timestamptz`, which holds its canonical text's six fraction digits exactly, a point as the `cube`
     * of its unit vector, whose coordinates are the `float8`s the store computed, a span as a `tstzrange`, and the
     * beginnings of texts as a `tsvector`, each a lexeme of its own.
     */
-  private def columnType(holds: Backend.Holds): String = holds match
-    case Backend.Holds.Text                                 => "text COLLATE \"C\""
-    case Backend.Holds.Number                               => "numeric"
-    case Backend.Holds.Boolean                              => "boolean"
-    case Backend.Holds.Instant                              => "timestamptz"
-    case Backend.Holds.Point                                => "cube"
-    case Backend.Holds.Span                                 => "tstzrange"
-    case Backend.Holds.Beginnings                           => "tsvector"
-    case Backend.Holds.PlainValues | Backend.Holds.Document => "jsonb"
+  private def columnType(holds: Comparison.Holds): String = holds match
+    case Comparison.Holds.Text                                    => "text COLLATE \"C\""
+    case Comparison.Holds.Number                                  => "numeric"
+    case Comparison.Holds.Boolean                                 => "boolean"
+    case Comparison.Holds.Instant                                 => "timestamptz"
+    case Comparison.Holds.Point                                   => "cube"
+    case Comparison.Holds.Span                                    => "tstzrange"
+    case Comparison.Holds.Beginnings                              => "tsvector"
+    case Comparison.Holds.PlainValues | Comparison.Holds.Document => "jsonb"
 
   /** The `jsonb` expression `json` as a value of a derived column that holds `holds`, or `NULL` if it is. A date-time's
     * canonical text names its offset, so it reads the same whatever the session's time zone. A point's coordinates,
     * written as the shortest decimals that name them, are read back as exactly the same `float8`s.
     */
-  private def cast(holds: Backend.Holds, json: String): String = holds match
-    case Backend.Holds.Text    => s"($json #>> '{}')"
-    case Backend.Holds.Number  => s"($json)::numeric"
-    case Backend.Holds.Boolean => s"($json)::boolean"
-    case Backend.Holds.Instant => s"($json #>> '{}')::timestamptz"
-    case Backend.Holds.Point   => s"(translate(($json)::text, '[]', '()'))::cube"
+  private def cast(holds: Comparison.Holds, json: String): String = holds match
+    case Comparison.Holds.Text    => s"($json #>> '{}')"
+    case Comparison.Holds.Number  => s"($json)::numeric"
+    case Comparison.Holds.Boolean => s"($json)::boolean"
+    case Comparison.Holds.Instant => s"($json #>> '{}')::timestamptz"
+    case Comparison.Holds.Point   => s"(translate(($json)::text, '[]', '()'))::cube"
     // Without bounds, a range is unbounded rather than `NULL`
-    case Backend.Holds.Span =>
+    case Comparison.Holds.Span =>
       s"(CASE WHEN $json IS NULL THEN NULL " +
         s"ELSE tstzrange(($json ->> 'start')::timestamptz, ($json ->> 'end')::timestamptz, '[)') END)"
     // The texts as they are, without a parser, a dictionary or a configuration, which would know a language
-    case Backend.Holds.Beginnings =>
+    case Comparison.Holds.Beginnings =>
       s"(CASE WHEN $json IS NULL THEN NULL " +
         s"ELSE array_to_tsvector(ARRAY(SELECT jsonb_array_elements_text($json))) END)"
-    case Backend.Holds.PlainValues | Backend.Holds.Document => json
+    case Comparison.Holds.PlainValues | Comparison.Holds.Document => json
 
   /** The highest value of the derived column `column`, which holds the scalar `holds`, among the rows of a group, as
     * the `jsonb` a backend compares, or `NULL` if none of them has one. Text compares in the collation of its column.
     */
-  private def highest(holds: Backend.Holds, column: String): String = holds match
-    case Backend.Holds.Boolean => s"to_jsonb(bool_or($column))"
-    case Backend.Holds.Instant =>
+  private def highest(holds: Comparison.Holds, column: String): String = holds match
+    case Comparison.Holds.Boolean => s"to_jsonb(bool_or($column))"
+    case Comparison.Holds.Instant =>
       s"to_jsonb(to_char(max($column) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))"
     // A store refuses to look for the highest of anything that isn't a scalar
-    case Backend.Holds.Text | Backend.Holds.Number | Backend.Holds.Point | Backend.Holds.Span |
-        Backend.Holds.Beginnings | Backend.Holds.PlainValues | Backend.Holds.Document =>
+    case Comparison.Holds.Text | Comparison.Holds.Number | Comparison.Holds.Point | Comparison.Holds.Span |
+        Comparison.Holds.Beginnings | Comparison.Holds.PlainValues | Comparison.Holds.Document =>
       s"to_jsonb(max($column))"
 
   /** The `argument` of `filter` as a statement's parameter holds it, for the filter's condition to read: as the store
     * gives it, but for the beginnings of texts, which are the text of a [[tsquery]].
     */
   private def parameter(filter: Backend.Part, argument: Json): Json = filter.kind match
-    case io.taig.grimm.Lookup.Kind.StartsWith => Json.fromString(tsquery(Backend.texts(argument)))
+    case io.taig.grimm.Lookup.Kind.StartsWith => Json.fromString(tsquery(Comparison.texts(argument)))
     case _                                    => argument
 
   /** The text of a `tsquery` that a `tsvector` matches if each of `beginnings` begins one of its lexemes. A quoted text
@@ -1178,16 +1476,16 @@ object PostgresBackend:
   /** What an index holds of `value`, a value of a derived column that holds `holds`: the first characters of a text and
     * the hash of `jsonb`, so that it fits an entry whatever its length, and anything else as it is (ADR 0039).
     */
-  private def indexed(holds: Backend.Holds, value: String): String = holds match
-    case Backend.Holds.Text                                 => s"left($value, ${Limits.characters})"
-    case Backend.Holds.PlainValues | Backend.Holds.Document => s"jsonb_hash_extended($value, 0)"
-    case _                                                  => value
+  private def indexed(holds: Comparison.Holds, value: String): String = holds match
+    case Comparison.Holds.Text                                    => s"left($value, ${Limits.characters})"
+    case Comparison.Holds.PlainValues | Comparison.Holds.Document => s"jsonb_hash_extended($value, 0)"
+    case _                                                        => value
 
   /** Whether the derived column `column`, which holds `holds`, compares as `operator`, one of `=`, `>=` and `<=`, with
     * `value`. If an index holds less than the whole of either, what it holds of both is compared first, which narrows
     * the rows down through the index: it compares alike wherever the whole does.
     */
-  private def compares(holds: Backend.Holds, column: String, operator: String, value: String): String =
+  private def compares(holds: Comparison.Holds, column: String, operator: String, value: String): String =
     val whole = s"$column $operator $value"
     if indexed(holds, column) == column then whole
     else s"(${indexed(holds, column)} $operator ${indexed(holds, value)} AND $whole)"
@@ -1195,10 +1493,10 @@ object PostgresBackend:
   /** The condition that the `jsonb` array `elements`, a value of a derived column that holds `holds` or an argument of
     * the same schema, has an element equal to `element`. A GIN index over `elements` serves it.
     */
-  private def contains(holds: Backend.Holds, elements: String, element: String): String =
+  private def contains(holds: Comparison.Holds, elements: String, element: String): String =
     val containment = s"$elements @> jsonb_build_array($element)"
     holds match
-      case Backend.Holds.PlainValues => containment
+      case Comparison.Holds.PlainValues => containment
       // It also holds for an element that merely contains the one looked for, as an object or an array may. An
       // unqualified `element` would be the column of that name that a read model derives, if it does
       case _ =>
@@ -1208,9 +1506,9 @@ object PostgresBackend:
   /** The bytes a value of a column that holds `holds` takes at most in an entry of an index, aligned and with the
     * header of one whose length varies.
     */
-  private def width(holds: Backend.Holds): Int = holds match
-    case Backend.Holds.Text | Backend.Holds.Number => Limits.bytes + 8
-    case _                                         => 8
+  private def width(holds: Comparison.Holds): Int = holds match
+    case Comparison.Holds.Text | Comparison.Holds.Number => Limits.bytes + 8
+    case _                                               => 8
 
   /** The first of `columns`, each with the bytes it takes at most, that fit `room` bytes together and that one index
     * takes: an index over them holds every row, however long its values are, and only narrows the rows down, or gives
@@ -1221,8 +1519,8 @@ object PostgresBackend:
     columns.zip(sizes).takeWhile(_._2 <= room).take(Room.Columns).map(_._1._1)
 
   /** The square of the chord between the `cube` `point` and the center of the `jsonb` circle `circle`, `[x, y, z]`
-    * under `center`, computed exactly as [[io.taig.grimm.store.Sphere.chord]] computes it: three differences, three
-    * squares and two sums, from the left, each its own `float8` operator, so no two of them are ever fused.
+    * under `center`, computed exactly as [[io.taig.grimm.Sphere.chord]] computes it: three differences, three squares
+    * and two sums, from the left, each its own `float8` operator, so no two of them are ever fused.
     */
   private def chord(point: String, circle: String): String =
     chord(index => s"cube_ll_coord($point, ${index + 1})", circle)
@@ -1349,7 +1647,7 @@ object PostgresBackend:
       readModel.lookups.exists: lookup =>
         val served = lookup.parts.filter(this.method(_).contains(method)).map(_.column).distinct
         served.nonEmpty && joined(readModel, lookup, method).sizeIs > served.size
-    val points = readModels.exists(_.columns.exists(_.holds == Backend.Holds.Point))
+    val points = readModels.exists(_.columns.exists(_.holds == Comparison.Holds.Point))
     List(
       Option.when(joins(Names.Method.Gin))("btree_gin"),
       Option.when(joins(Names.Method.Gist))("btree_gist"),
@@ -1389,17 +1687,7 @@ object PostgresBackend:
     pool(config, config.poolSize)
       .evalTap(_.use(missing(_, readModels)))
       .evalTap(_.use(create(_, config.schema, migrations)))
-      .map(new PostgresBackend(_, connection(config), config, readModels, migrations))
-
-  /** A node's own connection, outside of any pool that is used for anything else. Closing it fails nothing: if it is
-    * lost already, there is nothing left to close.
-    */
-  private def connection[F[_]](config: PostgresConfig)(using F: Async[F]): Resource[F, Session[F]] =
-    Resource
-      .makeFull[F, (Session[F], F[Unit])](poll => poll(pool(config, size = 1).flatten.allocated)): (_, close) =>
-        close.voidError
-      .map((session, _) => session)
-      .evalTap(_.unique(enduring))
+      .map(new PostgresBackend(_, config, readModels, migrations))
 
   /** Raises [[Defect.MissingExtensions]] with a statement per extension `readModels` need that the database lacks. */
   private def missing[F[_]](session: Session[F], readModels: List[Backend.ReadModel])(using F: Async[F]): F[Unit] =
@@ -1413,9 +1701,12 @@ object PostgresBackend:
 
   /** A pool of up to `size` sessions that plan every statement for its arguments, and whose transactions read what was
     * committed before each statement. It is the only way a store connects, so whatever a statement fails with is a
-    * [[StatementFailure]], which shows none of its values. Refuses, as a [[Defect.UnnameableSchema]], a schema whose
-    * name is empty or longer than Postgres keeps whole: it would truncate it, so two such names would share a schema,
-    * but not the advisory locks taken on their whole names.
+    * [[StatementFailure]], which shows none of its values, and every connection is one that has [[Probes]]. Refuses, as
+    * a [[Defect.UnnameableSchema]], a schema whose name is empty or longer than Postgres keeps whole: it would truncate
+    * it, so two such names would share a schema, but not the advisory locks taken on their whole names.
+    *
+    * It [[closing closes]] once every session came back. One may still wait for the answer to a statement although
+    * whoever sent it was canceled, as a statement can't be (ADR 0070).
     */
   private[postgres] def pool[F[_]](config: PostgresConfig, size: Int)(using
       F: Async[F]
@@ -1428,19 +1719,47 @@ object PostgresBackend:
     if config.schema.isEmpty || Names.long(config.schema) then
       Resource.raiseError(Defect.UnnameableSchema(config.schema): Throwable)
     else
-      Session
-        .Builder[F]
-        .withHost(config.host)
-        .withPort(config.port)
-        .withUserAndPassword(config.user, config.password)
-        .withDatabase(config.database)
-        .withConnectionParameters(
-          // A statement that waited for a lock has to see what was committed meanwhile, whatever the database's default
-          Session.DefaultConnectionParameters ++
-            Map("plan_cache_mode" -> "force_custom_plan", "default_transaction_isolation" -> "read committed")
-        )
-        .pooled(size)
+      Resource
+        .eval(Probes.options[F])
+        .flatMap: options =>
+          closing:
+            Session
+              .Builder[F]
+              .withHost(config.host)
+              .withPort(config.port)
+              .withUserAndPassword(config.user, config.password)
+              .withDatabase(config.database)
+              .withSocketOptions(Session.DefaultSocketOptions ++ options)
+              .withConnectionParameters(
+                // A statement that waited for a lock has to see what was committed meanwhile, whatever the database's
+                // default
+                Session.DefaultConnectionParameters ++ Probes.parameters ++
+                  Map("plan_cache_mode" -> "force_custom_plan", "default_transaction_isolation" -> "read committed")
+              )
+              .pooled(size)
         .map(_.map(_.mapK(StatementFailure.concealing[F])))
+
+  /** `pool`, which closes once everything it gave out came back, and gives out nothing from then on. Skunk's own fails
+    * to close if a session isn't back, and then leaves every other one open. It opens new ones afterwards, which nobody
+    * closes.
+    */
+  private def closing[F[_], A](pool: Resource[F, Resource[F, A]])(using F: Async[F]): Resource[F, Resource[F, A]] =
+    // How many are out, or none once it is closed
+    def close(out: SignallingRef[F, Option[Long]]): F[Unit] =
+      out.waitUntil(_.contains(0)) *> out
+        .modify:
+          case Some(0) => (None, true)
+          case others  => (others, false)
+        .flatMap(close(out).unlessA(_))
+    for
+      sessions <- pool
+      out <- Resource.make(SignallingRef.of[F, Option[Long]](Some(0)))(close)
+      give = out.modify:
+        case Some(count) => (Some(count + 1), true)
+        case None        => (None, false)
+    yield Resource.make(give.flatMap(F.raiseUnless(_)(IllegalStateException("The pool is closed"))))(_ =>
+      out.update(_.map(_ - 1))
+    ) *> sessions
 
   /** A console that prints nothing, for skunk's debug output: Grimm never logs (ADR 0009). */
   private def silent[F[_]](using F: Async[F]): Console[F] = new Console[F]:
@@ -1531,8 +1850,8 @@ object PostgresBackend:
     *   - a B-tree over its equality columns, its range columns, the columns of its scalar orderings, each in its
     *     direction with nulls last, but for those that equality or an ordering before leaves nothing to decide, and
     *     then the key columns in the `C` collation its rows are ordered in, in the direction of the last ordering: as
-    *     many of them as fit an entry, each as an index holds it. One that counts its rows orders none, so it does
-    *     without the key columns
+    *     many of them as fit an entry, each as an index holds it. When rows are due is the last ordering. One that
+    *     counts its rows orders none, so it does without the key columns
     *   - a GIN over its scalar equality columns, through `btree_gin`, and its membership and beginnings columns
     *   - a GiST over its scalar equality columns, through `btree_gist`, and its nearness and overlap columns
     *
@@ -1544,7 +1863,9 @@ object PostgresBackend:
     readModel.lookups.flatMap: lookup =>
       val names = Names.indexes(readModel, lookup)
       val (equal, others) =
+        // What orders the rows as well, as when they are due does, has its place among the orderings
         lookup.filters
+          .filterNot(lookup.orderings.contains)
           .filter(method(_).contains(Names.Method.Btree))
           .partition(_.kind == io.taig.grimm.Lookup.Kind.Equal)
       def held(part: Backend.Part): (String, Int) =
@@ -1563,7 +1884,7 @@ object PostgresBackend:
       val keys = if lookup.counting.isDefined then Nil
       else
         readModel.keys.map: key =>
-          (s"${quote(snake(key))} COLLATE \"C\" ${ofKeys.sql}", width(Backend.Holds.Text))
+          (s"${quote(snake(key))} COLLATE \"C\" ${ofKeys.sql}", width(Comparison.Holds.Text))
       val btree = fitting(Room.Btree)((equal ++ others).map(held).distinct ++ orderings ++ keys).mkString(", ")
       def using(name: Option[String], method: Names.Method) = name.map: name =>
         val columns = joined(readModel, lookup, method).mkString(", ")

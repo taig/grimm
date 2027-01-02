@@ -6,30 +6,31 @@ import cats.effect.Concurrent
 import cats.effect.MonadCancelThrow
 import cats.effect.Ref
 import cats.effect.Resource
-import cats.effect.Unique
 import cats.syntax.all.*
 import fs2.Stream
 import fs2.concurrent.SignallingRef
 import io.circe.Json
 import io.taig.grimm.CodePoints
+import io.taig.grimm.Comparison
+import io.taig.grimm.DateTime
 import io.taig.grimm.Lookup
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
+import io.taig.grimm.Sphere
 import io.taig.grimm.store.AppendCondition
 import io.taig.grimm.store.Backend
+import io.taig.grimm.store.Backlog
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.NewEvent
 import io.taig.grimm.store.RunnerId
-import io.taig.grimm.store.Sphere
 import io.taig.grimm.store.StoredEvent
 import io.taig.grimm.store.Tagging
 import io.taig.grimm.store.TenureNumber
 
 import java.time.Instant
 import java.util.UUID
-import scala.concurrent.duration.FiniteDuration
 
 /** The backend that keeps its events and read model versions in a [[MemoryDatabase]], as the same JSON a Postgres
   * backend stores, under the same guarantees: positions in commit order, conditions checked under the store-wide lock,
@@ -60,11 +61,11 @@ final class MemoryBackend[F[_]] private (
   override def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A] =
     transact(working => body(MemoryBackend.TakingOver(working)))
 
-  /** A node is known by a token of its own, which is gone from the database's nodes once it is released. */
-  override def node(version: Fingerprint): Resource[F, Backend.Node[F]] =
+  /** A node is gone from the database's nodes once it is released. */
+  override def node(id: UUID, version: Fingerprint): Resource[F, Backend.Node[F]] =
     Resource
-      .make(F.unique)(token => database.nodes.update(_.without(token)))
-      .map(MemoryBackend.Node(_, version, database.nodes))
+      .make(database.nodes.update(_.including(id)))(_ => database.nodes.update(_.without(id)))
+      .as(MemoryBackend.Node(id, version, database))
 
   override def occupied(tenure: TenureNumber): F[Boolean] = database.nodes.get.map(_.occupied(tenure))
 
@@ -78,8 +79,7 @@ final class MemoryBackend[F[_]] private (
   override val tenure: F[Option[Backend.Tenure]] = transaction(_.tenure)
 
   /** Runs `body` under the store-wide lock on a copy of the state, and at commit applies only the changes it made to
-    * the current state, never the copy, so a runner lock released meanwhile, which doesn't wait for the lock, stays
-    * released.
+    * the current state, never the copy.
     */
   private def transact[A](body: Ref[F, MemoryBackend.Working] => F[A]): F[A] =
     database.lock.lock.surround:
@@ -96,46 +96,45 @@ final class MemoryBackend[F[_]] private (
   override def rows(id: ReadModel.Id, keys: List[List[String]]): F[List[Backend.Row]] =
     state.get.map(_.rows(id, keys))
 
-  override def lookup(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
-      after: Option[Backend.After],
-      limit: Option[Int]
-  ): F[List[Backend.Row]] =
-    F.fromEither(Backend.declared(readModels, id, lookup))
+  override def lookup(search: Backend.Search, after: Option[Backend.After], limit: Option[Int]): F[List[Backend.Row]] =
+    F.fromEither(Backend.declared(readModels, search.readModel, search.lookup))
       .flatMap: (_, lookup) =>
         state.get.map: current =>
-          val order = MemoryBackend.order(lookup.orderings)
-          // What a row, or the one a page ended at, is ordered by, given its value in each ordering
-          def orderedBy(values: List[Option[Json]]): List[Option[Json]] =
-            lookup.orderings
-              .zip(values)
-              .map((ordering, value) => value.map(MemoryBackend.orderedBy(lookup, ordering, arguments)))
-          val rows = MemoryBackend
-            .matching(current, id, lookup, arguments)
-            .map(row => (orderedBy(lookup.orderings.map(ordering => row.columns.get(ordering.column))), row.row))
-            .filter((values, row) =>
-              after.forall(after => order.gt((values, row.key), (orderedBy(after.orderings), after.key)))
-            )
-            .sortBy((values, row) => (values, row.key))(using order)
-            .map(_._2)
+          val rows = MemoryBackend.ordered(current, search.readModel, lookup, search.arguments, after)
           limit.fold(rows)(rows.take)
 
-  override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]] =
-    this.lookup(id, lookup, arguments, after = None, limit = None).map(_.map(_.key))
+  override def startable(
+      search: Backend.Search,
+      runner: RunnerId,
+      at: Instant,
+      limit: Int
+  ): F[List[Backend.Startable]] =
+    F.fromEither(Backend.declared(readModels, search.readModel, search.lookup))
+      .flatMap: (_, lookup) =>
+        state.get.map: current =>
+          val entries = current.entries.getOrElse(runner, Map.empty)
+          MemoryBackend
+            .ordered(current, search.readModel, lookup, search.arguments, after = None)
+            .map(row => Backend.Startable(row, entries.get(Backend.Entry.Key.Row(row.key))))
+            .filter(found =>
+              found.entry.forall(entry => !entry.due.isAfter(at) || entry.taken.position != found.row.position)
+            )
+            .take(limit)
+
+  override def keys(search: Backend.Search): F[List[List[String]]] =
+    lookup(search, after = None, limit = None).map(_.map(_.key))
 
   override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[Json]]]): F[List[Long]] =
     F.fromEither(Backend.declared(readModels, id, lookup))
       .flatMap: (_, lookup) =>
         state.get.map(current => arguments.map(MemoryBackend.matching(current, id, lookup, _).size.toLong))
 
-  override def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[Backend.Counted]] =
-    F.fromEither(Backend.counting(readModels, id, lookup))
+  override def countPer(search: Backend.Search): F[List[Backend.Counted]] =
+    F.fromEither(Backend.counting(readModels, search.readModel, search.lookup))
       .flatMap: (_, lookup, counting) =>
         state.get.map: current =>
           MemoryBackend
-            .matching(current, id, lookup, arguments)
+            .matching(current, search.readModel, lookup, search.arguments)
             .flatMap: row =>
               val elements = row.columns.get(counting.per).flatMap(_.asArray).orEmpty.toList
               val highest = counting.highest.flatMap(row.columns.get)
@@ -146,33 +145,70 @@ final class MemoryBackend[F[_]] private (
               Backend.Counted(
                 MemoryBackend.first(holding.map((element, _) => element)),
                 holding.size.toLong,
-                holding.flatMap((_, highest) => highest).maxOption(using Backend.values)
+                holding.flatMap((_, highest) => highest).maxOption(using Comparison.values)
               )
             .toList
+
+  override def backlog(search: Backend.Search): F[Backlog] =
+    F.fromEither(Backend.timed(readModels, search.readModel, search.lookup))
+      .flatMap: (_, lookup, timed) =>
+        state.get.flatMap: current =>
+          val rows = MemoryBackend.matching(current, search.readModel, lookup, search.arguments.updated(timed, None))
+          F.fromEither(MemoryBackend.backlog(rows, lookup, search.arguments, timed))
+
+  override def workload(
+      search: Backend.Search,
+      runner: RunnerId,
+      attempts: Int,
+      at: Instant,
+      limit: Int
+  ): F[Backend.Workload] =
+    F.fromEither(Backend.timed(readModels, search.readModel, search.lookup))
+      .flatMap: (_, lookup, timed) =>
+        state.get.flatMap: current =>
+          val rows = MemoryBackend.matching(current, search.readModel, lookup, search.arguments.updated(timed, None))
+          val entries = current.entries.getOrElse(runner, Map.empty)
+          val entered = rows.map: folded =>
+            folded -> entries
+              .get(Backend.Entry.Key.Row(folded.row.key))
+              .filter(_.taken.position == folded.row.position)
+          val open = entered.collect:
+            case (row, entry) if entry.forall(entry => entry.start.isEmpty && !entry.due.isAfter(at)) => row
+          val (exhausted, others) = entered.flatMap(_._2).partition(_.exhausted(attempts))
+          F.fromEither(MemoryBackend.backlog(open, lookup, search.arguments, timed))
+            .map: backlog =>
+              Backend.Workload(
+                backlog,
+                attempts = MemoryBackend.attempts(others, limit),
+                givingUp = MemoryBackend.attempts(exhausted, limit)
+              )
 
   override val versions: F[List[Backend.Version]] = state.get.map(_.stored)
 
   override val registry: F[Map[RunnerId, Backend.Registration]] = state.get.map(_.registry)
 
+  override def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]] =
+    state.get.map(_.entries(runner, limit))
+
+  override def attempts(runner: RunnerId, limit: Int): F[Backend.Attempts] =
+    state.get.map(current => MemoryBackend.attempts(current.entries(runner, limit = None), limit))
+
   override val eventTypes: F[List[Backend.EventType]] = state.get.map(_.eventTypes)
 
-  override def releaseRunnerLock(node: UUID): F[Unit] =
-    state.update(current => current.copy(runnerLock = current.runnerLock.filterNot((holder, _) => holder == node)))
-
-  override def runnerLockHolder(at: Instant): F[Option[UUID]] =
-    state.get.map(_.runnerLock.collect { case (holder, expires) if !expires.isBefore(at) => holder })
+  override val runnerLockHolder: F[Option[UUID]] =
+    (state.get, database.nodes.get).mapN((state, nodes) => state.tenure.flatMap(held => nodes.runners.get(held.number)))
 
 object MemoryBackend:
-  /** The node of the application version `version` that is known by `token` among all `nodes` that have the database
-    * open.
-    */
+  /** The node `id` of the application version `version` among all that have the `database` open. */
   final private class Node[F[_]](
-      token: Unique.Token,
+      override val id: UUID,
       version: Fingerprint,
-      nodes: SignallingRef[F, MemoryDatabase.Nodes]
+      database: MemoryDatabase[F]
   )(using F: Concurrent[F])
       extends Backend.Node[F]:
-    override val takeBuild: F[Backend.Builder] = nodes.modify(asking)
+    private val nodes: SignallingRef[F, MemoryDatabase.Nodes] = database.nodes
+
+    override val takeBuild: F[Backend.Builder] = changing(asking)
 
     override def awaitBuild(accepted: Backend.Builder => Boolean): F[Backend.Builder] =
       takeBuild.flatMap: builder =>
@@ -180,17 +216,45 @@ object MemoryBackend:
         else nodes.waitUntil(nodes => accepted(asking(nodes)._2)) *> awaitBuild(accepted)
 
     override val endBuild: F[Unit] =
-      nodes.update(nodes => nodes.copy(builder = nodes.builder.filterNot((holder, _) => holder == token)))
+      nodes.update(nodes => nodes.copy(builder = nodes.builder.filterNot((holder, _) => holder == id)))
 
     /** What becomes of `nodes` once this one asked for the right to build, and who has it then. */
     private def asking(nodes: MemoryDatabase.Nodes): (MemoryDatabase.Nodes, Backend.Builder) = nodes.builder match
-      case None                                 => (nodes.copy(builder = Some(token -> version)), Backend.Builder.Self)
-      case Some((holder, _)) if holder == token => (nodes, Backend.Builder.Self)
+      case None                              => (nodes.copy(builder = Some(id -> version)), Backend.Builder.Self)
+      case Some((holder, _)) if holder == id => (nodes, Backend.Builder.Self)
       case Some((_, building)) if building == version => (nodes, Backend.Builder.Sibling)
       case Some(_)                                    => (nodes, Backend.Builder.Other)
 
     override def occupy(tenure: TenureNumber): F[Unit] =
-      nodes.update(nodes => nodes.copy(tenures = nodes.tenures.updated(token, tenure)))
+      changing(nodes => (nodes.copy(tenures = nodes.tenures.updated(id, tenure)), ()))
+
+    /** A node that is gone was taken from `nodes`, and the lock with it. Another one may hold it by the time that this
+      * one gives it up.
+      */
+    override def runnerLock(tenure: TenureNumber): Resource[F, Option[Backend.RunnerLock[F]]] =
+      val taking = changing: nodes =>
+        if nodes.runners.contains(tenure) then (nodes, false)
+        else (nodes.copy(runners = nodes.runners.updated(tenure, id)), true)
+      val givingUp = nodes.update: nodes =>
+        if nodes.runners.get(tenure).contains(id) then nodes.copy(runners = nodes.runners.removed(tenure)) else nodes
+      val lost = nodes.waitUntil(!_.runners.get(tenure).contains(id))
+      Resource.make(taking)(givingUp.whenA(_)).map(Option.when(_)(Backend.RunnerLock(lost)))
+
+    /** The head says it, which an append alone moves, and it is there from the start. */
+    override val appended: Stream[F, Unit] =
+      Stream.exec(changing((_, ()))) ++ database.state.discrete
+        .map(_.head)
+        .changes
+        .void
+        .interruptWhen(nodes.waitUntil(!_.open.contains(id)).attempt)
+
+    /** Changes `nodes` by `change`, unless this node is gone: it can't hold anything anymore then. */
+    private def changing[A](change: MemoryDatabase.Nodes => (MemoryDatabase.Nodes, A)): F[A] =
+      nodes
+        .modify: nodes =>
+          if nodes.open.contains(id) then change(nodes).map(Right(_))
+          else (nodes, Left(IllegalStateException("The node is closed")))
+        .rethrow
 
   /** What a transaction sees, its own copy of the state with its changes applied, and the `changes` themselves, in the
     * order it made them. They are kept apart, never composed into one function: an import makes one per batch, and that
@@ -304,13 +368,41 @@ object MemoryBackend:
                   .updated(RunnerId.ReadModel(readModel.id), Backend.Registration(Position.start, failure = None))
               )
 
-    override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean] =
+    override def swap(
+        id: RunnerId,
+        from: Option[Backend.Registration],
+        next: Option[Backend.Registration]
+    ): F[Boolean] =
       decide: state =>
         Backend.unswappable(id, from, next) match
-          case Some(refused)                                            => Left(refused)
-          case None if state.registry.get(id).map(_.checkpoint) != from => Right(Decision.unchanged(false))
-          case None                                                     =>
+          case Some(refused)                          => Left(refused)
+          case None if state.registry.get(id) != from => Right(Decision.unchanged(false))
+          case None                                   =>
             Right(Decision(true, current => current.copy(registry = current.registry.updatedWith(id)(_ => next))))
+
+    override def writeEntry(runner: RunnerId, entry: Backend.Entry): F[Boolean] =
+      decide: state =>
+        Right:
+          if state.entries.get(runner).exists(_.contains(entry.key)) then Decision.unchanged(false)
+          else Decision(true, _.entered(runner)(_.updated(entry.key, entry)))
+
+    override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]): F[Boolean] =
+      decide: state =>
+        Right:
+          if state.entries.get(runner).flatMap(_.get(from.key)).contains(from) then
+            Decision(true, _.entered(runner)(_.updatedWith(from.key)(_ => next)))
+          else Decision.unchanged(false)
+
+    override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken): F[Boolean] =
+      val key = Backend.Entry.Key.of(taken)
+      decide: state =>
+        Right:
+          if state.entries.get(runner).flatMap(_.get(key)).exists(_.taken == taken) then
+            Decision(true, _.entered(runner)(_.removed(key)))
+          else Decision.unchanged(false)
+
+    override def deleteEntries(runner: RunnerId): F[Unit] =
+      decide(_ => Right(Decision.changing(_.entered(runner)(_ => Map.empty))))
 
     /** Nothing to do: a lookup scans the rows. */
     override def index(readModel: Backend.ReadModel): F[Unit] = F.unit
@@ -319,12 +411,6 @@ object MemoryBackend:
       decide: state =>
         val unfinished = state.versions.get(id).exists(!_.current)
         Right(if unfinished then Decision.changing(_.dropped(_ == id)) else Decision.unchanged(()))
-
-    override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean] =
-      decide: state =>
-        val free = state.runnerLock.forall((holder, expires) => holder == node || expires.isBefore(at))
-        if free then Right(Decision(true, _.copy(runnerLock = Some(node -> at.plusNanos(lease.toNanos)))))
-        else Right(Decision.unchanged(false))
 
   /** A transaction on the copy in `working` that holds the store-wide lock, so it can insert events. Every insert
     * leaves a gap before its first position, as a rolled back Postgres transaction does.
@@ -358,6 +444,27 @@ object MemoryBackend:
                     )
                 )
               )
+
+  /** The rows of the read model `id` that `lookup` matches with `arguments` and that come past `after`, in its order.
+    */
+  private def ordered(
+      state: MemoryDatabase.State,
+      id: ReadModel.Id,
+      lookup: Backend.Lookup,
+      arguments: List[Option[Json]],
+      after: Option[Backend.After]
+  ): List[Backend.Row] =
+    val order = this.order(lookup.orderings)
+    // What a row, or the one a page ended at, is ordered by, given its value in each ordering
+    def by(values: List[Option[Json]]): List[Option[Json]] =
+      lookup.orderings
+        .zip(values)
+        .map((ordering, value) => value.map(orderedBy(lookup, ordering, arguments)))
+    matching(state, id, lookup, arguments)
+      .map(row => (by(lookup.orderings.map(ordering => row.columns.get(ordering.column))), row.row))
+      .filter((values, row) => after.forall(after => order.gt((values, row.key), (by(after.orderings), after.key))))
+      .sortBy((values, row) => (values, row.key))(using order)
+      .map(_._2)
 
   /** The rows of the read model `id` that `lookup` matches with `arguments`, in no particular order. */
   private def matching(
@@ -395,80 +502,43 @@ object MemoryBackend:
             current.copy(versions = current.versions.map: (id, version) =>
               id -> version.copy(maintained = version.current && maintained(id)))
 
-    override val freeRunnerLock: F[Unit] = decide(_ => Right(Decision.changing(_.copy(runnerLock = None))))
-
     override def begin(version: Fingerprint): F[Backend.Tenure] =
       decide: state =>
         val tenure = Backend.Tenure(state.tenure.fold(TenureNumber.first)(_.number.next), version)
         Right(Decision(tenure, _.copy(tenure = Some(tenure))))
 
-  /** Whether `row` holds, in the column of each of `lookup`'s filters, what that filter's kind matches its argument
-    * with. A row without a value in a filter's column matches no argument, but for a filter by what a row doesn't hold,
-    * which it matches whatever the argument. Every row matches a filter that is left out.
+  /** What `entries` say of a runner's attempts, naming at most `limit` of those that failed and wait. */
+  private def attempts(entries: List[Backend.Entry], limit: Int): Backend.Attempts =
+    val (waiting, rest) = entries.partition(_.waits)
+    val most = waiting.sorted(using Backend.Attempts.mostFailed).take(limit)
+    Backend.Attempts.of(rest ++ most, waiting = waiting.size)
+
+  /** What `rows`, which `lookup` finds with `arguments` at some time, leave to do at the one that is the argument with
+    * the index `timed`.
     */
+  private def backlog(
+      rows: List[Backend.Folded],
+      lookup: Backend.Lookup,
+      arguments: List[Option[Json]],
+      timed: Int
+  ): Either[Throwable, Backlog] =
+    def first(rows: List[Backend.Folded]): Either[Throwable, Option[Backlog.Rows]] = rows
+      .flatMap(_.columns.get(lookup.filters(timed).column))
+      .minOption(using Comparison.values)
+      .flatMap(_.asString)
+      .traverse(DateTime.parse(_).leftMap(IllegalStateException(_)))
+      .map(_.map(Backlog.Rows(rows.size.toLong, _)))
+    val (due, later) = rows.partition(matches(lookup, arguments))
+    (first(due), first(later)).mapN(Backlog(_, _))
+
+  /** Whether `lookup` finds `row` with `arguments`. */
   private def matches(lookup: Backend.Lookup, arguments: List[Option[Json]])(row: Backend.Folded): Boolean =
-    lookup.filters
-      .zip(arguments)
-      .collect { case (filter, Some(argument)) => (filter, argument) }
-      .forall: (filter, argument) =>
-        val value = row.columns.get(filter.column)
-        filter.kind match
-          case Lookup.Kind.Equal        => value.contains(argument)
-          case Lookup.Kind.Range        => value.exists(within(_, argument))
-          case Lookup.Kind.Contains     => value.exists(contains(_, argument))
-          case Lookup.Kind.ContainsNone => !value.flatMap(_.asArray).orEmpty.exists(contains(argument, _))
-          case Lookup.Kind.StartsWith   => value.exists(startsWith(_, argument))
-          case Lookup.Kind.Near         => value.exists(near(_, argument))
-          case Lookup.Kind.Overlaps     => value.exists(overlaps(_, argument))
-          // An ordering is never among the filters
-          case Lookup.Kind.Ascending | Lookup.Kind.Descending => true
+    Comparison.matches(lookup.filters.map(filter => (filter.kind, filter.column)), arguments)(row.columns)
 
   /** The one of `elements`, which are equal, that comes first as text, code point by code point. They differ in the
     * zeros at the end of their numbers' decimals alone.
     */
   private def first(elements: List[Json]): Json = elements.minBy(_.noSpaces)(using CodePoints)
-
-  /** Whether the array `elements` has one that is equal to `element`. */
-  private def contains(elements: Json, element: Json): Boolean = elements.asArray.exists(_.contains(element))
-
-  /** Whether each text in the array `beginnings` begins one of those in the array `value`. */
-  private def startsWith(value: Json, beginnings: Json): Boolean =
-    val held = Backend.texts(value)
-    Backend.texts(beginnings).forall(beginning => held.exists(_.startsWith(beginning)))
-
-  /** Whether the point `value`, `[x, y, z]`, lies within `circle`, `{"center": [x, y, z], "within": …}`: its chord from
-    * the center is at most the greatest one within. The margin only ever narrows down what an index scans.
-    */
-  private def near(value: Json, circle: Json): Boolean =
-    (Sphere.Vector.read(value), center(circle), circle.hcursor.downField("within").focus.flatMap(_.asNumber))
-      .mapN((point, center, within) => Sphere.chord(point, center) <= within.toDouble)
-      .contains(true)
-
-  /** The center of `circle`, `{"center": [x, y, z], …}`. */
-  private def center(circle: Json): Option[Sphere.Vector] =
-    circle.hcursor.downField("center").focus.flatMap(Sphere.Vector.read)
-
-  /** Whether the span `value`, `{"start": …, "end": …}`, which starts before it ends, overlaps `bounds`, `{"lower":
-    * {"value": …, "inclusive": …} | null, "upper": … | null}`, all canonical date-times: the bounds hold an instant,
-    * the span ends after the lower bound and starts before the upper bound, or at it if that is inclusive.
-    */
-  private def overlaps(value: Json, bounds: Json): Boolean =
-    def bound(side: String): Option[(String, Boolean)] =
-      val bound = bounds.hcursor.downField(side)
-      (
-        bound.downField("value").focus.flatMap(_.asString),
-        bound.downField("inclusive").focus.flatMap(_.asBoolean)
-      ).tupled
-    val (lower, upper) = (bound("lower"), bound("upper"))
-    val held = (lower, upper) match
-      case (Some((lower, inclusive)), Some((upper, upperInclusive))) =>
-        lower < upper || (lower == upper && inclusive && upperInclusive)
-      case _ => true
-    (value.hcursor.get[String]("start").toOption, value.hcursor.get[String]("end").toOption)
-      .mapN: (start, end) =>
-        held && lower.forall((lower, _) => lower < end) &&
-          upper.forall((upper, inclusive) => start < upper || (inclusive && start == upper))
-      .contains(true)
 
   /** What `ordering` orders rows of `lookup` by, given the `value` of its column: the value itself, or, for a nearness
     * ordering, the chord between the point and its argument's center.
@@ -480,22 +550,9 @@ object MemoryBackend:
       .measuredFrom(ordering)
       .flatMap(arguments.lift)
       .flatten
-      .flatMap(center)
+      .flatMap(Comparison.center)
       .fold(value): center =>
         Sphere.Vector.read(value).map(point => Json.fromDoubleOrNull(Sphere.chord(point, center))).getOrElse(Json.Null)
-
-  /** Whether `value` lies within `bounds`, `{"lower": {"value": …, "inclusive": …} | null, "upper": … | null}`. */
-  private def within(value: Json, bounds: Json): Boolean =
-    def bound(side: String)(holds: Int => Boolean): Boolean =
-      bounds.hcursor
-        .downField(side)
-        .focus
-        .filterNot(_.isNull)
-        .forall: bound =>
-          val compared = bound.hcursor.downField("value").focus.map(Backend.values.compare(value, _))
-          val inclusive = bound.hcursor.downField("inclusive").focus.flatMap(_.asBoolean).contains(true)
-          compared.exists(compared => holds(compared) || (inclusive && compared == 0))
-    bound("lower")(_ > 0) && bound("upper")(_ < 0)
 
   /** The order of rows by their value in each of `orderings`, one after another, those without one last in it, then by
     * their keys in the direction of the last ordering. Without an ordering, by their keys.
@@ -507,7 +564,7 @@ object MemoryBackend:
       directions.iterator
         .zip(left._1.iterator.zip(right._1))
         .map:
-          case (direction, (Some(left), Some(right))) => direction * Backend.values.compare(left, right)
+          case (direction, (Some(left), Some(right))) => direction * Comparison.values.compare(left, right)
           case (_, (Some(_), None))                   => -1
           case (_, (None, Some(_)))                   => 1
           case (_, (None, None))                      => 0

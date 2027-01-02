@@ -7,9 +7,14 @@ import cats.syntax.all.*
 import io.taig.grimm.Automation
 import io.taig.grimm.Command
 import io.taig.grimm.Cursor
+import io.taig.grimm.Event
 import io.taig.grimm.EventModel
+import io.taig.grimm.Job
 import io.taig.grimm.Lookup
+import io.taig.grimm.Metadata
 import io.taig.grimm.Page
+import io.taig.grimm.Port
+import io.taig.grimm.Reaction
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Rejected
 import io.taig.grimm.Unreactable
@@ -25,15 +30,17 @@ import scala.NamedTuple.AnyNamedTuple
   * Like the Pure runner, it fails every run of an event model that [[EventModel#validate]] finds violations in, and it
   * observes the outcome as data, never asserting. Only a failure of the store itself is raised in `F`.
   */
-final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, acquire: Resource[F, Store[F, X]])(using
-    F: MonadCancelThrow[F]
+final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]](model: X, acquire: Resource[F, Store[F, X]])(
+    using F: MonadCancelThrow[F]
 ):
   private val violations: Option[NonEmptyList[EventModel.Violation]] = NonEmptyList.fromList(model.validate)
 
   /** Runs `scenario` on a fresh store and compares its outcome with the expected one. Decode scenarios need no store,
     * so the Pure runner runs them instead.
     */
-  def run(scenario: Scenario.Command | Scenario.Read | Scenario.Reaction): F[Result] = violations match
+  def run(
+      scenario: Scenario.ForStore
+  ): F[Result] = violations match
     case Some(violations) => F.pure(Result.InvalidModel(violations))
     case None             =>
       scenario match
@@ -43,6 +50,10 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
           Resolve.read(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), read(_, scenario))
         case scenario: Scenario.Reaction =>
           Resolve.reaction(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), reaction(_, scenario))
+        case scenario: Scenario.Attempt =>
+          Resolve.attempt(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), attempt(_, scenario))
+        case scenario: Scenario.GivingUp =>
+          Resolve.givingUp(model, scenario).fold(reason => F.pure(Result.Invalid(reason)), givingUp(_, scenario))
 
   /** Seeds the history and settles every async read model to the head, then appends the trigger and takes exactly one
     * step of the automation on it, as [[io.taig.grimm.Reaction.step]] does, with the command's supplied values pinned,
@@ -56,28 +67,85 @@ final class StoreRunner[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, ac
   ): F[Result] =
     val decoded = for
       supplied <- automation.command.traverse(Decode.supplied(_, scenario.when.supplied))
-      table <- automation.call.traverse(call => PortTable(call.port, scenario.when.portTable).map(call.port.name -> _))
-    yield (supplied, table)
+      handlers <- handlers(automation.port, scenario.when.portTable)
+    yield (supplied, handlers)
     decoded.fold(
       reason => F.pure(Result.Invalid(reason)),
-      (supplied, table) =>
-        val handlers: Store.Handlers[F] =
-          table.toList.map((port, table) => port -> ((request: Any) => table.answer(request).liftTo[F])).toMap
-        acquire
-          .use: store =>
-            store
-              .seed(history(scenario.history))
-              .flatMap(_.flatTraverse: _ =>
-                store.settleReadModels *> store.react(automation, stored(scenario.when.event), handlers, supplied))
-          .map(
-            _.flatMap(
-              Encode.reaction(_, automation, _.traverse(Encode.envelope(model.events, automation.metadata, _)))
-            )
-          )
-          .map(compare(scenario.expected, _))
-          .recover:
-            case unreactable: Unreactable => Result.unreactable(unreactable)
+      (supplied, handlers) =>
+        reacting(automation.port, automation.metadata, scenario.history, scenario.expected):
+          _.react(automation, stored(scenario.when.event), handlers, supplied)
     )
+
+  /** Seeds the history and settles every async read model to the head, then takes the row the scenario names, if the
+    * job's lookup finds it among those that are due at the scenario's time, and makes one attempt at it, as
+    * [[io.taig.grimm.Reaction.step]] does, with the command's supplied values pinned, and its port answered as in
+    * [[reaction]].
+    */
+  private def attempt[K, S, E <: String, Sup <: AnyNamedTuple, M](
+      job: Job[?, K, S, ?, E, Sup, ?, ?, M],
+      scenario: Scenario.Attempt
+  ): F[Result] =
+    val decoded = for
+      supplied <- Decode.supplied(job.command, scenario.when.supplied)
+      handlers <- handlers(job.port, scenario.portTable)
+    yield (supplied, handlers)
+    decoded.fold(
+      reason => F.pure(Result.Invalid(reason)),
+      (supplied, handlers) =>
+        reacting(job.port, job.metadata, scenario.history, scenario.expected): store =>
+          stepping(store, job, scenario.when)(store.attempt(job, _, handlers, Some(supplied)))
+    )
+
+  /** Takes the row the scenario names as [[attempt]] does, and gives it up, as [[io.taig.grimm.Reaction.givingUp]]
+    * does, with the last command's supplied values pinned.
+    */
+  private def givingUp[K, S, E <: String, Sup <: AnyNamedTuple, M](
+      job: Job[?, K, S, ?, ?, ?, E, Sup, M],
+      scenario: Scenario.GivingUp
+  ): F[Result] =
+    Decode
+      .supplied(job.lastCommand, scenario.when.supplied)
+      .fold(
+        reason => F.pure(Result.Invalid(reason)),
+        supplied =>
+          reacting(port = None, job.metadata, scenario.history, scenario.expected): store =>
+            stepping(store, job, scenario.when)(store.giveUp(job, _, Some(supplied)))
+      )
+
+  /** Takes `step` for the row that `when` names, if `job` takes it from `store` at that time, and is idle otherwise. */
+  private def stepping[K, S, R](store: Store[F, X], job: Job[?, K, S, ?, ?, ?, ?, ?, ?], when: Pick)(
+      step: Job.Taken[K, S] => F[Reaction[Any, R]]
+  ): F[Either[String, Reaction[Any, R]]] =
+    val projection = job.lookup.readModel.projection
+    store
+      .due(job, when.at, limit = None)
+      .map(_.find(taken => projection.printed(taken.row.key) == when.key))
+      .flatMap(_.fold(F.pure(Reaction.Idle))(step))
+      .map(Right(_))
+
+  /** The handler of `port`, if there is one, which answers from the port table `answers` and raises for a request that
+    * it doesn't answer, or why the table doesn't decode.
+    */
+  private def handlers(port: Option[Port[?, ?, ?]], answers: List[Answer]): Either[String, Store.Handlers[F]] =
+    port
+      .traverse(port => PortTable(port, answers).map(port.name -> _))
+      .map(_.toList.map((port, table) => port -> ((request: Any) => table.answer(request).liftTo[F])).toMap)
+
+  /** Seeds `events` on a fresh store and settles every async read model to the head, then compares the reaction of
+    * `step`, which calls `port`, if any, and stamps its events with the metadata `schema`, with the `expected` one.
+    */
+  private def reacting[M](
+      port: Option[Port[?, ?, ?]],
+      schema: Metadata[M],
+      events: List[Given],
+      expected: Outcome.Reacted
+  )(step: Store[F, X] => F[Either[String, Reaction[Any, List[Event[Any, M]]]]]): F[Result] =
+    acquire
+      .use(store => store.seed(history(events)).flatMap(_.flatTraverse(_ => store.settleReadModels *> step(store))))
+      .map(_.flatMap(Encode.reaction(_, port, _.traverse(Encode.envelope(model.events, schema, _)))))
+      .map(compare(expected, _))
+      .recover:
+        case unreactable: Unreactable => Result.unreactable(unreactable)
 
   /** Seeds the history and settles every async read model to the head, then fetches the row the scenario names, runs
     * its lookup, or counts the rows it matches. A paged lookup is read page by page, a row at a time, so every cursor

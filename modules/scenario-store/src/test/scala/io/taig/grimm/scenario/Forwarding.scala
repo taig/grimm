@@ -2,6 +2,7 @@ package io.taig.grimm.scenario
 
 import cats.data.NonEmptyList
 import cats.effect.Resource
+import fs2.Stream
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
@@ -16,7 +17,6 @@ import zio.Task
 
 import java.time.Instant
 import java.util.UUID
-import scala.concurrent.duration.FiniteDuration
 
 /** `backend` with every operation forwarded to it, for a test to change the one it interferes with. */
 open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
@@ -24,7 +24,7 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def transaction[A](body: Backend.Transaction[Task] => Task[A]) = backend.transaction(body)
   override def appending[A](body: Backend.Appending[Task] => Task[A]) = backend.appending(body)
   override def takingOver[A](body: Backend.TakingOver[Task] => Task[A]) = backend.takingOver(body)
-  override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] = backend.node(version)
+  override def node(id: UUID, version: Fingerprint): Resource[Task, Backend.Node[Task]] = backend.node(id, version)
   override def idle: Task[Unit] = backend.idle
   override def occupied(tenure: TenureNumber): Task[Boolean] = backend.occupied(tenure)
   override def vacated(tenure: TenureNumber): Task[Unit] = backend.vacated(tenure)
@@ -33,32 +33,38 @@ open class Forwarding(backend: Backend[Task]) extends Backend[Task]:
   override def tenure: Task[Option[Backend.Tenure]] = backend.tenure
   override def read(query: Query, after: Position, upTo: Position) = backend.read(query, after, upTo)
   override def rows(id: ReadModel.Id, keys: List[List[String]]) = backend.rows(id, keys)
-  override def lookup(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[io.circe.Json]],
-      after: Option[Backend.After],
-      limit: Option[Int]
-  ) = backend.lookup(id, lookup, arguments, after, limit)
+  override def lookup(search: Backend.Search, after: Option[Backend.After], limit: Option[Int]) =
+    backend.lookup(search, after, limit)
+  override def attempts(runner: RunnerId, limit: Int) = backend.attempts(runner, limit)
+  override def startable(search: Backend.Search, runner: RunnerId, at: Instant, limit: Int) =
+    backend.startable(search, runner, at, limit)
   override def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[io.circe.Json]]]) =
     backend.count(id, lookup, arguments)
-  override def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
-    backend.keys(id, lookup, arguments)
-  override def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[io.circe.Json]]) =
-    backend.countPer(id, lookup, arguments)
+  override def keys(search: Backend.Search) =
+    backend.keys(search)
+  override def countPer(search: Backend.Search) =
+    backend.countPer(search)
+  override def backlog(search: Backend.Search) =
+    backend.backlog(search)
+  override def workload(search: Backend.Search, runner: RunnerId, attempts: Int, at: Instant, limit: Int) =
+    backend.workload(search, runner, attempts, at, limit)
   override def versions = backend.versions
   override def registry = backend.registry
+  override def entries(runner: RunnerId, limit: Option[Int]) = backend.entries(runner, limit)
   override def eventTypes = backend.eventTypes
-  override def releaseRunnerLock(node: UUID) = backend.releaseRunnerLock(node)
-  override def runnerLockHolder(at: Instant) = backend.runnerLockHolder(at)
+  override def runnerLockHolder: Task[Option[UUID]] = backend.runnerLockHolder
 
 object Forwarding:
   /** `node` with every operation forwarded to it, for a test to change the one it interferes with. */
   open class Node(node: Backend.Node[Task]) extends Backend.Node[Task]:
+    override def id: UUID = node.id
     override def takeBuild: Task[Backend.Builder] = node.takeBuild
     override def awaitBuild(accepted: Backend.Builder => Boolean): Task[Backend.Builder] = node.awaitBuild(accepted)
     override def endBuild: Task[Unit] = node.endBuild
     override def occupy(tenure: TenureNumber): Task[Unit] = node.occupy(tenure)
+    override def runnerLock(tenure: TenureNumber): Resource[Task, Option[Backend.RunnerLock[Task]]] =
+      node.runnerLock(tenure)
+    override def appended: Stream[Task, Unit] = node.appended
 
   /** `transaction` with every operation forwarded to it, for a test to change the one it interferes with. */
   open class Transaction(transaction: Backend.Transaction[Task]) extends Backend.Transaction[Task]:
@@ -75,12 +81,15 @@ object Forwarding:
       transaction.move(readModel, from, to)
     override def record(taggings: Map[String, Tagging]) = transaction.record(taggings)
     override def register(readModel: Backend.ReadModel) = transaction.register(readModel)
-    override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
+    override def swap(id: RunnerId, from: Option[Backend.Registration], next: Option[Backend.Registration]) =
       transaction.swap(id, from, next)
+    override def writeEntry(runner: RunnerId, entry: Backend.Entry) = transaction.writeEntry(runner, entry)
+    override def swapEntry(runner: RunnerId, from: Backend.Entry, next: Option[Backend.Entry]) =
+      transaction.swapEntry(runner, from, next)
+    override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken) = transaction.deleteEntry(runner, taken)
+    override def deleteEntries(runner: RunnerId) = transaction.deleteEntries(runner)
     override def index(readModel: Backend.ReadModel) = transaction.index(readModel)
     override def discard(id: ReadModel.Id) = transaction.discard(id)
-    override def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration) =
-      transaction.takeRunnerLock(node, at, lease)
 
   /** `transaction` with every operation forwarded to it, for a test to change the one it interferes with. */
   open class Appending(transaction: Backend.Appending[Task])
@@ -100,5 +109,4 @@ object Forwarding:
     override def registry = transaction.registry
     override def replace(readModel: Backend.ReadModel) = transaction.replace(readModel)
     override def maintain(readModels: List[Backend.ReadModel]) = transaction.maintain(readModels)
-    override def freeRunnerLock: Task[Unit] = transaction.freeRunnerLock
     override def begin(version: Fingerprint) = transaction.begin(version)

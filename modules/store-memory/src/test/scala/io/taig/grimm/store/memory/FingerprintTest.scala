@@ -5,6 +5,7 @@ import io.taig.grimm.Descending
 import io.taig.grimm.Equal
 import io.taig.grimm.Inline
 import io.taig.grimm.Per
+import io.taig.grimm.Range
 import io.taig.grimm.ReadModel
 import io.taig.grimm.readModel
 import io.taig.grimm.scenario.Agreement
@@ -49,6 +50,20 @@ object FingerprintTest extends ZIOSpecDefault:
       object ByLabelFirst extends ReadModel(Labelling, labels, version = 1, Inline):
         val sorted = lookup(state => (Ascending(state.label, string), Ascending(state.size, int))).list
       val fingerprints = List(BySize, ByBoth, ByDescendingLabel, ByLabelFirst).map(Fingerprint(_))
+      assertTrue(fingerprints.distinct == fingerprints)
+    ,
+    test("when rows are due is part of the fingerprint, and isn't an ordering or a range like any other"):
+      object Due extends ReadModel(Waiting, chore, version = 1, Inline):
+        val found = lookup(state => Ascending(state.size, int)).due(state => state.due)
+      object DueAlone extends ReadModel(Waiting, chore, version = 1, Inline):
+        val found = lookup(_ => EmptyTuple).due(state => state.due)
+      object Ordered extends ReadModel(Waiting, chore, version = 1, Inline):
+        val found = lookup(state => (Ascending(state.size, int), Ascending(state.due, Agreement.instant))).paged
+      object Ranged extends ReadModel(Waiting, chore, version = 1, Inline):
+        val found = lookup(state =>
+          (Range(state.due, Agreement.instant), Ascending(state.size, int), Ascending(state.due, Agreement.instant))
+        ).paged
+      val fingerprints = List(Due, DueAlone, Ordered, Ranged).map(Fingerprint(_))
       assertTrue(fingerprints.distinct == fingerprints)
     ,
     test("the lookups of a read model's object are part of its fingerprint, each by the name of its val"):

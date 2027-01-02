@@ -7,6 +7,8 @@ import io.taig.otter.component.JsonComponent.to
 import io.taig.validation.std
 import zio.test.*
 
+import scala.concurrent.duration.*
+
 object EventModelTest extends ZIOSpecDefault:
   final case class Signed(shelf: ShelfId, by: Personal[MemberId, String])
   final case class Placed(shelf: ShelfId)
@@ -382,8 +384,35 @@ object EventModelTest extends ZIOSpecDefault:
         .metadata(_ => automaton)
       val model = EventModel("Noticing")(events, EmptyTuple, noticing, EmptyTuple, dropping)
       assertTrue(
-        model.validate == List(Violation.UnreturnedRejection("automation:NoticeLoans", "Notice", "ShelfFull")),
+        model.validate == List(Violation.UnreturnedRejection("automation:NoticeLoans", List("Notice"), "ShelfFull")),
         dropping.dropped == List("AlreadyNoticed", "ShelfFull")
+      )
+    ,
+    test(
+      "an automation declares for how long it tries an event, whether it issues a command or not, or never gives up"
+    ):
+      import Noticing.*
+      val rings = automation("RingLoans").triggeredBy(borrowed).calls(Bell)((event, _) => Some(event.data.book))
+      val notices = rings.issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+      assertTrue(
+        rings.givesUpAfter.isEmpty,
+        rings.givesUp(after = 1.day).givesUpAfter == Some(1.day),
+        notices.metadata(_ => automaton).givesUpAfter.isEmpty,
+        notices.givesUp(after = 1.day).drops(AlreadyNoticed).metadata(_ => automaton).givesUpAfter == Some(1.day),
+        rings
+          .givesUp(after = 1.day)
+          .issues(noticing)((event, _, _) => Some(Notice(event.data.member, event.data.book)))
+          .metadata(_ => automaton)
+          .givesUpAfter == Some(1.day)
+      )
+    ,
+    test("the time an automation tries an event for isn't negative"):
+      import Noticing.*
+      def validated(after: FiniteDuration) =
+        EventModel("Noticing")(events, EmptyTuple, EmptyTuple, EmptyTuple, ringLoans.givesUp(after)).validate
+      assertTrue(
+        validated(after = Duration.Zero).isEmpty,
+        validated(after = (-1).second) == List(Violation.NegativeTime("automation:RingLoans", (-1).second))
       )
     ,
     test("an automation's inline model is named after it, so it can't share a name with another decision model"):
@@ -408,6 +437,108 @@ object EventModelTest extends ZIOSpecDefault:
         twice.validate.isEmpty,
         twice.ports.map(_.name) == List("Bell"),
         clash.validate == List(Violation.DuplicateName("port:Bell"))
+      )
+    ,
+    test("the decision models, the projections and the ports are reached through the jobs too, after the automations'"):
+      import Wishing.*
+      assertTrue(
+        model.jobs.map(_.name) == List("OrderBooks", "RemindMembers"),
+        model.job("OrderBooks").exists(_ eq orderBooks),
+        model.job("Burn").isEmpty,
+        model.ports.map(_.name) == List("Supplier"),
+        model.decisionModels.map(_.name) == List("Order", "Deny", "Remind", "OrderBooks"),
+        model.projections.map(_.name) == List("Orders", "Membership", "Wishes", "Reminding"),
+        model.validate.isEmpty
+      )
+    ,
+    test("a job issues commands of the event model, the last one included"):
+      import Wishing.*
+      val first = EventModel("Wishing")(events, EmptyTuple, denying, OpenWishes, EmptyTuple, orderBooks)
+      val last = EventModel("Wishing")(events, EmptyTuple, ordering, OpenWishes, EmptyTuple, orderBooks)
+      val violation = Violation.UndeclaredCommand("job:OrderBooks", "Deny")
+      assertTrue(
+        first.validate == List(Violation.UndeclaredCommand("job:OrderBooks", "Order")),
+        last.validate == List(violation),
+        violation.message == "job:OrderBooks issues the command Deny, which the event model doesn't declare"
+      )
+    ,
+    test("a job takes its rows from a read model of the event model, not from another one of its name"):
+      import JsonComponent.*
+      import Wishing.*
+      val other = readModel(Wishes, standing, version = 1, Inline)
+      val commands = (ordering, denying)
+      val without = EventModel("Wishing")(events, EmptyTuple, commands, Reminders, EmptyTuple, orderBooks)
+      val namesake = EventModel("Wishing")(events, EmptyTuple, commands, other, EmptyTuple, orderBooks)
+      val violation = Violation.UndeclaredReadModel("job:OrderBooks", "Wishes")
+      assertTrue(
+        without.validate == List(violation),
+        namesake.validate == List(violation),
+        violation.message == "job:OrderBooks takes rows of the read model Wishes, which the event model doesn't declare"
+      )
+    ,
+    test("a job takes its rows with arguments that every store compares alike"):
+      import JsonComponent.*
+      import Wishing.*
+      object Books extends ReadModel(Wishes, standing, version = 1, Inline):
+        val of = lookup(wish => Equal(wish.book, bookId)).due(wish => wish.due)
+      def ordersOf(book: BookId) = job("OrderBooks")
+        .takes(Books.of)(book)
+        .issues(denying)((row, _, _) => Some(Denial(row.key, row.state.member, row.state.book)))
+        .givesUp(attempts = 1)(denying)((row, _) => Denial(row.key, row.state.member, row.state.book))
+        .metadata(_ => Noticing.automaton)
+      def wishing(book: BookId) = EventModel("Wishing")(events, EmptyTuple, denying, Books, EmptyTuple, ordersOf(book))
+      val reason = "it holds text with U+0000, which no store holds"
+      val violation = Violation.IncomparableArguments("job:OrderBooks", "of", reason)
+      assertTrue(
+        wishing(BookId("1")).validate.isEmpty,
+        wishing(BookId("1\u0000")).validate == List(violation),
+        violation.message == "job:OrderBooks takes rows through the lookup of, which can't compare the argument it is " +
+          "given: it holds text with U+0000, which no store holds"
+      )
+    ,
+    test("a job drops only rejections that one of its two commands can return"):
+      import Wishing.*
+      val deny = job("DenyWishes")
+        .takes(OpenWishes.byUrgency)(true)
+        .issues(reminding)((row, _, _) => Some(Reminder(row.state.member, row.state.due)))
+        .drops(AlreadyOrdered, LongAgo, ShelfFull)
+        .givesUp(attempts = 1)(denying)((row, _) => Denial(row.key, row.state.member, row.state.book))
+        .metadata(_ => Noticing.automaton)
+      val model = EventModel("Wishing")(events, EmptyTuple, (denying, reminding), OpenWishes, EmptyTuple, deny)
+      val violation = Violation.UnreturnedRejection("job:DenyWishes", List("Remind", "Deny"), "ShelfFull")
+      assertTrue(
+        model.validate == List(violation),
+        violation.message == "job:DenyWishes drops the rejection ShelfFull, which neither Remind nor Deny can return"
+      )
+    ,
+    test("a port that a job and an automation call is one port, and two of one name are refused"):
+      import Wishing.*
+      def ringing[N <: String](bell: Port[N, BookId, ?]) =
+        automation("Ring").triggeredBy(wished).calls(bell)((event, _) => Some(event.data.book))
+      val namesake = port("Supplier", request = bookId)
+      val commands = (ordering, denying)
+      val twice = EventModel("Wishing")(events, EmptyTuple, commands, OpenWishes, ringing(Supplier), orderBooks)
+      val clash = EventModel("Wishing")(events, EmptyTuple, commands, OpenWishes, ringing(namesake), orderBooks)
+      assertTrue(
+        twice.ports == List(Supplier),
+        twice.validate.isEmpty,
+        clash.validate == List(Violation.DuplicateName("port:Supplier"))
+      )
+    ,
+    test("an automation and a job share no name, since both run under it"):
+      import scala.compiletime.testing.typeCheckErrors
+      val shared = typeCheckErrors("""
+        import Wishing.*
+        val ring = automation("OrderBooks").triggeredBy(wished).calls(Supplier)((event, _) => Some(event.data.book))
+        EventModel("Wishing")(Wishing.events, EmptyTuple, (ordering, denying), OpenWishes, ring, orderBooks)
+      """)
+      val twice = typeCheckErrors("""
+        import Wishing.*
+        EventModel("Wishing")(Wishing.events, EmptyTuple, EmptyTuple, EmptyTuple, EmptyTuple, (orderBooks, orderBooks))
+      """)
+      assertTrue(
+        DeclarationTest.messages(shared) == "Two of the automations and jobs are named OrderBooks",
+        DeclarationTest.messages(twice) == "Two jobs are named OrderBooks"
       )
     ,
     test("a read model is kept by the tag type its events are tagged with, not by another one of its name"):

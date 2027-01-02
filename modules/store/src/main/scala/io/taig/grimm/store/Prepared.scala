@@ -8,7 +8,7 @@ import io.taig.grimm.EventModel
   * it (ADR 0058). Either open it or release it: a node that built keeps the other nodes of its version waiting, and
   * those that prepare yet another version, until it did one of them.
   */
-final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private[store] (opening: F[Store[F, X]]):
+final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private[store] (opening: F[Store[F, X]]):
   /** The store, ready to serve until this prepared one is released, once its application version holds it:
     *
     *   - If it does already, at once.
@@ -36,9 +36,11 @@ final class Prepared[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?]] private[store] 
     *      began, as what was built since may still show whom it erased
     *   1. registers every declared automation that isn't registered at the head, so it ignores what came before, keeps
     *      the checkpoint of one that is, whatever changed in its declaration, and deletes the registration of every
-    *      automation that isn't declared, so one added again later starts at the head
+    *      automation that isn't declared, with what it set aside, so one added again later starts at the head
+    *   1. registers every declared job that isn't registered, which begins with whatever is open, and deletes the
+    *      registration of every job that isn't declared, with what it knows of the rows that failed
     *   1. records the [[Tagging]] of every declared event type, which the next version is held to
-    *   1. frees the runner lock, and begins the tenure of this version
+    *   1. begins the tenure of this version, which has a runner lock of its own
     *
     * From then on, or from the migration on if there is one, every write of a store that was opened by the version
     * before is refused as a [[Defect.Replaced]], and its runners stop for good. It reports that once, as a

@@ -105,13 +105,26 @@ inline def decisionModel[N <: String & Singleton, Ns <: Tuple, Vs <: Tuple, M](
 def command[I]: Command.Unnamed[I] = Command.Unnamed()
 
 /** An automation, a reaction to the events that trigger it, declared in order:
-  * `automation("TranslateAbstract").triggeredBy(…).reads(…).thenReads(…).calls(…)(…).issues(…)(…).drops(…).metadata(…)`.
-  * It calls a port, issues a command, or both, and may read nothing, or in any number of read steps.
+  * `automation("TranslateAbstract").triggeredBy(…).reads(…).thenReads(…).calls(…)(…).issues(…)(…).drops(…)
+  * .givesUp(after = 1.day).metadata(…)`. It calls a port, issues a command, or both, and may read nothing, or in any
+  * number of read steps. One that doesn't say when it gives up tries an event for good.
   */
 def automation[N <: String & Singleton, M](name: N)(using metadata: Metadata[M]): Automation.Named[N, M] =
   Automation.Named(name, metadata)
 
-/** An external system that automations call, by the shape of its requests and its responses:
+/** A job, which works off the rows that are due of a read model, declared in order:
+  *
+  * {{{
+  * job("TranslateAbstract")
+  *   .takes(…)(…).reads(…).thenReads(…).calls(…)(…).issues(…)(…).drops(…)
+  *   .givesUp(attempts = 3)(…)(…).metadata(…)
+  * }}}
+  *
+  * What it takes, issues and gives up with can't be left out.
+  */
+def job[N <: String & Singleton, M](name: N)(using metadata: Metadata[M]): Job.Named[N, M] = Job.Named(name, metadata)
+
+/** An external system that automations and jobs call, by the shape of its requests and its responses:
   * `port("Translator", request = translationRequest, response = translation)`.
   */
 def port[N <: String & Singleton, Q, R](name: N, request: Json[Q], response: Json[R]): Port[N, Q, R] =

@@ -25,7 +25,12 @@ object SchedulingHandlerTest extends ZIOSpecDefault:
     suite("handleScheduling")(
       test("answers with the conference's schedule that already holds the new session, in the order of their slots"):
         acquire.use: store =>
-          runners(store, request => ZIO.succeed(Translation(request.text)), _ => ZIO.unit).surround:
+          runners(
+            store,
+            translate = request => ZIO.succeed(Translation(request.text)),
+            mail = _ => ZIO.unit,
+            transcribe = request => ZIO.succeed(Transcript(request.address))
+          ).surround:
             for
               _ <- store.seed(RegistrationScenarios.byAda)(
                 conferenceCreated(ConferenceScenarios.created),

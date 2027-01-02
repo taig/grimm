@@ -33,6 +33,7 @@ import zio.test.live
 import zio.test.suite
 import zio.test.test
 
+import java.util.UUID
 import scala.concurrent.duration.*
 
 /** The part of the conformance suite about opening a store in two steps: a new application version is prepared beside
@@ -84,8 +85,8 @@ object Handovers:
       .map: lose =>
         val capturing = factory.map: backend =>
           new Forwarding(backend):
-            override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] =
-              backend.node(version).evalTap(node => lose.set(node.endBuild))
+            override def node(id: UUID, version: Fingerprint): Resource[Task, Backend.Node[Task]] =
+              backend.node(id, version).evalTap(node => lose.set(node.endBuild))
         Losing(capturing, lose.get.flatten)
 
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
@@ -581,7 +582,7 @@ object Handovers:
                 _ <- meanwhile *> finish.succeed(()) *> cancelling.join
                 _ <- prepared.open
                 occupied <- factory.backend.use(_.occupied(TenureNumber(2)))
-                builder <- factory.backend.flatMap(_.node(Fingerprint.stored("next"))).use(_.takeBuild)
+                builder <- Deploys.node(factory, "next").use(_.takeBuild)
               yield (occupied, builder)
         yield assertTrue(occupied, builder == Backend.Builder.Self),
       on("a prepared store doesn't take over from a version that took the store over since it was prepared"): factory =>
@@ -605,12 +606,14 @@ object Handovers:
         for
           entered <- Promise.make[Nothing, Unit]
           finish <- Promise.make[Nothing, Unit]
+          (record, recorded) <- Conformance.recording
           // What a runner is in the middle of when its store closes
-          slow = factory.map: backend =>
-            new Forwarding(backend):
-              override def releaseRunnerLock(node: java.util.UUID) =
-                entered.succeed(()) *> finish.await *> backend.releaseRunnerLock(node)
-          running <- opened(Store[Task](model, slow).flatTap(_.runners))
+          slow = Deploys.withNodes(factory): node =>
+            new Forwarding.Node(node):
+              override def runnerLock(tenure: TenureNumber) =
+                node.runnerLock(tenure) <* Resource.onFinalize(entered.succeed(()) *> finish.await)
+          running <- opened(Store[Task](model, slow, signals = record).flatTap(_.runners))
+          _ <- eventually(recorded.map(RunnerLocks.taken(_).nonEmpty))
           occupied = factory.backend.use(_.occupied(TenureNumber(1)))
           before <- occupied
           closing <- running.close.fork

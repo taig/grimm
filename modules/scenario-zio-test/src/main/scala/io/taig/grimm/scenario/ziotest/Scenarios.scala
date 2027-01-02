@@ -18,17 +18,17 @@ import zio.test.*
   */
 object Scenarios:
   /** Runs every scenario on the Pure runner over `model`. */
-  def pure[M](model: EventModel[?, ?, ?, ?, ?, ?, M])(
-      scenarios: (Scenario.Command | Scenario.Decode | Scenario.Reaction)*
+  def pure[M](model: EventModel[?, ?, ?, ?, ?, ?, ?, M])(
+      scenarios: Scenario.ForPure*
   ): Spec[Any, Nothing] =
     val runner = Pure(model)
     specs("Pure", scenarios)(scenario => ZIO.succeed(runner.run(scenario)))
 
-  /** Runs every command, read and reaction scenario on the Store runner over `model`, each on a fresh store that
+  /** Runs every scenario but one that only decodes on the Store runner over `model`, each on a fresh store that
     * `acquire` yields: `Scenarios.store(conference, Store.memory[Task](conference))(…)`.
     */
-  def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?]](model: X, acquire: Resource[Task, Store[Task, X]])(
-      scenarios: (Scenario.Command | Scenario.Read | Scenario.Reaction)*
+  def store[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]](model: X, acquire: Resource[Task, Store[Task, X]])(
+      scenarios: Scenario.ForStore*
   ): Spec[Any, Throwable] =
     val runner = StoreRunner(model, acquire)
     specs("Store", scenarios)(runner.run)
@@ -50,8 +50,7 @@ object Scenarios:
     case Result.Invalid(reason)          => assertNever(s"The scenario is invalid: $reason")
     case Result.InvalidModel(violations) =>
       assertNever(violations.map(_.message).toList.mkString("The event model is invalid:\n", "\n", ""))
-    case Result.Unreactable(automation, exception) =>
-      assertNever(s"The automation $automation threw $exception at the scenario's trigger")
+    case Result.Unreactable(name, exception) => assertNever(s"$name threw $exception as it took its step")
 
   /** Both outcomes as pretty-printed JSON, the expected one first. */
   def report(expected: Outcome, actual: Outcome): String =

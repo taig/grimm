@@ -18,13 +18,14 @@ import io.taig.grimm.store.Defect
 import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
-import io.taig.grimm.store.Unanswered
 import zio.Exit
 import zio.Ref
 import zio.Task
 import zio.ZIO
+import zio.durationInt
 import zio.interop.catz.*
 import zio.test.Spec
+import zio.test.TestClock
 import zio.test.TestResult
 import zio.test.assertTrue
 import zio.test.suite
@@ -45,7 +46,7 @@ object Ports:
 
   val unnoticed = EventModel("Noticing")(events, EmptyTuple, Noticing.noticing, EmptyTuple, ringUnnoticed)
 
-  val runner: RunnerId = RunnerId.Automation("RingLoans")
+  val runner: RunnerId.Automation = RunnerId.Automation("RingLoans")
 
   /** What the bell's handler raises while it is broken. */
   final class Broken extends RuntimeException("The bell is broken")
@@ -58,7 +59,7 @@ object Ports:
     def on(name: String)(body: Backend.Factory[Task] => Task[TestResult]) = test(name)(database.flatMap(body))
 
     suite("Ports")(
-      on("a port whose handler raises stops its automation at the event, keeping its checkpoint, and is called again"):
+      on("a port whose handler raises has the event set aside, and is called for it again once its pause is over"):
         factory =>
           Store[Task](ringing, factory).use: store =>
             for
@@ -66,21 +67,21 @@ object Ports:
               broken <- Ref.make(true)
               ring = (book: BookId) => rung.update(_ :+ book) *> ZIO.whenZIO(broken.get)(ZIO.fail(Broken())).unit
               _ <- store.seed(automaton)(lend(alice, "1"))
-              before <- checkpoint(factory)
               failed <- store.step(ringLoans, (Bell = ring))
-              kept <- checkpoint(factory)
               _ <- broken.set(false)
+              paused <- store.step(ringLoans, (Bell = ring))
+              _ <- TestClock.adjust(1.second)
               called <- store.step(ringLoans, (Bell = ring))
-              moved <- checkpoint(factory)
+              done <- store.step(ringLoans, (Bell = ring))
               books <- rung.get
             yield assertTrue(
               failed match
                 case Reaction.Unanswered(BookId("1"), _: Broken) => true
                 case _                                           => false
               ,
-              kept == before,
+              paused == Reaction.Idle,
               called == Reaction.Called(BookId("1")),
-              moved.exists(moved => before.exists(_ < moved)),
+              done == Reaction.Idle,
               books == List(BookId("1"), BookId("1"))
             )
       ,
@@ -95,7 +96,7 @@ object Ports:
               books <- rung.get
             yield assertTrue(books == List(BookId("1")), notices == 1)
       ,
-      on("a window of one handles the events strictly in order, as an outbox"): factory =>
+      on("a window of one handles the events in order, as long as none fails"): factory =>
         for
           rung <- Ref.make(List.empty[BookId])
           _ <- Store[Task](ringing, factory, bell(concurrency = 1)).use: store =>
@@ -134,20 +135,14 @@ object Ports:
             notices <- noticesIn(factory)
             books <- rung.get
           yield assertTrue(
-            status.runners.forall(runner => runner.checkpoint == status.head && runner.oldestPending.isEmpty),
+            progress(status).values.forall(_ == Status.Progress(status.head, oldestPending = None)),
             notices == 2,
             books == List(BookId("1"), BookId("2"))
           ),
-      on("settling raises what would stop a runner"): factory =>
-        Store[Task](ringing, factory).use: store =>
-          for
-            _ <- store.seed(automaton)(lend(alice, "1"))
-            exit <- store.settle((Bell = (_: BookId) => ZIO.fail(Broken()))).exit
-          yield assertTrue(unanswered(exit) == Some("Bell")),
       on("a store refuses settings that give an automation a window of no event"): factory =>
         Store[Task](ringing, factory, bell(concurrency = 0)).use_.exit.map: exit =>
           assertTrue(exit match
-            case Exit.Failure(cause) => cause.failureOption.contains(Defect.Windowless("RingLoans", 0))
+            case Exit.Failure(cause) => cause.failureOption.contains(Defect.Windowless(runner, 0))
             case Exit.Success(_)     => false),
       test("the runners and settling compile only once every port the automations call is bound to a handler"):
         val bound = typeCheckErrors("""
@@ -199,6 +194,19 @@ object Ports:
   /** The state of the bell's runner in `status`. */
   def state(status: Status): Option[Status.State] = status.runners.find(_.runner == runner).map(_.state)
 
+  /** How far each runner of `status` came that goes through the events. */
+  def progress(status: Status): Map[RunnerId, Status.Progress] = status.runners
+    .collect:
+      case Status.Runner.ReadModel(runner, progress, _)     => runner -> progress
+      case Status.Runner.Automation(runner, progress, _, _) => runner -> progress
+      case Status.Runner.Erasure(runner, progress, _)       => runner -> progress
+    .toMap
+
+  /** What `automation` began with and isn't done with, as `status` shows it. */
+  def attempts(status: Status, automation: String): Status.Attempts[Position] = status.runners
+    .collectFirst { case Status.Runner.Automation(RunnerId.Automation(`automation`), _, _, attempts) => attempts }
+    .getOrElse(Status.Attempts.none)
+
   /** The checkpoint of the bell in the database `factory` opens, if it is registered. */
   def checkpoint(factory: Backend.Factory[Task]): Task[Option[Position]] =
     factory.backend.use(_.registry).map(_.get(RunnerId.Automation("RingLoans")).map(_.checkpoint))
@@ -209,8 +217,3 @@ object Ports:
       backend.head.flatMap(head =>
         backend.read(query(item("Borrowed")()), Position.start, head).map(_.position).compile.toList
       )
-
-  /** The name of the port that `exit` failed to get an answer from, if it did. */
-  def unanswered(exit: Exit[Throwable, ?]): Option[String] = exit match
-    case Exit.Failure(cause) => cause.failureOption.collect { case Unanswered("RingLoans", port, _) => port }
-    case Exit.Success(_)     => None

@@ -24,8 +24,10 @@ import zio.Exit
 import zio.Ref
 import zio.Task
 import zio.ZIO
+import zio.durationInt
 import zio.interop.catz.*
 import zio.test.Spec
+import zio.test.TestClock
 import zio.test.TestResult
 import zio.test.assertNever
 import zio.test.assertTrue
@@ -37,7 +39,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** The part of the conformance suite about automations: the fixture's reaction scenarios on a store, and how an
-  * automation's checkpoint is registered, kept and moved across deploys, failures and redelivery.
+  * automation's checkpoint is registered, kept and moved across deploys, failures and crashes.
   */
 object Automations:
   /** The event model without its automations, as a deploy that removed them declares it. */
@@ -108,19 +110,27 @@ object Automations:
           removedAt <- checkpoint(factory)
           reaction <- Store[Task](model, factory).use(_.step(noticeLoans))
         yield assertTrue(removedAt.isEmpty, reaction == Reaction.Idle),
-      on("a rejection an automation doesn't drop stops it at the event, keeping its checkpoint"): factory =>
+      on("a rejection an automation doesn't drop sets the event aside, and the next step goes on after it"): factory =>
         Store[Task](model, factory).use: store =>
           for
             _ <- store.seed(automaton)(lend(bob, "1"), lend(bob, "2"))
-            before <- checkpoint(factory)
             first <- store.step(noticeLoans)
             second <- store.step(noticeLoans)
-            after <- checkpoint(factory)
+            idle <- store.step(noticeLoans)
+            at <- checkpoint(factory)
+            head <- factory.backend.use(_.head)
+            // Bob joins, so the notices that were refused are accepted once they are due again
+            _ <- store.seed(automaton)(joined(Joined(bob)))
+            _ <- TestClock.adjust(1.second)
+            again <- store.step(noticeLoans)
           yield assertTrue(
-            first == second,
             undropped(first).contains("NoMember"),
-            before == Some(Position.start),
-            after == before
+            undropped(second).contains("NoMember"),
+            idle == Reaction.Idle,
+            at == Some(head),
+            again match
+              case Reaction.Issued(None, List(event)) => noticeOf(event).book == BookId("1")
+              case _                                  => false
           ),
       on("a step moves the checkpoint past the event it handled, and to the head once nothing triggers it"): factory =>
         Store[Task](model, factory).use: store =>
@@ -137,7 +147,7 @@ object Automations:
             idle == Reaction.Idle,
             at == Some(head)
           ),
-      test("an event delivered again mints the same ids for the command it issues, derived from the event's id"):
+      test("an event handled again mints the same ids for the command it issues, derived from the event's id"):
         def issued(trigger: UUID): Task[Option[UUID]] =
           database.flatMap: factory =>
             // The history comes before the automation is registered, which acquiring then does at the head
@@ -155,7 +165,7 @@ object Automations:
           other <- issued(UUID(7, 8))
         yield assertTrue(first.isDefined, first == again, first != other, first != Some(UUID(7, 7)))
       ,
-      on("an event delivered again after its command appended, but before its checkpoint moved, issues it again"):
+      on("an event handled again after its command appended, but before its entry was deleted, issues it again"):
         factory =>
           val failing = AtomicBoolean(true)
           val crashing: Backend.Factory[Task] =
@@ -165,11 +175,10 @@ object Automations:
                   backend.transaction: transaction =>
                     body:
                       new Forwarding.Transaction(transaction):
-                        // The first swap that moves a checkpoint crashes
-                        override def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]) =
-                          if from.isDefined && next.map(_.checkpoint) != from && failing.getAndSet(false) then
-                            ZIO.fail(IllegalStateException("crashed"))
-                          else transaction.swap(id, from, next)
+                        // The first event to be done with crashes
+                        override def deleteEntry(runner: RunnerId, taken: Backend.Entry.Taken) =
+                          if failing.getAndSet(false) then ZIO.fail(IllegalStateException("crashed"))
+                          else transaction.deleteEntry(runner, taken)
           Store[Task](model, crashing).use: store =>
             for
               _ <- store.seed(automaton)(joined(Joined(alice)), lend(alice, "1"), lend(alice, "2"))

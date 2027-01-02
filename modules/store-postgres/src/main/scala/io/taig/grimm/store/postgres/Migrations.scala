@@ -94,6 +94,45 @@ private[postgres] object Migrations:
       // Whether the application version that holds the store declares this version, and so keeps it up (ADR 0057). Which
       // ones the last one before this column declared isn't known, so none of them is taken to be
       schema => s"ALTER TABLE $schema.read_model ADD COLUMN maintained boolean NOT NULL DEFAULT false"
+    ),
+    List(
+      // What each runner took and isn't done with, by the key of it: the position of an event, as a number, or the key
+      // of a row, as an array of texts. An entry of a row says at which position it took it (ADR 0071). If it failed, it
+      // says when the first attempt that did was started, how often it failed, and the class of the last error (ADR
+      // 0065). If an attempt at it began and hasn't ended, it says on which node and when (ADR 0070). The runner is named
+      // as in `checkpoint`
+      schema => s"""CREATE TABLE $schema.entry (
+                   |  kind text NOT NULL,
+                   |  name text NOT NULL,
+                   |  version integer NOT NULL,
+                   |  key jsonb NOT NULL,
+                   |  position bigint,
+                   |  tried timestamptz,
+                   |  due timestamptz NOT NULL,
+                   |  failures integer NOT NULL,
+                   |  failure text,
+                   |  node uuid,
+                   |  started timestamptz,
+                   |  PRIMARY KEY (kind, name, version, key),
+                   |  CHECK (jsonb_typeof(key) = CASE WHEN position IS NULL THEN 'number' ELSE 'array' END),
+                   |  CHECK ((failures > 0) = (failure IS NOT NULL)),
+                   |  CHECK ((tried IS NULL) = (failure IS NULL)),
+                   |  CHECK ((node IS NULL) = (started IS NULL))
+                   |)""".stripMargin,
+      // A runner asks for the one due first, however many there are
+      schema => s"CREATE INDEX entry_due ON $schema.entry (kind, name, version, due, key)"
+    ),
+    // The runner lock is an advisory lock (ADR 0066)
+    List(schema => s"DROP TABLE $schema.runner_lock"),
+    List(
+      // Until when a runner pauses, as its port asked to be left alone, how often in a row that did, and how long the
+      // runner paused in all (ADR 0069)
+      schema => s"""ALTER TABLE $schema.checkpoint
+                   |  ADD COLUMN paused_until timestamptz,
+                   |  ADD COLUMN refusals integer,
+                   |  ADD COLUMN paused_for interval NOT NULL DEFAULT '0',
+                   |  ADD CHECK ((paused_until IS NULL) = (refusals IS NULL))""".stripMargin,
+      schema => s"ALTER TABLE $schema.checkpoint ALTER COLUMN paused_for DROP DEFAULT"
     )
   )
 

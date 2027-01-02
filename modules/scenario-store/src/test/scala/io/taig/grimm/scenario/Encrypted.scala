@@ -15,22 +15,27 @@ import io.taig.grimm.Personal.Shredded
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.Tag
+import io.taig.grimm.automation
 import io.taig.grimm.command
 import io.taig.grimm.event
 import io.taig.grimm.personal
+import io.taig.grimm.port
 import io.taig.grimm.projection
 import io.taig.grimm.readModel
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Key
 import io.taig.grimm.store.KeyStore
+import io.taig.grimm.store.Settled
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.StoredEvent
 import zio.Ref
 import zio.Task
 import zio.ZIO
+import zio.durationInt
 import zio.interop.catz.*
 import zio.test.Spec
+import zio.test.TestClock
 import zio.test.TestResult
 import zio.test.assertTrue
 import zio.test.suite
@@ -87,6 +92,21 @@ object Encrypted:
             after.map(_.reply) == Right(Some(Shredded(ada))),
             other.map(_.reply) == Right(Some(Revealed(grace, "Grace Hopper")))
           ),
+      on(
+        "an event that an automation set aside reads shredded at the next attempt, once its subject's key is destroyed"
+      ): factory =>
+        Store[Task](greeting, factory).use: store =>
+          for
+            names <- Ref.make(List.empty[Option[String]])
+            greeter = (name: Option[String]) =>
+              names.update(_ :+ name) *> ZIO.fail(IllegalStateException("Hoarse")).when(name.isDefined).unit
+            _ <- store.seed(author)(introduce(ada, "Ada"))
+            _ <- store.settle((Greeter = greeter))
+            _ <- destroy(factory, ada)
+            _ <- TestClock.adjust(1.second)
+            settled <- store.settle((Greeter = greeter))
+            names <- names.get
+          yield assertTrue(names == List(Some("Ada"), None), settled == Settled(Nil)),
       on("an inline read model folds revealed values, fetching the keys of an append's batch at once"): factory =>
         for
           gets <- Ref.make(List.empty[Set[Tag]])
@@ -237,6 +257,15 @@ object Members:
     .decide((_, state, _, _) => Right(Accept(Nil, state.named)))
 
   val model = EventModel("Members")(events, constraints = EmptyTuple, commands = greet, readModels = Names)
+
+  /** Somebody at the door who greets members by their names, if they still have one. */
+  val Greeter = port("Greeter", request = string.nullable)
+
+  val greetEveryone = automation("GreetEveryone")
+    .triggeredBy(introduced)
+    .calls(Greeter)((event, _) => Some(event.data.profile.name.revealed))
+
+  val greeting = EventModel("Members")(events, EmptyTuple, greet, Names, greetEveryone)
 
   /** Each member's name, as they last renamed themselves, which no introduction folds into. */
   val Renames = readModel(

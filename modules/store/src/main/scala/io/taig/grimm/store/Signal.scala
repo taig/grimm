@@ -4,11 +4,13 @@ import cats.Applicative
 import io.taig.grimm.Position
 import io.taig.grimm.ReadModel
 
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
 /** A typed report of something that happened while the store started, served or ran, handed to the `Signal => F[Unit]`
-  * the application supplies (ADR 0009). It carries identifiers only, never event data, state, input or tag values.
+  * the application supplies (ADR 0009). It carries identifiers only, never event data, state, input or tag values, but
+  * for the key of a row in a [[Signal.Job]].
   */
 sealed trait Signal
 
@@ -32,13 +34,26 @@ object Signal:
       */
     case BackingOff(runner: RunnerId, position: Option[Position], exception: String, retryIn: FiniteDuration)
 
-    /** The runner `runner`, which failed before, took a step again, and its failure is cleared. */
+    /** The runner `runner`, which failed before, on this node or another one, took a step again, and its failure is
+      * cleared.
+      */
     case Resumed(runner: RunnerId)
+
+    /** The port of the runner `runner` asked to be left alone, so the runner pauses `until` a time, by the clock of
+      * this node, and starts nothing before it. Reported again if the port asks for it once more after that, which
+      * makes the pause longer, and if another call that ran at once was told a later time (ADR 0069).
+      */
+    case Paused(runner: RunnerId.Attempting, until: Instant)
+
+    /** The port of the runner `runner` answered again, for the first time since the runner paused, so that is over. */
+    case Unpaused(runner: RunnerId.Attempting)
 
     /** `node` took the runner lock, and runs the runners until it loses it. */
     case LockTaken(node: UUID)
 
-    /** `node` lost the runner lock, because another node holds it or renewing it failed, and stopped the runners. */
+    /** `node` lost the runner lock along with its connection to the store, and stopped the runners until it takes the
+      * lock again.
+      */
     case LockLost(node: UUID)
 
   /** What a store reports about the tenure it was opened in. */
@@ -62,6 +77,95 @@ object Signal:
       * nothing for it.
       */
     case Skipped(automation: String, position: Position)
+
+    /** The node `node` began to handle the event at `position` for the automation named `automation` and crashed: it is
+      * gone, or doesn't run the runners anymore, and never said how that ended. This node found that out and counts it
+      * as a failure of the event, so a [[SetAside]] or a [[GivenUp]] with a [[io.taig.grimm.store.Crashed]] follows at
+      * once. If the same event crashes again and again, it may be what brings the process down (ADR 0070).
+      */
+    case Crashed(automation: String, position: Position, node: UUID)
+
+    /** The automation named `automation` failed at the event at `position` for the `failures`th time, with an exception
+      * of the class `exception`: its port didn't answer, its command ended in a rejection that it doesn't drop, or
+      * something it declares threw. It set the event aside, tries it again in `retryIn` at the earliest, and goes on
+      * with the next one meanwhile (ADR 0065).
+      */
+    case SetAside(automation: String, position: Position, failures: Int, exception: String, retryIn: FiniteDuration)
+
+    /** The automation named `automation` failed at the event at `position` for the `failures`th time, with an exception
+      * of the class `exception`, for any reason that a [[SetAside]] gives, and gave the event up, as the time is over
+      * for which it declares that it tries one. It doesn't try the event again, and nothing else tells of it (ADR
+      * 0065).
+      */
+    case GivenUp(automation: String, position: Position, failures: Int, exception: String)
+
+    /** The automation named `automation` handled the event at `position`, which had failed `failures` times before, so
+      * it isn't set aside anymore. If it had nothing left to do for it, a [[Skipped]] or [[Dropped]] came before this.
+      */
+    case Recovered(automation: String, position: Position, failures: Int)
+
+  /** What a job reports of a row it works on, on the node that does, beside issuing one of its commands. Each names the
+    * row by its `key`, one printed value per tag type that its read model is kept by, and the `position` of the last
+    * event in it, which tells one piece of work from the next. The key is the one value of a tag that any signal holds.
+    * Nothing else says which row it is, so a handler that writes signals down has to know whether the keys of a read
+    * model are personal.
+    */
+  enum Job extends Signal:
+    /** The job named `job` issued one of its commands for the row, which ended in the rejection named `rejection`,
+      * which the job drops. If the row is as it was nevertheless, a [[Failed]] or a [[GivingUpFailed]] follows at once.
+      */
+    case Dropped(job: String, key: List[String], position: Position, rejection: String)
+
+    /** The job named `job` built no request or no input from the row, so it issued nothing for it. If the row is as it
+      * was, a [[Failed]] follows at once.
+      */
+    case Skipped(job: String, key: List[String], position: Position)
+
+    /** The node `node` worked on the row for the job named `job` and crashed, as an automation's [[Automation.Crashed]]
+      * says of an event. This node found that out and counts it, so a [[Failed]] or a [[GivingUpFailed]] with a
+      * [[io.taig.grimm.store.Crashed]] follows at once.
+      */
+    case Crashed(job: String, key: List[String], position: Position, node: UUID)
+
+    /** An attempt of the job named `job` at the row failed, with an exception of the class `exception`, the
+      * `failures`th time that it did since an event last changed the row: its port didn't answer, its command ended in
+      * a rejection that it doesn't drop, something it declares threw, or the row is as it was, which is a
+      * [[io.taig.grimm.store.Defect.Unmoved]]. The job tries the row again in `retryIn` at the earliest. None if that
+      * was the last attempt it declares: then it issues its last command next (ADR 0072).
+      */
+    case Failed(
+        job: String,
+        key: List[String],
+        position: Position,
+        failures: Int,
+        exception: String,
+        retryIn: Option[FiniteDuration]
+    )
+
+    /** The job named `job` issued its last command for the row, and that failed with an exception of the class
+      * `exception`, for any reason that a [[Failed]] gives but the port's. So the row failed for the `failures`th time,
+      * its attempts included, and is still on the list. The job issues the command again in `retryIn` at the earliest,
+      * and so on until it is accepted, as nothing else would end this. Most often, only a new version of the
+      * application does.
+      */
+    case GivingUpFailed(
+        job: String,
+        key: List[String],
+        position: Position,
+        failures: Int,
+        exception: String,
+        retryIn: FiniteDuration
+    )
+
+    /** The job named `job` gave the row up: its last command was accepted, and the row isn't as it was. It had failed
+      * `failures` times by then, last with an exception of the class `exception`.
+      */
+    case GivenUp(job: String, key: List[String], position: Position, failures: Int, exception: String)
+
+    /** The job named `job` is done with the row, which had failed `failures` times before, as an attempt succeeded. Or
+      * something else changed the row by then, and a [[Skipped]] or a [[Dropped]] came before this.
+      */
+    case Recovered(job: String, key: List[String], position: Position, failures: Int)
 
   /** What preparing and opening a store reports, if this node takes it over from another application version, or is the
     * first to open it.

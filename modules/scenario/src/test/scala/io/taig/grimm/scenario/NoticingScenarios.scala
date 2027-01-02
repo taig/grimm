@@ -57,7 +57,7 @@ object NoticingScenarios:
       .when(lend(alice, "1"), librarian)
       .answering(BookId("1"), ())
       .thenCalled(BookId("1")),
-    scenario(ringLoans, "A bell the port table doesn't answer for the book stops the automation at the loan")
+    scenario(ringLoans, "A bell the port table doesn't answer for the book fails the loan")
       .givenEvents(joined(Joined(alice)))
       .when(lend(alice, "1"), librarian)
       .answering(BookId("2"), ())
@@ -71,7 +71,7 @@ object NoticingScenarios:
       .givenEvents(joined(Joined(alice)), noticed(Noticed(id, alice, BookId("1"))))
       .when(lend(alice, "1"), librarian, supplied)
       .thenSkipped,
-    scenario(ringUnnoticed, "A borrower who never joined rings the bell, then stops at the rejection it doesn't drop")
+    scenario(ringUnnoticed, "A borrower who never joined rings the bell, then fails on the rejection it doesn't drop")
       .when(lend(bob, "1"), librarian, supplied)
       .answering(BookId("1"), ())
       .thenUndropped(BookId("1"), NoMember(bob))

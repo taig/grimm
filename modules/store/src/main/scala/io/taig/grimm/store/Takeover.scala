@@ -52,7 +52,7 @@ import scala.concurrent.duration.Duration
 final private[store] class Takeover[F[_]] private (
     backend: Backend[F],
     node: Backend.Node[F],
-    model: EventModel[?, ?, ?, ?, ?, ?, ?],
+    model: EventModel[?, ?, ?, ?, ?, ?, ?, ?],
     declared: List[Backend.ReadModel],
     reveal: Encryption.Reveal[F],
     settings: Store.Settings,
@@ -297,10 +297,10 @@ final private[store] class Takeover[F[_]] private (
     closer(than = Long.MaxValue)
 
   /** Takes the store over in one transaction, which no other one runs beside, now that `build` is done: folds what was
-    * appended since, makes every declared version current, registers the erasure runner and the automations, records
-    * the taggings, frees the runner lock and begins the tenure. If any of it fails, none of it happened. It goes by
-    * what is stored when it begins, and never by what this node remembers to have built. Whether the version before had
-    * `vacated` the store is only reported.
+    * appended since, makes every declared version current, registers the erasure runner, the automations and the jobs,
+    * records the taggings and begins the tenure. If any of it fails, none of it happened. It goes by what is stored
+    * when it begins, and never by what this node remembers to have built. Whether the version before had `vacated` the
+    * store is only reported.
     */
   private def takeOver(build: Build, vacated: Boolean): F[Backend.Tenure] =
     val takingOver = writing.takingOver: transaction =>
@@ -319,18 +319,20 @@ final private[store] class Takeover[F[_]] private (
           transaction.index(readModel) *> transaction.replace(readModel)
         _ <- transaction.maintain(declared)
         automations = model.automations.map(_.name)
-        swaps = Registry.erasure(registry, erasure, erasingAgain(due, build)).toList ++
-          Registry.undeclared(registry, erasure, automations) ++
-          Registry.missing(registry, automations, head)
+        jobs = model.jobs.map(_.name)
+        undeclared = Registry.undeclared(registry, erasure, automations, jobs)
+        swaps = Registry.erasure(registry, erasure, erasingAgain(due, build)).toList ++ undeclared ++
+          Registry.missing(registry, automations, jobs, head)
         _ <- swaps.traverse_(_.in(transaction))
+        // What an undeclared runner isn't done with goes with it, as nobody is left to handle it
+        _ <- undeclared.traverse_(swap => transaction.deleteEntries(swap.id))
         _ <- transaction.record(Tagging.of(model))
-        _ <- transaction.freeRunnerLock
         tenure <- transaction.begin(version)
-        undeclared = versions.map(_.id).filterNot(id => declared.exists(_.id.name == id.name))
+        unknown = versions.map(_.id).filterNot(id => declared.exists(_.id.name == id.name))
       yield (
         tenure,
         Signal.Startup.TakenOver(tenure.number, vacated) ::
-          undeclared.map(Signal.Startup.Undeclared(_)) ++ due.lacking.map(_.id).map(Signal.Startup.Built(_))
+          unknown.map(Signal.Startup.Undeclared(_)) ++ due.lacking.map(_.id).map(Signal.Startup.Built(_))
       )
     // Once it took over, nothing keeps it from saying so
     F.uncancelable: poll =>
@@ -431,7 +433,7 @@ private[store] object Takeover:
   def prepare[F[_]](
       backend: Backend[F],
       node: Backend.Node[F],
-      model: EventModel[?, ?, ?, ?, ?, ?, ?],
+      model: EventModel[?, ?, ?, ?, ?, ?, ?, ?],
       declared: List[Backend.ReadModel],
       reveal: Encryption.Reveal[F],
       settings: Store.Settings,

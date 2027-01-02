@@ -6,27 +6,33 @@ import cats.syntax.all.*
 import fs2.Stream
 import io.circe.Json
 import io.taig.grimm.CodePoints
+import io.taig.grimm.Comparison
 import io.taig.grimm.Delivery
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.ReadModel
 
+import java.time.Duration
 import java.time.Instant
 import java.util.UUID
-import scala.concurrent.duration.FiniteDuration
 
 /** The port a store's backend implements, storage only (ADR 0032): events as JSON, in one total order, the rows of the
   * read models it is built with, every read model version stored with its fingerprint, the registry of every
-  * checkpoint, each read model version's among them (ADR 0031), the [[Tagging]] of every event type (ADR 0048), the
-  * runner lock, the tenure of the application version that holds the store, and transactions over them. Everything it
-  * writes, it writes in a transaction, but for a runner lock that is released, so the store can refuse a write by the
-  * tenure it reads there (ADR 0056). It folds nothing and reveals nothing: the store does both, over its transactions.
-  * It never receives text or a number that no store holds, in an event, a row, a key, a query or a lookup's argument
-  * (ADR 0037), nor a tag's value, a key or a number to compare that is longer than [[Limits]] says (ADR 0039): the
-  * store refuses those, so that every backend answers alike. A text or JSON to compare has any length. Nor does it
-  * receive a time finer than a microsecond (ADR 0038), or an event recorded before the year 1 or after the year 9999
-  * (ADR 0044). The events and rows it receives are in their [[NormalForm]], and it gives them back in it (ADR 0040). So
-  * is each value a lookup compares, but for date-times, spans and points, which have forms of their own.
+  * checkpoint, each read model version's among them (ADR 0031), the entries of what runners started and haven't done
+  * yet (ADR 0065), the [[Tagging]] of every event type (ADR 0048), the tenure of the application version that holds the
+  * store, and transactions over them. Everything it writes, it writes in a transaction, so the store can refuse a write
+  * by the tenure it reads there (ADR 0056). Beside them is what its nodes hold for each other to see, the runner lock
+  * among it, which is gone with the node and never written (ADR 0058, ADR 0066). It folds nothing and reveals nothing:
+  * the store does both, over its transactions. It never receives text or a number that no store holds, in an event, a
+  * row, a key, a query or a lookup's argument (ADR 0037), nor a tag's value, a key or a number to compare that is
+  * longer than [[Limits]] says (ADR 0039): the store refuses those, so that every backend answers alike. A text or JSON
+  * to compare has any length. Nor does it receive a time finer than a microsecond (ADR 0038), or an event recorded
+  * before the year 1 or after the year 9999 (ADR 0044). The events and rows it receives are in their [[NormalForm]],
+  * and it gives them back in it (ADR 0040). So is each value a lookup compares, but for date-times, spans and points,
+  * which have forms of their own.
+  *
+  * What it is asked for may take its time to end once it is canceled, as a statement that was sent can't be taken back.
+  * It does nothing more then but end what it does already, and the store doesn't wait for that for long ([[Patience]]).
   *
   * Only an [[appending]] transaction can insert events, and it holds the store-wide lock, so positions are commit
   * order: once [[head]] returns `p`, no event at or below `p` ever appears.
@@ -61,9 +67,10 @@ trait Backend[F[_]]:
   def takingOver[A](body: Backend.TakingOver[F] => F[A]): F[A]
 
   /** This node, of the application version `version`, as it shows itself to the other nodes of the store, for as long
-    * as the resource is in use, or until it dies, however it does. Whatever it holds is given up then.
+    * as the resource is in use, or until it dies, however it does. Whatever it holds is given up then. They know it by
+    * `id`, which no other node has.
     */
-  def node(version: Fingerprint): Resource[F, Backend.Node[F]]
+  def node(id: UUID, version: Fingerprint): Resource[F, Backend.Node[F]]
 
   /** Whether any node [[Backend.Node.occupy]]s the tenure numbered `tenure`. It holds no node up, not even for a
     * moment.
@@ -103,9 +110,8 @@ trait Backend[F[_]]:
     */
   def rows(id: ReadModel.Id, keys: List[List[String]]): F[List[Backend.Row]]
 
-  /** The rows of the read model `id` that its lookup named `lookup` matches with `arguments`, one per filter in the
-    * order they are declared, `None` for a filter that is left out, in the lookup's order: at most `limit` of them, and
-    * only those past `after` in that order.
+  /** The rows that the lookup of `search` matches with its arguments, in the lookup's order: at most `limit` of them,
+    * and only those past `after` in that order.
     *
     * Every row matches a filter that is left out, one whose column holds no value included. Otherwise, a row matches a
     * filter by its derived column for the filter's path, and a row whose column holds no value matches no argument, but
@@ -113,7 +119,7 @@ trait Backend[F[_]]:
     *
     *   - [[io.taig.grimm.Lookup.Kind.Equal]]: the column holds a value equal to the argument as JSON
     *   - [[io.taig.grimm.Lookup.Kind.Range]]: the column's scalar lies within the argument's bounds, `{"lower":
-    *     {"value": …, "inclusive": …} | null, "upper": … | null}`, compared by [[Backend.values]]
+    *     {"value": …, "inclusive": …} | null, "upper": … | null}`, compared by [[Comparison.values]]
     *   - [[io.taig.grimm.Lookup.Kind.Contains]]: the column holds an array with an element equal to the argument
     *   - [[io.taig.grimm.Lookup.Kind.ContainsNone]]: the column holds an array without any element equal to one of the
     *     argument, an array of at least one, or it holds no value
@@ -128,31 +134,27 @@ trait Backend[F[_]]:
     *     ends, overlaps the argument's bounds, `{"lower": {"value": …, "inclusive": …} | null, "upper": … | null}`: it
     *     starts before the upper bound, or at it if that is inclusive, and ends after the lower bound. Bounds that hold
     *     no instant are always written with two equal, exclusive values, and overlap nothing
+    *   - [[io.taig.grimm.Lookup.Kind.Due]]: the column's date-time isn't later than the argument, by
+    *     [[Comparison.values]]
     *
-    * Rows come in the order of the first ordering's column by [[Backend.values]], ascending or descending, rows without
-    * a value last. Those that tie in it, as rows without a value do, come in the order of the next ordering, and those
-    * that tie in every ordering by their keys by [[Backend.keys]], in the direction of the last ordering. A nearness
-    * part, which is a filter and the one ordering at once, orders by the [[Sphere.chord]] between each row's point and
-    * its argument's center, nearest first, then by the keys ascending. Without an ordering, rows come in the ascending
-    * order of their keys.
+    * Rows come in the order of the first ordering's column by [[Comparison.values]], ascending or descending, rows
+    * without a value last. Those that tie in it, as rows without a value do, come in the order of the next ordering,
+    * and those that tie in every ordering by their keys by [[Backend.keys]], in the direction of the last ordering. A
+    * nearness part, which is a filter and the one ordering at once, orders by the [[Sphere.chord]] between each row's
+    * point and its argument's center, nearest first, then by the keys ascending. A part for what is due, which is a
+    * filter as well, is the last ordering, and an ascending one. Without an ordering, rows come in the ascending order
+    * of their keys.
     *
     * A row comes past `after` if it comes after a row whose value in every ordering is `after`'s and whose key is
     * `after`'s: for a nearness ordering, `after`'s value is a point, `[x, y, z]`, whose chord from the center the row's
     * is compared with.
     */
-  def lookup(
-      id: ReadModel.Id,
-      lookup: String,
-      arguments: List[Option[Json]],
-      after: Option[Backend.After],
-      limit: Option[Int]
-  ): F[List[Backend.Row]]
+  def lookup(search: Backend.Search, after: Option[Backend.After], limit: Option[Int]): F[List[Backend.Row]]
 
-  /** The keys of the rows of the read model `id` that its lookup named `lookup` matches with `arguments`, each one
-    * printed value per kept-by tag type: those of the rows that [[lookup]] answers with, given the same arguments, past
-    * no cursor and without a limit, in the same order.
+  /** The keys of the rows that [[lookup]] answers the same `search` with, past no cursor and without a limit, in the
+    * same order, each one printed value per kept-by tag type.
     */
-  def keys(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[List[String]]]
+  def keys(search: Backend.Search): F[List[List[String]]]
 
   /** How many rows of the read model `id` its lookup named `lookup` matches with each of `arguments`, in their order:
     * as many as [[lookup]] answers with, given the same arguments, past no cursor and without a limit. All of them are
@@ -160,21 +162,63 @@ trait Backend[F[_]]:
     */
   def count(id: ReadModel.Id, lookup: String, arguments: List[List[Option[Json]]]): F[List[Long]]
 
-  /** How many of the rows that the lookup named `lookup` of the read model `id` matches with `arguments`, which are
-    * those [[count]] counts, hold each element of the arrays in the column that the lookup counts by, in no particular
-    * order. An element that none of them holds isn't there, and a row whose column holds no value holds none. Elements
-    * are the same if they are equal as JSON, as for [[io.taig.grimm.Lookup.Kind.Contains]], and a row counts once for
-    * an element that its array repeats.
+  /** How many of the rows that [[lookup]] finds by `search`, which are those [[count]] counts, hold each element of the
+    * arrays in the column that the lookup counts by, in no particular order. An element that none of them holds isn't
+    * there, and a row whose column holds no value holds none. Elements are the same if they are equal as JSON, as for
+    * [[io.taig.grimm.Lookup.Kind.Contains]], and a row counts once for an element that its array repeats.
     */
-  def countPer(id: ReadModel.Id, lookup: String, arguments: List[Option[Json]]): F[List[Backend.Counted]]
+  def countPer(search: Backend.Search): F[List[Backend.Counted]]
+
+  /** The rows that the lookup of `search`, which is one of what is due, matches with every one of its arguments but the
+    * time in them: how many are due by that time, which are those [[count]] counts, how many later, and when the first
+    * of either is due. All of it is as of one moment.
+    */
+  def backlog(search: Backend.Search): F[Backlog]
 
   /** Every read model version stored, declared or not, in no particular order. */
   def versions: F[List[Backend.Version]]
 
-  /** Every registration in the registry, by the runner it registers: its checkpoint and why its runner failed, if it
-    * hasn't advanced since.
+  /** Every registration in the registry, by the runner it registers: its checkpoint, why its runner failed, if it
+    * hasn't advanced since, and its pause, if it has one.
     */
   def registry: F[Map[RunnerId, Backend.Registration]]
+
+  /** What the runner `runner` may start `at` a time of the rows that [[lookup]] finds by `search`, past no cursor: at
+    * most `limit` of them, in the same order, each with the entry that the runner has of it, if it has one. It leaves
+    * out a row whose entry isn't due by then, unless that is of the row at another position, and so says nothing of the
+    * row as it is. All of it is as of one moment.
+    */
+  def startable(search: Backend.Search, runner: RunnerId, at: Instant, limit: Int): F[List[Backend.Startable]]
+
+  /** The entries of `runner`, at most `limit` of them, those due earliest first, and of events that are due at once the
+    * one at the earliest position. Rows that are due at once come in any order. Which of them are due already is up to
+    * the store, as nothing behind this port reads a clock (ADR 0030).
+    */
+  def entries(runner: RunnerId, limit: Option[Int]): F[List[Backend.Entry]]
+
+  /** The entries of `runner`, as its status shows them: every one but those that failed and wait, of which it is at
+    * most `limit`, which is one at least, as [[Backend.Attempts]] says. All of it is as of one moment.
+    */
+  def attempts(runner: RunnerId, limit: Int): F[Backend.Attempts]
+
+  /** What the job `runner` has to do `at` a time of the rows that the lookup of `search`, which is one of what is due,
+    * matches with every one of its arguments but the time in them, which is `at` as well.
+    *
+    * An entry counts as long as its row is one of those and at the position that the entry says, and is as good as not
+    * there otherwise. Those of rows that are [[Backend.Entry.exhausted]] after `attempts` are told apart from the
+    * others. Either are told as [[Backend.attempts]] tells the entries of a runner, with at most `limit` each of those
+    * that failed and wait. The backlog is what [[backlog]] says, but for each row that has an entry with a start, or
+    * one that isn't due by `at`. So it has as many rows due as [[startable]] finds, but for those with a start.
+    *
+    * All of it is as of one moment.
+    */
+  def workload(
+      search: Backend.Search,
+      runner: RunnerId,
+      attempts: Int,
+      at: Instant,
+      limit: Int
+  ): F[Backend.Workload]
 
   /** Every event type whose tagging was [[Backend.Transaction.record]]ed, declared or not, in no particular order, and
     * whether the store holds an event of it. All of it is as of one moment, so where it finds an event, it finds the
@@ -182,13 +226,10 @@ trait Backend[F[_]]:
     */
   def eventTypes: F[List[Backend.EventType]]
 
-  /** Releases the runner lock if `node` holds it, so another node can take it right away. */
-  def releaseRunnerLock(node: UUID): F[Unit]
-
-  /** The node that holds the runner lock at `at`, unless nobody does or its lease expired before `at`, the time by the
-    * clock of the node that asks.
+  /** The [[Backend.Node.id]] of the node that holds the [[Backend.Node.runnerLock]] of the tenure that holds the store,
+    * or none if no node does. One that is gone holds it no longer.
     */
-  def runnerLockHolder(at: Instant): F[Option[UUID]]
+  def runnerLockHolder: F[Option[UUID]]
 
 object Backend:
   /** The failure of an append because its append condition matched events appended after the decision model was read:
@@ -210,11 +251,15 @@ object Backend:
     case Other
 
   /** What a node of the store holds beside its transactions, over as many of them as it takes, for the other nodes to
-    * see (ADR 0058). It is there to save work and to tell when to go on. A node that is cut off from the store may lose
-    * all of it unawares, so nothing that keeps the store's data right depends on it. Once it asks for something again,
-    * it is connected again, without what it held before.
+    * see (ADR 0058), and how it hears of what any of them [[appended]]. It is there to save work and to tell when to go
+    * on. A node that is cut off from the store loses all of it, and may notice late, so nothing that keeps the store's
+    * data right depends on it. Once it asks for something again, it is connected again. It occupies its tenure then as
+    * before, and has to ask for anything else.
     */
   trait Node[F[_]]:
+    /** What the other nodes know this one by. */
+    def id: UUID
+
     /** Asks for the right to build read model versions beside the application version that holds the store, which one
       * node has at a time (ADR 0057), and answers who has it now. That is this node if no other one had it, whether it
       * took it just now or had it before.
@@ -233,6 +278,33 @@ object Backend:
       * a store open that was opened in it, and may still be writing.
       */
     def occupy(tenure: TenureNumber): F[Unit]
+
+    /** Asks for the runner lock of the tenure numbered `tenure`, and holds it while the resource is in use, if nobody
+      * else does: one node at a time runs the runners of a tenure (ADR 0066). None if anybody holds it, be it another
+      * resource of this node. It waits for nobody, and nothing has to be done to keep the lock.
+      *
+      * Another node is given it as soon as this one gives it up or is gone. The locks of two tenures have nothing to do
+      * with each other, so a new application version never waits for the lock of the one before.
+      */
+    def runnerLock(tenure: TenureNumber): Resource[F, Option[RunnerLock[F]]]
+
+    /** Says each time that something may have been appended, by this node, another one or an import (ADR 0067). It is a
+      * hint and doesn't say what: several appends may be said as one, and something may be said although nothing was
+      * appended. But whatever is appended is said once it is committed, so whoever reads the head then finds it.
+      *
+      * It says so at first as well, once it would miss nothing that is appended from there on, as it may have missed
+      * what was before. It ends once this node is cut off from the store. Used again, it connects again, or fails if it
+      * can't.
+      */
+    def appended: Stream[F, Unit]
+
+  /** The runner lock of a tenure, as the node has it that holds it.
+    *
+    * @param lost
+    *   ends once the node lost the lock, which another one may hold by then, although it didn't give it up: it is cut
+    *   off from the store, or gone. To hold it again, it has to ask for it again
+    */
+  final case class RunnerLock[F[_]](lost: F[Unit])
 
   /** What a transaction offers: storage, and nothing that decides (ADR 0032). Everything it reads includes what it
     * wrote before, and nothing it does is seen by others until it commits.
@@ -286,15 +358,34 @@ object Backend:
       */
     def register(readModel: Backend.ReadModel): F[Unit]
 
-    /** Writes `next` as the registration of the runner `id`, or deletes it if `next` is none, only if its checkpoint is
-      * `from`, or, if `from` is none, only if `id` has no registration: true if it wrote. Otherwise another writer
-      * moved the checkpoint, registered the runner or deleted it, and this writes nothing. It compares the checkpoint
-      * alone, never the failure, so of two swaps from the same checkpoint, the last one wins.
+    /** Writes `next` as the registration of the runner `id`, or deletes it if `next` is none, only if it is `from`, or,
+      * if `from` is none, only if `id` has no registration: true if it wrote. Otherwise another writer changed the
+      * registration, registered the runner or deleted it, and this writes nothing. It compares all of a registration,
+      * so of two swaps from the same one, the second writes nothing and can't undo the first.
       *
       * A read model version's checkpoint moves only together with its rows: a swap on its id that would insert or
       * delete its registration, or move its checkpoint, is refused as [[Backend.unswappable]] says.
       */
-    def swap(id: RunnerId, from: Option[Position], next: Option[Backend.Registration]): F[Boolean]
+    def swap(id: RunnerId, from: Option[Backend.Registration], next: Option[Backend.Registration]): F[Boolean]
+
+    /** Writes `entry` of `runner`, only if that has no entry of its key: true if it wrote. Otherwise another node wrote
+      * one, and this writes nothing.
+      */
+    def writeEntry(runner: RunnerId, entry: Entry): F[Boolean]
+
+    /** Writes `next`, an entry of the same key, in place of `runner`'s entry `from`, or deletes that one if `next` is
+      * none, only if the stored entry is `from`: true if it wrote. Otherwise another node changed the entry or is done
+      * with it, and this writes nothing. It compares all of an entry, as [[swap]] does all of a registration.
+      */
+    def swapEntry(runner: RunnerId, from: Entry, next: Option[Entry]): F[Boolean]
+
+    /** Deletes the entry of `runner` of what was `taken`, whatever else it says: true if there was one. Otherwise
+      * another node is done with it already, or the entry is of the row as it is by now, at another position.
+      */
+    def deleteEntry(runner: RunnerId, taken: Entry.Taken): F[Boolean]
+
+    /** Deletes every entry of `runner`. */
+    def deleteEntries(runner: RunnerId): F[Unit]
 
     /** Creates the indexes that the lookups of `readModel`'s version need, unless they exist. Its version is
       * [[register]]ed, and answers its lookups without them as well.
@@ -303,12 +394,6 @@ object Backend:
 
     /** Drops the read model version `id` with its rows and its registration, if it is stored and isn't current. */
     def discard(id: io.taig.grimm.ReadModel.Id): F[Unit]
-
-    /** Takes the runner lock for `node` at `at`, or renews it if `node` holds it already, until `lease` after `at`.
-      * True if `node` holds it now: if nobody held it, its lease expired before `at`, or `node` held it already. `at`
-      * is the time by the clock of the node that takes it, as nothing behind this port reads a clock (ADR 0030).
-      */
-    def takeRunnerLock(node: UUID, at: Instant, lease: FiniteDuration): F[Boolean]
 
   /** A transaction that holds the store-wide lock, which alone can insert events. */
   trait Appending[F[_]] extends Transaction[F]:
@@ -353,9 +438,6 @@ object Backend:
 
     /** Marks the current versions of `readModels` as [[Version.maintained]], and every other version stored as not. */
     def maintain(readModels: List[Backend.ReadModel]): F[Unit]
-
-    /** Frees the runner lock, whichever node holds it, so any other one can take it right away. */
-    def freeRunnerLock: F[Unit]
 
     /** Begins the tenure of the application version `version` and returns it. Its number is one above that of the
       * tenure it ends, or 1 if there was none.
@@ -424,16 +506,133 @@ object Backend:
   final case class Tenure(number: TenureNumber, version: Fingerprint)
 
   /** A runner as the registry stores it, or a read model version, inline ones included: the `checkpoint` up to which it
-    * processed the event store, and why its runner failed, if it hasn't advanced since.
+    * processed the event store, why its runner failed, if it hasn't advanced since, its `pause`, if its port asked to
+    * be left alone and hasn't answered since, and how long it `pausedFor` in all, `pause` included up to its end.
     */
-  final case class Registration(checkpoint: Position, failure: Option[Failure])
+  final case class Registration(
+      checkpoint: Position,
+      failure: Option[Failure],
+      pause: Option[Pause] = None,
+      pausedFor: Duration = Duration.ZERO
+  ):
+    /** What a clock shows `at` a time that stands still whenever the runner pauses. */
+    def active(at: Instant): Instant = pause.filter(_.lasts(at)).fold(at)(_.until).minus(pausedFor)
+
+  /** That a runner's port asked to be left alone `until` a time, before which the runner starts nothing (ADR 0069). It
+    * stays once that time is over, until the port answers.
+    *
+    * @param refusals
+    *   how often in a row the port asked for it, this time included. Calls that ran at once count as one
+    */
+  final case class Pause(until: Instant, refusals: Int):
+    /** Whether it isn't over yet `at` a time. */
+    def lasts(at: Instant): scala.Boolean = until.isAfter(at)
+
+  /** Something a runner took and isn't done with (ADR 0065): it is being handled, whatever handled it was cut off or
+    * crashed, or it failed and waits. It holds identifiers and times only, never data.
+    *
+    * @param taken
+    *   what it is. An entry says nothing of a row that is at another position by now (ADR 0071)
+    * @param due
+    *   when it may be tried again. Something that never failed is due since it was taken
+    * @param failure
+    *   how it failed so far, if it did
+    * @param start
+    *   the attempt that began last, if nobody noted yet how it ended. It runs, or its node died with it (ADR 0070)
+    */
+  final case class Entry(
+      taken: Entry.Taken,
+      due: Instant,
+      failure: Option[Entry.Failure],
+      start: Option[Entry.Start]
+  ):
+    /** What the runner has one entry of at most. */
+    val key: Entry.Key = Entry.Key.of(taken)
+
+    /** Whether it failed and nothing tries it, be it due or not. */
+    val waits: Boolean = failure.isDefined && start.isEmpty
+
+    /** Whether it failed as often as a job that makes so many `attempts` tries a row, and so is to be given up. */
+    def exhausted(attempts: Int): Boolean = failure.exists(_.times >= attempts)
+
+  object Entry:
+    /** What a runner took. */
+    enum Taken:
+      /** The position of the event, or of the last one in the row. */
+      def position: Position
+
+      /** The event at `position`. */
+      case Event(position: Position)
+
+      /** The row at `key`, one printed value per tag type that its read model is kept by, as the event at `position`
+        * left it, the last one folded into it.
+        */
+      case Row(key: List[String], position: Position)
+
+    /** What a runner has one entry of at most: an event, or a row, whatever position that is at. */
+    enum Key:
+      /** The event at `position`. */
+      case Event(position: Position)
+
+      /** The row at `key`. */
+      case Row(key: List[String])
+
+    object Key:
+      /** The key of an entry of what was `taken`. */
+      def of(taken: Taken): Key = taken match
+        case Taken.Event(position) => Event(position)
+        case Taken.Row(key, _)     => Row(key)
+
+      /** A runner takes either events or rows, so which of them come first decides nothing. */
+      given Ordering[Key] = Ordering.by[Key, (Option[Position], Option[List[String]])] {
+        case Event(position) => (Some(position), None)
+        case Row(key)        => (None, Some(key))
+      }(using Ordering.Tuple2(using Ordering.Option, Ordering.Option(using Backend.keys)))
+
+    /** That it failed `times` times, once at least, `since` the first attempt that failed began, by the runner's
+      * [[Registration.active]] clock, and the class of the `exception` it failed with last, never its message, which
+      * may hold personal data.
+      */
+    final case class Failure(since: Instant, times: Int, exception: String)
+
+    /** That the node `node` began to try it `at` a time, by the runner's [[Registration.active]] clock. */
+    final case class Start(node: UUID, at: Instant)
+
+  /** What a runner took and isn't done with, however much of it failed.
+    *
+    * @param entries
+    *   every entry of something that a node tries, or tried as it crashed, or that never failed, in no particular
+    *   order. Those are no more than fit a concurrency window. Of the entries that failed and [[Entry.waits wait]],
+    *   only as many as were asked for: those that failed most often, and of those that failed as often, those due first
+    * @param others
+    *   how many more entries there are that failed and wait
+    */
+  final case class Attempts(entries: List[Entry], others: Long):
+    /** The position of the earliest event that was taken, but that it is as if nobody had ever tried it, if there is
+      * one: its port asked to be left alone, or it was cut off in good order.
+      */
+    val untried: Option[Position] =
+      entries.filter(entry => entry.failure.isEmpty && entry.start.isEmpty).map(_.taken.position).minOption
+
+  object Attempts:
+    /** Those that failed most often first, and of those that failed as often, those due first. */
+    val mostFailed: Ordering[Entry] = Ordering.by(entry => (entry.failure.fold(0)(-_.times), entry.due))
+
+    /** What a runner's `entries` say, if `waiting` of all it has failed and wait, be they among those or not. */
+    private[store] def of(entries: List[Entry], waiting: Long): Attempts =
+      Attempts(entries, others = waiting - entries.count(_.waits))
+
+  /** What a job has to do: the `backlog` of rows that it may take, its `attempts` at rows that are still as it took
+    * them, and `givingUp`, which says the same of those that used all of their attempts up.
+    */
+  final case class Workload(backlog: Backlog, attempts: Attempts, givingUp: Attempts)
 
   /** Why a swap on the runner `id` from `from` to `next` is refused, if it is: on a read model version's id, one that
     * would insert or delete its registration, or move its checkpoint, which moves only together with its rows.
     */
-  def unswappable(id: RunnerId, from: Option[Position], next: Option[Registration]): Option[Defect.Unswappable] =
+  def unswappable(id: RunnerId, from: Option[Registration], next: Option[Registration]): Option[Defect.Unswappable] =
     id match
-      case RunnerId.ReadModel(readModel) if !from.exists(from => next.exists(_.checkpoint == from)) =>
+      case RunnerId.ReadModel(readModel) if !from.exists(from => next.exists(_.checkpoint == from.checkpoint)) =>
         Some(Defect.Unswappable(readModel))
       case _ => None
 
@@ -463,15 +662,54 @@ object Backend:
         .toRight(IllegalStateException(s"The lookup $lookup of the read model ${id.show} doesn't count by an element"))
         .map((readModel, declared, _))
 
+  /** The one of `readModels` whose id is `id`, with its lookup named `lookup` and the index of the argument that says
+    * by when rows are due, as [[declared]].
+    */
+  def timed(
+      readModels: List[ReadModel],
+      id: io.taig.grimm.ReadModel.Id,
+      lookup: String
+  ): Either[IllegalStateException, (ReadModel, Lookup, Int)] =
+    declared(readModels, id, lookup).flatMap: (readModel, declared) =>
+      Some(declared.filters.indexWhere(_.kind == io.taig.grimm.Lookup.Kind.Due))
+        .filter(_ >= 0)
+        .toRight(IllegalStateException(s"The lookup $lookup of the read model ${id.show} isn't one of what is due"))
+        .map((readModel, declared, _))
+
   /** Why a runner failed, as the registry records it: the `position` of the event it failed at, or its checkpoint if no
     * event is to blame, and the class of the `exception`, never its message, which may hold personal data.
     */
   final case class Failure(position: Position, exception: String)
 
+  /** What is asked of a backend through the lookup named `lookup` of the read model `readModel`, given the `arguments`
+    * of its filters in the order they are declared, `None` for a filter that is left out.
+    */
+  final case class Search(readModel: io.taig.grimm.ReadModel.Id, lookup: String, arguments: List[Option[Json]])
+
+  object Search:
+    /** What is asked of a backend for `lookup` with `arguments`, one per filter as JSON, unless there is one that no
+      * two stores compare alike.
+      */
+    private[store] def of(
+        lookup: io.taig.grimm.Lookup[?, ?, ?, ?, ?],
+        arguments: List[Json]
+    ): Either[Defect.Incomparable, Search] =
+      Comparison
+        .comparable(lookup)(arguments)
+        .bimap(
+          Defect.Incomparable(lookup.readModel.id, lookup.name, _),
+          Search(lookup.readModel.id, lookup.name, _)
+        )
+
   /** A row of a read model: its `key`, one printed value per kept-by tag type, its state as JSON, and the position of
     * the last event folded into it.
     */
   final case class Row(key: List[String], state: Json, position: Position)
+
+  /** A `row` that a runner may start, and the `entry` it has of it, if it has one: of an attempt that ended or not, or
+    * of the row at another position.
+    */
+  final case class Startable(row: Row, entry: Option[Entry])
 
   /** A row as a fold wrote it, with its derived `columns` by path: each value the row's state holds there, written as
     * JSON. A column without a value is missing.
@@ -480,16 +718,16 @@ object Backend:
 
   /** A lookup as a backend answers it: its `name`, its filters, in the order their arguments come, its orderings, in
     * the order they apply, and what it counts its rows by, if it answers with counts. A nearness part is among both the
-    * filters and the orderings, and then the only ordering. A lookup that counts has no other ordering.
+    * filters and the orderings, and then the only ordering. So is a part for what is due, and then the last filter and
+    * the last ordering. A lookup that counts has no ordering but a nearness.
     */
   final case class Lookup(name: String, filters: List[Part], orderings: List[Part], counting: Option[Counting]):
     /** The filters and then the orderings, but for one that is a filter as well. */
     val parts: List[Part] = filters ++ orderings.filterNot(filters.contains)
 
-    /** The index of the argument that `ordering` measures distances from, if it is a filter as well, as a nearness part
-      * is.
-      */
-    def measuredFrom(ordering: Part): Option[Int] = Some(filters.indexOf(ordering)).filter(_ >= 0)
+    /** The index of the argument that `ordering` measures distances from, if it is a nearness part. */
+    def measuredFrom(ordering: Part): Option[Int] =
+      Option.when(ordering.kind == io.taig.grimm.Lookup.Kind.Near)(filters.indexOf(ordering))
 
   /** A part of the lookup kind `kind` over the derived column at `column`, the path into the state it is named after.
     */
@@ -500,8 +738,8 @@ object Backend:
     */
   final case class Counting(per: List[String], highest: Option[List[String]])
 
-  /** How many rows hold `element`, and the `highest` value among them by [[values]] in the column that the lookup asks
-    * for it in, none if no row has one there.
+  /** How many rows hold `element`, and the `highest` value among them by [[Comparison.values]] in the column that the
+    * lookup asks for it in, none if no row has one there.
     *
     * Numbers that are equal may be written with more or fewer zeros at the end of their decimals. An `element` is given
     * in the one of its forms that comes first as text, code point by code point, so every backend gives the same one. A
@@ -509,80 +747,13 @@ object Backend:
     */
   final case class Counted(element: Json, count: Long, highest: Option[Json])
 
-  /** The texts in the array `beginnings`, a value of a column that holds [[Holds.Beginnings]] or the argument of a
-    * filter over one.
-    */
-  def texts(beginnings: Json): Vector[String] = beginnings.asArray.toVector.flatten.flatMap(_.asString)
-
   /** A derived column: the path into the state it is named after, and what its values are. */
-  final case class Column(path: List[String], holds: Holds)
-
-  /** What a derived column's values are: a scalar, if its schema writes one JSON type that has an order, a point, a
-    * span or the beginnings of texts, which a nearness, an overlap or a beginnings part reads, or any other JSON, which
-    * is only ever compared for equality, arrays of plain values apart from the rest.
-    */
-  enum Holds:
-    /** Text, compared code point by code point. */
-    case Text
-
-    /** A number, compared by value. */
-    case Number
-
-    /** A boolean, `false` before `true`. */
-    case Boolean
-
-    /** A date-time, compared chronologically to the microsecond. The store writes every value, argument and cursor of
-      * one as canonical text, `uuuu-MM-ddTHH:mm:ss.SSSSSSZ` in UTC between the years 1 and 9999, which has one width,
-      * so it compares chronologically as text, code point by code point, and holds no more precision than Postgres.
-      */
-    case Instant
-
-    /** A point on the Earth, which the store writes as its unit vector, `[x, y, z]`, so that every backend measures
-      * distances by the same arithmetic, [[Sphere.chord]], and never by trigonometry of its own.
-      */
-    case Point
-
-    /** A span of time from `start` up to, but excluding, `end`, `{"start": …, "end": …}`, each a date-time's canonical
-      * text. The store writes no value for a span that doesn't end after it starts.
-      */
-    case Span
-
-    /** What texts begin with, an array of texts that are only ever compared by their own beginnings. The store writes
-      * what [[Limits.beginnings]] leaves of them: each once, none empty, none longer than an index holds, and together
-      * no more than a `tsvector` and a `tsquery` hold.
-      */
-    case Beginnings
-
-    /** An array whose elements are all texts, all numbers or all booleans. No such element contains another one without
-      * being equal to it, as an object or an array may, so a backend that tests for containment needn't compare the
-      * elements as well (ADR 0054).
-      */
-    case PlainValues
-
-    /** Any other JSON. */
-    case Document
-
-    /** Whether these values are one scalar, which ranges and orderings compare. */
-    def scalar: scala.Boolean = this match
-      case Text | Number | Boolean | Instant                  => true
-      case Point | Span | Beginnings | PlainValues | Document => false
+  final case class Column(path: List[String], holds: Comparison.Holds)
 
   /** Where a page ended: at a row whose key is `key`, and whose value in each of the lookup's orderings is in
     * `orderings`, one per ordering, none where it has none.
     */
   final case class After(orderings: List[Option[Json]], key: List[String])
-
-  /** The order of a column's scalars: text code point by code point, as Postgres compares text in the `C` collation,
-    * numbers by value, and `false` before `true`. A date-time's canonical text is text that compares chronologically.
-    * Values of different JSON types are never compared.
-    */
-  val values: Ordering[Json] = (left, right) =>
-    (left.asString, right.asString) match
-      case (Some(left), Some(right)) => CodePoints.compare(left, right)
-      case _                         =>
-        (left.asNumber.flatMap(_.toBigDecimal), right.asNumber.flatMap(_.toBigDecimal)) match
-          case (Some(left), Some(right)) => left.compare(right)
-          case _ => java.lang.Boolean.compare(left.asBoolean.contains(true), right.asBoolean.contains(true))
 
   /** The order of rows by their keys: value by value, each code point by code point, as Postgres compares text in the
     * `C` collation.

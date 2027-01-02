@@ -1,8 +1,11 @@
 package io.taig.grimm
 
+import io.taig.otter.Json
+import io.taig.otter.component.JavaTimeComponent
 import io.taig.otter.component.JsonComponent
 import zio.test.*
 
+import java.time.Instant
 import scala.compiletime.testing.typeCheckErrors
 
 /** What a read model declared as an object is, and what such a declaration refuses at compile time.
@@ -14,7 +17,7 @@ import scala.compiletime.testing.typeCheckErrors
 object ReadModelTest extends ZIOSpecDefault:
   import DeclarationTest.messages
   import Fixture.{*, given}
-  import JsonComponent.int
+  import JsonComponent.*
 
   val Borrowing = projection("Borrowing", by = global)(0).on(borrowed)((count, _) => count + 1)
 
@@ -32,6 +35,18 @@ object ReadModelTest extends ZIOSpecDefault:
 
   object BorrowedFrom extends ReadModel(Borrowers, memberIds, version = 1, Inline):
     val perMember = lookup(state => Contains(state, memberId).optional).counted(state => Per(state, memberId))
+
+  /** When the last book was borrowed from each shelf, and how many were. */
+  final case class Shelved(books: Int, at: Instant)
+
+  val shelved: Json.Record[Shelved] =
+    (field("books", int) :* field("at", new JavaTimeComponent[Json.Primitive.Text.Schema] {}.instant)).to[Shelved]
+
+  val Shelving = projection("Shelving", by = Shelf)(Shelved(0, Instant.EPOCH))
+    .on(borrowed)((state, event) => Shelved(state.books + 1, event.recorded))
+
+  object Inspected extends ReadModel(Shelving, shelved, version = 1, Inline):
+    val byBooks = lookup(state => (Range(state.books, int), Descending(state.books, int))).due(state => state.at)
 
   /** The start of a snippet that declares the read model `Named`, whose members follow. */
   inline val named = """
@@ -65,6 +80,19 @@ object ReadModelTest extends ZIOSpecDefault:
         single.answer == Lookup.Answer.Single,
         global.answer == Lookup.Answer.Single,
         counted.counting.nonEmpty
+      )
+    ,
+    test("a lookup of what is due ends with its instant, both as a filter and as an ordering, and reads it from a row"):
+      val due: Lookup.Due["Shelving", ShelfId, Shelved, (Bounds[Int], Instant), Delivery.Inline.type] =
+        Inspected.byBooks
+      val at = Instant.parse("2024-01-01T12:00:00Z")
+      assertTrue(
+        due.filters.map(_.kind) == List(Lookup.Kind.Range, Lookup.Kind.Due),
+        due.orderings.map(_.kind) == List(Lookup.Kind.Descending, Lookup.Kind.Due),
+        due.parts.map(_.path) == List(List("books"), List("at"), List("books")),
+        due.due.column.read(Shelved(3, at)) == Some(at),
+        due.answer == Lookup.Answer.Pages,
+        Inspected.lookups == List(due)
       )
     ,
     test("an event model takes read models that are objects and values alike"):

@@ -20,7 +20,11 @@ val events = Events(
   registered,
   registrationEnded,
   abstractSubmitted,
-  abstractTranslated
+  abstractTranslated,
+  recordingHandedIn,
+  recordingWithdrawn,
+  recordingTranscribed,
+  transcriptionFailed
 )
 
 /** The bounded context: everything that a store or a runner interprets, reached from one value. */
@@ -42,8 +46,13 @@ val conferenceModel = EventModel("Conference")(
     eraseSpeaker,
     registerForSession,
     submitAbstract,
-    recordTranslation
+    recordTranslation,
+    handInRecording,
+    withdrawRecording,
+    recordTranscript,
+    recordTranscriptionFailure
   ),
-  readModels = (MyAgenda, ConferenceDirectory, PublicSchedule),
-  automations = (translateAbstract, confirmRegistration, announceCancellation)
+  readModels = (MyAgenda, ConferenceDirectory, PublicSchedule, Recordings),
+  automations = (translateAbstract, confirmRegistration, announceCancellation),
+  jobs = transcribeRecording
 )

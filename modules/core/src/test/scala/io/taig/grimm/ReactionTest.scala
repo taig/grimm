@@ -39,19 +39,17 @@ object ReactionTest extends ZIOSpecDefault:
   /** Raised or thrown where a test makes something fail. */
   val boom: RuntimeException = RuntimeException("boom")
 
-  /** The three dependencies of a step, which record into `log` that they were called, over `history`, the trigger last.
-    * `reading` is what reading raises, if anything, `answering` is the port's answer and `ending` the command's
-    * outcome, accepted with the command's name, its input and its metadata.
+  /** The three dependencies of a step, which record into `log` that they were called, over `history`. `reading` is what
+    * reading raises, if anything, `answering` is the port's answer and `ending` the command's outcome, accepted with
+    * the command's name, its input and its metadata.
     */
-  final class Recording(
+  trait Recorded(
       history: List[Event[Any, Author]],
-      reading: Option[Throwable] = None,
-      answering: Any => Attempt[Any] = _ => Right(()),
-      ending: Attempt[Either[Rejected[String], Unit]] = Right(Right(()))
+      reading: Option[Throwable],
+      answering: Any => Attempt[Any],
+      ending: Attempt[Either[Rejected[String], Unit]]
   ):
     val log: ListBuffer[String] = ListBuffer.empty
-
-    val trigger: Event[Any, Author] = history.last
 
     def read(items: NonEmptyList[QueryItem]): Attempt[List[Event[Any, Author]]] =
       log += "read"
@@ -68,6 +66,15 @@ object ReactionTest extends ZIOSpecDefault:
     ): Attempt[Either[Rejected[String], (String, Any, Author)]] =
       log += "execute"
       ending.map(_.map(_ => (command.name, input, metadata)))
+
+  /** What is [[Recorded]] of a step of an automation, which the last event of `history` triggers. */
+  final class Recording(
+      history: List[Event[Any, Author]],
+      reading: Option[Throwable] = None,
+      answering: Any => Attempt[Any] = _ => Right(()),
+      ending: Attempt[Either[Rejected[String], Unit]] = Right(Right(()))
+  ) extends Recorded(history, reading, answering, ending):
+    val trigger: Event[Any, Author] = history.last
 
     def step[A, S, I, E <: String, Sup <: NamedTuple.AnyNamedTuple](
         automation: Automation[?, ?, A, S, ?, I, E, Sup, Author]
@@ -124,7 +131,7 @@ object ReactionTest extends ZIOSpecDefault:
     * command decided with `supplied` over the history, each with whether [[Reaction.reaches]] accepts its ending.
     */
   def law[A, S, I, E <: String, Sup <: NamedTuple.AnyNamedTuple](
-      model: EventModel[?, ?, ?, ?, ?, ?, Author],
+      model: EventModel[?, ?, ?, ?, ?, ?, ?, Author],
       automation: Automation[?, ?, A, S, ?, I, E, Sup, Author],
       supplied: Sup
   ): List[(Attempt[Reaction[Any, List[Emitted[E]]]], Either[String, Unit])] =
@@ -149,11 +156,11 @@ object ReactionTest extends ZIOSpecDefault:
       )
       reaction -> verdict
 
-  /** Whether `reaction` raised [[Unreactable]] for `automation` at `position`, caused by [[boom]]. */
-  def unreactable(reaction: Attempt[Reaction[Any, ?]], automation: String, position: Long): Boolean =
+  /** Whether `reaction` raised [[Unreactable]] for the automation or job `name` at `position`, caused by [[boom]]. */
+  def unreactable(reaction: Attempt[Reaction[Any, ?]], name: String, position: Long): Boolean =
     reaction match
       case Left(unreactable: Unreactable) =>
-        unreactable == Unreactable(automation, Position(position))(boom) && (unreactable.cause eq boom)
+        unreactable == Unreactable(name, Position(position))(boom) && (unreactable.cause eq boom)
       case _ => false
 
   override val spec: Spec[TestEnvironment, Any] = suite("ReactionTest")(
@@ -203,8 +210,7 @@ object ReactionTest extends ZIOSpecDefault:
       val recording = Recording(stored(lend(alice, "1")), answering = _ => Left(boom))
       assertTrue(
         recording.step(ringing(recording.log)) == Right(Reaction.Unanswered(BookId("1"), boom)),
-        recording.log.toList == List("read", "request", "answer"),
-        Reaction.Unanswered(BookId("1"), boom).stops
+        recording.log.toList == List("read", "request", "answer")
       )
     ,
     test("a port that throws before it gets to raise is unanswered as well, and nothing is executed"):
@@ -222,9 +228,7 @@ object ReactionTest extends ZIOSpecDefault:
       val undropped = undropping.step(ringing(undropping.log))
       assertTrue(
         dropped == Right(Reaction.Dropped(Some(BookId("1")), AlreadyNoticed)),
-        undropped == Right(Reaction.Undropped(Some(BookId("1")), NoMember(alice))),
-        dropped.exists(!_.stops),
-        undropped.exists(_.stops)
+        undropped == Right(Reaction.Undropped(Some(BookId("1")), NoMember(alice)))
       )
     ,
     test("what the request, the input or the metadata throws is unreactable at the event's position"):
@@ -399,7 +403,9 @@ object ReactionTest extends ZIOSpecDefault:
           Right(())
       )
     ,
-    test("an automation drops only what it drops, and stops only at its command's rejections it doesn't drop"):
+    test(
+      "an automation drops only what it drops, and its events fail only on its command's rejections it doesn't drop"
+    ):
       assertTrue(
         Reaction.reaches(model, noticeLoans)(Reaction.Ending.Dropped(requested = false, rejection = "NoMember")) ==
           Left("NoticeLoans doesn't drop NoMember"),
@@ -410,14 +416,14 @@ object ReactionTest extends ZIOSpecDefault:
         Reaction.reaches(model, noticeLoans)(
           Reaction.Ending.Undropped(requested = false, rejection = "AlreadyNoticed")
         ) ==
-          Left("NoticeLoans drops AlreadyNoticed, so it never stops at it"),
+          Left("NoticeLoans drops AlreadyNoticed, so it never fails on it"),
         Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, rejection = "Lost")) ==
           Left("Notice has no rejection Lost"),
         Reaction.reaches(model, noticeLoans)(Reaction.Ending.Undropped(requested = false, rejection = "NoMember")) ==
           Right(())
       )
     ,
-    test("an automation stops at the rejection of a constraint guarding its command only in a model that registers it"):
+    test("an event fails on the rejection of a constraint guarding its command only in a model that registers it"):
       // Takes a freed locker back for the member who freed it, which the locker's occupancy may refuse
       val retaking = automation("Retaking")
         .triggeredBy(Lockers.lockerFreed)

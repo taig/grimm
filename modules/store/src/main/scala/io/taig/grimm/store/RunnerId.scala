@@ -13,3 +13,12 @@ enum RunnerId:
 
   /** The runner of the automation named `name`. */
   case Automation(name: String)
+
+  /** The runner of the job named `name`, which has no checkpoint: its registration's never leaves the start. */
+  case Job(name: String)
+
+object RunnerId:
+  /** The runners that attempt one thing after the other, and so have a concurrency window, and a port that may ask to
+    * be left alone.
+    */
+  type Attempting = RunnerId.Automation | RunnerId.Job

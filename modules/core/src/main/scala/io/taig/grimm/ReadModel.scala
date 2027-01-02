@@ -2,6 +2,7 @@ package io.taig.grimm
 
 import io.taig.otter.Json
 
+import java.time.Instant
 import scala.annotation.publicInBinary
 import scala.collection.mutable.ListBuffer
 import scala.compiletime.constValue
@@ -57,7 +58,7 @@ abstract class ReadModel[N <: String, S, K, D <: Delivery, M](
     */
   final inline def lookup[P](parts: Path[S, S] => P)(using
       several: Several[P, Lookup.Part[S]]
-  ): ReadModel.Answerable[this.type, N, S, K, P] =
+  ): ReadModel.Answerable[this.type, N, S, K, D, P] =
     inline if constValue[Lookup.Nearness[Several.Tupled[P]]] && constValue[Lookup.Orderings[Several.Tupled[P]]] > 1
     then error("A lookup with a Near orders its rows by distance alone, so it takes no other ordering")
     else ReadModel.Answerable(this, several.toList(parts(Path.root[S])))
@@ -77,10 +78,14 @@ object ReadModel:
     case ReadModel[n, s, k, d, m] => ReadModel[n, s, k, d, m]
 
   /** A lookup of the read model `R` with its parts, one or a tuple of them, of the type `P`, before its answer. */
-  final class Answerable[R, N <: String, S, K, P] @publicInBinary private[grimm] (
-      readModel: ReadModel[N, S, K, ?, ?],
+  final class Answerable[R, N <: String, S, K, D <: Delivery, P] @publicInBinary private[grimm] (
+      readModel: ReadModel[N, S, K, D, ?],
       parts: List[Lookup.Part[S]]
   ):
+    private val filters: List[Lookup.Filter[S, ?]] = parts.collect { case filter: Lookup.Filter[S, ?] => filter }
+
+    private val orderings: List[Lookup.Ordering[S]] = parts.collect { case ordering: Lookup.Ordering[S] => ordering }
+
     /** Answered by the one row that matches, if any. */
     inline def single: Lookup[N, K, S, Lookup.Arguments[P], Option] = answer(LookupName.of[R], Lookup.Answer.Single)
 
@@ -102,13 +107,33 @@ object ReadModel:
         error("A lookup that counts its rows takes filters only, and no ordering")
       else answer(LookupName.of[R], Lookup.Answer.Counts(counting(Path.root[S])))
 
+    /** Answered by the rows that are due, the most urgent first, one page at a time: those whose instant at `at` isn't
+      * later than a given time, which the lookup takes after the arguments of its filters. That instant decides between
+      * the rows that tie in the orderings, the earliest first, and nothing but the key decides after it. An instant
+      * that may be absent doesn't compile, as a row without one would never be due.
+      *
+      * `lookup(open => Descending(open.priority, int)).due(open => open.due)` finds what has the highest priority
+      * first, and of that what has been due the longest.
+      */
+    inline def due(at: Path[S, S] => Path[S, Instant]): Lookup.Due[N, K, S, Lookup.Timed[S, P], D] =
+      inline if constValue[Lookup.Nearness[Several.Tupled[P]]] then
+        error("A lookup with a Near orders its rows by distance alone, so it takes no other ordering")
+      else due(LookupName.of[R], at(Path.root[S]))
+
+    @publicInBinary private[grimm] def due(
+        name: String,
+        at: Path[S, Instant]
+    ): Lookup.Due[N, K, S, Lookup.Timed[S, P], D] =
+      declared(Lookup.Due(name, readModel, filters, orderings, Lookup.DueBy(at)))
+
     @publicInBinary private[grimm] def answer[Q[_]](
         name: String,
         answer: Lookup.Answer[S, Q]
     ): Lookup[N, K, S, Lookup.Arguments[P], Q] =
-      val filters = parts.collect { case filter: Lookup.Filter[S, ?] => filter }
-      val orderings = parts.collect { case ordering: Lookup.Ordering[S] => ordering }
-      val lookup = Lookup[N, K, S, Lookup.Arguments[P], Q](name, readModel, filters, orderings, answer)
+      declared(Lookup(name, readModel, filters, orderings, answer))
+
+    /** `lookup`, which the read model knows from now on. */
+    private def declared[L <: Lookup[N, K, S, ?, ?]](lookup: L): L =
       readModel.declare(lookup)
       lookup
 

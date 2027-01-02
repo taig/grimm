@@ -187,8 +187,10 @@ object StatementFailureTest extends ZIOSpecDefault:
     ,
     test("a lookup's argument that Postgres can't read isn't shown"):
       val argument = Json.fromString(s"$secret\u0000")
-      for failure <- keeping(Store.readModels(Agreement.model)): backend =>
-          shown(backend.lookup(Agreement.Labelled.id, "byLabel", List(Some(argument)), after = None, limit = None))
+      val search = Backend.Search(Agreement.Labelled.id, "byLabel", List(Some(argument)))
+      for failure <- keeping(Store.readModels(Agreement.model))(backend =>
+          shown(backend.lookup(search, after = None, limit = None))
+        )
       yield assertTrue(!failure.contains(secret), failure.contains("22P05"), failure.contains("FROM"))
     ,
     test("a key of a row that Postgres can't read isn't shown"):

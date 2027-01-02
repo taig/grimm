@@ -10,6 +10,7 @@ import io.taig.grimm.scenario.Conformance.accepted
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.TenureNumber
@@ -26,7 +27,6 @@ import zio.test.assertTrue
 import zio.test.suite
 import zio.test.test
 
-import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.*
 
@@ -63,12 +63,16 @@ object Migrations:
     override val head: Task[Position] = afterwards(backend.head)
     override val versions: Task[List[Backend.Version]] = afterwards(backend.versions)
     override val registry = afterwards(backend.registry)
+    override def entries(runner: RunnerId, limit: Option[Int]) = afterwards(backend.entries(runner, limit))
+    override def attempts(runner: RunnerId, limit: Int) = afterwards(backend.attempts(runner, limit))
+    override def startable(search: Backend.Search, runner: RunnerId, at: java.time.Instant, limit: Int) = afterwards(
+      backend.startable(search, runner, at, limit)
+    )
     override val eventTypes: Task[List[Backend.EventType]] = afterwards(backend.eventTypes)
     override def read(query: Query, after: Position, upTo: Position) =
       Stream.exec(afterwards(ZIO.unit)) ++ backend.read(query, after, upTo)
     override def rows(id: ReadModel.Id, keys: List[List[String]]) = afterwards(backend.rows(id, keys))
-    override def releaseRunnerLock(node: UUID) = afterwards(backend.releaseRunnerLock(node))
-    override def runnerLockHolder(at: Instant) = afterwards(backend.runnerLockHolder(at))
+    override val runnerLockHolder: Task[Option[UUID]] = afterwards(backend.runnerLockHolder)
     override def transaction[A](body: Backend.Transaction[Task] => Task[A]) = afterwards(backend.transaction(body))
     override def appending[A](body: Backend.Appending[Task] => Task[A]) = afterwards(backend.appending(body))
 
@@ -96,6 +100,7 @@ object Migrations:
       afterwards(transaction.events(query, after, upTo, limit))
     override def register(readModel: Backend.ReadModel) = afterwards(transaction.register(readModel))
     override def discard(id: ReadModel.Id) = afterwards(transaction.discard(id))
+    override def deleteEntries(runner: RunnerId) = afterwards(transaction.deleteEntries(runner))
     override def begin(version: Fingerprint) = afterwards(transaction.begin(version))
 
   /** The database that `factory` opens, as nodes of a release open it whose Grimm brings `migration`. */
@@ -121,7 +126,7 @@ object Migrations:
     /** `next` is refused as `refusal` says once it is opened, over what `change` makes of its database. Nothing is
       * migrated by then, and the running version goes on.
       */
-    def refused[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(
+    def refused[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(
         next: X,
         change: Backend.Factory[Task] => Backend.Factory[Task] = identity
     )(refusal: PartialFunction[Throwable, Any]) =

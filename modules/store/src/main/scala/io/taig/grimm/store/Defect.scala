@@ -3,6 +3,7 @@ package io.taig.grimm.store
 import cats.data.NonEmptyList
 import io.taig.grimm.EventModel
 import io.taig.grimm.Position
+import io.taig.grimm.Reaction
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Tag
 
@@ -50,8 +51,8 @@ object Defect:
       extends Defect(s"The store was asked for a value of $tagType with $held, which no store holds")
 
   /** A history was to be imported into a store that isn't a new one, as `reason` says: it holds events, or it was
-    * opened before, so read models, automations and the erasure runner may be registered with it already (ADR 0044).
-    * Nothing was appended.
+    * opened before, so read models, automations, jobs and the erasure runner may be registered with it already (ADR
+    * 0044). Nothing was appended.
     */
   final case class Unimportable(reason: String) extends Defect(s"A history can't be imported into the store: $reason")
 
@@ -102,21 +103,38 @@ object Defect:
   final case class Unswappable(readModel: ReadModel.Id)
       extends Defect(s"The checkpoint of the read model ${readModel.show} moves only together with its rows")
 
-  /** The automation `automation` issued its command for the event at `position`, which ended in the rejection named
-    * `rejection` that the automation doesn't drop: it stops at that event, keeping its checkpoint, until the event
-    * succeeds. Only the rejection's name is held, never its data, which may be personal.
+  /** An automation or a job issued its command for what it `tried`, which ended in the rejection named `rejection` that
+    * it doesn't drop, so it tries that again later. Only the rejection's name is held, never its data, which may be
+    * personal.
     */
-  final case class Undropped(automation: String, position: Position, rejection: String)
-      extends Defect(
-        s"The automation $automation doesn't drop $rejection, which its command ended in for the event at position " +
-          position.value
-      )
+  final case class Undropped(tried: Tried, rejection: String)
+      extends Defect(s"The command that ${tried.by} issued for ${tried.what} ended in $rejection, which isn't dropped")
 
-  /** The settings give the automation `automation` a concurrency window of `concurrency` events, fewer than one, so it
-    * could never handle an event. Acquiring the store refused to start.
+  /** A job's step at the row it `tried` led to `ending`, and the row is as it was: no event moved it, this step's or
+    * any other (ADR 0072). So the job would take the row again at once, and for good. `ending` names event types and
+    * rejections only.
     */
-  final case class Windowless(automation: String, concurrency: Int)
-      extends Defect(s"The automation $automation has a concurrency window of $concurrency events, fewer than one")
+  final case class Unmoved(tried: Tried.Row | Tried.GivingUp, ending: Reaction.Ending)
+      extends Defect(s"${Unmoved.step(ending)} by ${tried.by} left ${tried.what} as it was")
+
+  object Unmoved:
+    /** What led to `ending`, for the message of the error. */
+    private def step(ending: Reaction.Ending): String = ending match
+      case Reaction.Ending.Issued(_, Nil)        => "A command without an event"
+      case Reaction.Ending.Issued(_, emitted)    => s"A command that emitted ${emitted.mkString(", ")}"
+      case Reaction.Ending.Dropped(_, rejection) => s"A command that ended in $rejection"
+      case Reaction.Ending.Skipped(_)            => "A skip"
+      // None of these reaches the question whether the row moved
+      case Reaction.Ending.Undropped(_, rejection) => s"A command that ended in $rejection"
+      case Reaction.Ending.Unanswered              => "A request without an answer"
+      case Reaction.Ending.Called                  => "A request alone"
+      case Reaction.Ending.Idle                    => "Nothing"
+
+  /** The settings give the automation or the job that `runner` runs a concurrency window of `concurrency`, less than
+    * one, so it could never handle anything. Acquiring the store refused to start.
+    */
+  final case class Windowless(runner: RunnerId.Attempting, concurrency: Int)
+      extends Defect(s"The runner $runner has a concurrency window of $concurrency, less than one")
 
   /** A catch-up was asked to fold up to `upTo`, past the head `head`: it would move its checkpoint past events appended
     * later, which it would then never fold.

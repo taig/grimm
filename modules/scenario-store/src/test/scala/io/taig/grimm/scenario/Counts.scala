@@ -29,6 +29,7 @@ import zio.test.test
   * the rows it finds with the same arguments, whatever it answers with.
   */
 object Counts:
+  import Agreement.Awaited
   import Agreement.Found
   import Agreement.Labelled
   import Agreement.Labels
@@ -61,8 +62,8 @@ object Counts:
           store.lookupKeys(lookup)(argument)
         )
 
-    def paged[N <: String, A](lookup: Lookup[N, String, Labels, A, Paged])(arguments: List[A])(using
-        Store.Looks[Agreement.model.type, N, Labels, String]
+    def paged[N <: String, S, A](lookup: Lookup[N, String, S, A, Paged])(arguments: List[A])(using
+        Store.Looks[Agreement.model.type, N, S, String]
     ): List[Compared] =
       arguments.map: argument =>
         val page = store.lookup(lookup)(argument, Page(size = Int.MaxValue))
@@ -112,7 +113,10 @@ object Counts:
       paged(Sorted.labelByStart)(List(())) ++
       paged(Found.beginningSized)(Agreement.beginnings.tupleLeft(1)) ++
       paged(Remaining.untaggedSized)(Agreement.withouts.tupleLeft(1)) ++
-      paged(Remaining.untaggedNearby)(Agreement.withouts.tupleLeft(circles.last))
+      paged(Remaining.untaggedNearby)(Agreement.withouts.tupleLeft(circles.last)) ++
+      paged(Awaited.byTime)(Agreement.instants) ++
+      paged(Awaited.byLabel)(Agreement.instants) ++
+      paged(Awaited.sized)(Agreement.instants.map((Bounds.atLeast(1), Some("a"), _)))
 
   def apply(database: Conformance.Database): Spec[Any, Throwable] =
     import Visitors.*

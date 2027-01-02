@@ -17,7 +17,9 @@ object JsonScenariosTest extends ZIOSpecDefault:
       assertTrue(decoded == SampleScenarios.all.map(Right(_)))
     ,
     Scenarios.pure(conferenceModel)(decoded.collect {
-      case Right(scenario: (Scenario.Command | Scenario.Decode | Scenario.Reaction)) =>
+      case Right(
+            scenario: Scenario.ForPure
+          ) =>
         scenario
     }*)
   )

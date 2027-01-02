@@ -7,12 +7,12 @@ import io.taig.grimm.Delivery
 import io.taig.grimm.Emitted
 import io.taig.grimm.EventType
 import io.taig.grimm.Held
+import io.taig.grimm.Job
 import io.taig.grimm.Lookup
 import io.taig.grimm.Metadata
 import io.taig.grimm.Port
 import io.taig.grimm.ReadModel
 import io.taig.grimm.Rejected
-import io.taig.grimm.Supply
 
 import java.time.Instant
 import java.util.UUID
@@ -55,6 +55,22 @@ def scenario[N <: String, T <: String, A, S, P <: Tuple, I, E <: String, Sup <: 
     title: String
 ): ReactionScenario.Setup[N, T, A, S, P, I, E, Sup, M] = ReactionScenario.Setup(automation, title, history = Nil)
 
+/** Starts a scenario of `job`, titled uniquely among the scenarios of that job. */
+def scenario[
+    N <: String,
+    K,
+    S,
+    P <: Tuple,
+    E <: String,
+    Sup <: AnyNamedTuple,
+    L <: String,
+    LS <: AnyNamedTuple,
+    M
+](
+    job: Job[N, K, S, P, E, Sup, L, LS, M],
+    title: String
+): JobScenario.Setup[K, S, P, E, Sup, L, LS, M] = JobScenario.Setup(job, title, history = Nil)
+
 /** An event as a scenario stores it: its event type's name, the version its data is written in, and the data. */
 final private case class Past(eventType: String, version: Int, data: io.circe.Json)
 
@@ -70,6 +86,19 @@ private def past(event: Past, metadata: io.circe.Json, index: Int): Given =
     id = new UUID(0, index.toLong + 1),
     recorded = Instant.EPOCH.plusSeconds(index.toLong)
   )
+
+/** `events` in the store `after` that many others, written in the current version of their event types and stamped with
+  * `metadata`.
+  */
+private def stamped[M](
+    events: Seq[Emitted[String]],
+    schema: Metadata[M],
+    metadata: M,
+    after: Int
+): List[Given] =
+  val encodedMetadata = Encode(schema.schema, metadata)
+  events.toList.zipWithIndex.map: (event, index) =>
+    past(Past(event.eventType.name, event.eventType.version, Encode.data(event)), encodedMetadata, after + index)
 
 /** The typed builder of a command scenario. Every payload is checked against the command's declaration at compile time
   * and written as JSON on the way into the scenario.
@@ -110,11 +139,8 @@ object CommandScenario:
       Setup(command, title, history :+ Past(eventType.name, version, data))
 
     /** Executes the command with `input`, the caller's `metadata` and the pinned `supplied` values. */
-    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     def when(input: I, metadata: M, supplied: Sup): Expectation[N, I, Rep, S, E, Rej, Sup, M] =
       val encodedMetadata = Encode(command.metadata.schema, metadata)
-      // A named tuple is a tuple at run time, its values in the order `supplies` declared them
-      val values = supplied.asInstanceOf[Product].productIterator.toList
       Expectation(
         command,
         title,
@@ -122,9 +148,7 @@ object CommandScenario:
         When(
           input = Encode(command.input, input),
           metadata = encodedMetadata,
-          supplied = SortedMap.from(command.supplies.zip(values).map { case ((name, supply), value) =>
-            name -> encode(supply, value)
-          })
+          supplied = Encode.supplied(command.supplies, supplied)
         ),
         encodedMetadata
       )
@@ -132,9 +156,6 @@ object CommandScenario:
     /** Executes a command that is supplied nothing. */
     def when(input: I, metadata: M)(using empty: NamedTuple.Empty =:= Sup): Expectation[N, I, Rep, S, E, Rej, Sup, M] =
       when(input, metadata, empty(NamedTuple.Empty))
-
-    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
-    private def encode[A](supply: Supply[A], value: Any): io.circe.Json = Encode(supply.schema, value.asInstanceOf[A])
 
   final class Expectation[
       N <: String,
@@ -211,14 +232,7 @@ object ReadScenario:
       * stamped with `metadata`.
       */
     def givenEvents(metadata: M)(events: Emitted[String]*)(using schema: Metadata[M]): Setup[N, S, K, D, M] =
-      val encodedMetadata = Encode(schema.schema, metadata)
-      val stamped = events.toList.zipWithIndex.map: (event, index) =>
-        past(
-          Past(event.eventType.name, event.eventType.version, Encode.data(event)),
-          encodedMetadata,
-          history.size + index
-        )
-      Setup(readModel, title, history ++ stamped)
+      Setup(readModel, title, history ++ stamped(events, schema, metadata, after = history.size))
 
     /** Fetched by `key`, a value of the tag type its projection is kept by, the row holds `state`. */
     def thenFetched(key: K, state: S): Scenario.Read =
@@ -258,22 +272,110 @@ object ReadScenario:
         Outcome.Counted(lookup.name, Encode.arguments(lookup, arguments), count)
       )
 
-/** The typed builder of a reaction scenario. The events, the trigger, the port table, the request made and what the
-  * command emits are checked against the declarations at compile time.
-  */
-object ReactionScenario:
-  /** The requests of the one port of the ports `P` an automation calls, and nothing for one that calls none, so that no
+/** What a scenario of one step states about the ports `P` that the automation or job calls. */
+object PortScenario:
+  /** The requests of the one port of the ports `P` a step calls, and nothing for one that calls none, so that no
     * request can be stated for it.
     */
   type Request[P <: Tuple] = P match
     case Port[?, q, ?] *: EmptyTuple => q
     case EmptyTuple                  => Nothing
 
-  /** The responses of the one port of the ports `P` an automation calls, and nothing for one that calls none. */
+  /** The responses of the one port of the ports `P` a step calls, and nothing for one that calls none. */
   type Response[P <: Tuple] = P match
     case Port[?, ?, r] *: EmptyTuple => r
     case EmptyTuple                  => Nothing
 
+/** What a scenario expects its step to lead to, an automation's for an event or a job's for a row, whose command emits
+  * the event types named `E`: what the two have in common. What calls a port makes its request before it issues its
+  * command, so every outcome after the call states the request, and what calls none states none. `named` is the
+  * automation or job, which calls `calls`, if anything, and `Written` the kind of scenario it is written as.
+  */
+sealed abstract class StepExpectation[P <: Tuple, E <: String, M, Written <: Scenario] private[scenario] (
+    named: String,
+    calls: Option[Port[?, ?, ?]],
+    schema: Metadata[M]
+):
+  /** Its command is issued and accepted with exactly `events`, in order, stamped with `metadata`: the metadata it is
+    * issued with. Compiles only for what calls no port.
+    */
+  def thenIssued(events: List[Emitted[E]], metadata: M)(using EmptyTuple =:= P): Written =
+    outcome(Outcome.Issued(request = None, issued(events, metadata)))
+
+  /** Its port is called with `request`, then its command is issued and accepted with exactly `events`, in order,
+    * stamped with `metadata`: the metadata it is issued with.
+    */
+  def thenIssued(request: PortScenario.Request[P], events: List[Emitted[E]], metadata: M): Written =
+    outcome(Outcome.Issued(Some(asked(request)), issued(events, metadata)))
+
+  /** Its command is issued and rejected with `rejection`, which it drops. Compiles only for what calls no port. */
+  def thenDropped(rejection: Rejected[String])(using EmptyTuple =:= P): Written =
+    outcome(Encode.dropped(request = None, rejection))
+
+  /** Its port is called with `request`, then its command is issued and rejected with `rejection`, which it drops. */
+  def thenDropped(request: PortScenario.Request[P], rejection: Rejected[String]): Written =
+    outcome(Encode.dropped(Some(asked(request)), rejection))
+
+  /** Its command is issued and rejected with `rejection`, which it doesn't drop, so the event or the row fails.
+    * Compiles only for what calls no port.
+    */
+  def thenUndropped(rejection: Rejected[String])(using EmptyTuple =:= P): Written =
+    outcome(Encode.undropped(request = None, rejection))
+
+  /** Its port is called with `request`, then its command is issued and rejected with `rejection`, which it doesn't
+    * drop, so the event or the row fails.
+    */
+  def thenUndropped(request: PortScenario.Request[P], rejection: Rejected[String]): Written =
+    outcome(Encode.undropped(Some(asked(request)), rejection))
+
+  /** Nothing happens: the event lacks a bare tag that the automation is narrowed by, or there is no row for the key
+    * that the job's lookup finds at the time.
+    */
+  def thenIdle: Written = outcome(Outcome.Idle)
+
+  private[scenario] def outcome(expected: Outcome.Reacted): Written
+
+  private[scenario] def asked(request: PortScenario.Request[P]): io.circe.Json =
+    Encode(port[PortScenario.Request[P], PortScenario.Response[P]].request, request)
+
+  /** A row of the port table, which answers `request` with `response`. */
+  private[scenario] def answer(request: PortScenario.Request[P], response: PortScenario.Response[P]): Answer =
+    Answer(asked(request), Encode(port[PortScenario.Request[P], PortScenario.Response[P]].response, response))
+
+  private def issued(events: List[Emitted[E]], metadata: M): List[Outcome.Event] =
+    val encodedMetadata = Encode(schema.schema, metadata)
+    events.map(Encode.event(_, encodedMetadata))
+
+  // A request or a response is only ever given for the port that the type `P` names, the one the step calls
+  @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf", "scalafix:DisableSyntax.throw"))
+  private def port[Q, R]: Port[?, Q, R] =
+    calls.getOrElse(throw IllegalStateException(s"$named calls no port")).asInstanceOf[Port[?, Q, R]]
+
+/** What a scenario expects a step to lead to that may end before it issues its command: as its port doesn't answer, or
+  * as it skips the event or the row.
+  */
+sealed abstract class SkippingExpectation[P <: Tuple, E <: String, M, Written <: Scenario] private[scenario] (
+    named: String,
+    calls: Option[Port[?, ?, ?]],
+    schema: Metadata[M]
+) extends StepExpectation[P, E, M, Written](named, calls, schema):
+  /** Its port is called with `request`, which the port table doesn't answer, so the event or the row fails. */
+  def thenUnanswered(request: PortScenario.Request[P]): Written = outcome(Outcome.Unanswered(asked(request)))
+
+  /** It builds no request for its port, or no input for the command it issues if it calls none, from the event or row
+    * and its state, so it calls and issues nothing.
+    */
+  def thenSkipped: Written = outcome(Outcome.Skipped(request = None))
+
+  /** Its port is called with `request`, then it builds no input for its command from the event or row, its state and
+    * the response, so it issues nothing.
+    */
+  def thenSkipped(request: PortScenario.Request[P]): Written = outcome(Outcome.Skipped(Some(asked(request))))
+
+/** The typed builder of a reaction scenario. The events, the trigger, the port table, the request made and what the
+  * command emits are checked against the declarations at compile time.
+  */
+object ReactionScenario:
   final class Setup[
       N <: String,
       T <: String,
@@ -302,12 +404,8 @@ object ReactionScenario:
     /** `trigger`, an event of a type the automation is triggered by, is appended with `metadata` after the history, and
       * the command the automation issues for it is supplied the pinned `supplied` values.
       */
-    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
     def when(trigger: Emitted[T], metadata: M, supplied: Sup): Expectation[N, T, A, S, P, I, E, Sup, M] =
       val encodedMetadata = Encode(automation.metadata.schema, metadata)
-      val supplies = automation.command.fold(Nil)(_.supplies)
-      // A named tuple is a tuple at run time, its values in the order `supplies` declared them
-      val values = supplied.asInstanceOf[Product].productIterator.toList
       val events = history :+ Past(trigger.eventType.name, trigger.eventType.version, Encode.data(trigger))
       val stamped = events.zipWithIndex.map((event, index) => past(event, encodedMetadata, index))
       Expectation(
@@ -316,9 +414,7 @@ object ReactionScenario:
         stamped.init,
         Trigger(
           event = stamped.last,
-          supplied = SortedMap.from(supplies.zip(values).map { case ((name, supply), value) =>
-            name -> encode(supply, value)
-          }),
+          supplied = Encode.supplied(automation.command.fold(Nil)(_.supplies), supplied),
           portTable = Nil
         )
       )
@@ -328,12 +424,7 @@ object ReactionScenario:
         empty: NamedTuple.Empty =:= Sup
     ): Expectation[N, T, A, S, P, I, E, Sup, M] = when(trigger, metadata, empty(NamedTuple.Empty))
 
-    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
-    private def encode[X](supply: Supply[X], value: Any): io.circe.Json = Encode(supply.schema, value.asInstanceOf[X])
-
-  /** What a reaction scenario expects. An automation that calls a port makes its request before it issues its command,
-    * so every outcome after the call states the request, and an automation that calls none states none.
-    */
+  /** What a reaction scenario expects, once its port table is complete. */
   final class Expectation[
       N <: String,
       T <: String,
@@ -349,82 +440,106 @@ object ReactionScenario:
       title: String,
       history: List[Given],
       when: Trigger
-  ):
+  ) extends SkippingExpectation[P, E, M, Scenario.Reaction](automation.name, automation.port, automation.metadata):
     /** The port the automation calls answers `request` with `response`: a row of the port table, which answers every
       * request the automation makes that is the same JSON. Compiles only for an automation that calls a port.
       */
-    def answering(request: Request[P], response: Response[P]): Expectation[N, T, A, S, P, I, E, Sup, M] =
-      val answer = Answer(asked(request), Encode(port[Request[P], Response[P]].response, response))
-      Expectation(automation, title, history, when.copy(portTable = when.portTable :+ answer))
-
-    /** The automation issues its command, which is accepted with exactly `events`, in order, stamped with `metadata`:
-      * the metadata the automation issues it with. Compiles only for an automation that calls no port.
-      */
-    def thenIssued(events: List[Emitted[E]], metadata: M)(using EmptyTuple =:= P): Scenario.Reaction =
-      outcome(Outcome.Issued(request = None, issued(events, metadata)))
-
-    /** The automation calls its port with `request`, then issues its command, which is accepted with exactly `events`,
-      * in order, stamped with `metadata`: the metadata the automation issues it with.
-      */
-    def thenIssued(request: Request[P], events: List[Emitted[E]], metadata: M): Scenario.Reaction =
-      outcome(Outcome.Issued(Some(asked(request)), issued(events, metadata)))
-
-    /** The automation issues its command, which is rejected with `rejection`, which the automation drops. Compiles only
-      * for an automation that calls no port.
-      */
-    def thenDropped(rejection: Rejected[String])(using EmptyTuple =:= P): Scenario.Reaction =
-      outcome(Encode.dropped(request = None, rejection))
-
-    /** The automation calls its port with `request`, then issues its command, which is rejected with `rejection`, which
-      * the automation drops.
-      */
-    def thenDropped(request: Request[P], rejection: Rejected[String]): Scenario.Reaction =
-      outcome(Encode.dropped(Some(asked(request)), rejection))
-
-    /** The automation issues its command, which is rejected with `rejection`, which the automation doesn't drop, so it
-      * stops at the event. Compiles only for an automation that calls no port.
-      */
-    def thenUndropped(rejection: Rejected[String])(using EmptyTuple =:= P): Scenario.Reaction =
-      outcome(Encode.undropped(request = None, rejection))
-
-    /** The automation calls its port with `request`, then issues its command, which is rejected with `rejection`, which
-      * the automation doesn't drop, so it stops at the event.
-      */
-    def thenUndropped(request: Request[P], rejection: Rejected[String]): Scenario.Reaction =
-      outcome(Encode.undropped(Some(asked(request)), rejection))
+    def answering(
+        request: PortScenario.Request[P],
+        response: PortScenario.Response[P]
+    ): Expectation[N, T, A, S, P, I, E, Sup, M] =
+      Expectation(automation, title, history, when.copy(portTable = when.portTable :+ answer(request, response)))
 
     /** The automation calls its port with `request`, and issues no command. */
-    def thenCalled(request: Request[P])(using Nothing =:= I): Scenario.Reaction =
+    def thenCalled(request: PortScenario.Request[P])(using Nothing =:= I): Scenario.Reaction =
       outcome(Outcome.Called(asked(request)))
 
-    /** The automation calls its port with `request`, which the port table doesn't answer, so it stops at the event. */
-    def thenUnanswered(request: Request[P]): Scenario.Reaction = outcome(Outcome.Unanswered(asked(request)))
-
-    /** The automation builds no request for its port, or no input for the command it issues if it calls none, from the
-      * event and its state, so it calls and issues nothing.
-      */
-    def thenSkipped: Scenario.Reaction = outcome(Outcome.Skipped(request = None))
-
-    /** The automation calls its port with `request`, then builds no input for its command from the event, its state and
-      * the response, so it issues nothing.
-      */
-    def thenSkipped(request: Request[P]): Scenario.Reaction = outcome(Outcome.Skipped(Some(asked(request))))
-
-    /** The event doesn't trigger the automation: it lacks a bare tag the automation is narrowed by. */
-    def thenIdle: Scenario.Reaction = outcome(Outcome.Idle)
-
-    private def issued(events: List[Emitted[E]], metadata: M): List[Outcome.Event] =
-      val encodedMetadata = Encode(automation.metadata.schema, metadata)
-      events.map(Encode.event(_, encodedMetadata))
-
-    // A request or a response is only ever given for the port that the type `P` names, the one the automation calls
-    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf", "scalafix:DisableSyntax.throw"))
-    private def port[Q, R]: Port[?, Q, R] =
-      automation.port
-        .getOrElse(throw IllegalStateException(s"${automation.name} calls no port"))
-        .asInstanceOf[Port[?, Q, R]]
-
-    private def asked(request: Request[P]): io.circe.Json = Encode(port[Request[P], Response[P]].request, request)
-
-    private def outcome(expected: Outcome.Reacted): Scenario.Reaction =
+    override private[scenario] def outcome(expected: Outcome.Reacted): Scenario.Reaction =
       Scenario.Reaction(automation.name, title, history, when, expected)
+
+/** The typed builder of a job's scenarios. The events, the row's key, the port table, the request made and what the two
+  * commands emit are checked against the declarations at compile time.
+  */
+object JobScenario:
+  final class Setup[
+      K,
+      S,
+      P <: Tuple,
+      E <: String,
+      Sup <: AnyNamedTuple,
+      L <: String,
+      LS <: AnyNamedTuple,
+      M
+  ] private[scenario] (
+      job: Job[?, K, S, P, E, Sup, L, LS, M],
+      title: String,
+      history: List[Given]
+  ):
+    /** The events in the store, after the ones given so far, written in the current version of their event types and
+      * stamped with `metadata`.
+      */
+    def givenEvents(metadata: M)(events: Emitted[String]*): Setup[K, S, P, E, Sup, L, LS, M] =
+      Setup(job, title, history ++ stamped(events, job.metadata, metadata, after = history.size))
+
+    /** The job makes an attempt at the row for `key`, if its lookup finds it at the time `at`, whichever of its
+      * attempts that is, and its command is supplied the pinned `supplied` values.
+      */
+    def whenAttempted(key: K, at: Instant, supplied: Sup): AttemptExpectation[P, E, M] =
+      AttemptExpectation(job, title, history, pick(key, at, Encode.supplied(job.command.supplies, supplied)), Nil)
+
+    /** The job makes an attempt at a row, whose command is supplied nothing. */
+    def whenAttempted(key: K, at: Instant)(using
+        empty: NamedTuple.Empty =:= Sup
+    ): AttemptExpectation[P, E, M] = whenAttempted(key, at, empty(NamedTuple.Empty))
+
+    /** The job's last attempt at the row for `key` failed, so it gives it up, if its lookup still finds it at the time
+      * `at`, and its last command is supplied the pinned `supplied` values.
+      */
+    def whenGivenUp(key: K, at: Instant, supplied: LS): GivingUpExpectation[L, M] =
+      GivingUpExpectation(
+        job,
+        title,
+        history,
+        pick(key, at, Encode.supplied(job.lastCommand.supplies, supplied))
+      )
+
+    /** The job gives a row up, whose last command is supplied nothing. */
+    def whenGivenUp(key: K, at: Instant)(using empty: NamedTuple.Empty =:= LS): GivingUpExpectation[L, M] =
+      whenGivenUp(key, at, empty(NamedTuple.Empty))
+
+    private def pick(key: K, at: Instant, supplied: SortedMap[String, io.circe.Json]): Pick =
+      Pick(job.lookup.readModel.projection.printed(key), at, supplied)
+
+  /** What a scenario of an attempt expects, once its port table is complete. A job always issues a command, so none
+    * ends with its call.
+    */
+  final class AttemptExpectation[P <: Tuple, E <: String, M] private[scenario] (
+      job: Job[?, ?, ?, P, E, ?, ?, ?, M],
+      title: String,
+      history: List[Given],
+      when: Pick,
+      portTable: List[Answer]
+  ) extends SkippingExpectation[P, E, M, Scenario.Attempt](job.name, job.port, job.metadata):
+    /** The port the job calls answers `request` with `response`: a row of the port table, which answers every request
+      * the job makes that is the same JSON. Compiles only for a job that calls a port.
+      */
+    def answering(
+        request: PortScenario.Request[P],
+        response: PortScenario.Response[P]
+    ): AttemptExpectation[P, E, M] =
+      AttemptExpectation(job, title, history, when, portTable :+ answer(request, response))
+
+    override private[scenario] def outcome(expected: Outcome.Reacted): Scenario.Attempt =
+      Scenario.Attempt(job.name, title, history, when, portTable, expected)
+
+  /** What a scenario of giving a row up expects: what the job's last command, which emits the event types named `L`,
+    * ends in. The job calls no port for it and can't skip the row, so neither can be stated.
+    */
+  final class GivingUpExpectation[L <: String, M] private[scenario] (
+      job: Job[?, ?, ?, ?, ?, ?, L, ?, M],
+      title: String,
+      history: List[Given],
+      when: Pick
+  ) extends StepExpectation[EmptyTuple, L, M, Scenario.GivingUp](job.name, calls = None, job.metadata):
+    override private[scenario] def outcome(expected: Outcome.Reacted): Scenario.GivingUp =
+      Scenario.GivingUp(job.name, title, history, when, expected)

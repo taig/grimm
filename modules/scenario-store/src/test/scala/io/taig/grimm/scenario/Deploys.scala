@@ -4,6 +4,7 @@ import cats.data.NonEmptyList
 import cats.effect.Resource
 import cats.syntax.all.*
 import fs2.Stream
+import fs2.concurrent.SignallingRef
 import io.taig.grimm.Async
 import io.taig.grimm.EventModel
 import io.taig.grimm.Inline
@@ -23,7 +24,6 @@ import io.taig.grimm.store.Defect
 import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Import
 import io.taig.grimm.store.Imported
-import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Status
 import io.taig.grimm.store.Store
@@ -45,7 +45,6 @@ import zio.test.test
 
 import java.time.Instant
 import java.util.UUID
-import scala.concurrent.duration.*
 
 /** The part of the conformance suite about deploys: a new application version builds its read models beside the one
   * that holds the store, and then takes the store over in one transaction (ADR 0057).
@@ -151,13 +150,28 @@ object Deploys:
               _ <- ZIO.fail(broken).when(givingUp)
             yield result
 
+  /** A node of the application version `version` on the database that `factory` opens, beside those of any store. */
+  def node(factory: Backend.Factory[Task], version: String): Resource[Task, Backend.Node[Task]] =
+    (factory.backend, Resource.eval(ZIO.succeed(UUID.randomUUID()))).flatMapN(_.node(_, Fingerprint.stored(version)))
+
   /** `factory`, whose nodes are changed by `change`. */
   def withNodes(factory: Backend.Factory[Task])(
       change: Backend.Node[Task] => Backend.Node[Task]
   ): Backend.Factory[Task] =
     factory.map: backend =>
       new Forwarding(backend):
-        override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] = backend.node(version).map(change)
+        override def node(id: UUID, version: Fingerprint): Resource[Task, Backend.Node[Task]] =
+          backend.node(id, version).map(change)
+
+  /** `factory`, and what has its nodes say that something may have been appended although nothing was. */
+  def hinting(factory: Backend.Factory[Task]): Task[(Backend.Factory[Task], Task[Unit])] =
+    SignallingRef
+      .of[Task, Int](0)
+      .map: hints =>
+        val hinted = withNodes(factory): node =>
+          new Forwarding.Node(node):
+            override val appended = node.appended.mergeHaltL(hints.discrete.tail.void)
+        (hinted, hints.update(_ + 1))
 
   /** `factory`, whose backends let any number of nodes build at once, as nodes do that lost their lock. */
   def unguarded(factory: Backend.Factory[Task]): Backend.Factory[Task] =
@@ -200,11 +214,13 @@ object Deploys:
         starts: (Backend.Factory[Task], Task[Unit]) => Task[Any]
     ) =
       on(name): factory =>
-        Store[Task](model, factory).use: store =>
+        // Whose runner lock another node holds all along
+        val running =
+          Store[Task](model, factory) <* node(factory, "library").flatMap(_.runnerLock(TenureNumber(1)))
+        running.use: store =>
           for
             _ <- store.seed("ada")(borrowed)
             _ <- store.settle
-            _ <- factory.backend.use(_.takeRunnerLock(UUID(1, 1), Instant.EPOCH, 1.minute))
             before <- contents(factory)
             building <- Promise.make[Nothing, Unit]
             started <- starts(factory, building.succeed(()).unit).either
@@ -292,9 +308,9 @@ object Deploys:
         val forbidden = ZIO.fail(IllegalStateException("A node that shares a store built or registered something"))
         val reading = factory.map: backend =>
           new Forwarding(backend):
-            override def node(version: Fingerprint): Resource[Task, Backend.Node[Task]] =
+            override def node(id: UUID, version: Fingerprint): Resource[Task, Backend.Node[Task]] =
               backend
-                .node(version)
+                .node(id, version)
                 .map: node =>
                   new Forwarding.Node(node):
                     override val takeBuild: Task[Backend.Builder] = forbidden
@@ -355,8 +371,7 @@ object Deploys:
       on("one node at a time builds, another one that waits for it can give up, and each knows whose node it is"):
         factory =>
           import Backend.Builder.*
-          def node(version: String) = factory.backend.flatMap(_.node(Fingerprint.stored(version)))
-          (node("next"), node("next"), node("later")).tupled.use: (first, second, other) =>
+          (node(factory, "next"), node(factory, "next"), node(factory, "later")).tupled.use: (first, second, other) =>
             for
               taken <- ZIO.foreach(List(first, second, other, first))(_.takeBuild)
               waiting = second.awaitBuild(_ == Self)
@@ -368,7 +383,7 @@ object Deploys:
               _ <- first.endBuild *> waiting.join
               ended <- ZIO.foreach(List(first, second, other))(_.takeBuild)
               _ <- second.endBuild *> second.endBuild
-              released <- node("later").use(_.takeBuild)
+              released <- node(factory, "later").use(_.takeBuild)
               again <- ZIO.foreach(List(first, other))(_.takeBuild)
             yield assertTrue(
               taken == List(Self, Sibling, Other, Self),
@@ -400,9 +415,8 @@ object Deploys:
         factory =>
           /** Up to where `store` erased whoever its erasure events name. */
           def erased(store: Store[Task, ?]) =
-            store.status.map(_.runners.collectFirst { case Status.Runner(_: RunnerId.Erasure, checkpoint, _, _) =>
-              checkpoint
-            })
+            store.status.map(_.runners.collectFirst:
+              case Status.Runner.Erasure(_, progress, _) => progress.checkpoint)
           for
             before <- Store[Task](model, factory).use: store =>
               store.seed("ada")(borrowed, forgotten(Forgotten("ada"))) *> store.settle *> erased(store)
@@ -482,13 +496,4 @@ object Deploys:
               next.get(Prompt.Guestbook, "ada") <* next.seed("ada")(borrowedBy("grace")) <*>
                 next.get(Prompt.Guestbook, "grace")
           yield assertTrue(notes == (note("ada"), note("grace")))
-      ,
-      on("the runners of the next version don't wait for the lease of the one before"): factory =>
-        for
-          _ <- Store[Task](model, factory).use_
-          _ <- factory.backend.use(_.takeRunnerLock(UUID(1, 1), Instant.EPOCH, 1.hour))
-          before <- factory.backend.use(_.runnerLockHolder(Instant.EPOCH))
-          _ <- Store[Task](Next.model, factory).use_
-          after <- factory.backend.use(_.runnerLockHolder(Instant.EPOCH))
-        yield assertTrue(before == Some(UUID(1, 1)), after.isEmpty)
     ) @@ TestAspect.withLiveClock

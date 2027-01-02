@@ -1,6 +1,7 @@
 package io.taig.grimm.store.postgres
 
 import cats.data.NonEmptyList
+import cats.syntax.all.*
 import io.circe.Json
 import io.taig.grimm.EventModel
 import io.taig.grimm.Fixture.*
@@ -20,9 +21,9 @@ import io.taig.grimm.scenario.Returns
 import io.taig.grimm.scenario.Takeovers
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Defect
-import io.taig.grimm.store.Fingerprint
 import io.taig.grimm.store.Import
 import io.taig.grimm.store.Imported
+import io.taig.grimm.store.RunnerId
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.TenureNumber
@@ -58,7 +59,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
   /** How many statements on its tables a store of `model` executes for `append`, once an earlier one wrote the rows it
     * folds into.
     */
-  def statements[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](model: X)(
+  def statements[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](model: X)(
       append: Store[Task, model.type] => Task[Unit]
   ): Task[Int] =
     for
@@ -415,6 +416,92 @@ object PostgresBackendTest extends ZIOSpecDefault:
         )
       )
     ,
+    test("the B-tree of a lookup of what is due holds its filters, its orderings, then the instant and the key"):
+      import io.taig.grimm.scenario.Dues
+      for
+        config <- TestPostgres.fresh
+        _ <- Store.postgres[Task](Dues.model, config).use_
+        indexes <- definitions(config, "noting_v1_lookup_%")
+      yield assertTrue(
+        indexes == List(
+          "noting_v1_lookup_asked_first" -> "btree (asked DESC NULLS LAST, priority, due, errand COLLATE \"C\")",
+          "noting_v1_lookup_by_priority" -> "btree (priority DESC NULLS LAST, due, errand COLLATE \"C\")",
+          "noting_v1_lookup_by_time" -> "btree (due, errand COLLATE \"C\")",
+          "noting_v1_lookup_filtered" -> "btree (asked, priority DESC NULLS LAST, due, errand COLLATE \"C\")",
+          "noting_v1_lookup_filtered_gin" -> "gin (asked, topics)"
+        )
+      )
+    ,
+    test("a page of what is due is read from the lookup's index in its order, past a cursor as well, without sorting"):
+      import io.taig.grimm.Page
+      import io.taig.grimm.scenario.Dues
+      import io.taig.grimm.scenario.Dues.{Errand, Open, noon, noted}
+      val errands = List.tabulate(5_000): index =>
+        Errand(s"errand$index", noon.plusSeconds(index % 200 - 100L), Some(index % 4).filter(_ > 0), index % 3 == 0)
+      for
+        config <- TestPostgres.explaining
+        _ <- ZIO.foreachDiscard(TestPostgres.extensions)(name => execute(config)(s"CREATE EXTENSION $name"))
+        found <- Store
+          .postgres[Task](Dues.model, config)
+          .use: store =>
+            for
+              _ <- store.seed(())(errands.map(noted(_))*)
+              _ <- execute(config)(s"ANALYZE ${config.schema}.noting_v1")
+              first <- store.lookup(Open.byPriority)(noon, Page(size = 20))
+              next <- store.lookup(Open.byPriority)(noon, Page(size = 20, first.next))
+              byTime <- store.lookup(Open.byTime)(noon, Page(size = 20))
+              askedFirst <- store.lookup(Open.askedFirst)(noon, Page(size = 20))
+              filtered <- store.lookup(Open.filtered)((Some(true), None, noon), Page(size = 20))
+            yield List(first, next, byTime, askedFirst, filtered).map(_.rows.size)
+        // The lookup's statement alone takes where to seek past. The log may come after the answer
+        plans <- TestPostgres.plans(config, "AS seek) request").repeatUntil(_.sizeIs >= found.size)
+      yield assertTrue(
+        found == List.fill(5)(20),
+        plans.map("Index Scan using (\\w+)".r.findFirstMatchIn(_).map(_.group(1))) ==
+          List("by_priority", "by_priority", "by_time", "asked_first", "filtered")
+            .map(name => Some(s"noting_v1_lookup_$name")),
+        plans.filter(_.contains("Sort")) == Nil
+      )
+    @@ TestAspect.timeout(1.minute),
+    test("what a job may take is read from the lookup's index in its order, past the rows that wait, without sorting"):
+      import io.taig.grimm.scenario.Dues
+      import io.taig.grimm.scenario.Dues.{Errand, Open, noon, noted}
+      // The most urgent thousand failed and wait
+      val errands = List.tabulate(5_000): index =>
+        Errand(f"errand$index%04d", noon.minusSeconds(60), Some(if index < 1_000 then 3 else 1))
+      val runner = RunnerId.Job("RunErrands")
+      for
+        config <- TestPostgres.explaining
+        _ <- ZIO.foreachDiscard(TestPostgres.extensions)(name => execute(config)(s"CREATE EXTENSION $name"))
+        _ <- Store.postgres[Task](Dues.model, config).use(_.seed(())(errands.map(noted(_))*))
+        readModels = Store.readModels(Dues.model)
+        found <- PostgresBackend
+          .factory[Task](config)
+          .open(readModels)
+          .use: backend =>
+            def startable(limit: Int) =
+              val search = Backend.Search(Open.id, "byPriority", List(Some(Json.fromString(noon.toString))))
+              backend.startable(search, runner, noon, limit)
+            for
+              waiting <- startable(1_000)
+              _ <- backend.transaction: transaction =>
+                waiting.traverse_ : found =>
+                  val taken = Backend.Entry.Taken.Row(found.row.key, found.row.position)
+                  val failure = Backend.Entry.Failure(since = noon, times = 1, exception = "Closed")
+                  transaction.writeEntry(runner, Backend.Entry(taken, noon.plusSeconds(1), Some(failure), start = None))
+              _ <- execute(config)(s"ANALYZE ${config.schema}.noting_v1")
+              _ <- execute(config)(s"ANALYZE ${config.schema}.entry")
+              found <- startable(1)
+            yield found.map(_.row.key)
+        plans <- TestPostgres.plans(config, "IS NOT TRUE").repeatUntil(_.sizeIs >= 2)
+      yield assertTrue(
+        found == List(List("errand1000")),
+        "Index Scan using (\\w+)".r.findAllMatchIn(plans.last).map(_.group(1)).toList ==
+          List("noting_v1_lookup_by_priority", "entry_pkey"),
+        plans.last.contains("hashed SubPlan"),
+        !plans.last.contains("Sort")
+      )
+    @@ TestAspect.timeout(1.minute),
     test("the B-tree of a lookup holds the first of its orderings, as many as fit an entry"):
       import io.taig.grimm.scenario.Lengths
       for
@@ -631,6 +718,23 @@ object PostgresBackendTest extends ZIOSpecDefault:
         )
       yield assertTrue(created == inUse, late, refused == inUse, !early)
     ,
+    test(
+      "a pool that closes while a statement is on its way waits until that is answered, and closes every connection"
+    ):
+      for
+        config <- TestPostgres.bare
+        pool <- Handovers.opened(PostgresBackend.pool[Task](config, size = 2))
+        // Another one that is at rest by then
+        _ <- pool.store.use(_ => pool.store.use(_ => ZIO.unit))
+        sleeping <- pool.store.use(_.unique(sql"SELECT pg_sleep(1) IS NULL".query(bool))).fork
+        _ <- Handovers.meanwhile *> sleeping.interruptFork
+        closed <- pool.close.exit
+        slept <- sleeping.poll.map(_.isDefined)
+        // Whatever is left behind may still ask for one, which nobody would close anymore
+        late <- pool.store.use(_ => ZIO.unit).exit.replicateZIO(4)
+        left <- TestPostgres.container.flatMap(TestPostgres.connections(_, config.database))
+      yield assertTrue(closed.isSuccess, slept, late.forall(_.isFailure), left == 0)
+    ,
     test("a store whose pool has one connection builds and takes over beside another one"):
       for
         config <- TestPostgres.fresh.map(_.copy(poolSize = 1))
@@ -677,7 +781,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
                 waiting <- Handovers.pending(opening)
                 _ <- terminate(config)(
                   PostgresBackend.Lock.Occupancy,
-                  PostgresBackend.occupancy(config.schema, TenureNumber(1))
+                  PostgresBackend.inTenure(config.schema, TenureNumber(1))
                 )
                 _ <- opening.join
               yield waiting
@@ -751,8 +855,8 @@ object PostgresBackendTest extends ZIOSpecDefault:
         _ <- Store[Task](Takeovers.model, factory).use(_.seed("ada")(Takeovers.borrowed))
         free <- Ref.make(false)
         lose = terminate(config)(PostgresBackend.Lock.Build, config.schema)
-        taking = factory.backend
-          .flatMap(_.node(Fingerprint.stored("another")))
+        taking = Deploys
+          .node(factory, "another")
           .use(_.awaitBuild(_ == Backend.Builder.Self))
           .timeout(Duration.fromSeconds(10))
           .map(_.isDefined)
@@ -779,7 +883,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
       for
         config <- TestPostgres.fresh
         factory = PostgresBackend.factory[Task](config)
-        node = factory.backend.flatMap(_.node(Fingerprint.stored("next")))
+        node = Deploys.node(factory, "next")
         (waiting, taken) <- node.use: first =>
           node.use: second =>
             for
@@ -787,7 +891,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
               asking <- second.awaitBuild(_ == Backend.Builder.Self).fork
               _ <- terminate(config)(
                 PostgresBackend.Lock.Occupancy,
-                PostgresBackend.occupancy(config.schema, TenureNumber(7))
+                PostgresBackend.inTenure(config.schema, TenureNumber(7))
               )
               waiting <- Handovers.pending(asking)
               _ <- first.endBuild *> asking.join
@@ -795,16 +899,37 @@ object PostgresBackendTest extends ZIOSpecDefault:
             yield (waiting, taken)
       yield assertTrue(waiting, taken == Backend.Builder.Sibling)
     ,
+    test("what a node asks while its connection is cut is asked again over the next one, but not what fails otherwise"):
+      val named = (PostgresBackend.Lock.Runners, "cut")
+      for
+        config <- TestPostgres.fresh
+        id <- ZIO.succeed(java.util.UUID.randomUUID)
+        cuts <- Ref.make(0)
+        failures <- Ref.make(0)
+        (taken, failed) <- NodeConnection[Task](config, id)(_ => ZIO.unit).use: connection =>
+          for
+            taken <- connection.ask: link =>
+              link.take(named) <* cuts
+                .getAndUpdate(_ + 1)
+                .flatMap(cut => terminate(config).tupled(named).when(cut < 2)) <*
+                link.session.unique(sql"SELECT true".query(bool))
+            failed <- connection
+              .ask(link => failures.update(_ + 1) *> link.session.unique(sql"SELECT 1 / 0 = 1".query(bool)))
+              .exit
+          yield (taken, failed)
+        asked <- cuts.get
+        once <- failures.get
+      yield assertTrue(taken, asked == 3, failed.isFailure, once == 1)
+    ,
     test("nodes of one version that ask at once who builds never take each other for the one that does"):
       for
         config <- TestPostgres.fresh
-        backend = PostgresBackend.factory[Task](config).backend
-        builders <- backend.use: backend =>
-          backend
-            .node(Fingerprint.stored("next"))
-            .use: building =>
-              val asking = backend.node(Fingerprint.stored("after")).use(_.takeBuild.replicateZIO(200))
-              building.takeBuild *> ZIO.foreachPar(List.range(0, 8))(_ => asking)
+        factory = PostgresBackend.factory[Task](config)
+        builders <- Deploys
+          .node(factory, "next")
+          .use: building =>
+            val asking = Deploys.node(factory, "after").use(_.takeBuild.replicateZIO(200))
+            building.takeBuild *> ZIO.foreachPar(List.range(0, 8))(_ => asking)
       yield assertTrue(builders.flatten.toSet == Set(Backend.Builder.Other))
     ,
     test("a node that built opens after the database was restarted, and builds nothing again"):
@@ -943,7 +1068,7 @@ object PostgresBackendTest extends ZIOSpecDefault:
           s"ALTER DATABASE ${config.database} SET default_transaction_isolation TO 'repeatable read'"
         )
         factory = PostgresBackend.factory[Task](config)
-        refused <- Takeovers.refusedAfterWaiting(factory)(_.settle)
+        refused <- Takeovers.refusedAfterWaiting(factory)(_.settle.unit)
       yield refused
     ,
     test("stores that start together on one new schema all start, and share its events"):
@@ -1149,11 +1274,14 @@ object PostgresBackendTest extends ZIOSpecDefault:
               store.seed("ada")(Takeovers.borrowed) *> store.get(Takeovers.Popularity, "emma")
             eventTypes <- factory.backend.use(_.eventTypes)
             after <- factory.backend.use(_.outdated)
+            // What kept the runner lock until ADR 0066
+            leased <- exists(config, "runner_lock")
           yield assertTrue(
             before,
             count == 1,
             eventTypes.map(_.name).toSet == Takeovers.events.types.map(_.name: String).toSet,
-            !after
+            !after,
+            !leased
           )
         .map(_.reduce(_ && _))
     ,

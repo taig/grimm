@@ -3,8 +3,10 @@ package io.taig.grimm.scenario
 import cats.syntax.all.*
 import io.taig.grimm.Automation
 import io.taig.grimm.Command
+import io.taig.grimm.DateTime
 import io.taig.grimm.EventModel
 import io.taig.grimm.EventType
+import io.taig.grimm.Job
 import io.taig.grimm.Lookup
 import io.taig.grimm.Reaction
 import io.taig.grimm.ReadModel
@@ -19,18 +21,20 @@ import io.taig.grimm.ReadModel
   * way whether it was read from JSON or built in code.
   */
 private object Resolve:
-  def apply(model: EventModel[?, ?, ?, ?, ?, ?, ?], scenario: Scenario): Either[String, Unit] = scenario match
+  def apply(model: EventModel[?, ?, ?, ?, ?, ?, ?, ?], scenario: Scenario): Either[String, Unit] = scenario match
     case scenario: Scenario.Command  => command(model, scenario).void
     case scenario: Scenario.Decode   => decode(model, scenario).void
     case scenario: Scenario.Read     => read(model, scenario).void
     case scenario: Scenario.Reaction => reaction(model, scenario).void
+    case scenario: Scenario.Attempt  => attempt(model, scenario).void
+    case scenario: Scenario.GivingUp => givingUp(model, scenario).void
 
   /** The automation of `model` that `scenario` is tied to, once every name the scenario holds resolves: the event that
     * triggers it is of a type it is triggered by, the values it supplies are its command's, it has a port table only if
     * it calls a port, and the outcome it is expected to lead to is one it reaches, by [[Reaction.reaches]].
     */
   def reaction[M](
-      model: EventModel[?, ?, ?, ?, ?, ?, M],
+      model: EventModel[?, ?, ?, ?, ?, ?, ?, M],
       scenario: Scenario.Reaction
   ): Either[String, Automation[?, ?, ?, ?, ?, ?, ?, ?, M]] =
     for
@@ -62,6 +66,53 @@ private object Resolve:
       _ <- Reaction.reaches(model, automation)(ending(scenario.expected))
     yield automation
 
+  /** The job of `model` that `scenario` is tied to, once every name the scenario holds resolves, as [[picking]] says:
+    * it has a port table only if the job calls a port, and the outcome it is expected to lead to is one that an attempt
+    * reaches, by [[Reaction.reaches]].
+    */
+  def attempt[M](
+      model: EventModel[?, ?, ?, ?, ?, ?, ?, M],
+      scenario: Scenario.Attempt
+  ): Either[String, Job[?, ?, ?, ?, ?, ?, ?, ?, M]] =
+    for
+      job <- picking(model, scenario.job, scenario.history, scenario.when)(_.command)
+      _ <- Either.cond(
+        scenario.portTable.isEmpty || job.port.isDefined,
+        (),
+        s"${job.name} calls no port, so nothing answers it"
+      )
+      _ <- Reaction.reaches(model, job)(ending(scenario.expected))
+    yield job
+
+  /** The job of `model` that `scenario` is tied to, once every name the scenario holds resolves, as [[picking]] says:
+    * the outcome it is expected to lead to is one that giving up reaches, by [[Reaction.reachesGivingUp]].
+    */
+  def givingUp[M](
+      model: EventModel[?, ?, ?, ?, ?, ?, ?, M],
+      scenario: Scenario.GivingUp
+  ): Either[String, Job[?, ?, ?, ?, ?, ?, ?, ?, M]] =
+    for
+      job <- picking(model, scenario.job, scenario.history, scenario.when)(_.lastCommand)
+      _ <- Reaction.reachesGivingUp(model, job)(ending(scenario.expected))
+    yield job
+
+  /** The job of `model` named `name`, if the event types of `history` resolve, `when` names a key of the projection of
+    * its read model and a time that every store holds, and the values it supplies are those of the `issued` one of its
+    * two commands.
+    */
+  private def picking[M](model: EventModel[?, ?, ?, ?, ?, ?, ?, M], name: String, history: List[Given], when: Pick)(
+      issued: Job[?, ?, ?, ?, ?, ?, ?, ?, M] => Command[?, ?, ?, ?, ?, ?, ?, M]
+  ): Either[String, Job[?, ?, ?, ?, ?, ?, ?, ?, M]] =
+    for
+      job <- model.job(name).toRight(s"The event model ${model.name} has no job $name")
+      _ <- history.traverse_(event => Decode.eventType(model.events, event.eventType, event.version))
+      _ <- job.lookup.readModel.projection.key(when.key)
+      _ <- DateTime.print(when.at)
+      command = issued(job)
+      _ <- when.supplied.keys.toList.traverse_ : name =>
+        Either.cond(command.supplies.exists(_._1 == name), (), s"${command.name} is supplied no $name")
+    yield job
+
   /** `outcome` at the level of names, as [[Reaction.reaches]] judges it. */
   private def ending(outcome: Outcome.Reacted): Reaction.Ending = outcome match
     case Outcome.Issued(request, events)          => Reaction.Ending.Issued(request.isDefined, events.map(_.eventType))
@@ -74,7 +125,7 @@ private object Resolve:
 
   /** The read model of `model` that `scenario` is tied to, once every name the scenario holds resolves. */
   def read[M](
-      model: EventModel[?, ?, ?, ?, ?, ?, M],
+      model: EventModel[?, ?, ?, ?, ?, ?, ?, M],
       scenario: Scenario.Read
   ): Either[String, ReadModel[?, ?, ?, ?, M]] =
     for
@@ -128,14 +179,14 @@ private object Resolve:
       lookup.counting.tupleLeft(lookup).toRight(s"The lookup $name answers with rows, not with counts")
 
   /** The event type of `model` that `scenario` is tied to, if it has the version the scenario's data is stored in. */
-  def decode(model: EventModel[?, ?, ?, ?, ?, ?, ?], scenario: Scenario.Decode): Either[String, EventType[?, ?, ?]] =
+  def decode(model: EventModel[?, ?, ?, ?, ?, ?, ?, ?], scenario: Scenario.Decode): Either[String, EventType[?, ?, ?]] =
     Decode.eventType(model.events, scenario.stored.eventType, scenario.stored.version)
 
   /** The command of `model` that `scenario` is tied to, once every name the scenario holds resolves, if it is given the
     * schemas that the scenario's input and reply are read and written through.
     */
   def command[M](
-      model: EventModel[?, ?, ?, ?, ?, ?, M],
+      model: EventModel[?, ?, ?, ?, ?, ?, ?, M],
       scenario: Scenario.Command
   ): Either[String, Command.WithSchemas[?, ?, ?, ?, ?, ?, ?, M]] =
     for

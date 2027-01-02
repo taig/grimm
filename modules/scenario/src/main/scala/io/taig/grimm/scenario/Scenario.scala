@@ -29,6 +29,12 @@ sealed trait Scenario:
   def element: String
 
 object Scenario:
+  /** What the Pure runner runs: every scenario but one that reads, as it keeps no rows. */
+  type ForPure = Scenario.Command | Scenario.Decode | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp
+
+  /** What the Store runner runs: every scenario but one that only decodes. */
+  type ForStore = Scenario.Command | Scenario.Read | Scenario.Reaction | Scenario.Attempt | Scenario.GivingUp
+
   /** A scenario of the command named `command`: the events before it, the input it is executed with, and whether it is
     * accepted or rejected.
     */
@@ -95,6 +101,49 @@ object Scenario:
         field("when", Trigger.schema) :*
         field("then", Outcome.Reacted.schema)).to[Scenario.Reaction]
 
+  /** A scenario of the job named `job`: the events before it, the row it takes and when, the port table that answers
+    * the port it calls, and what an attempt at the row leads to, with the request it made of its port. Every attempt is
+    * alike, the first one and the last, so a scenario doesn't say which one it is.
+    */
+  final case class Attempt(
+      job: String,
+      title: String,
+      history: List[Given],
+      when: Pick,
+      portTable: List[Answer],
+      expected: Outcome.Reacted
+  ) extends Scenario:
+    override val element: String = s"job:$job"
+
+  object Attempt:
+    val schema: otter.Json.Record[Scenario.Attempt] =
+      (field("job", string) :*
+        field("title", string) :*
+        field("given", collection.list(Given.schema)) :*
+        field("when", Pick.schema) :*
+        field("portTable", collection.list(Answer.schema)) :*
+        field("then", Outcome.Reacted.schema)).to[Scenario.Attempt]
+
+  /** A scenario of the job named `job` whose last attempt at a row failed: the events before it, the row it takes and
+    * when, and what the command it gives the row up with leads to. It calls no port, so there is no port table.
+    */
+  final case class GivingUp(
+      job: String,
+      title: String,
+      history: List[Given],
+      when: Pick,
+      expected: Outcome.Reacted
+  ) extends Scenario:
+    override val element: String = s"job:$job"
+
+  object GivingUp:
+    val schema: otter.Json.Record[Scenario.GivingUp] =
+      (field("job", string) :*
+        field("title", string) :*
+        field("given", collection.list(Given.schema)) :*
+        field("when", Pick.schema) :*
+        field("then", Outcome.Reacted.schema)).to[Scenario.GivingUp]
+
   // Before `schema`, which reads it while the object initializes
   private val kind = JsonDiscriminator.Merged("kind")
 
@@ -105,12 +154,14 @@ object Scenario:
     (branch.merged("command", Command.schema, kind) :+
       branch.merged("decode", Decode.schema, kind) :+
       branch.merged("read", Read.schema, kind) :+
-      branch.merged("reaction", Reaction.schema, kind)).to[Scenario]
+      branch.merged("reaction", Reaction.schema, kind) :+
+      branch.merged("attempt", Attempt.schema, kind) :+
+      branch.merged("givingUp", GivingUp.schema, kind)).to[Scenario]
 
   /** Reads a scenario written by [[schema]] and refuses it as a decoding failure unless every name it holds resolves in
     * `model`.
     */
-  def decoder(model: grimm.EventModel[?, ?, ?, ?, ?, ?, ?]): io.circe.Decoder[Scenario] =
+  def decoder(model: grimm.EventModel[?, ?, ?, ?, ?, ?, ?, ?]): io.circe.Decoder[Scenario] =
     JsonCirce.decoder(schema).emap(scenario => Resolve(model, scenario).map(_ => scenario))
 
 /** An event of a scenario's history, at the version its data is written in. Its id and time recorded are pinned, so
@@ -146,7 +197,19 @@ object Trigger:
       field("supplied", dictionary.map(payload)) :*
       field("portTable", collection.list(Answer.schema))).to[Trigger]
 
-/** A row of a reaction scenario's port table: the port answers `request` with `response`. A request the automation
+/** When a job takes a row in a scenario: at the time `at`, the row with the `key`, one printed value per tag type that
+  * the projection of its read model is kept by, as the job's lookup finds it then. It is idle if the lookup doesn't.
+  * Every value that the command it issues is `supplied` is pinned by name.
+  */
+final case class Pick(key: List[String], at: Instant, supplied: SortedMap[String, Json])
+
+object Pick:
+  val schema: otter.Json.Record[Pick] =
+    (field("key", collection.list(string)) :*
+      field("at", instant) :*
+      field("supplied", dictionary.map(payload))).to[Pick]
+
+/** A row of a scenario's port table: the port answers `request` with `response`. A request that the automation or job
   * makes is looked up by comparing it with each row's as JSON.
   */
 final case class Answer(request: Json, response: Json)
@@ -155,8 +218,8 @@ object Answer:
   val schema: otter.Json.Record[Answer] = (field("request", payload) :* field("response", payload)).to[Answer]
 
 /** The outcome of a scenario, expected or observed: what a command was decided as, what stored data decoded to, what a
-  * read model's row or lookup holds, or what a step of an automation led to. Event ids, times recorded and positions
-  * are not part of it, so comparing two outcomes ignores them.
+  * read model's row or lookup holds, or what a step of an automation or a job led to. Event ids, times recorded and
+  * positions are not part of it, so comparing two outcomes ignores them.
   */
 sealed trait Outcome:
   /** The outcome as one JSON document, for a reader comparing an expected and an actual outcome. */
@@ -187,36 +250,37 @@ object Outcome:
   /** Rejected with `rejection`, carrying `data` if its declaration has a schema. */
   final case class Rejected(rejection: String, data: Option[Json]) extends Decided
 
-  /** What one step of an automation led to, for the event that triggered it. Each outcome after a call to its port
-    * holds the `request` it made, as JSON: none if it calls no port or skipped the event before the call.
+  /** What one step of an automation led to, for the event that triggered it, or of a job, for the row it took. Each
+    * outcome after a call to its port holds the `request` it made, as JSON: none if it calls no port or skipped the
+    * event or the row before the call.
     */
   sealed trait Reacted extends Outcome
 
-  /** The automation issued its command, which was accepted with `events`, possibly none. */
+  /** Its command was issued and accepted with `events`, possibly none. */
   final case class Issued(request: Option[Json], events: List[Outcome.Event]) extends Reacted
 
-  /** The automation issued its command, which was rejected with `rejection`, which the automation drops. */
+  /** Its command was issued and rejected with `rejection`, which the automation or job drops. */
   final case class Dropped(request: Option[Json], rejection: String, data: Option[Json]) extends Reacted
 
-  /** The automation issued its command, which was rejected with `rejection`, which the automation doesn't drop, so it
-    * stops at the event.
+  /** Its command was issued and rejected with `rejection`, which the automation or job doesn't drop, so the event or
+    * the row fails.
     */
   final case class Undropped(request: Option[Json], rejection: String, data: Option[Json]) extends Reacted
 
-  /** The automation called its port with `request`, and issues no command. */
+  /** The automation called its port with `request`, and issues no command. A job always does. */
   final case class Called(request: Json) extends Reacted
 
-  /** The automation called its port with `request`, which the port table doesn't answer, so it stops at the event, as
-    * it does when a port's handler raises an error.
+  /** Its port was called with `request`, which the port table doesn't answer, so the event or the row fails, as it does
+    * when a port's handler raises an error.
     */
   final case class Unanswered(request: Json) extends Reacted
 
-  /** The automation built no request for its port, or no input for its command, from the event and its state, so it
-    * called and issued nothing more.
+  /** No request was built for its port, or no input for its command, from the event or row and its state, so it called
+    * and issued nothing more.
     */
   final case class Skipped(request: Option[Json]) extends Reacted
 
-  /** The event doesn't trigger the automation. */
+  /** The event doesn't trigger the automation, or the job has no row for the key that is due. */
   case object Idle extends Reacted
 
   /** The current version's data that stored data decoded to. */
@@ -380,8 +444,8 @@ object Outcome:
 
 /** What a runner observed. A scenario passes when the observed outcome equals the expected one. `Invalid` means the
   * scenario doesn't decode against the event model it runs with, and `InvalidModel` that the event model itself breaks
-  * rules, so neither says anything about the behaviour. `Unreactable` means the scenario's automation threw at its
-  * trigger, which no outcome can expect.
+  * rules, so neither says anything about the behavior. `Unreactable` means the scenario's automation or job threw at
+  * its trigger or its row, which no outcome can expect.
   */
 enum Result:
   case Passed
@@ -389,10 +453,10 @@ enum Result:
   case Invalid(reason: String)
   case InvalidModel(violations: NonEmptyList[grimm.EventModel.Violation])
 
-  /** The automation `automation` threw at the scenario's trigger, an `exception`: the class of what it threw, as a
-    * runner records it, never its message.
+  /** The automation or job `name` threw at the scenario's trigger or row, an `exception`: the class of what it threw,
+    * as a runner records it, never its message.
     */
-  case Unreactable(automation: String, exception: String)
+  case Unreactable(name: String, exception: String)
 
 object Result:
   /** What a runner that observed `actual` answers with for a scenario that expects `expected`, comparing both as a
@@ -402,8 +466,8 @@ object Result:
     val (keptExpected, keptActual) = (expected.kept, actual.kept)
     if keptActual == keptExpected then Result.Passed else Result.Failed(keptExpected, keptActual)
 
-  /** What a runner observes when the automation of a reaction scenario threw at its trigger: the class of what it
-    * threw, as a runner records it.
+  /** What a runner observes when the automation or job of a scenario threw: the class of what it threw, as a runner
+    * records it.
     */
   def unreactable(unreactable: grimm.Unreactable): Result =
-    Result.Unreactable(unreactable.automation, unreactable.cause.getClass.getName)
+    Result.Unreactable(unreactable.name, unreactable.cause.getClass.getName)

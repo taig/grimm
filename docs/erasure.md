@@ -19,15 +19,15 @@ whoever is responsible for data protection in your organisation.
 - **The erasure runner destroys the key, then rebuilds.** For each erasure event, in order, the erasure runner
   destroys the subject's key and leaves a tombstone in its place. Then it rebuilds every read model row that held one
   of the subject's values, folding it again from the events. Once the key is gone, every read of the subject's values
-  gives `Shredded`, in commands, read models, automations and upcasters alike. A row that is rebuilt holds them
-  shredded, and whatever a projection derived from them, such as initials or a search column, is gone with them.
+  gives `Shredded`, in commands, read models, automations, jobs and upcasters alike. A row that is rebuilt holds
+  them shredded, and whatever a projection derived from them, such as initials or a search column, is gone with them.
 - **The tombstone keeps the subject erased.** The key store refuses to create a key for a tombstoned subject, so a
   later append of a revealed value for that subject fails as a defect.
 
 ## What erasure doesn't cover
 
 - **External side effects.** Whatever left the store before the erasure is out of Grimm's reach. A mail an automation
-  sent, a request it made of a port, such as a text sent to a translation service, and anything the port's handler
+  or a job sent, a request it made of a port, such as a text sent to a translation service, and anything the port's handler
   stored or forwarded are not undone.
 - **Application tables.** Grimm erases only what it stores. Your own tables, caches, search indexes, exports, and any
   copy your SQL made of a read model's view keep whatever they hold. Erase those yourself, for example from the same

@@ -1,6 +1,7 @@
 package io.taig.grimm.scenario
 
 import cats.data.NonEmptyList
+import cats.effect.Resource
 import cats.syntax.all.*
 import fs2.Stream
 import io.taig.grimm.Accept
@@ -276,6 +277,19 @@ object Takeovers:
         .metadata(_ => "automaton")
     )
 
+    /** Thanks a member a day late at most. */
+    val patience = EventModel("Library")(
+      events,
+      EmptyTuple,
+      (lend, thank),
+      (Popularity, Guestbook),
+      automation("ThankBorrowers")
+        .triggeredBy(lent)
+        .issues(thank)((event, _, _) => Some(Thanked(event.data.member)))
+        .givesUp(after = 1.day)
+        .metadata(_ => "automaton")
+    )
+
   /** The tenure that holds the store that `factory` opens. */
   def tenure(factory: Backend.Factory[Task]): Task[Option[Backend.Tenure]] =
     factory.backend.use(_.transaction(_.tenure))
@@ -290,8 +304,8 @@ object Takeovers:
         backend.registry,
         backend.versions.map(_.toSet),
         backend.eventTypes.map(_.toSet),
-        backend.runnerLockHolder(Instant.EPOCH),
-        backend.runnerLockHolder(Instant.EPOCH.plusSeconds(70)),
+        backend.entries(RunnerId.Automation("Notify"), limit = None),
+        backend.runnerLockHolder,
         backend.rows(Popularity.id, List(List("emma"))),
         backend.rows(Guestbook.id, List(List("ada"))),
         keys.get(Set(ada)).map(_.get(ada).contains(KeyStore.Entry.Tombstone)),
@@ -345,7 +359,10 @@ object Takeovers:
     /** The numbers of the tenures in which `first` and then `second` hold a new store, the latter opened as `change`
       * says.
       */
-    def tenures[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton, Y <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](
+    def tenures[
+        X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton,
+        Y <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton
+    ](
         first: X,
         second: Y,
         change: Backend.Factory[Task] => Backend.Factory[Task]
@@ -358,8 +375,8 @@ object Takeovers:
 
     /** `second` takes the store over from `first`. */
     def parting(changed: String)[
-        X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton,
-        Y <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton
+        X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton,
+        Y <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton
     ](first: X, second: Y, change: Backend.Factory[Task] => Backend.Factory[Task] = identity) =
       test(changed)(
         tenures(first, second, change).map(numbers => assertTrue(numbers == List(1, 2).map(TenureNumber(_))))
@@ -367,8 +384,8 @@ object Takeovers:
 
     /** `second` shares the store with `first`. */
     def sharing(changed: String)[
-        X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton,
-        Y <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton
+        X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton,
+        Y <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton
     ](first: X, second: Y) =
       test(changed)(
         tenures(first, second, identity).map(numbers => assertTrue(numbers == List(1, 1).map(TenureNumber(_))))
@@ -433,16 +450,21 @@ object Takeovers:
       Seq(Popularity.id, Guestbook.id).map(id => Store.readModels(model).find(_.id == id).get): @unchecked
     val notify = RunnerId.Automation("Notify")
 
+    /** What `notify` started and isn't done with. */
+    val started = Backend.Entry(
+      Backend.Entry.Taken.Event(Position(1)),
+      due = Instant.EPOCH,
+      failure = None,
+      Some(Backend.Entry.Start(UUID(1, 1), at = Instant.EPOCH))
+    )
+
     /** How long a test waits for what has to happen, only so that one that hangs fails. What takes runners milliseconds
       * alone may take them many seconds beside tests that keep every core busy.
       */
     val patience = 3.minutes
 
     /** Polling every few milliseconds, so the runners notice a takeover soon. */
-    val polling = Store.Settings(poll = 10.milliseconds, lease = 300.milliseconds, timeout = patience)
-
-    /** A time that no lease expires before, by the clock these tests run on. */
-    val farOff = Instant.parse("9000-01-01T00:00:00Z")
+    val polling = Store.Settings(poll = 10.milliseconds, standby = 100.milliseconds, timeout = patience)
 
     def isReplaced(signal: Signal): Boolean = signal match
       case _: Signal.Tenure.Replaced => true
@@ -506,7 +528,7 @@ object Takeovers:
       on(s"$name that waits for a takeover is refused")(refusedAfterWaiting(_)(writes))
 
     /** `release` is refused as `refusal` says, and the first version still writes to the store it was to take over. */
-    def kept[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(release: X)(
+    def kept[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(release: X)(
         refusal: PartialFunction[Throwable, Boolean]
     ) =
       on(name): factory =>
@@ -522,7 +544,7 @@ object Takeovers:
     /** `release` gives other tags to the loan that a node of the first version appends once the release judged the
       * store, which held the loans `before`, and before it takes the store over. So it is refused all the same.
       */
-    def overtaken[X <: EventModel[?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(release: X)(before: Lent*) =
+    def overtaken[X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?] & Singleton](name: String)(release: X)(before: Lent*) =
       on(name): factory =>
         Store[Task](Loans.model, factory).use: store =>
           for
@@ -582,7 +604,8 @@ object Takeovers:
         sharing("the order of an event type's tags")(Loans.model, Loans.reordered),
         sharing("a command")(model, Kept.commands),
         sharing("a constraint")(model, Kept.constraints),
-        sharing("what an automation does")(model, Kept.automations)
+        sharing("what an automation does")(model, Kept.automations),
+        sharing("for how long an automation tries an event")(model, Kept.patience)
       ),
       suite("Once another version took the store over, the one before is refused")(
         refused("an append")()(_.seed("ada")(borrowed)),
@@ -600,11 +623,24 @@ object Takeovers:
           backend.transaction(_.record(Map("Closed" -> Tagging(lent)))),
         uncommitted("registering a runner"): (backend, _) =>
           backend.swap(notify, from = None, Some(Backend.Registration(Position.start, failure = None))),
-        uncommitted("taking the runner lock")((backend, _) => backend.takeRunnerLock(node, Instant.EPOCH, 1.minute)),
+        uncommitted("writing that a runner started an event")((backend, _) =>
+          backend.transaction(_.writeEntry(notify, started))
+        ),
         uncommitted(
-          "renewing the runner lock",
-          prepared = _.takeRunnerLock(node, Instant.EPOCH, 1.minute)
-        )((backend, _) => backend.takeRunnerLock(node, Instant.EPOCH.plusSeconds(30), 1.minute))
+          "writing that a runner started an event again",
+          prepared = _.transaction(_.writeEntry(notify, started.copy(start = None)))
+        )((backend, _) => backend.transaction(_.swapEntry(notify, started.copy(start = None), Some(started)))),
+        uncommitted(
+          "setting an event aside",
+          prepared = _.transaction(_.writeEntry(notify, started))
+        ): (backend, _) =>
+          val failure = Backend.Entry.Failure(since = Instant.EPOCH, times = 1, "java.lang.IllegalStateException")
+          backend.transaction(_.swapEntry(notify, started, Some(started.copy(failure = Some(failure), start = None))))
+        ,
+        uncommitted(
+          "being done with an event",
+          prepared = _.transaction(_.writeEntry(notify, started))
+        )((backend, _) => backend.transaction(_.deleteEntry(notify, started.taken)))
       ),
       suite("What runs while another version takes the store over")(
         on("an append is refused, or it is stored and in the read models of the new version"): factory =>
@@ -624,9 +660,9 @@ object Takeovers:
             yield assertTrue(ended.forall((_, result) => result == replaced), recounted == ended.map(_._1).sum)
         ,
         awaited("an append", ends = _.isSuccess)(_.seed("ada")(borrowed)),
-        awaited("a runner", ends = result => result.isSuccess || result == replaced)(_.settle),
+        awaited("a runner", ends = result => result.isSuccess || result == replaced)(_.settle.unit),
         waiting("an append")(_.seed("ada")(borrowed)),
-        waiting("a step of a runner")(_.settle)
+        waiting("a step of a runner")(_.settle.unit)
       ) @@ TestAspect.withLiveClock,
       on("a command that fails on what the other version appended is refused, and its store reports that"): factory =>
         for
@@ -688,10 +724,10 @@ object Takeovers:
         yield assertTrue(refused == Exit.fail(Defect.Unimportable("it was opened before")))
       ,
       suite("The runners of a version that was replaced")(
-        on("stop for good and release their lock, which its store reports once"): factory =>
+        on("stop for good and give up their lock, which its store reports once"): factory =>
           for
             (record, recorded) <- Conformance.recording
-            (caughtUp, refused, holder) <- Store[Task](model, factory, polling, record).use: store =>
+            (caughtUp, refused, free) <- Store[Task](model, factory, polling, record).use: store =>
               store.runners.surround:
                 for
                   accepted <- store.execute(lend)(loan, "ada").accepted
@@ -701,11 +737,10 @@ object Takeovers:
                   )
                   _ <- until(recorded.map(_.exists(isReplaced)))
                   refused <- store.execute(lend)(loan, "ada").exit
-                  // As long as they take to renew their lock and to step many times over
-                  _ <- ZIO.sleep(zio.Duration.fromScala(polling.lease * 3))
-                  // By a clock at which no lease expired, so the lock is only free if they released it
-                  holder <- factory.backend.use(_.runnerLockHolder(Instant.EPOCH))
-                yield (caughtUp, refused, holder)
+                  // As long as they take to ask for their lock and to step many times over
+                  _ <- ZIO.sleep(zio.Duration.fromScala(polling.standby * 10))
+                  free <- Deploys.node(factory, "library").use(RunnerLocks.free(_, TenureNumber(1)))
+                yield (caughtUp, refused, free)
             signals <- recorded
             // What a runner that backs off reports, or one that takes the lock again
             others = signals.dropWhile(!isReplaced(_)).filter { case _: Signal.Runner => true; case _ => false }
@@ -714,41 +749,43 @@ object Takeovers:
             signals.filter(isReplaced) == List(Signal.Tenure.Replaced(tenure = TenureNumber(1), by = TenureNumber(2))),
             others.isEmpty,
             refused == replaced,
-            holder.isEmpty
+            free
           ),
-        on("stop even if they stand by, never trying to take the lock that the takeover freed"): factory =>
-          for
-            (record, recorded) <- Conformance.recording
-            transactions <- Ref.make(0)
-            counted = factory.map: backend =>
-              new Forwarding(backend):
-                override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
-                  transactions.update(_ + 1) *> backend.transaction(body)
-            (stopped, after, holder) <- Store[Task](model, counted, polling, record).use: store =>
-              for
-                _ <- factory.backend.use(_.takeRunnerLock(node, farOff, 1.minute))
-                (stopped, after) <- store.runners.surround:
+        on("stop even if they stand by, and never ask for the lock again that another node of theirs still holds"):
+          factory =>
+            for
+              (record, recorded) <- Conformance.recording
+              asks <- Ref.make(0)
+              counted = Deploys.withNodes(factory): node =>
+                new Forwarding.Node(node):
+                  override def runnerLock(tenure: TenureNumber) =
+                    Resource.eval(asks.update(_ + 1)) *> node.runnerLock(tenure)
+              (stopped, after) <- Store[Task](model, counted, polling, record).use: store =>
+                (Deploys.node(factory, "library").flatMap(_.runnerLock(TenureNumber(1))) *> store.runners).surround:
                   for
+                    _ <- until(asks.get.map(_ > 1))
                     _ <- Store[Task](later, factory, impatient).use_
                     _ <- until(recorded.map(_.exists(isReplaced)))
-                    stopped <- transactions.get
-                    _ <- ZIO.sleep(zio.Duration.fromScala(polling.lease * 3))
-                    after <- transactions.get
+                    stopped <- asks.get
+                    _ <- ZIO.sleep(zio.Duration.fromScala(polling.standby * 10))
+                    after <- asks.get
                   yield (stopped, after)
-                holder <- store.status.map(_.runnerLock)
-              yield (stopped, after, holder)
-          yield assertTrue(after == stopped, holder.isEmpty),
+              signals <- recorded
+            yield assertTrue(after == stopped, !signals.exists { case _: Signal.Runner => true; case _ => false })
+        ,
         on("stop even if they fail on what the other version deleted, and never back off"): factory =>
           for
             (record, recorded) <- Conformance.recording
-            // They don't renew their lock before the test ends, so only the automation without a checkpoint can notice
-            _ <- Store[Task](model, factory, polling.copy(lease = 1.minute), record).use: store =>
+            (hinted, hint) <- Deploys.hinting(factory)
+            _ <- Store[Task](model, hinted, polling, record).use: store =>
               store.runners.surround:
                 for
                   accepted <- store.execute(lend)(loan, "ada").accepted
                   _ <- store.await(Guestbook, accepted.position)
                   _ <- store.awaitErasure(accepted.position)
                   _ <- Store[Task](Changed.automations, factory, impatient).use_
+                  // Nothing was appended since, so only the automation without a checkpoint can notice
+                  _ <- hint
                   _ <- until(recorded.map(_.exists(isReplaced)))
                 yield ()
             signals <- recorded
@@ -759,7 +796,11 @@ object Takeovers:
             _ <- Store[Task](model, factory).use_
             taken <- Promise.make[Nothing, Unit]
             stepping <- Ref.make(0)
-            ended <- (factory.keys, factory.open(readModels)).tupled.use: (keys, backend) =>
+            ended <- (
+              factory.keys,
+              factory.open(readModels).mproduct(_.node(node, Fingerprint.stored("library")))
+            ).tupled.use: (keys, opened) =>
+              val (backend, node) = opened
               // The runners take their lock, and are refused every write after that
               val refusing = new Forwarding(backend):
                 override def transaction[A](body: Backend.Transaction[Task] => Task[A]) =
@@ -772,7 +813,9 @@ object Takeovers:
                 (name, step) =>
                   Runners.Looped[Task](
                     RunnerId.Automation(name),
-                    ZIO.acquireReleaseWith(stepping.update(_ + 1))(_ => stepping.update(_ - 1))(_ => step),
+                    Resource.pure(
+                      ZIO.acquireReleaseWith(stepping.update(_ + 1))(_ => stepping.update(_ - 1))(_ => step)
+                    ),
                     failedAt = _ => ZIO.succeed(Position.start)
                   )
               Runners
@@ -782,9 +825,9 @@ object Takeovers:
                   readModels = Nil,
                   ErasureRunner(refusing, commits, keys, model.erasing, readModels),
                   runners,
-                  polling.copy(lease = 1.minute),
+                  polling,
                   node,
-                  now = ZIO.succeed(Instant.EPOCH),
+                  TenureNumber(1),
                   signal =>
                     signal match
                       case Signal.Runner.LockTaken(_) =>

@@ -20,14 +20,14 @@ import scala.compiletime.ops.int.S as Succ
   * Rows come in the order of the first ordering's value, rows without one last, those that tie in it in the order of
   * the next one's, and those that tie in all of them in the order of their keys, in the last ordering's direction.
   * [[Near]] takes no other ordering: its rows come in the order of their distance from its argument's center. Without
-  * an ordering, rows come in the order of their keys.
+  * an ordering, rows come in the order of their keys. A lookup of what is [[Lookup.Due due]] is one of its own type.
   *
   * A store exposes it as a function, `store.lookup(Directory.bySlug)(slug)`, whose arguments are one value per filter,
   * in the order they are declared: the value itself for one filter, a tuple of them for several, and `()` for none. A
   * filter that can be left out takes an option of its value. An ordering takes no argument, unless it is a filter as
   * well, as [[Near]] is. A paged lookup takes the [[Page]] it answers with besides.
   */
-final class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
+sealed class Lookup[N <: String, K, S, A, Q[_]] private[grimm] (
     val name: String,
     val readModel: ReadModel[N, S, K, ?, ?],
     val filters: List[Lookup.Filter[S, ?]],
@@ -62,6 +62,43 @@ object Lookup:
   private def written[X, J](filter: Filter[?, X], argument: Any, write: [Y] => (Json[Y], Y) => J): J =
     write(filter.argument, argument.asInstanceOf[X])
 
+  /** A lookup of what is due: the rows whose instant isn't later than a given time, the most urgent first, which is the
+    * order of its other orderings, then of that instant, the earliest first, then of the keys. It is paged, takes that
+    * time after the arguments of its filters, and is declared by `due`:
+    * {{{
+    * val byUrgency = lookup(open => Descending(open.priority, int)).due(open => open.due)
+    *
+    * store.lookup(OpenTranslations.byUrgency)(now, Page(size = 20))
+    * }}}
+    * Every row has an instant, so it falls due at some time. A store also counts the rows that are due and those that
+    * are due later. Everything that takes a paged lookup takes this one as well, and its type tells it apart. It names
+    * the delivery `D` of its read model as well, since a [[Job]] takes its rows through one of an inline read model
+    * only.
+    *
+    * @param narrowing
+    *   its other filters
+    * @param before
+    *   the orderings that decide before its instant does
+    * @param due
+    *   the filter and ordering by its instant, the last of either
+    */
+  final class Due[N <: String, K, S, A, D <: Delivery] private[grimm] (
+      name: String,
+      readModel: ReadModel[N, S, K, D, ?],
+      narrowing: List[Filter[S, ?]],
+      before: List[Ordering[S]],
+      val due: DueBy[S]
+  ) extends Lookup[N, K, S, A, Paged](name, readModel, narrowing :+ due, before :+ due, Answer.Pages):
+    /** The arguments of this lookup: `others`, those of its other filters, and after them the time `at`. */
+    @SuppressWarnings(Array("scalafix:DisableSyntax.asInstanceOf"))
+    private[grimm] def timed(others: Untimed[A], at: Instant): A =
+      // `A` is the time alone, or a tuple that ends with it, and `Untimed` what is left of that as one argument
+      val arguments = narrowing match
+        case Nil     => at
+        case List(_) => (others, at)
+        case _       => others.asInstanceOf[Tuple] :* at
+      arguments.asInstanceOf[A]
+
   /** A row a lookup answers with: its key and its state. */
   type Row[K, S] = (key: K, state: S)
 
@@ -69,6 +106,14 @@ object Lookup:
     * every filter's, in the order of the parts.
     */
   type Arguments[P] = Collapsed[Taken[Several.Tupled[P]]]
+
+  /** The arguments of a lookup of the parts `P` and, after them, of what is due by a time. */
+  type Timed[S, P] = Arguments[Tuple.Append[Several.Tupled[P], DueBy[S]]]
+
+  /** The arguments `A` of a lookup of what is due, but for the time: `Unit` if that is the only one. */
+  type Untimed[A] = A match
+    case Instant => Unit
+    case h *: t  => Collapsed[Tuple.Init[h *: t]]
 
   /** The argument of each filter among the parts `T`. */
   type Taken[T <: Tuple] <: Tuple = T match
@@ -217,6 +262,22 @@ object Lookup:
 
     /** A row matches if its span of time at the path overlaps the argument's [[Bounds]]. */
     case Overlaps
+
+    /** A row matches if its instant at the path isn't later than the argument, and rows that tie in the orderings
+      * before come in the order of that instant, the earliest first.
+      */
+    case Due
+
+  /** The filter and ordering of a lookup of what is due: a row matches if the instant at `path` in its state isn't
+    * later than the argument, and rows that tie in every other ordering come in the order of that instant, the earliest
+    * first, and then in the ascending order of their keys. Instants compare chronologically, truncated to the
+    * microsecond, as date-times do for [[Range]], so a row that is due at exactly the argument matches.
+    */
+  final class DueBy[S] private[grimm] (at: Path[S, Instant]) extends Filter[S, Instant], Ordering[S]:
+    override val kind: Kind = Kind.Due
+    override val path: List[String] = at.names
+    override private[grimm] val column: Column[S, Instant] = Column.at(at, instant)
+    override val argument: Json[Instant] = instant
 
   /** A span of time from `start` up to, but excluding, `end`: what an [[Overlaps]] column holds. */
   final private[grimm] case class Span(start: Instant, end: Instant)

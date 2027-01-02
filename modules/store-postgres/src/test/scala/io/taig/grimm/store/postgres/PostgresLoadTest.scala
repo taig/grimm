@@ -1,6 +1,7 @@
 package io.taig.grimm.store.postgres
 
 import cats.data.NonEmptyList
+import cats.syntax.all.*
 import io.taig.grimm.Fixture.MemberId
 import io.taig.grimm.Personal.Revealed
 import io.taig.grimm.Position
@@ -9,6 +10,7 @@ import io.taig.grimm.Tag
 import io.taig.grimm.scenario.Conformance.event
 import io.taig.grimm.scenario.Corrections
 import io.taig.grimm.scenario.Members
+import io.taig.grimm.scenario.RunnerLocks.named
 import io.taig.grimm.store.Backend
 import io.taig.grimm.store.Key
 import io.taig.grimm.store.KeyStore
@@ -33,7 +35,7 @@ import scala.concurrent.duration.MILLISECONDS
 object PostgresLoadTest extends ZIOSpecDefault:
   import Members.*
 
-  /** How often a follower looks for new events. */
+  /** How often a test looks whether something happened. */
   val poll: FiniteDuration = FiniteDuration(10, MILLISECONDS)
 
   /** Each event of `config`'s schema, in position order, with the instant its transaction committed. */
@@ -96,9 +98,10 @@ object PostgresLoadTest extends ZIOSpecDefault:
         (returned, followed, stored) <- PostgresBackend
           .factory[Task](config)
           .backend
-          .use: backend =>
+          .mproduct(_.named("ada"))
+          .use: (backend, node) =>
             for
-              following <- Runners.follow(backend, Query.All, Position.start, poll).take(total).compile.toList.fork
+              following <- Runners.follow(backend, node, Query.All, Position.start).take(total).compile.toList.fork
               returned <- ZIO.foreachPar(batches): batches =>
                 ZIO.foreach(batches): batch =>
                   backend
@@ -135,11 +138,12 @@ object PostgresLoadTest extends ZIOSpecDefault:
           PostgresBackend
             .factory[Task](config)
             .backend
-            .use: follower =>
+            .mproduct(_.named("ada"))
+            .use: (follower, node) =>
               for
                 seen <- Ref.make(List.empty[StoredEvent])
                 following <- Runners
-                  .follow(follower, Query.All, Position.start, poll)
+                  .follow(follower, node, Query.All, Position.start)
                   .evalTap(event => seen.update(_ :+ event))
                   .compile
                   .drain
@@ -155,14 +159,14 @@ object PostgresLoadTest extends ZIOSpecDefault:
                 queuedOnLock <- (ZIO.sleep(Duration.fromScala(poll)) *> waiting(config))
                   .repeatUntil(_ > 0)
                   .timeout(5.seconds)
-                // Polls a few times while both are open
+                // It has the time to read what it is told of while both are open
                 _ <- (ZIO.sleep(Duration.fromScala(poll)) *> seen.get).repeatUntil(_.nonEmpty).timeout(5.seconds)
                 _ <- ZIO.sleep(Duration.fromScala(poll) * 20)
                 whileHeld <- seen.get
                 _ <- release.succeed(())
                 _ <- held.join *> queued.join
                 _ <- (ZIO.sleep(Duration.fromScala(poll)) *> seen.get).repeatUntil(_.size >= 3).timeout(5.seconds)
-                // A few more polls, to see anything it would read twice
+                // A while longer, to see anything it would read twice
                 _ <- ZIO.sleep(Duration.fromScala(poll) * 20)
                 _ <- following.interrupt
                 followed <- seen.get
