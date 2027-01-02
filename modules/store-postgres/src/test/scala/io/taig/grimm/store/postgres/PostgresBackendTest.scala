@@ -717,6 +717,21 @@ object PostgresBackendTest extends ZIOSpecDefault:
         )
       yield assertTrue(created == inUse, late, refused == inUse, !early)
     ,
+    test(
+      "a pool that closes while a statement is on its way waits until that is answered, and closes every connection"
+    ):
+      for
+        config <- TestPostgres.bare
+        pool <- Handovers.opened(PostgresBackend.pool[Task](config, size = 2))
+        // Another one that is at rest by then
+        _ <- pool.store.use(_ => pool.store.use(_ => ZIO.unit))
+        sleeping <- pool.store.use(_.unique(sql"SELECT pg_sleep(1) IS NULL".query(bool))).fork
+        _ <- Handovers.meanwhile *> sleeping.interruptFork
+        closed <- pool.close.exit
+        slept <- sleeping.poll.map(_.isDefined)
+        left <- TestPostgres.container.flatMap(TestPostgres.connections(_, config.database))
+      yield assertTrue(closed.isSuccess, slept, left == 0)
+    ,
     test("a store whose pool has one connection builds and takes over beside another one"):
       for
         config <- TestPostgres.fresh.map(_.copy(poolSize = 1))

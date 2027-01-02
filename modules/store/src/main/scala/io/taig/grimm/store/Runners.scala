@@ -25,9 +25,10 @@ private[grimm] object Runners:
     * good.
     *
     * Losing the lock, which a node does along with its connection to the store, stops the loops, and it asks for the
-    * lock again. So does no longer hearing of appends, which comes of the same. The checkpoints keep a node that lost
-    * the lock without noticing yet from folding anything twice. Taking and losing the lock are reported to `signal`, as
-    * are the loops' failures.
+    * lock again. So does no longer hearing of appends, which comes of the same. A loop that the store doesn't answer is
+    * left behind after [[Patience.limit]]. It takes no further step, but what it asked last may still be done. The
+    * checkpoints keep that, and a node that lost the lock without noticing yet, from folding anything twice. Taking and
+    * losing the lock are reported to `signal`, as are the loops' failures.
     */
   def run[F[_]](
       backend: Backend[F],
@@ -58,7 +59,7 @@ private[grimm] object Runners:
     def held(lock: Backend.RunnerLock[F]): F[Unit] =
       signal(Signal.Runner.LockTaken(node.id)) *>
         Waking[F].flatMap: waking =>
-          F.race(running(waking), F.race(lock.lost, waking.hearing(node).voidError))
+          F.race(Patience.canceling(running(waking)), F.race(lock.lost, waking.hearing(node).voidError))
         *> signal(Signal.Runner.LockLost(node.id))
 
     // A node that can't ask stands by as one that is refused

@@ -6,6 +6,7 @@ import cats.syntax.all.*
 import fs2.Stream
 import io.taig.grimm.Fixture.BookId
 import io.taig.grimm.Fixture.Move
+import io.taig.grimm.Noticing
 import io.taig.grimm.Position
 import io.taig.grimm.Query
 import io.taig.grimm.scenario.Conformance
@@ -17,6 +18,8 @@ import io.taig.grimm.scenario.Forwarding
 import io.taig.grimm.scenario.Handovers
 import io.taig.grimm.scenario.Hearing
 import io.taig.grimm.scenario.Inventory
+import io.taig.grimm.scenario.NoticingScenarios
+import io.taig.grimm.scenario.Ports
 import io.taig.grimm.scenario.RunnerLocks
 import io.taig.grimm.scenario.RunnerLocks.named
 import io.taig.grimm.store.Backend
@@ -24,6 +27,7 @@ import io.taig.grimm.store.Runners
 import io.taig.grimm.store.Signal
 import io.taig.grimm.store.Store
 import io.taig.grimm.store.TenureNumber
+import skunk.Session
 import skunk.codec.all.text
 import skunk.implicits.*
 import zio.*
@@ -113,20 +117,46 @@ object PostgresRunnersTest extends ZIOSpecDefault:
         for
           config <- TestPostgres.fresh
           id <- Random.nextUUID
-          settings <- NodeConnection[Task](config, id)(_ => ZIO.unit).use: connection =>
-            connection.ask(
-              _.session.execute(
-                sql"SELECT name, setting FROM pg_settings WHERE name LIKE 'tcp%'".query(text *: text)
-              )
-            )
-        yield assertTrue(
-          settings.toMap == Map(
+          settings = (session: Session[Task]) =>
+            session
+              .execute(sql"SELECT name, setting FROM pg_settings WHERE name LIKE 'tcp%'".query(text *: text))
+              .map(_.toMap)
+          ofNode <- NodeConnection[Task](config, id)(_ => ZIO.unit).use(_.ask(link => settings(link.session)))
+          // One that goes back to the pool is reset
+          ofPool <- PostgresBackend.pool[Task](config, size = 1).use(_.use(settings).replicateZIO(2))
+          expected = Map(
             "tcp_keepalives_idle" -> "15",
             "tcp_keepalives_interval" -> "5",
             "tcp_keepalives_count" -> "3",
             "tcp_user_timeout" -> "30000"
           )
-        )
+        yield assertTrue(ofNode == expected, ofPool == List(expected, expected))
+      ,
+      test("a node stops within seconds although its database doesn't answer anymore, and leaves nothing behind"):
+        // Failing over and over, it always has something to ask the database
+        val pauses = Store.Settings.Backoff(initial = 10.milliseconds, limit = 10.milliseconds)
+        val restless = Store.Settings(automations = Map("RingLoans" -> Store.Settings.Automation(pauses = pauses)))
+        ZIO.scoped:
+          for
+            container <- TestPostgres.alone
+            config = TestPostgres.config(container)
+            factory = PostgresBackend.factory[Task](config)
+            rung <- Ref.make(0)
+            failing = (_: BookId) => rung.update(_ + 1) *> ZIO.fail(Ports.Broken())
+            store <- Handovers.opened(Store[Task](Ports.ringing, factory, restless))
+            _ <- store.store.seed(Noticing.automaton)(NoticingScenarios.lend(NoticingScenarios.alice, "1"))
+            running <- Handovers.opened(store.store.runners((Bell = failing)))
+            _ <- Handovers.eventually(rung.get.map(_ > 3))
+            (stopping, _) <- TestPostgres
+              .silenced(container)(Handovers.meanwhile *> running.close *> store.close)
+              .timed
+            _ <- Handovers.eventually(TestPostgres.connections(container).map(_ == 0))
+            answered <- Ref.make(List.empty[BookId])
+            // The first time may only count a crash, as the node couldn't take back what it had begun
+            _ <- Store[Task](Ports.ringing, factory, restless).use: store =>
+              (store.settle((Bell = Ports.recording(answered))) *> ZIO.sleep(50.milliseconds)).repeatN(1)
+            answered <- answered.get
+          yield assertTrue(stopping < 8.seconds, answered == List(BookId("1")))
       ,
       test("a node whose connection is cut occupies its tenure again once it asks for the runner lock"):
         for

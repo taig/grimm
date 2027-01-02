@@ -31,6 +31,9 @@ import java.util.UUID
   * and it gives them back in it (ADR 0040). So is each value a lookup compares, but for date-times, spans and points,
   * which have forms of their own.
   *
+  * What it is asked for may take its time to end once it is canceled, as a statement that was sent can't be taken back.
+  * It does nothing more then but end what it does already, and the store doesn't wait for that for long ([[Patience]]).
+  *
   * Only an [[appending]] transaction can insert events, and it holds the store-wide lock, so positions are commit
   * order: once [[head]] returns `p`, no event at or below `p` ever appears.
   */

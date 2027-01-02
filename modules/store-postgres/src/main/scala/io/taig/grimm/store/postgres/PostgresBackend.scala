@@ -9,8 +9,8 @@ import cats.effect.std.Console
 import cats.syntax.all.*
 import fs2.Chunk
 import fs2.Stream
+import fs2.concurrent.SignallingRef
 import fs2.io.net.Network
-import fs2.io.net.SocketOption
 import io.circe.Json
 import io.circe.syntax.*
 import io.taig.grimm.Comparison
@@ -1703,17 +1703,18 @@ object PostgresBackend:
           .fromList(needed.filterNot(installed.contains).map(name => s"CREATE EXTENSION IF NOT EXISTS $name;"))
           .traverse_(statements => F.raiseError(Defect.MissingExtensions(statements)))
 
-  /** A pool of up to `size` sessions, each on a socket with `options`, that plan every statement for its arguments, and
-    * whose transactions read what was committed before each statement. It is the only way a store connects, so whatever
-    * a statement fails with is a [[StatementFailure]], which shows none of its values. Refuses, as a
-    * [[Defect.UnnameableSchema]], a schema whose name is empty or longer than Postgres keeps whole: it would truncate
+  /** A pool of up to `size` sessions that plan every statement for its arguments, and whose transactions read what was
+    * committed before each statement. It is the only way a store connects, so whatever a statement fails with is a
+    * [[StatementFailure]], which shows none of its values, and every connection is one that has [[Probes]]. Refuses, as
+    * a [[Defect.UnnameableSchema]], a schema whose name is empty or longer than Postgres keeps whole: it would truncate
     * it, so two such names would share a schema, but not the advisory locks taken on their whole names.
+    *
+    * It closes once every session came back. One may still wait for the answer to a statement although whoever sent it
+    * was canceled, as a statement can't be (ADR 0070).
     */
-  private[postgres] def pool[F[_]](
-      config: PostgresConfig,
-      size: Int,
-      options: List[SocketOption] = Session.DefaultSocketOptions
-  )(using F: Async[F]): Resource[F, Resource[F, Session[F]]] =
+  private[postgres] def pool[F[_]](config: PostgresConfig, size: Int)(using
+      F: Async[F]
+  ): Resource[F, Resource[F, Session[F]]] =
     // Skunk's spans record the exceptions it raises before they are concealed, values and all
     given TracerProvider[F] = TracerProvider.noop[F]
     given MeterProvider[F] = MeterProvider.noop[F]
@@ -1722,20 +1723,25 @@ object PostgresBackend:
     if config.schema.isEmpty || Names.long(config.schema) then
       Resource.raiseError(Defect.UnnameableSchema(config.schema): Throwable)
     else
-      Session
-        .Builder[F]
-        .withHost(config.host)
-        .withPort(config.port)
-        .withUserAndPassword(config.user, config.password)
-        .withDatabase(config.database)
-        .withSocketOptions(options)
-        .withConnectionParameters(
-          // A statement that waited for a lock has to see what was committed meanwhile, whatever the database's default
-          Session.DefaultConnectionParameters ++
-            Map("plan_cache_mode" -> "force_custom_plan", "default_transaction_isolation" -> "read committed")
-        )
-        .pooled(size)
-        .map(_.map(_.mapK(StatementFailure.concealing[F])))
+      for
+        options <- Resource.eval(Probes.options[F])
+        sessions <- Session
+          .Builder[F]
+          .withHost(config.host)
+          .withPort(config.port)
+          .withUserAndPassword(config.user, config.password)
+          .withDatabase(config.database)
+          .withSocketOptions(Session.DefaultSocketOptions ++ options)
+          .withConnectionParameters(
+            // A statement that waited for a lock has to see what was committed meanwhile, whatever the database's default
+            Session.DefaultConnectionParameters ++ Probes.parameters ++
+              Map("plan_cache_mode" -> "force_custom_plan", "default_transaction_isolation" -> "read committed")
+          )
+          .pooled(size)
+        // Skunk's pool fails to close if a session isn't back, and then closes none of the others
+        used <- Resource.make(SignallingRef.of[F, Long](0))(_.waitUntil(_ == 0))
+      yield Resource.make(used.update(_ + 1))(_ => used.update(_ - 1)) *>
+        sessions.map(_.mapK(StatementFailure.concealing[F]))
 
   /** A console that prints nothing, for skunk's debug output: Grimm never logs (ADR 0009). */
   private def silent[F[_]](using F: Async[F]): Console[F] = new Console[F]:

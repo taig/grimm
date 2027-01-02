@@ -7,7 +7,6 @@ import cats.syntax.all.*
 
 import java.time.Instant
 import java.util.UUID
-import scala.concurrent.duration.*
 
 /** The tries that the runner `runner` began on the node `node` and that haven't ended yet, for as long as it runs there
   * (ADR 0070). It knows what is tried by its entry alone, so it serves whatever a runner tries.
@@ -102,14 +101,13 @@ final private[store] class Starts[F[_]] private (
   def done(started: Started): F[Unit] =
     backend.transaction(_.deleteEntry(runner, started.entry.taken)) *> forget(started)
 
-  /** Takes back whatever is still open, in one transaction, for [[patience]] at most. What can't be taken back stays as
-    * if the node had crashed.
+  /** Takes back whatever is still open, in one transaction. What can't be taken back stays as if the node had crashed.
     */
   private val takeBackAll: F[Unit] =
     open.get.flatMap: open =>
       val takingBack = backend.transaction: transaction =>
         open.values.toList.traverse_(started => transaction.swapEntry(runner, started.noted, started.before))
-      F.timeoutAndForget(takingBack, patience).voidError.whenA(open.nonEmpty)
+      takingBack.voidError.whenA(open.nonEmpty)
 
   private def keep(started: Started): F[Unit] = open.update(_.updated(started.entry.key, started))
 
@@ -149,11 +147,6 @@ private[store] object Starts:
 
     /** Another node changed the entry since it was read, or is done with it, or there is nothing to try anymore. */
     case Changed extends Beginning[Nothing]
-
-  /** For how long a node that stops its runners tries to take back what it cut off. The store answers that within
-    * milliseconds, or the connection to it is gone, and then the process is to end all the same.
-    */
-  private val patience: FiniteDuration = 3.seconds
 
   /** The tries of `runner` on the node `node`, for as long as it runs there. Release it once nothing runs anymore:
     * whatever hasn't ended by then was cut off, which is no try, so this takes it back.

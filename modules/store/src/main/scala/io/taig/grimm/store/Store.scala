@@ -488,7 +488,7 @@ final class Store[F[_], X <: EventModel[?, ?, ?, ?, ?, ?, ?, ?]] private (
     Resource
       .make(
         F.start(Runners.run(backend, commits, asynchronous, erasure, attempting, settings, node, tenure, signal))
-      )(_.cancel)
+      )(running => Patience.last(running.cancel))
       .void
 
   /** Runs every async read model, the erasure runner, and every automation and job that the settings don't switch off
@@ -1582,14 +1582,18 @@ object Store:
     // Anything the handler raises, even before it returns an effect, is ignored
     val signal: Signal => F[Unit] = signal => F.defer(signals(signal)).voidError
     for
-      keys <- backend.keys
       random <- Resource.eval(SecureRandom.javaSecuritySecureRandom[F])
+      (keys, unchecked, version, node) <- Patience.releasing:
+        for
+          keys <- backend.keys
+          unchecked <- backend.open(declared)
+          version = Fingerprint.application(model, unchecked.format)
+          id <- Resource.eval(Ids(random).next)
+          node <- unchecked.node(id, version)
+        yield (keys, unchecked, version, node)
       // The reveal pass over the store's keys, which every read of events goes through before it decodes them
       reveal = Encryption.reveal(keys)
-      unchecked <- backend.open(declared)
-      version = Fingerprint.application(model, unchecked.format)
-      id <- Resource.eval(Ids(random).next)
-      node <- unchecked.node(id, version)
+      // What this built and nobody opened is dropped, which is never left behind: another node may build by then
       takeover <- Takeover.prepare(unchecked, node, model, declared, reveal, settings, signal, version)
     yield Prepared:
       for

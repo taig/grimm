@@ -99,6 +99,29 @@ object RunnerTimingTest extends ZIOSpecDefault:
     task.fork.flatMap: fiber =>
       until(what)(fiber.poll.map(_.isDefined)).onError(_ => fiber.interrupt) *> fiber.join
 
+  /** A store that doesn't answer for a while, whose caller can't take back what it asked: as a statement that was sent
+    * to a database can't be canceled before it is answered.
+    */
+  final class Silence(silent: Ref[Boolean], answer: Promise[Nothing, Unit]):
+    val begin: UIO[Unit] = silent.set(true)
+
+    /** Answers whatever is asked from here on, but nothing that was asked before. */
+    val pass: UIO[Unit] = silent.set(false)
+
+    /** Answers everything. */
+    val end: UIO[Unit] = pass *> answer.succeed(()).unit
+
+    /** Ends once it is answered. */
+    val ask: UIO[Unit] = ZIO.uninterruptible(answer.await).whenZIO(silent.get).unit
+
+    /** `factory`, whose backends can't say what the head is meanwhile, which every runner asks first. */
+    def over(factory: Backend.Factory[Task]): Backend.Factory[Task] = factory.map: backend =>
+      new Forwarding(backend):
+        override val head = ask *> backend.head
+
+  object Silence:
+    val make: UIO[Silence] = (Ref.make(false) <*> Promise.make[Nothing, Unit]).map(Silence(_, _))
+
   /** A database as one node opens it that `records` its signals: when it asked for the runner lock, how many
     * transactions it ran, and the nodes that took the lock.
     */
@@ -222,6 +245,40 @@ object RunnerTimingTest extends ZIOSpecDefault:
             yield (before, after, moves)
           nodes <- taken
         yield assertTrue(before == Right(()), after == Right(()), moves == 2, nodes.distinct.size == 2)
+      ,
+      test("a node that lost the runner lock gives way after three seconds if it isn't answered, and then goes on"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          (record, recorded) <- Conformance.recording
+          silence <- Silence.make
+          asks <- Ref.make(0)
+          lost <- Promise.make[Nothing, Unit]
+          losing = Deploys.withNodes(silence.over(database.factory)): node =>
+            new Forwarding.Node(node):
+              override def runnerLock(tenure: TenureNumber) =
+                (Resource.eval(asks.getAndUpdate(_ + 1)), node.runnerLock(tenure)).mapN: (ask, lock) =>
+                  if ask == 0 then lock.as(Backend.RunnerLock(lost.await)) else lock
+          (factory, hint) <- Deploys.hinting(losing)
+          reported = recorded.map(_.collect { case signal: Signal.Runner => signal })
+          (before, after, moves, last) <- Store[Task](Deliveries.model, factory, signals = record).use: store =>
+            store.runners
+              .surround:
+                for
+                  _ <- settled *> silence.begin *> hint *> settled
+                  // Whatever is asked from here on is answered, as over a new connection
+                  _ <- silence.pass *> lost.succeed(())
+                  before <- settled *> advance(2900.milliseconds) *> reported
+                  after <- advance(100.milliseconds) *> settled *> reported
+                  _ <- store.execute(Inventory.limitedMove)(move, author).accepted
+                  moves <- settled *> store.get(AllMoves)
+                  // What was asked before is answered now, and nobody waits for that anymore
+                  last <- silence.end *> settled *> Handovers.meanwhile *> (store.get(AllMoves) <*> reported)
+                yield (before, after, moves, last)
+              .ensuring(silence.end)
+        yield (before, after) match
+          case (List(taken: Signal.Runner.LockTaken), List(_, gone: Signal.Runner.LockLost, again)) =>
+            assertTrue(gone.node == taken.node, again == taken, moves == 1, last == (1, after))
+          case other => assertNever(s"Unexpected $other")
       ,
       test("a node does nothing to keep the runner lock, and one that stands by asks for it every few seconds"):
         for
@@ -927,6 +984,39 @@ object RunnerTimingTest extends ZIOSpecDefault:
               after <- advance(100.milliseconds) *> settled *> stopped
               _ <- closing.join.when(after)
             yield (before, after)
+        yield assertTrue(!before, after)
+      ,
+      test("the runners stop after three seconds if the store doesn't answer what one of them asked it"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          silence <- Silence.make
+          (factory, hint) <- Deploys.hinting(silence.over(database.factory))
+          (before, after) <- Store[Task](ringing, factory).use: store =>
+            for
+              running <- Handovers.opened(store.runners((Bell = (_: BookId) => ZIO.unit)))
+              _ <- settled *> silence.begin *> hint *> settled
+              closing <- running.close.fork
+              stopped = closing.poll.map(_.isDefined)
+              before <- settled *> advance(2900.milliseconds) *> stopped
+              after <- advance(100.milliseconds) *> settled *> stopped
+              _ <- silence.end *> closing.join
+            yield (before, after)
+        yield assertTrue(!before, after)
+      ,
+      test("a store closes after three seconds if its backend doesn't answer as it is closed"):
+        for
+          database <- MemoryDatabase.empty[Task]
+          silence <- Silence.make
+          closing = Backend.Factory[Task](
+            database.factory.keys,
+            readModels => Resource.onFinalize[Task](silence.ask) *> database.factory.open(readModels)
+          )
+          opened <- Handovers.opened(Store[Task](ringing, closing))
+          closing <- silence.begin *> opened.close.fork
+          closed = closing.poll.map(_.isDefined)
+          before <- settled *> advance(2900.milliseconds) *> closed
+          after <- advance(100.milliseconds) *> settled *> closed
+          _ <- silence.end *> closing.join
         yield assertTrue(!before, after)
       ,
       test("the runners never run an automation switched off, while they run every other runner"):

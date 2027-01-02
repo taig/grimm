@@ -10,17 +10,12 @@ import cats.effect.std.Supervisor
 import cats.syntax.all.*
 import fs2.Stream
 import fs2.concurrent.SignallingRef
-import fs2.io.net.SocketOption
-import jdk.net.ExtendedSocketOptions
 import skunk.*
 import skunk.codec.all.*
 import skunk.data.Identifier
 import skunk.implicits.*
 
-import java.nio.channels.SocketChannel
 import java.util.UUID
-import scala.jdk.CollectionConverters.*
-import scala.util.Using
 
 /** The one connection that a node holds outside of its pools for as long as it lasts (ADR 0058). What its session locks
   * is what the node holds for the others to see, so Postgres frees all of it once the connection is gone, however that
@@ -123,8 +118,7 @@ private[postgres] object NodeConnection:
     val linked =
       for
         outlasting <- Supervisor[F]
-        options <- Resource.eval(probing[F])
-        session <- PostgresBackend.pool(config, size = 1, Session.DefaultSocketOptions ++ options).flatten
+        session <- PostgresBackend.pool(config, size = 1).flatten
         _ <- Resource.eval(session.unique(enduring)(name(id)))
         channel <- Resource.eval(
           Identifier.fromValue(channel(config.schema)).leftMap(IllegalArgumentException(_)).liftTo[F]
@@ -140,33 +134,6 @@ private[postgres] object NodeConnection:
     Resource
       .makeFull[F, (Link[F], F[Unit])](poll => poll(linked.allocated))((_, close) => close.voidError)
       .map((link, _) => link)
-
-  /** Has the node notice within half a minute that it was cut off, as [[enduring]] has Postgres do, where its system
-    * can: without it, a node that runs the runners and only listens here may never find out.
-    */
-  private def probing[F[_]](using F: Async[F]): F[List[SocketOption]] =
-    F.blocking(Using.resource(SocketChannel.open())(_.supportedOptions.asScala.toSet))
-      .map: supported =>
-        val timings = List(
-          ExtendedSocketOptions.TCP_KEEPIDLE -> Probes.idle,
-          ExtendedSocketOptions.TCP_KEEPINTERVAL -> Probes.interval,
-          ExtendedSocketOptions.TCP_KEEPCOUNT -> Probes.count
-        )
-        SocketOption.keepAlive(true) :: timings.collect:
-          case (option, value) if supported.contains(option) => SocketOption.integer(option, value)
-
-  /** After how many seconds without a word either side asks the other whether it is still there, how many seconds later
-    * it asks again, and how often it does before it takes the connection for lost.
-    *
-    * A system asks nothing while the other side hasn't acknowledged yet what it was sent, such as that something was
-    * appended. So Postgres also takes the connection for lost once that takes `limit` seconds, which is as long as all
-    * of its asking does. Java has nothing like that for a node.
-    */
-  private object Probes:
-    val idle: Int = 15
-    val interval: Int = 5
-    val count: Int = 3
-    val limit: Int = idle + interval * count
 
   private val prefix: String = "grimm "
 
@@ -187,17 +154,10 @@ private[postgres] object NodeConnection:
       .when(name.startsWith(prefix))(name.drop(prefix.length))
       .flatMap(id => Either.catchNonFatal(UUID.fromString(id)).toOption)
 
-  /** Keeps a session that does nothing for long, has Postgres notice within half a minute that its node is gone, and
-    * gives it the name that it is shown as. Where the system of Postgres knows none of these timings, Postgres only
-    * logs that.
-    */
+  /** Keeps a session that does nothing for long, and gives it the name that it is shown as. */
   private val enduring: Query[String, String] =
     sql"""SELECT concat(
             set_config('idle_session_timeout', '0', false),
-            set_config('tcp_keepalives_idle', '#${Probes.idle.toString}', false),
-            set_config('tcp_keepalives_interval', '#${Probes.interval.toString}', false),
-            set_config('tcp_keepalives_count', '#${Probes.count.toString}', false),
-            set_config('tcp_user_timeout', '#${(Probes.limit * 1000).toString}', false),
             set_config('application_name', $text, false)
           )""".query(text)
 

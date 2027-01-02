@@ -2,6 +2,8 @@ package io.taig.grimm.store.postgres
 
 import org.testcontainers.postgresql.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
+import zio.RIO
+import zio.Scope
 import zio.Task
 import zio.ZIO
 
@@ -21,7 +23,9 @@ object TestPostgres:
   val extensions: List[String] = List("btree_gin", "btree_gist", "cube")
 
   // Suites run their cases in parallel, and each case's store opens a pool of its own
-  private lazy val started: PostgreSQLContainer =
+  private lazy val started: PostgreSQLContainer = start()
+
+  private def start(): PostgreSQLContainer =
     val container = new PostgreSQLContainer(image)
     // Commit timestamps show the order appends committed in, which the load test compares with their positions.
     // Statements are only counted in a `counting` database, and plans only logged in an `explaining` one
@@ -44,6 +48,32 @@ object TestPostgres:
 
   val container: Task[PostgreSQLContainer] = ZIO.attemptBlocking(started)
 
+  /** A container that no other case uses, so that one may be [[silenced]]. */
+  val alone: RIO[Scope, PostgreSQLContainer] =
+    ZIO.acquireRelease(ZIO.attemptBlocking(start()))(container => ZIO.attemptBlocking(container.stop()).orDie)
+
+  /** Runs `task` while nothing that runs in `container` gets to do anything. Its connections stay open, and what is
+    * sent over them is acknowledged, but never answered before `task` ended.
+    */
+  def silenced[A](container: PostgreSQLContainer)(task: Task[A]): Task[A] =
+    val docker = container.getDockerClient
+    val id = container.getContainerId
+    ZIO.acquireReleaseWith(ZIO.attemptBlocking(docker.pauseContainerCmd(id).exec()))(_ =>
+      ZIO.attemptBlocking(docker.unpauseContainerCmd(id).exec()).orDie
+    )(_ => task)
+
+  /** How many connections there are to the database of `container`, or to `database` in it. */
+  def connections(container: PostgreSQLContainer): Task[Int] = connections(container, container.getDatabaseName)
+
+  def connections(container: PostgreSQLContainer, database: String): Task[Int] =
+    ZIO.attemptBlocking(
+      psql(
+        container,
+        container.getDatabaseName,
+        s"SELECT count(*) FROM pg_stat_activity WHERE datname = '$database' AND pid <> pg_backend_pid()"
+      ).toInt
+    )
+
   /** Runs `sql` through `psql` inside `container`, on `database`, and returns its unaligned, tuples-only output. */
   @SuppressWarnings(Array("scalafix:DisableSyntax.throw"))
   def psql(container: PostgreSQLContainer, database: String, sql: String): String =
@@ -51,7 +81,10 @@ object TestPostgres:
     if result.getExitCode == 0 then result.getStdout.trim else throw new IllegalStateException(result.getStderr)
 
   /** Settings for a schema no other case uses, on the shared container. */
-  val fresh: Task[PostgresConfig] = container.map: container =>
+  val fresh: Task[PostgresConfig] = container.map(config)
+
+  /** Settings for a schema no other case uses, on `container`. */
+  def config(container: PostgreSQLContainer): PostgresConfig =
     PostgresConfig(
       host = container.getHost,
       port = container.getMappedPort(5432),

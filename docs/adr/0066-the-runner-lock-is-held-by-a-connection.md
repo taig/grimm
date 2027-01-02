@@ -18,6 +18,10 @@ The lock is gone with the connection, and another node may have it already. So t
 
 A connection can also end without a word, as when a machine or the network between the two is gone. Postgres asks an idle node whether it is still there, and frees its locks after half a minute without an answer (ADR 0058). Now the node asks Postgres the same, as often. Otherwise it would go on running the runners beside the next holder, for as long as its system keeps a dead connection, which may be hours. These probes are the system's own. They don't reach Postgres as statements.
 
+**The connections of the pools are probed as well,** from either side. A statement that waits for a database that is gone fails after half a minute then. And a node that vanishes in the middle of a transaction leaves its locks with Postgres, which would only ask after two hours whether it is still there. Until then, no append would get the store-wide lock, and the next holder's runners would wait for a checkpoint. Now all of that is free after half a minute, along with the runner lock.
+
+**A node gives way within three seconds,** even if it is never answered what a runner asked last (ADR 0070). Then it asks for the lock again, over a new connection.
+
 **It also occupies its tenure again.** ADR 0058 turned that down, because nothing watched the connection of an open store. Now something does, in every node that runs the runners or stands by for them. So after a restart of Postgres, the next deploy waits for those nodes again. A node that only serves asks for nothing on that connection, so it still isn't waited for.
 
 ## Each tenure has a runner lock of its own
@@ -55,7 +59,8 @@ We chose this over:
 - **A crashed holder is replaced within seconds,** once the next node asks. Before, the lease had to run out. A holder whose machine vanished is replaced after half a minute.
 - **A restart of Postgres stops the runners** until it is back, and may hand them to another node.
 - **Grimm needs a connection that is its own,** as since ADR 0058. Behind a pooler that shares connections between transactions, the lock would be held by nobody in particular.
-- **A connection at rest still carries a probe every quarter of a minute,** now from either side, as it did from Postgres since ADR 0058. Neither end runs anything for it. But a platform that puts a process to sleep once it sends nothing may take it for awake.
+- **A node that stands by may be slow to notice that the database vanished.** It asks for the lock every few seconds, and what it sends isn't acknowledged then, which no probe finds out (ADR 0070). So it may stand by for nobody for a quarter of an hour. That only matters if the holder is gone as well.
+- **A connection at rest still carries a probe every quarter of a minute,** now from either side, and those of the pools do as well. Neither end runs anything for it. But a platform that puts a process to sleep once it sends nothing may take it for awake.
 - **How often a node asks is a setting, `standby`,** in place of `lease`.
 - **`runners` that is used twice at once on one store** runs them once. The second use stands by for the first.
 - **What names the lock and the connection can never change,** as for the locks of ADR 0058.

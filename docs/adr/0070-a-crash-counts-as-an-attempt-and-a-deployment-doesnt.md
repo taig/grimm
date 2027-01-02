@@ -71,9 +71,47 @@ only ever cut off has its whole time yet.
 canceled. It ends on its own then, or with the process. Its event is handled again in any case, as the runner doesn't
 hear of an answer anymore.
 
-**Taking back takes three seconds at most,** for all automations together, as they stop at the same time. The store
-answers within milliseconds, or the connection is gone. A node that can't reach the store must not wait until it is
-killed. What it couldn't take back costs the event an attempt.
+**The store isn't waited for for long either.** It answers within milliseconds, or is out of reach, and a node that
+can't reach it must not wait until it is killed. So a node stops its runners within three seconds, taking back included,
+and closes its store within another three. What it couldn't take back costs the event an attempt.
+
+## What a node leaves behind if the store doesn't answer
+
+A statement that was sent can't be canceled. Its driver waits for the answer, as nothing that is sent after it could be
+told apart from it otherwise. If the database is gone, there is none. A node finds that out after half a minute, by the
+probes of ADR 0066. But if the database never acknowledged the statement, no probe is sent, and it only finds out once
+its system gives up sending it again, a quarter of an hour later on Linux. Postgres can be told to give up earlier
+(ADR 0067), and Java has no option for that.
+
+So the limit isn't the driver's but the node's. It waits three seconds as it stops its runners, as it gives way because
+it lost the runner lock, and as it closes its store. What hasn't ended by then is **left behind**. Nobody waits for it
+anymore, and it ends by itself once the store answers, or its connection turns out to be lost.
+
+**It writes nothing that could do harm.** It was canceled, so it takes no further step once it is answered, calls no
+port, and its transaction is rolled back. Only if the statement on its way is the one that commits, the transaction is
+committed, whenever the database gets to it. That is as if the node had been a little faster. By then, the transaction
+has compared the checkpoint, the registration or the entry with what it expected, and holds them locked. So whoever runs
+the runners next waits for it, and then finds that they changed (ADR 0024, ADR 0065). In the same way, an append holds
+the store-wide lock until it is committed or rolled back. The only write without a transaction destroys the key of
+somebody who is erased. That was to happen anyway, and does no more if it happens twice.
+
+**What it had begun stays noted.** If the same node takes the lock again, that counts nothing. If another one does, it
+counts as a crash once that one comes across it, unless the store answered before: then it is still taken back.
+
+**Its connection is missing from the pool** until it ended. A pool that closes waits for it, as the driver's own one
+fails otherwise and leaves every other connection open. But the store doesn't wait for the pool for longer than three
+seconds. What is left of it closes afterwards, or with the process.
+
+**A store that was prepared and never opened is the exception.** It drops what it built, however long that takes. Left
+behind, it might drop what another node builds by then.
+
+We measured it with a node whose runners always had something to do, as its database was taken off the network:
+
+| | Without the limits | With them |
+|---|---|---|
+| The runners stopped after | more than 90 s | 3.0 s |
+| The store closed after | didn't get there | another 3.0 s |
+| The node gave way after | 82 s, which was 12 s after the database came back | 34 s, half a minute of it until the probes found out |
 
 ## Considered
 
@@ -81,6 +119,11 @@ killed. What it couldn't take back costs the event an attempt.
   that is merely being handled would look like one that failed.
 - **Ask whether the node is still there,** by a lock of its own or a row that it renews. The runner lock says so
   already, and nothing else is allowed to run the runners.
+- **Close the connection of whatever is canceled.** Its statement would fail at once, and nothing would be left behind.
+  But the driver opens its sockets itself and has no way to close one from outside. Without waiting a moment for the
+  answer, it would also cost a connection each time that anything is canceled.
+- **A limit on how long the driver waits for an answer.** It counts for a connection at rest as well, and for a statement
+  that takes long for a good reason, such as the one that creates an index.
 - **Have a deployment cost an attempt.** An event whose port is slow would be given up after a day with many
   deployments.
 - **Count a crash only after the second one.** An event that takes its process down is rare, and a pause of a second
@@ -93,8 +136,11 @@ killed. What it couldn't take back costs the event an attempt.
 
 - **Whatever a killed process was handling fails once,** also what had nothing to do with it. Everything in the
   concurrency window waits for a pause then, a second by default.
-- **A process has to be stopped in good order** to spare its events an attempt: it releases its store, which takes three
-  seconds at most beside what the application's own resources take. One that is killed at once crashed.
+- **A process has to be stopped in good order** to spare its events an attempt: it releases its runners and its store.
+  That is done at once if the store answers, and takes six seconds at most if it doesn't, beside what the application's
+  own resources take. One that is killed at once crashed.
+- **A `ZIOApp` waits for what is left behind,** as it does for every fiber before its process ends, unless it sets a
+  `gracefulShutdownTimeout`.
 - **A takeover that doesn't wait costs an attempt** for what the old version still handles. Its writes are refused, so
   it can neither take anything back nor say that an event is done. After a handover in good order, nothing is left to
   count.

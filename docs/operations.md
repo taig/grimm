@@ -575,10 +575,13 @@ rows to take.
   of one to find out which it is, and then fix what handles it.
 - **Stop a process in good order,** or each deploy looks like a crash. On the signal to stop, which is `SIGTERM` on most
   platforms, have the application release its store. That cancels what runs, without waiting for the ports, and takes it
-  back, so it costs no attempt and the next node goes on with it at once. Grimm needs three seconds at most for it, and
-  a moment if the store answers. If the platform kills the process before that, give it a longer grace period.
+  back, so it costs no attempt and the next node goes on with it at once. It takes a moment if the store answers, and six
+  seconds at most if it doesn't: three to stop the runners, and three to close the store. If the platform kills the
+  process before that, give it a longer grace period.
 - **A process that can't reach the store as it stops** can't take anything back, so what it was working on failed as
-  well.
+  well. Something in it may still wait for an answer then, for up to a quarter of an hour. That holds up nothing, but a
+  `ZIOApp` waits for everything in it before the process ends. Set its `gracefulShutdownTimeout` to less than the grace
+  period of your platform.
 - **A new version that doesn't wait for the old nodes** takes the store from them while they still work (see
   [How long a new node waits for the old ones](#how-long-a-new-node-waits-for-the-old-ones)). What they work on fails
   once as well.
@@ -629,7 +632,7 @@ wakes them, or keeps the one or the other busy:
 - **Waiting,** in `store.await` and `store.awaitErasure`, which look four times a second (`Store.Settings.poll`) and end
   after seconds.
 - **Whoever asks for the status,** such as a dashboard, or a probe that reads from the store.
-- **The connection that a node holds** for its locks. If nothing else is sent, either end asks every quarter of a minute
+- **The connections to the database.** If nothing else is sent, either end of each asks every quarter of a minute
   whether the other one is still there. That is no statement, and nothing runs for it, but a platform that puts a
   process to sleep once it sends nothing may take it for awake. If a database cuts its connections as it is suspended,
   the node that runs the runners connects again, which wakes the database.
@@ -651,8 +654,12 @@ through a pooler that keeps a session on one connection, such as PgBouncer in se
 `pg_stat_activity` shows that connection as `grimm` and the id of the node, which is the one that `store.status` names as
 the holder of the runner lock. If you end it there, another node takes the runners over.
 
-A Java runtime that you put together with `jlink` needs the module `jdk.net`, with which a node has its system watch that
-connection.
+A Java runtime that you put together with `jlink` needs the module `jdk.net`, with which a node has its system watch its
+connections.
+
+If the database vanishes without a word, as when its machine does, both ends of every connection notice that within half a
+minute. But what a node had just sent then may keep its connection of the pool for up to a quarter of an hour, also once
+the database is back under another address. If a node has too few connections left after such an outage, start it again.
 
 Your application connects to the same database with pools of its own, for its tables and any SQL over the read models'
 views. Grimm shares no connection with them. So the database's `max_connections` has to hold, at once:
